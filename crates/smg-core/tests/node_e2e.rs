@@ -16,7 +16,7 @@ use smg_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use smg_core::pairing::PairError;
 use smg_core::store::PlainProtector;
 use smg_core::transport::{
-    Alpn, Transport, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED,
+    Alpn, Transport, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
 };
 use smg_proto::v1::{envelope::Body, Envelope, Hello};
 use tempfile::TempDir;
@@ -303,31 +303,112 @@ async fn revoking_connected_peer_drops_connection() {
 
 #[tokio::test]
 async fn simultaneous_dials_leave_one_connection() {
-    let (a, ca, _da) = spawn("a").await;
-    let (b, cb, _db) = spawn("b").await;
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
     pair(&a, &b).await;
     eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
-    eventually(Duration::from_secs(3), || connected_to(&b, a.device_id())).await;
-    let (mut a_events, mut b_events) = (a.events(), b.events());
-    tokio::join!(
-        a.add_manual_peer(b.local_addr()),
-        b.add_manual_peer(a.local_addr())
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    let (a_addr, b_addr) = (a.local_addr(), b.local_addr());
+    tokio::join!(a.shutdown(), b.shutdown());
+    // Both restart at once, each knowing the other's address: both dial on
+    // their first tick, so two connections cross.
+    let config_a = Config {
+        manual_peers: vec![b_addr],
+        ..config("a")
+    };
+    let config_b = Config {
+        manual_peers: vec![a_addr],
+        ..config("b")
+    };
+    let ((a, ca), (b, cb)) = tokio::join!(
+        start_at("a", da.path(), a_addr, config_a),
+        start_at("b", db.path(), b_addr, config_b)
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(connected_to(&a, b.device_id()).await && connected_to(&b, a.device_id()).await);
+    eventually(Duration::from_secs(5), || async {
+        connected_to(&a, b_id).await
+            && connected_to(&b, a_id).await
+            && a.connection_count(b_id).await == 1
+            && b.connection_count(a_id).await == 1
+    })
+    .await;
     ca.copy_text("once");
     eventually(Duration::from_secs(2), || async {
         cb.current_text().as_deref() == Some("once")
     })
     .await;
+    // No second delivery shortly after the first.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(cb.remote_writes(), 1);
-    // The duplicate was resolved without either side ever losing the peer.
-    for rx in [&mut a_events, &mut b_events] {
-        while let Ok(ev) = rx.try_recv() {
-            assert!(!matches!(ev, NodeEvent::PeerDisconnected(_)), "{ev:?}");
-        }
+    assert_eq!(a.connection_count(b_id).await, 1);
+    assert_eq!(b.connection_count(a_id).await, 1);
+}
+
+#[tokio::test]
+async fn revocation_closes_a_peer_that_stops_reading() {
+    let [(a, ca, _da), (_b, cb, _db), (c, _cc, dc)] = three_connected().await;
+    let c_id = c.device_id();
+    c.shutdown().await;
+    // c comes back as a raw client that says Hello and then never reads.
+    let identity = Identity::load_or_create(dc.path(), &PlainProtector, "c").unwrap();
+    let raw = Transport::bind(&identity, localhost()).unwrap();
+    let (conn, _) = raw
+        .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 0,
+            device_name: "c".into(),
+        })),
+    };
+    smg_proto::write_frame(&mut send, &hello).await.unwrap();
+    eventually(Duration::from_secs(3), || connected_to(&a, c_id)).await;
+    // 20 MiB of offers exceed what QUIC buffers for a peer that does not read:
+    // a's writer to c stalls (b, which reads, gets them all).
+    let last = "t".repeat(1024 * 1024);
+    for i in 0..20u8 {
+        ca.copy_text(&char::from(b'a' + i).to_string().repeat(1024 * 1024));
     }
+    eventually(Duration::from_secs(10), || async {
+        cb.current_text().as_deref() == Some(last.as_str())
+    })
+    .await;
+    a.revoke(c_id).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("revoked peer still connected");
+    assert_eq!(close_code(err), CLOSE_REVOKED);
+}
+
+#[tokio::test]
+async fn offers_from_revoked_peer_are_refused() {
+    let [(a, ca, _da), (b, cb, _db), (c, cc, _dc)] = three_connected().await;
+    let mut c_events = c.events();
+    let c_id = c.device_id();
+    a.revoke(c_id).await.unwrap();
+    expect_event(&mut c_events, Duration::from_secs(2), |e| {
+        *e == NodeEvent::SelfRevoked
+    })
+    .await;
+    eventually(Duration::from_secs(2), || async {
+        !b.members().await.iter().any(|m| m.info.id == c_id)
+    })
+    .await;
+    let (a_writes, b_writes) = (ca.remote_writes(), cb.remote_writes());
+    cc.copy_text("from the revoked machine");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ca.remote_writes(), a_writes);
+    assert_eq!(cb.remote_writes(), b_writes);
+    assert_ne!(
+        ca.current_text().as_deref(),
+        Some("from the revoked machine")
+    );
+    assert_ne!(
+        cb.current_text().as_deref(),
+        Some("from the revoked machine")
+    );
 }
 
 #[tokio::test]

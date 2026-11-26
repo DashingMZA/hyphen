@@ -52,6 +52,8 @@ pub const CLOSE_INCOMPATIBLE: u32 = 2;
 pub const CLOSE_DUPLICATE: u32 = 3;
 pub const CLOSE_PAIRING_CLOSED: u32 = 4;
 pub const CLOSE_REVOKED: u32 = 5;
+/// The peer does not read fast enough: its outgoing queue is full or a write stalled.
+pub const CLOSE_SLOW: u32 = 6;
 
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);

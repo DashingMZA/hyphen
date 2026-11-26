@@ -34,12 +34,12 @@ use crate::config::Config;
 use crate::discovery::{DiscoveredPeer, Discovery};
 use crate::identity::{DeviceId, Identity};
 use crate::membership::{MemberInfo, Membership, MembershipError};
-use crate::pairing::{self, PairError, PairingCode, PairingWindow};
+use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
 use crate::store::Protector;
 use crate::sync::{SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput};
 use crate::transport::{
     Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE, CLOSE_INCOMPATIBLE,
-    CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
+    CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SLOW,
 };
 
 /// First wait between two dial attempts to the same target.
@@ -55,8 +55,14 @@ const DIAL_TICK: Duration = Duration::from_millis(200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The peer's control stream and `Hello` must arrive within this delay.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long queued frames may take to reach a peer before a deliberate close.
+/// How long the final frame may take to reach a peer before a deliberate close;
+/// past it the connection is force-closed whatever the writer is doing.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on writing one ordinary frame (an offer is up to 2 MiB, hence longer
+/// than `FLUSH_TIMEOUT`); a stalled write closes the connection with `CLOSE_SLOW`.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Frames queued per connection; a peer whose queue fills is closed with `CLOSE_SLOW`.
+const OUT_CAPACITY: usize = 64;
 /// Lower bound of the overall host-side pairing deadline.
 const MIN_PAIRING_DEADLINE: Duration = Duration::from_secs(5);
 /// How long the host waits for the joiner to close a finished pairing connection.
@@ -177,11 +183,37 @@ fn sanitize_name(raw: &str) -> String {
     }
 }
 
-/// Duplicate rule between an established connection (dialed by `old`) and a
-/// newly established one (dialed by `new`) to the same peer: true keeps the new.
-fn keep_new(me: DeviceId, peer: DeviceId, old: DeviceId, new: DeviceId) -> bool {
-    let winner = me.min(peer);
-    !(old == winner && new != winner)
+/// What to do when a second connection to the same peer becomes established.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dup {
+    /// Keep the established one, close the new one with `CLOSE_DUPLICATE`.
+    KeepExisting,
+    /// Use the new one, close the old one with `CLOSE_DUPLICATE`.
+    Replace,
+    /// Use the new one but keep the old one open (as standby): the peer dialed
+    /// both and is the one that decides which to close.
+    Standby,
+}
+
+/// Duplicate rule between an established connection dialed by `old` and a newly
+/// established one dialed by `new`, as seen by `me`.
+///
+/// - Dialed by different sides: the one dialed by the smaller device id survives
+///   (both sides compute the same answer whatever the arrival order).
+/// - Dialed by the same side: only that side decides (it keeps its newest and
+///   closes the older); the other side never closes either and just follows.
+fn dup_decision(me: DeviceId, peer: DeviceId, old: DeviceId, new: DeviceId) -> Dup {
+    if old != new {
+        if new == me.min(peer) {
+            Dup::Replace
+        } else {
+            Dup::KeepExisting
+        }
+    } else if new == me {
+        Dup::Replace
+    } else {
+        Dup::Standby
+    }
 }
 
 pub struct Node;
@@ -254,9 +286,11 @@ impl Node {
             next_gen: 0,
             pending: HashMap::new(),
             peers: HashMap::new(),
+            standby: HashMap::new(),
             window: None,
             window_gen: 0,
             pairing_busy: false,
+            pairing_added: false,
             dials: HashMap::new(),
             manual_ids: HashMap::new(),
         };
@@ -282,6 +316,10 @@ struct Inner {
     central: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Handle on a running node. Cheap to clone.
+///
+/// Call [`NodeHandle::shutdown`] to stop the node: dropping every handle does
+/// not stop it (its tasks keep running until the Tokio runtime ends).
 #[derive(Clone)]
 pub struct NodeHandle {
     inner: Arc<Inner>,
@@ -353,6 +391,15 @@ impl NodeHandle {
         self.request(|reply| Cmd::SetPaused(paused, reply)).await;
     }
 
+    /// Test helper: open connections to `peer` (established, standby and
+    /// awaiting `Hello`).
+    #[cfg(feature = "test-util")]
+    pub async fn connection_count(&self, peer: DeviceId) -> usize {
+        self.request(|reply| Cmd::ConnectionCount(peer, reply))
+            .await
+            .unwrap_or_default()
+    }
+
     /// Stops every task, closes the transport and waits (bounded) for the runtime to end.
     pub async fn shutdown(self) {
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.request(Cmd::Shutdown)).await;
@@ -381,6 +428,8 @@ enum Cmd {
     Revoke(DeviceId, oneshot::Sender<Result<(), NodeError>>),
     Leave(oneshot::Sender<Result<(), NodeError>>),
     SetPaused(bool, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    ConnectionCount(DeviceId, oneshot::Sender<usize>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -413,10 +462,11 @@ enum Msg {
         name: String,
         reply: oneshot::Sender<Result<Vec<SignedEntry>, NodeError>>,
     },
+    /// Always sent when a host pairing task ends (even by panic or abort).
     PairDone {
         window: Option<PairingWindow>,
         window_gen: u64,
-        added: bool,
+        paired: bool,
     },
     JoinDone {
         addr: SocketAddr,
@@ -425,11 +475,11 @@ enum Msg {
     },
 }
 
-/// Outgoing work for a connection's writer.
-enum Out {
-    Env(Envelope),
-    /// Finish the stream, give queued frames a moment to arrive, then close.
-    Close(u32),
+/// Deliberate close of a connection: queued frames are discarded, `last` (if
+/// any) is written, the stream finished, then the connection closed with `code`.
+struct CloseReq {
+    last: Option<Envelope>,
+    code: u32,
 }
 
 enum ClipOp {
@@ -453,12 +503,59 @@ struct DialState {
 
 struct ConnInfo {
     conn: Connection,
-    tx: mpsc::UnboundedSender<Out>,
+    /// Frames for the writer; bounded so a peer that stops reading is detected.
+    tx: mpsc::Sender<Envelope>,
+    /// Asks the writer for a deliberate close (taken once).
+    close: Option<oneshot::Sender<CloseReq>>,
     peer: DeviceId,
     /// Device that dialed this connection.
     initiator: DeviceId,
     gen: u64,
     dial: Option<DialTarget>,
+}
+
+impl ConnInfo {
+    /// Queues a frame. `false` means the queue is full: the peer is too slow.
+    /// A closed queue (the writer already ended) is not reported: the
+    /// connection's `ConnClosed` follows.
+    fn queue(&self, env: Envelope) -> bool {
+        !matches!(
+            self.tx.try_send(env),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
+    }
+
+    /// Asks the writer to flush `last` and close with `code`; a guard task
+    /// force-closes the connection after `FLUSH_TIMEOUT` whatever the writer does.
+    fn close_flushed(mut self, last: Option<Envelope>, code: u32, tasks: &mut JoinSet<()>) {
+        if let Some(close) = self.close.take() {
+            let _ = close.send(CloseReq { last, code });
+        }
+        let conn = self.conn;
+        tasks.spawn(async move {
+            tokio::time::sleep(FLUSH_TIMEOUT).await;
+            conn.close(code.into(), b"");
+        });
+    }
+}
+
+/// Reports the end of a host pairing task to the central task when dropped,
+/// so `pairing_busy` is reset even if the task panics or is aborted.
+struct PairGuard {
+    tx: mpsc::UnboundedSender<Msg>,
+    window: Option<PairingWindow>,
+    window_gen: u64,
+    paired: bool,
+}
+
+impl Drop for PairGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::PairDone {
+            window: self.window.take(),
+            window_gen: self.window_gen,
+            paired: self.paired,
+        });
+    }
 }
 
 struct State {
@@ -478,11 +575,17 @@ struct State {
     next_gen: u64,
     /// Authenticated member connections waiting for the peer's `Hello`, by generation.
     pending: HashMap<u64, ConnInfo>,
-    /// Established connections, one per peer.
+    /// Established connections in use, one per peer.
     peers: HashMap<DeviceId, ConnInfo>,
+    /// Older established connections the peer dialed as well, kept open until
+    /// the peer closes one (see [`dup_decision`]), by generation. Frames on them
+    /// are accepted; nothing is sent on them.
+    standby: HashMap<u64, ConnInfo>,
     window: Option<PairingWindow>,
     window_gen: u64,
     pairing_busy: bool,
+    /// The running host pairing added its machine to the log.
+    pairing_added: bool,
     dials: HashMap<DialTarget, DialState>,
     /// Identity last seen answering at each manual address.
     manual_ids: HashMap<SocketAddr, DeviceId>,
@@ -545,13 +648,15 @@ impl State {
             Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
             Msg::ConnClosed { peer, gen } => self.on_conn_closed(peer, gen),
             Msg::PairAdd { peer, name, reply } => {
-                let _ = reply.send(self.add_member(peer, &name));
+                let result = self.add_member(peer, &name);
+                self.pairing_added |= result.is_ok();
+                let _ = reply.send(result);
             }
             Msg::PairDone {
                 window,
                 window_gen,
-                added,
-            } => self.on_pair_done(window, window_gen, added),
+                paired,
+            } => self.on_pair_done(window, window_gen, paired),
             Msg::JoinDone {
                 addr,
                 result,
@@ -592,6 +697,13 @@ impl State {
             Cmd::SetPaused(paused, reply) => {
                 self.feed(SyncInput::SetPaused(paused));
                 let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::ConnectionCount(peer, reply) => {
+                let count = self.peers.get(&peer).map_or(0, |_| 1)
+                    + self.standby.values().filter(|c| c.peer == peer).count()
+                    + self.pending.values().filter(|c| c.peer == peer).count();
+                let _ = reply.send(count);
             }
             // Handled by `run`.
             Cmd::Shutdown(reply) => {
@@ -636,10 +748,14 @@ impl State {
         self.membership
             .active_members()
             .into_iter()
-            .map(|info| MemberStatus {
-                connected: info.id != self.me && self.peers.contains_key(&info.id),
-                is_self: info.id == self.me,
-                info,
+            .map(|mut info| {
+                // Names come from peer-signed log entries: never trusted as-is.
+                info.name = sanitize_name(&info.name);
+                MemberStatus {
+                    connected: info.id != self.me && self.peers.contains_key(&info.id),
+                    is_self: info.id == self.me,
+                    info,
+                }
             })
             .collect()
     }
@@ -662,12 +778,43 @@ impl State {
         }
     }
 
-    fn broadcast(&self, env: &Envelope, except: Option<DeviceId>) {
-        for (id, conn) in &self.peers {
-            if Some(*id) != except {
-                let _ = conn.tx.send(Out::Env(env.clone()));
-            }
+    fn broadcast(&mut self, env: &Envelope, except: Option<DeviceId>) {
+        let slow: Vec<DeviceId> = self
+            .peers
+            .iter()
+            .filter(|(id, conn)| Some(**id) != except && !conn.queue(env.clone()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in slow {
+            self.drop_slow(id);
         }
+    }
+
+    /// Closes the connection of a peer whose outgoing queue is full.
+    fn drop_slow(&mut self, peer: DeviceId) {
+        if let Some(c) = self.peers.remove(&peer) {
+            tracing::warn!(peer = %peer.short(), queued = OUT_CAPACITY, "peer too slow, connection closed");
+            c.conn.close(CLOSE_SLOW.into(), b"too slow");
+            self.promote_or_disconnect(peer);
+        }
+    }
+
+    /// After the connection in use for `peer` went away: switch to a standby
+    /// connection if there is one, else report the peer disconnected.
+    fn promote_or_disconnect(&mut self, peer: DeviceId) {
+        let standby = self
+            .standby
+            .iter()
+            .filter(|(_, c)| c.peer == peer && c.conn.close_reason().is_none())
+            .map(|(gen, _)| *gen)
+            .max();
+        if let Some(c) = standby.and_then(|gen| self.standby.remove(&gen)) {
+            tracing::debug!(peer = %peer.short(), "standby connection now in use");
+            self.peers.insert(peer, c);
+            return;
+        }
+        tracing::info!(peer = %peer.short(), "peer disconnected");
+        self.emit(NodeEvent::PeerDisconnected(peer));
     }
 
     fn open_pairing(&mut self) -> Result<PairingCode, NodeError> {
@@ -706,14 +853,16 @@ impl State {
         Ok(self.membership.entries())
     }
 
-    fn on_pair_done(&mut self, window: Option<PairingWindow>, window_gen: u64, added: bool) {
+    fn on_pair_done(&mut self, window: Option<PairingWindow>, window_gen: u64, paired: bool) {
         self.pairing_busy = false;
+        let added = std::mem::take(&mut self.pairing_added);
         if added {
             let sync = self.sync_envelope();
             self.broadcast(&sync, None);
         }
-        // A failed attempt gives the window back, unless a newer one was opened.
-        if let Some(window) = window {
+        // An attempt that added nobody gives the window back, unless a newer one
+        // was opened meanwhile.
+        if let Some(window) = window.filter(|_| !paired && !added) {
             if window_gen == self.window_gen
                 && self.window.is_none()
                 && window.check(Instant::now()).is_ok()
@@ -805,7 +954,7 @@ impl State {
         for info in outcome.joined.iter().filter(|m| m.id != self.me) {
             self.emit(NodeEvent::MemberJoined {
                 member: info.id,
-                name: info.name.clone(),
+                name: sanitize_name(&info.name),
                 via: info.introduced_by.unwrap_or(from),
             });
         }
@@ -859,17 +1008,22 @@ impl State {
             }
         };
         self.pairing_busy = true;
+        self.pairing_added = false;
         let deadline = window.remaining(now).max(MIN_PAIRING_DEADLINE);
         let (me, tx, window_gen) = (self.me, self.msg_tx.clone(), self.window_gen);
         self.tasks.spawn(async move {
-            let mut window = window;
-            let mut added = false;
-            let outcome = tokio::time::timeout(
-                deadline,
-                host_pairing(&conn, &mut window, me, peer, &tx, &mut added),
-            )
-            .await;
-            let paired = match outcome {
+            let mut guard = PairGuard {
+                tx: tx.clone(),
+                window: Some(window),
+                window_gen,
+                paired: false,
+            };
+            let Some(window) = guard.window.as_mut() else {
+                return;
+            };
+            let outcome =
+                tokio::time::timeout(deadline, host_pairing(&conn, window, me, peer, &tx)).await;
+            guard.paired = match outcome {
                 Ok(Ok(())) => true,
                 Ok(Err(e)) => {
                     tracing::debug!(peer = %peer.short(), error = %e, "pairing failed");
@@ -884,11 +1038,7 @@ impl State {
             // Let the joiner read our last message and close first.
             let _ = tokio::time::timeout(PAIRING_LINGER, conn.closed()).await;
             conn.close(0u32.into(), b"");
-            let _ = tx.send(Msg::PairDone {
-                window: (!paired).then_some(window),
-                window_gen,
-                added,
-            });
+            // `guard` reports `PairDone` when dropped here.
         });
     }
 
@@ -902,16 +1052,17 @@ impl State {
     ) {
         let gen = self.next_gen;
         self.next_gen += 1;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let _ = tx.send(Out::Env(self.hello()));
-        let _ = tx.send(Out::Env(self.sync_envelope()));
+        let (tx, rx) = mpsc::channel(OUT_CAPACITY);
+        let (close_tx, close_rx) = oneshot::channel();
+        let _ = tx.try_send(self.hello());
+        let _ = tx.try_send(self.sync_envelope());
         let opener = initiator == self.me;
         self.tasks.spawn(run_conn(
             conn.clone(),
             opener,
             peer,
             gen,
-            rx,
+            (rx, close_rx),
             self.msg_tx.clone(),
         ));
         self.pending.insert(
@@ -919,6 +1070,7 @@ impl State {
             ConnInfo {
                 conn,
                 tx,
+                close: Some(close_tx),
                 peer,
                 initiator,
                 gen,
@@ -950,7 +1102,9 @@ impl State {
             }
             return;
         }
-        if !self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
+        let live = self.peers.get(&peer).is_some_and(|c| c.gen == gen)
+            || self.standby.get(&gen).is_some_and(|c| c.peer == peer);
+        if !live {
             return; // Stale connection (replaced or closed).
         }
         match env.body {
@@ -968,61 +1122,70 @@ impl State {
             return;
         }
         self.reset_backoff(peer, info.dial);
-        if let Some(existing) = self.peers.get(&peer) {
-            let existing_alive = existing.conn.close_reason().is_none();
-            if existing_alive && !self.prefer_new(&info, existing) {
-                tracing::debug!(peer = %peer.short(), "duplicate connection closed");
-                info.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
-                return;
-            }
-            if let Some(old) = self.peers.insert(peer, info) {
-                tracing::debug!(peer = %peer.short(), "connection replaced by a duplicate");
-                old.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
-            }
+        // The log may have changed since this connection queued its first sync.
+        if !info.queue(self.sync_envelope()) {
+            info.conn.close(CLOSE_SLOW.into(), b"too slow");
             return;
         }
-        tracing::info!(peer = %peer.short(), "peer connected");
-        self.peers.insert(peer, info);
-        self.emit(NodeEvent::PeerConnected(peer));
-    }
-
-    /// Duplicate rule, applied identically on both sides: keep the connection
-    /// dialed by the smaller device id; between two dialed by the same side,
-    /// keep the newer.
-    fn prefer_new(&self, new: &ConnInfo, old: &ConnInfo) -> bool {
-        keep_new(self.me, new.peer, old.initiator, new.initiator)
+        let Some(existing) = self.peers.get(&peer) else {
+            tracing::info!(peer = %peer.short(), "peer connected");
+            self.peers.insert(peer, info);
+            self.emit(NodeEvent::PeerConnected(peer));
+            return;
+        };
+        let decision = if existing.conn.close_reason().is_some() {
+            Dup::Replace
+        } else {
+            dup_decision(self.me, peer, existing.initiator, info.initiator)
+        };
+        tracing::debug!(peer = %peer.short(), ?decision, "duplicate connection");
+        match decision {
+            Dup::KeepExisting => info.conn.close(CLOSE_DUPLICATE.into(), b"duplicate"),
+            Dup::Replace => {
+                if let Some(old) = self.peers.insert(peer, info) {
+                    old.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                }
+            }
+            Dup::Standby => {
+                if let Some(old) = self.peers.insert(peer, info) {
+                    self.standby.insert(old.gen, old);
+                }
+            }
+        }
     }
 
     fn on_conn_closed(&mut self, peer: DeviceId, gen: u64) {
-        if self.pending.remove(&gen).is_some() {
+        if self.pending.remove(&gen).is_some() || self.standby.remove(&gen).is_some() {
             return;
         }
         if self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
             if let Some(c) = self.peers.remove(&peer) {
                 c.conn.close(0u32.into(), b"");
             }
-            tracing::info!(peer = %peer.short(), "peer disconnected");
-            self.emit(NodeEvent::PeerDisconnected(peer));
+            self.promote_or_disconnect(peer);
         }
     }
 
-    /// Sends `last` to `peer`, then closes its connection with `code`.
+    /// Removes every connection of `peer`: the one in use gets `last` flushed
+    /// before closing with `code` (queued offers are dropped, and the close is
+    /// forced after `FLUSH_TIMEOUT`); the others are closed at once.
     fn drop_peer_flushed(&mut self, peer: DeviceId, last: &Envelope, code: u32) {
-        self.pending.retain(|_, c| {
-            if c.peer == peer {
-                c.conn.close(code.into(), b"");
-            }
-            c.peer != peer
-        });
+        for map in [&mut self.pending, &mut self.standby] {
+            map.retain(|_, c| {
+                if c.peer == peer {
+                    c.conn.close(code.into(), b"");
+                }
+                c.peer != peer
+            });
+        }
         if let Some(c) = self.peers.remove(&peer) {
-            let _ = c.tx.send(Out::Env(last.clone()));
-            let _ = c.tx.send(Out::Close(code));
+            c.close_flushed(Some(last.clone()), code, &mut self.tasks);
             self.emit(NodeEvent::PeerDisconnected(peer));
         }
     }
 
     fn close_all(&mut self, code: u32) {
-        for (_, c) in self.pending.drain() {
+        for (_, c) in self.pending.drain().chain(self.standby.drain()) {
             c.conn.close(code.into(), b"");
         }
         let peers: Vec<_> = self.peers.drain().collect();
@@ -1060,34 +1223,47 @@ impl State {
             .map(|d| d.peers())
             .unwrap_or_default();
         for p in discovered {
+            let target = DialTarget::Member(p.id);
             if p.id == self.me
                 || p.addrs.is_empty()
                 || !self.membership.is_active(&p.id)
-                || self.peers.contains_key(&p.id)
+                || self.identity_busy(p.id, target)
             {
                 continue;
             }
-            let target = DialTarget::Member(p.id);
             if self.take_due(target, now) {
                 self.spawn_dial(target, p.addrs, Some(p.id));
             }
         }
         for addr in self.config.manual_peers.clone() {
-            if addr == self.local_addr {
-                continue;
-            }
-            if self
-                .manual_ids
-                .get(&addr)
-                .is_some_and(|id| self.peers.contains_key(id))
+            let target = DialTarget::Manual(addr);
+            if addr == self.local_addr
+                || self
+                    .manual_ids
+                    .get(&addr)
+                    .is_some_and(|id| self.identity_busy(*id, target))
             {
                 continue;
             }
-            let target = DialTarget::Manual(addr);
             if self.take_due(target, now) {
                 self.spawn_dial(target, vec![addr], None);
             }
         }
+    }
+
+    /// True when `id` must not be dialed through `target`: it is connected, has
+    /// a connection awaiting `Hello`, or another dial known to reach it is in
+    /// flight. This keeps at most one dial in flight per identity.
+    fn identity_busy(&self, id: DeviceId, target: DialTarget) -> bool {
+        let in_flight =
+            |t: &DialTarget| *t != target && self.dials.get(t).is_some_and(|st| st.in_flight);
+        self.peers.contains_key(&id)
+            || self.pending.values().any(|c| c.peer == id)
+            || in_flight(&DialTarget::Member(id))
+            || self
+                .manual_ids
+                .iter()
+                .any(|(addr, known)| *known == id && in_flight(&DialTarget::Manual(*addr)))
     }
 
     /// True (and marks the target in flight) when a dial attempt is due.
@@ -1250,7 +1426,7 @@ async fn run_conn(
     opener: bool,
     peer: DeviceId,
     gen: u64,
-    out: mpsc::UnboundedReceiver<Out>,
+    out: (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
     tx: mpsc::UnboundedSender<Msg>,
 ) {
     let streams = if opener {
@@ -1312,36 +1488,53 @@ async fn read_loop(
 async fn write_loop(
     mut send: SendStream,
     conn: &Connection,
-    mut out: mpsc::UnboundedReceiver<Out>,
+    (mut out, mut close): (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
 ) {
-    while let Some(item) = out.recv().await {
-        match item {
-            Out::Env(env) => {
-                if write_frame(&mut send, &env).await.is_err() {
-                    return;
+    loop {
+        tokio::select! {
+            // A close request wins over queued frames, which are then discarded.
+            biased;
+            req = &mut close => {
+                // `Err`: the central task dropped this connection; it closes it itself.
+                if let Ok(CloseReq { last, code }) = req {
+                    if let Some(env) = last {
+                        let _ = tokio::time::timeout(FLUSH_TIMEOUT, write_frame(&mut send, &env)).await;
+                    }
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(FLUSH_TIMEOUT, send.stopped()).await;
+                    conn.close(code.into(), b"");
                 }
-            }
-            Out::Close(code) => {
-                let _ = send.finish();
-                let _ = tokio::time::timeout(FLUSH_TIMEOUT, send.stopped()).await;
-                conn.close(code.into(), b"");
                 return;
+            }
+            item = out.recv() => {
+                let Some(env) = item else { return };
+                match tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut send, &env)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        tracing::warn!("write stalled, connection closed");
+                        conn.close(CLOSE_SLOW.into(), b"too slow");
+                        return;
+                    }
+                }
             }
         }
     }
 }
 
-/// Host side of one pairing connection. `added` is set once the new machine is
-/// in the log, even if the final message cannot be delivered.
+/// Host side of one pairing connection. Whether the machine was added to the
+/// log is tracked by the central task (`PairAdd`), not here.
 async fn host_pairing(
     conn: &Connection,
     window: &mut PairingWindow,
     me: DeviceId,
     peer: DeviceId,
     tx: &mpsc::UnboundedSender<Msg>,
-    added: &mut bool,
 ) -> Result<(), PairError> {
-    let (mut send, mut recv) = conn.accept_bi().await.map_err(|_| PairError::Io)?;
+    let (mut send, mut recv) = tokio::time::timeout(PAIR_STEP_TIMEOUT, conn.accept_bi())
+        .await
+        .map_err(|_| PairError::Io)?
+        .map_err(|_| PairError::Io)?;
     let req =
         pairing::host_handshake(&mut recv, &mut send, window, Instant::now(), me, peer).await?;
     let name = sanitize_name(&req.device_name);
@@ -1353,10 +1546,7 @@ async fn host_pairing(
     })
     .map_err(|_| PairError::Io)?;
     match reply_rx.await {
-        Ok(Ok(entries)) => {
-            *added = true;
-            pairing::host_finish(&mut send, &req, entries).await
-        }
+        Ok(Ok(entries)) => pairing::host_finish(&mut send, &req, entries).await,
         Ok(Err(e)) => {
             tracing::warn!(peer = %peer.short(), error = %e, "pairing: cannot add the machine");
             let refusal = Envelope {
@@ -1410,19 +1600,68 @@ mod tests {
         assert_eq!(s.len(), 64);
     }
 
+    /// A connection in the model: (label, initiator).
+    type Conn = (u8, DeviceId);
+
+    /// One side's view after establishing `first` then `second`:
+    /// (in use, standby, closed by this side).
+    fn side(
+        me: DeviceId,
+        peer: DeviceId,
+        first: Conn,
+        second: Conn,
+    ) -> (Conn, Option<Conn>, Option<Conn>) {
+        match dup_decision(me, peer, first.1, second.1) {
+            Dup::KeepExisting => (first, None, Some(second)),
+            Dup::Replace => (second, None, Some(first)),
+            Dup::Standby => (second, Some(first), None),
+        }
+    }
+
     #[test]
     fn duplicate_rule_agrees_on_both_sides() {
         let lo = DeviceId([1; 32]);
         let hi = DeviceId([9; 32]);
-        // Connection dialed by lo vs connection dialed by hi, in both arrival orders.
-        for (old, new) in [(lo, hi), (hi, lo)] {
-            let on_lo = keep_new(lo, hi, old, new);
-            let on_hi = keep_new(hi, lo, old, new);
-            assert_eq!(on_lo, on_hi);
-            assert_eq!(on_lo, new == lo);
+        // Every combination of who dialed each of two connections X and Y, and
+        // every (independent) establishment order on each side.
+        for (ix, iy) in [(lo, lo), (lo, hi), (hi, lo), (hi, hi)] {
+            let (x, y) = ((b'X', ix), (b'Y', iy));
+            // When one side dialed both, its own order defines "newest".
+            for lo_x_first in [true, false] {
+                for hi_x_first in [true, false] {
+                    let order = |x_first| if x_first { (x, y) } else { (y, x) };
+                    let (lf, ls) = order(lo_x_first);
+                    let (hf, hs) = order(hi_x_first);
+                    let on_lo = side(lo, hi, lf, ls);
+                    let on_hi = side(hi, lo, hf, hs);
+                    let closed: Vec<_> = [on_lo.2, on_hi.2].into_iter().flatten().collect();
+                    let survivors: Vec<_> =
+                        [x, y].into_iter().filter(|c| !closed.contains(c)).collect();
+                    assert_eq!(
+                        survivors.len(),
+                        1,
+                        "{ix:?} {iy:?} {lo_x_first} {hi_x_first}"
+                    );
+                    let survivor = survivors[0];
+                    // Each side ends up using the survivor (switching to its standby
+                    // once the other side's close arrives).
+                    for (in_use, standby, _) in [on_lo, on_hi] {
+                        let used = if closed.contains(&in_use) {
+                            standby
+                        } else {
+                            Some(in_use)
+                        };
+                        assert_eq!(used, Some(survivor));
+                    }
+                    if ix != iy {
+                        assert_eq!(
+                            survivor.1, lo,
+                            "the connection dialed by the smaller id wins"
+                        );
+                    }
+                }
+            }
         }
-        // Two connections dialed by the same side: the newer one wins.
-        assert!(keep_new(lo, hi, hi, hi) && keep_new(hi, lo, lo, lo));
     }
 
     #[test]
