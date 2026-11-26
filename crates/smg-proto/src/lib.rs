@@ -123,7 +123,13 @@ mod tests {
     use v1::{Envelope, Hello, Offer};
 
     fn hello() -> Envelope {
-        Envelope { body: Some(Body::Hello(Hello { proto_major: 1, proto_minor: 0, device_name: "pc-a".into() })) }
+        Envelope {
+            body: Some(Body::Hello(Hello {
+                proto_major: 1,
+                proto_minor: 0,
+                device_name: "pc-a".into(),
+            })),
+        }
     }
     #[tokio::test]
     async fn frame_roundtrip() {
@@ -134,8 +140,12 @@ mod tests {
     #[tokio::test]
     async fn oversized_frame_is_rejected_before_allocation() {
         let (mut a, mut b) = tokio::io::duplex(64);
-        a.write_all(&((MAX_FRAME_LEN as u32 + 1).to_be_bytes())).await.unwrap();
-        assert!(matches!(read_frame(&mut b).await, Err(FrameError::TooLarge(n)) if n == MAX_FRAME_LEN + 1));
+        a.write_all(&((MAX_FRAME_LEN as u32 + 1).to_be_bytes()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(read_frame(&mut b).await, Err(FrameError::TooLarge(n)) if n == MAX_FRAME_LEN + 1)
+        );
     }
     #[tokio::test]
     async fn eof_before_length_is_closed() {
@@ -147,11 +157,18 @@ mod tests {
     async fn garbage_payload_is_decode_error() {
         let (mut a, mut b) = tokio::io::duplex(64);
         a.write_all(&[0, 0, 0, 3, 0xff, 0xff, 0xff]).await.unwrap();
-        assert!(matches!(read_frame(&mut b).await, Err(FrameError::Decode(_))));
+        assert!(matches!(
+            read_frame(&mut b).await,
+            Err(FrameError::Decode(_))
+        ));
     }
     #[test]
     fn offer_debug_redacts_text() {
-        let o = Offer { id: vec![1; 16], clock: 7, text: Some("s3cret".into()) };
+        let o = Offer {
+            id: vec![1; 16],
+            clock: 7,
+            text: Some("s3cret".into()),
+        };
         let d = format!("{o:?}");
         assert!(!d.contains("s3cret"));
         assert!(d.contains("text_len: 6"));
