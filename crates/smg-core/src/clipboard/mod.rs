@@ -72,6 +72,9 @@ pub trait Clipboard: Send + Sync + 'static {
     fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32>;
     /// Clears the clipboard only if it still holds this offer.
     fn clear_if_origin(&self, offer: OfferId) -> io::Result<bool>;
+    /// Clears the clipboard if it holds content we wrote from any offer (origin tag
+    /// present, whatever its value): received text left over by a previous run.
+    fn clear_if_any_origin(&self) -> io::Result<bool>;
 }
 
 #[cfg(test)]

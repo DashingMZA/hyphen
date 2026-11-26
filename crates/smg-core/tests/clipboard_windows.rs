@@ -293,3 +293,40 @@ async fn embedded_nul_and_lone_surrogate_do_not_panic() {
         Some("\u{FFFD}A")
     );
 }
+
+#[tokio::test]
+#[ignore]
+async fn clear_if_any_origin_clears_only_tagged_content() {
+    let cb = WindowsClipboard::start().unwrap();
+    set_text_raw("mine", &[]);
+    assert!(!cb.clear_if_any_origin().unwrap());
+    // Tagged by a previous run, even with a malformed tag.
+    set_text_raw("left over", &[(ORIGIN_FORMAT, &[5u8; 16])]);
+    assert!(cb.clear_if_any_origin().unwrap());
+    set_text_raw("left over", &[(ORIGIN_FORMAT, &[5u8; 3])]);
+    assert!(cb.clear_if_any_origin().unwrap());
+}
+
+#[tokio::test]
+#[ignore]
+async fn short_history_marker_fails_closed() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    set_text_raw("secret", &[("CanIncludeInClipboardHistory", &[1u8, 0])]);
+    assert!(next(&mut rx).await.markers.history_disabled);
+}
+
+#[tokio::test]
+#[ignore]
+async fn text_above_4_mib_is_reported_oversized_without_decoding() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    set_raw(
+        vec![u16::from(b'a'); 2 * 1024 * 1024 + 8],
+        vec![],
+        Duration::ZERO,
+    );
+    let s = next(&mut rx).await;
+    assert!(s.oversized);
+    assert_eq!(s.content.text, None);
+}

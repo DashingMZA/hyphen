@@ -80,7 +80,9 @@ const OUT_CAPACITY: usize = 64;
 const MIN_PAIRING_DEADLINE: Duration = Duration::from_secs(5);
 /// How long the host waits for the joiner to close a finished pairing connection.
 const PAIRING_LINGER: Duration = Duration::from_secs(2);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bound on clearing received text from the clipboard at shutdown.
+const FINAL_CLEAR_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NAME_BYTES: usize = 64;
 
 pub struct NodeOptions {
@@ -263,6 +265,17 @@ impl Node {
             None
         };
 
+        if config.text_expiry().is_some() {
+            // Received text left by a previous run (crash, kill) never expired: clear it.
+            let cb = Arc::clone(&clipboard);
+            match tokio::task::spawn_blocking(move || cb.clear_if_any_origin()).await {
+                Ok(Ok(cleared)) => tracing::debug!(cleared, "leftover received text handled"),
+                Ok(Err(e)) => {
+                    tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear leftover received text")
+                }
+                Err(e) => tracing::warn!(error = %e, "clipboard clear task failed"),
+            }
+        }
         let watcher = Arc::clone(&clipboard);
         let snapshots = tokio::task::spawn_blocking(move || watcher.watch())
             .await
@@ -280,7 +293,11 @@ impl Node {
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
         tasks.spawn(forward_clipboard(snapshots, msg_tx.clone()));
-        tasks.spawn(clipboard_worker(clipboard, clip_rx, msg_tx.clone()));
+        tasks.spawn(clipboard_worker(
+            Arc::clone(&clipboard),
+            clip_rx,
+            msg_tx.clone(),
+        ));
 
         let state = State {
             me,
@@ -295,6 +312,7 @@ impl Node {
             events: events.clone(),
             msg_tx: msg_tx.clone(),
             clip_tx,
+            clipboard,
             tasks,
             next_gen: 0,
             pending: HashMap::new(),
@@ -587,6 +605,8 @@ struct State {
     events: broadcast::Sender<NodeEvent>,
     msg_tx: mpsc::UnboundedSender<Msg>,
     clip_tx: mpsc::UnboundedSender<ClipOp>,
+    /// For the final clear at shutdown; every other call goes through `clip_tx`.
+    clipboard: Arc<dyn Clipboard>,
     tasks: JoinSet<()>,
     next_gen: u64,
     /// Authenticated member connections waiting for the peer's `Hello`, by generation.
@@ -645,7 +665,30 @@ impl State {
         let _ = tokio::time::timeout(FLUSH_TIMEOUT, self.transport.wait_idle()).await;
         self.discovery = None;
         self.tasks.shutdown().await;
+        self.clear_received_text().await;
         tracing::info!(id = %self.me.short(), "node stopped");
+    }
+
+    /// Received text still on the clipboard would never expire once we are gone:
+    /// clear it now (bounded; a clipboard write still running finishes first, the
+    /// clipboard calls being serialized).
+    async fn clear_received_text(&mut self) {
+        if self.config.text_expiry().is_none() {
+            return;
+        }
+        let Some(offer) = self.engine.live_remote_offer() else {
+            return;
+        };
+        let cb = Arc::clone(&self.clipboard);
+        let clear = tokio::task::spawn_blocking(move || cb.clear_if_origin(offer));
+        match tokio::time::timeout(FINAL_CLEAR_TIMEOUT, clear).await {
+            Ok(Ok(Ok(cleared))) => tracing::debug!(cleared, "received text cleared at shutdown"),
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear received text at shutdown")
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "clipboard clear task failed"),
+            Err(_) => tracing::warn!("clearing received text at shutdown timed out"),
+        }
     }
 
     fn emit(&self, event: NodeEvent) {

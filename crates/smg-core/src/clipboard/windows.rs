@@ -96,6 +96,19 @@ fn parse_origin(bytes: &[u8]) -> Option<super::OfferId> {
     bytes.try_into().ok().map(super::OfferId)
 }
 
+/// Whether a clear request applies. `present`: `None` when the clipboard has no
+/// origin format, `Some(parsed)` when it has one (`parsed` is `None` if malformed).
+/// A specific `wanted` offer must match exactly; `None` (any origin) clears as soon
+/// as the format is there, even malformed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_clear(wanted: Option<super::OfferId>, present: Option<Option<super::OfferId>>) -> bool {
+    match (wanted, present) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(w), Some(p)) => p == Some(w),
+    }
+}
+
 /// Largest `CF_UNICODETEXT` block that is decoded: 2 MiB of UTF-8 is at most 4 MiB of
 /// UTF-16 (ASCII doubles), plus the terminating NUL. Larger text is reported as
 /// oversized without being decoded.
@@ -166,8 +179,8 @@ mod imp {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
     use super::{
-        decode_unicode_text, dword_marker_set, parse_origin, text_block_oversized, write_formats,
-        Slot, CALL_TIMEOUT, OPEN_RETRIES, OPEN_RETRY_DELAY, ORIGIN_FORMAT,
+        decode_unicode_text, dword_marker_set, parse_origin, should_clear, text_block_oversized,
+        write_formats, Slot, CALL_TIMEOUT, OPEN_RETRIES, OPEN_RETRY_DELAY, ORIGIN_FORMAT,
     };
     use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, Markers, OfferId};
 
@@ -182,8 +195,9 @@ mod imp {
             content: ClipboardContent,
             reply: mpsc::Sender<io::Result<u32>>,
         },
+        /// `offer: None` clears whatever offer the origin format names.
         Clear {
-            offer: OfferId,
+            offer: Option<OfferId>,
             reply: mpsc::Sender<io::Result<bool>>,
         },
     }
@@ -348,7 +362,15 @@ mod imp {
         /// clipboard change: watchers then get a snapshot with `text: None` and
         /// `origin: None`.
         fn clear_if_origin(&self, offer: OfferId) -> io::Result<bool> {
-            self.call(|reply| Request::Clear { offer, reply })
+            self.call(|reply| Request::Clear {
+                offer: Some(offer),
+                reply,
+            })
+        }
+
+        /// Empties the clipboard if it carries our origin format, whatever its value.
+        fn clear_if_any_origin(&self) -> io::Result<bool> {
+            self.call(|reply| Request::Clear { offer: None, reply })
         }
     }
 
@@ -715,9 +737,13 @@ mod imp {
         Ok(seq)
     }
 
-    fn clear_if_origin(state: &ThreadState, offer: OfferId) -> io::Result<bool> {
+    /// Empties the clipboard if it holds `offer`, or (with `None`) if it carries the
+    /// origin format at all.
+    fn clear_if_origin(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
         let _guard = OpenGuard::open(state.hwnd)?;
-        if read_origin(state.formats.origin) != Some(offer) {
+        let fmt = state.formats.origin;
+        let present = available(fmt).then(|| data(fmt).and_then(|d| parse_origin(d.bytes())));
+        if !should_clear(offer, present) {
             return Ok(false);
         }
         // SAFETY: clipboard open by this thread.
@@ -810,6 +836,22 @@ mod tests {
         assert_eq!(bytes, [0xE9, 0, 0xAC, 0x20, 0, 0]);
         assert_eq!(bytes.capacity(), bytes.len());
         assert_eq!(decode_unicode_text(&bytes), "é€");
+    }
+
+    #[test]
+    fn clear_rules() {
+        use crate::clipboard::OfferId;
+        let (x, y) = (OfferId([1; 16]), OfferId([2; 16]));
+        assert!(!should_clear(Some(x), None));
+        assert!(!should_clear(None, None), "no origin format: local content");
+        assert!(should_clear(Some(x), Some(Some(x))));
+        assert!(!should_clear(Some(x), Some(Some(y))));
+        assert!(!should_clear(Some(x), Some(None)));
+        assert!(should_clear(None, Some(Some(y))));
+        assert!(
+            should_clear(None, Some(None)),
+            "malformed tag is still ours"
+        );
     }
 
     #[test]

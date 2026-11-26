@@ -101,8 +101,15 @@ impl Clipboard for FakeClipboard {
     }
 
     fn clear_if_origin(&self, offer: OfferId) -> io::Result<bool> {
+        if self.state.lock().unwrap().origin != Some(offer) {
+            return Ok(false);
+        }
+        self.clear_if_any_origin()
+    }
+
+    fn clear_if_any_origin(&self) -> io::Result<bool> {
         let mut st = self.state.lock().unwrap();
-        if st.origin != Some(offer) {
+        if st.origin.is_none() {
             return Ok(false);
         }
         st.seq += 1;
@@ -135,6 +142,20 @@ mod tests {
         assert!(s2.origin.is_none() && !s2.markers.any());
         assert_eq!(fake.current_text().as_deref(), Some("b"));
         assert_eq!(fake.remote_writes(), 0);
+    }
+
+    #[test]
+    fn clear_if_any_origin_only_clears_received_content() {
+        let fake = FakeClipboard::new();
+        fake.copy_text("local");
+        assert!(!fake.clear_if_any_origin().unwrap());
+        assert_eq!(fake.current_text().as_deref(), Some("local"));
+        let content = ClipboardContent {
+            text: Some("yo".into()),
+        };
+        fake.write_remote(OfferId([9; 16]), &content).unwrap();
+        assert!(fake.clear_if_any_origin().unwrap());
+        assert_eq!(fake.current_text(), None);
     }
 
     #[test]

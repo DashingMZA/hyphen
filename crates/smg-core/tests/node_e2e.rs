@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use quinn::ConnectionError;
 use smg_core::clipboard::fake::FakeClipboard;
+use smg_core::clipboard::Clipboard;
 use smg_core::config::Config;
 use smg_core::identity::{DeviceId, Identity};
 use smg_core::membership::Membership;
@@ -40,7 +41,16 @@ async fn start_at(
     bind: SocketAddr,
     config: Config,
 ) -> (NodeHandle, Arc<FakeClipboard>) {
-    let clipboard = FakeClipboard::new();
+    start_with_clipboard(name, dir, bind, config, FakeClipboard::new()).await
+}
+
+async fn start_with_clipboard(
+    name: &str,
+    dir: &Path,
+    bind: SocketAddr,
+    config: Config,
+    clipboard: Arc<FakeClipboard>,
+) -> (NodeHandle, Arc<FakeClipboard>) {
     // A just-released port can take a moment to become bindable again.
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -571,6 +581,47 @@ async fn received_text_expires_only_on_receiver() {
     })
     .await;
     assert_eq!(ca.current_text().as_deref(), Some("x"));
+}
+
+#[tokio::test]
+async fn shutdown_clears_live_received_text_only() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    ca.copy_text("x");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("x")
+    })
+    .await;
+    b.shutdown().await;
+    assert_eq!(cb.current_text(), None, "received text left after quit");
+    a.shutdown().await;
+    assert_eq!(ca.current_text().as_deref(), Some("x"), "local copy erased");
+}
+
+#[tokio::test]
+async fn start_clears_leftover_received_text_only() {
+    let leftover = FakeClipboard::new();
+    let content = smg_core::clipboard::ClipboardContent {
+        text: Some("left by a crash".into()),
+    };
+    leftover
+        .write_remote(smg_core::clipboard::OfferId([4; 16]), &content)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (node, cb) =
+        start_with_clipboard("b", dir.path(), localhost(), config("b"), leftover).await;
+    assert_eq!(cb.current_text(), None);
+    node.shutdown().await;
+
+    let local = FakeClipboard::new();
+    local.copy_text("mine");
+    let dir = tempfile::tempdir().unwrap();
+    let (node, cl) = start_with_clipboard("c", dir.path(), localhost(), config("c"), local).await;
+    assert_eq!(cl.current_text().as_deref(), Some("mine"));
+    node.shutdown().await;
+    assert_eq!(cl.current_text().as_deref(), Some("mine"));
 }
 
 #[tokio::test]
