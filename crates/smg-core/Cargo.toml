@@ -1,0 +1,27 @@
+[package]
+name = "smg-core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+test-util = []
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "alloc", "zeroize", "rand_core"] }
+getrandom = "0.4.3"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
+serde = { version = "1.0.229", features = ["derive"] }
+smg-proto = { path = "../smg-proto" }
+toml = "1.2.3"
+x509-parser = "0.18.1"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62.2", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+
+[lints.cargo]
+# smg-proto is used by later tasks of this crate.
+unused_dependencies = "allow"

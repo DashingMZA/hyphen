@@ -1,0 +1,151 @@
+//! User configuration, stored as `config.toml`.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::write_atomic;
+
+/// Maximum size of content carried inline in an offer (checked on both sides).
+pub const MAX_INLINE_BYTES: usize = 2 * 1024 * 1024;
+
+const CONFIG_FILE: &str = "config.toml";
+const MIN_EXPIRY_SECS: u64 = 10;
+const MAX_EXPIRY_SECS: u64 = 600;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub device_name: String,
+    pub port: u16,
+    pub text_expiry_enabled: bool,
+    pub text_expiry_secs: u64,
+    pub excluded_apps: Vec<String>,
+    pub manual_peers: Vec<SocketAddr>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device_name: std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "pc".to_string()),
+            port: 47600,
+            text_expiry_enabled: true,
+            text_expiry_secs: 60,
+            excluded_apps: [
+                "KeePass.exe",
+                "KeePassXC.exe",
+                "1Password.exe",
+                "Bitwarden.exe",
+            ]
+            .map(String::from)
+            .to_vec(),
+            manual_peers: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Loads `config.toml` from `dir`. A missing, unreadable or invalid file yields the
+    /// defaults; the file is never modified. Out-of-range expiry is clamped to 10..=600 s.
+    pub fn load(dir: &Path) -> Self {
+        let mut config = std::fs::read_to_string(dir.join(CONFIG_FILE))
+            .ok()
+            .and_then(|text| toml::from_str::<Config>(&text).ok())
+            .unwrap_or_default();
+        config.text_expiry_secs = config
+            .text_expiry_secs
+            .clamp(MIN_EXPIRY_SECS, MAX_EXPIRY_SECS);
+        config
+    }
+
+    /// Writes `config.toml` into `dir` (created if needed), atomically.
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        write_atomic(&dir.join(CONFIG_FILE), text.as_bytes())
+    }
+
+    /// Lifetime of received text, or `None` if expiry is disabled.
+    pub fn text_expiry(&self) -> Option<Duration> {
+        self.text_expiry_enabled
+            .then(|| Duration::from_secs(self.text_expiry_secs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let c = Config::default();
+        assert_eq!(
+            (c.port, c.text_expiry_enabled, c.text_expiry_secs),
+            (47600, true, 60)
+        );
+        assert_eq!(c.text_expiry(), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn missing_or_invalid_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Config::load(dir.path()).port, 47600);
+        std::fs::write(dir.path().join("config.toml"), "port = \"abc\"").unwrap();
+        assert_eq!(Config::load(dir.path()).port, 47600);
+        // The user's file is left untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            "port = \"abc\""
+        );
+    }
+
+    #[test]
+    fn expiry_is_clamped_to_10_600() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "text_expiry_secs = 5").unwrap();
+        assert_eq!(Config::load(dir.path()).text_expiry_secs, 10);
+        std::fs::write(dir.path().join("config.toml"), "text_expiry_secs = 9999").unwrap();
+        assert_eq!(Config::load(dir.path()).text_expiry_secs, 600);
+    }
+
+    #[test]
+    fn disabled_expiry_is_none() {
+        let c = Config {
+            text_expiry_enabled: false,
+            ..Config::default()
+        };
+        assert_eq!(c.text_expiry(), None);
+    }
+
+    #[test]
+    fn missing_fields_take_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "port = 5000").unwrap();
+        let c = Config::load(dir.path());
+        assert_eq!(c.port, 5000);
+        assert_eq!(c.text_expiry_secs, 60);
+        assert!(c.excluded_apps.contains(&"KeePass.exe".to_string()));
+    }
+
+    #[test]
+    fn save_then_load_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config {
+            device_name: "mine".into(),
+            port: 4242,
+            manual_peers: vec!["192.168.1.5:47600".parse().unwrap()],
+            ..Config::default()
+        };
+        c.save(&dir.path().join("nested")).unwrap();
+        assert_eq!(Config::load(&dir.path().join("nested")), c);
+    }
+
+    #[test]
+    fn max_inline_is_2_mib() {
+        assert_eq!(MAX_INLINE_BYTES, 2 * 1024 * 1024);
+    }
+}
