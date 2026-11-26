@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -22,8 +22,10 @@ pub const SERVICE_TYPE: &str = "_sharemyglue._udp.local.";
 const MAX_LABEL: usize = 63;
 /// Protocol version advertised in the TXT record and the only one accepted.
 const TXT_VERSION: &str = "1";
-/// Upper bound on remembered peers, so a hostile LAN cannot grow the table forever.
+/// Upper bound on remembered announcements, so a hostile LAN cannot grow the table forever.
 const MAX_PEERS: usize = 256;
+/// Addresses kept per device.
+const MAX_ADDRS_PER_PEER: usize = 8;
 /// Capacity of the broadcast channel; lagging receivers just miss events.
 const EVENT_CAPACITY: usize = 32;
 
@@ -36,10 +38,130 @@ pub struct DiscoveredPeer {
     pub addrs: Vec<SocketAddr>,
 }
 
-type PeerTable = HashMap<DeviceId, (String, DiscoveredPeer)>;
+/// What one advertised instance (one fullname) claims.
+struct Entry {
+    id: DeviceId,
+    name: String,
+    addrs: Vec<SocketAddr>,
+    /// Resolution order, for "most recent name" and least-recently-resolved eviction.
+    seq: u64,
+}
+
+/// Announcements keyed by instance fullname, never by claimed device id: any
+/// host can announce any id, so an id's state must survive one announcement
+/// disappearing (a spoofed goodbye must not erase the real peer).
+#[derive(Default)]
+struct PeerTable {
+    entries: HashMap<String, Entry>,
+    next_seq: u64,
+}
+
+impl PeerTable {
+    /// The peer for `id`: union of the addresses of all its announcements
+    /// (sorted, deduped, capped) and the name of the most recent one.
+    fn merged(&self, id: &DeviceId) -> Option<DiscoveredPeer> {
+        let mut mine: Vec<&Entry> = self.entries.values().filter(|e| e.id == *id).collect();
+        mine.sort_by_key(|e| e.seq);
+        let newest = mine.last()?;
+        let mut addrs: Vec<SocketAddr> =
+            mine.iter().flat_map(|e| e.addrs.iter().copied()).collect();
+        addrs.sort();
+        addrs.dedup();
+        addrs.truncate(MAX_ADDRS_PER_PEER);
+        Some(DiscoveredPeer {
+            id: *id,
+            name: newest.name.clone(),
+            addrs,
+        })
+    }
+
+    fn snapshot(&self) -> Vec<DiscoveredPeer> {
+        let mut ids: Vec<DeviceId> = self.entries.values().map(|e| e.id).collect();
+        ids.sort();
+        ids.dedup();
+        let mut peers: Vec<_> = ids.iter().filter_map(|id| self.merged(id)).collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        peers
+    }
+}
+
+/// Addresses worth dialing: no loopback, unspecified, multicast or broadcast.
+/// Link-local 169.254/16 is kept (LANs without DHCP use it).
+fn usable_v4(ip: &Ipv4Addr) -> bool {
+    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+}
+
+/// Applies a resolved announcement. Returns the merged peer for its id when
+/// that peer is new or changed (so the caller can broadcast it).
+#[allow(clippy::too_many_arguments)]
+fn apply_resolved(
+    table: &mut PeerTable,
+    me: &DeviceId,
+    fullname: &str,
+    version: Option<Option<&[u8]>>,
+    id_hex: Option<&str>,
+    instance: &str,
+    port: u16,
+    ipv4s: &[Ipv4Addr],
+) -> Option<DiscoveredPeer> {
+    // An absent "v" is tolerated; anything but "1" (including no value) is not.
+    match version {
+        None | Some(Some(b"1")) => {}
+        Some(_) => return None,
+    }
+    if port == 0 {
+        return None;
+    }
+    let mut addrs: Vec<SocketAddr> = ipv4s
+        .iter()
+        .filter(|ip| usable_v4(ip))
+        .map(|ip| SocketAddr::new(IpAddr::V4(*ip), port))
+        .collect();
+    addrs.sort();
+    addrs.dedup();
+    addrs.truncate(MAX_ADDRS_PER_PEER);
+    if addrs.is_empty() {
+        return None;
+    }
+    let peer = peer_from_txt(instance, id_hex, addrs)?;
+    if peer.id == *me {
+        return None;
+    }
+
+    let before = table.merged(&peer.id);
+    if !table.entries.contains_key(fullname) && table.entries.len() >= MAX_PEERS {
+        // Full: evict the least recently resolved announcement.
+        let oldest = table
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.seq)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest {
+            table.entries.remove(&k);
+        }
+    }
+    let seq = table.next_seq;
+    table.next_seq += 1;
+    // Re-resolving a fullname replaces its previous claim (addresses included).
+    table.entries.insert(
+        fullname.to_string(),
+        Entry {
+            id: peer.id,
+            name: peer.name,
+            addrs: peer.addrs,
+            seq,
+        },
+    );
+    let after = table.merged(&peer.id)?;
+    (before.as_ref() != Some(&after)).then_some(after)
+}
+
+/// Forgets one announcement; returns the id it claimed.
+fn apply_removed(table: &mut PeerTable, fullname: &str) -> Option<DeviceId> {
+    table.entries.remove(fullname).map(|e| e.id)
+}
 
 struct Shared {
-    /// Device id -> (instance fullname, peer).
     peers: Mutex<PeerTable>,
     tx: broadcast::Sender<DiscoveredPeer>,
 }
@@ -80,7 +202,7 @@ impl Discovery {
 
         let (tx, _) = broadcast::channel(EVENT_CAPACITY);
         let shared = Arc::new(Shared {
-            peers: Mutex::new(HashMap::new()),
+            peers: Mutex::new(PeerTable::default()),
             tx,
         });
         let worker = Arc::clone(&shared);
@@ -103,14 +225,7 @@ impl Discovery {
 
     /// Snapshot of the known peers (never ourselves), sorted by name then id.
     pub fn peers(&self) -> Vec<DiscoveredPeer> {
-        let mut peers: Vec<_> = self
-            .shared
-            .lock()
-            .values()
-            .map(|(_, p)| p.clone())
-            .collect();
-        peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-        peers
+        self.shared.lock().snapshot()
     }
 
     /// New or updated peers, as they are resolved. Receivers may lag and miss events.
@@ -136,46 +251,28 @@ impl Drop for Discovery {
 fn handle_event(shared: &Shared, me: &DeviceId, event: ServiceEvent) {
     match event {
         ServiceEvent::ServiceResolved(info) => {
-            // An absent "v" is tolerated; anything but "1" is not.
-            match info.get_property_val("v") {
-                None | Some(Some(b"1")) => {}
-                Some(_) => return,
-            }
-            let port = info.get_port();
-            let mut addrs: Vec<SocketAddr> = info
-                .get_addresses_v4()
-                .into_iter()
-                .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
-                .collect();
-            if addrs.is_empty() {
-                return;
-            }
-            addrs.sort();
             let instance = mdns_sd::instance_name_unescaped(&info.fullname);
-            let Some(peer) = peer_from_txt(&instance, info.get_property_val_str("id"), addrs)
-            else {
-                return;
-            };
-            if peer.id == *me {
-                return;
+            let ipv4s: Vec<Ipv4Addr> = info.get_addresses_v4().into_iter().collect();
+            let changed = apply_resolved(
+                &mut shared.lock(),
+                me,
+                &info.fullname,
+                info.get_property_val("v"),
+                info.get_property_val_str("id"),
+                &instance,
+                info.get_port(),
+                &ipv4s,
+            );
+            if let Some(peer) = changed {
+                tracing::debug!(peer = %peer.id.short(), "mDNS peer resolved");
+                // No receiver is not an error.
+                let _ = shared.tx.send(peer);
             }
-            {
-                let mut peers = shared.lock();
-                if !peers.contains_key(&peer.id) && peers.len() >= MAX_PEERS {
-                    tracing::debug!("mDNS peer table full, ignoring new peer");
-                    return;
-                }
-                // One advertised instance maps to one device id: drop a stale
-                // entry that used the same instance name for another id.
-                peers.retain(|id, (full, _)| *full != info.fullname || *id == peer.id);
-                peers.insert(peer.id, (info.fullname.clone(), peer.clone()));
-            }
-            tracing::debug!(peer = %peer.id.short(), "mDNS peer resolved");
-            // No receiver is not an error.
-            let _ = shared.tx.send(peer);
         }
         ServiceEvent::ServiceRemoved(_, fullname) => {
-            shared.lock().retain(|_, (full, _)| *full != fullname);
+            if let Some(id) = apply_removed(&mut shared.lock(), &fullname) {
+                tracing::debug!(peer = %id.short(), "mDNS announcement removed");
+            }
         }
         _ => {}
     }
@@ -199,12 +296,12 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 pub fn instance_name(device_name: &str, id: &DeviceId) -> String {
     let suffix = format!(" ({})", id.short());
     let cleaned = clean(device_name);
-    let name = if cleaned.trim().is_empty() {
+    let name = truncate_utf8(&cleaned, MAX_LABEL - suffix.len()).trim_end();
+    let name = if name.trim_start().is_empty() {
         "device"
     } else {
-        cleaned.as_str()
+        name
     };
-    let name = truncate_utf8(name, MAX_LABEL - suffix.len());
     format!("{name}{suffix}")
 }
 
@@ -214,13 +311,10 @@ fn host_name(device_name: &str, id: &DeviceId) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let safe = if safe.trim_matches('-').is_empty() {
-        "device"
-    } else {
-        &safe
-    };
-    // ASCII only; leave room for "-<short id>" in the 63-byte label.
-    let safe = truncate_utf8(safe, MAX_LABEL - 1 - 8);
+    // ASCII only; leave room for "-<short id>" in the 63-byte label. A DNS
+    // label must not start or end with '-', so trim after truncating.
+    let safe = truncate_utf8(&safe, MAX_LABEL - 1 - 8).trim_matches('-');
+    let safe = if safe.is_empty() { "pc" } else { safe };
     format!("{safe}-{}.local.", id.short())
 }
 
@@ -306,15 +400,200 @@ mod tests {
             assert!(n.len() <= 63 && n.ends_with(" (01010101)"), "{n:?}");
         }
         assert_eq!(instance_name("a\nb", &id), "ab (01010101)");
+        assert_eq!(instance_name("", &id), "device (01010101)");
+        // Truncation landing right after a space must not leave a double space.
+        let n = instance_name(&format!("{} tail", "x".repeat(51)), &id);
+        assert_eq!(n, format!("{} (01010101)", "x".repeat(51)));
+    }
+
+    const ME: DeviceId = DeviceId([0x11; 32]);
+    const PEER: DeviceId = DeviceId([0x22; 32]);
+
+    fn ip(last: u8) -> Ipv4Addr {
+        Ipv4Addr::new(192, 168, 1, last)
+    }
+
+    fn sa(last: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(ip(last)), port)
+    }
+
+    /// Resolves `fullname` claiming `id`, with TXT v=1 and the given IPv4s.
+    fn resolve(
+        t: &mut PeerTable,
+        fullname: &str,
+        id: &DeviceId,
+        port: u16,
+        ips: &[Ipv4Addr],
+    ) -> Option<DiscoveredPeer> {
+        apply_resolved(
+            t,
+            &ME,
+            fullname,
+            Some(Some(b"1")),
+            Some(&id.to_hex()),
+            "pc",
+            port,
+            ips,
+        )
+    }
+
+    #[test]
+    fn resolved_peer_is_stored_and_reported() {
+        let mut t = PeerTable::default();
+        let p = resolve(&mut t, "a._x", &PEER, 47600, &[ip(5), ip(4)]).unwrap();
+        assert_eq!(p.id, PEER);
+        assert_eq!(p.addrs, vec![sa(4, 47600), sa(5, 47600)]);
+        assert_eq!(t.snapshot(), vec![p]);
+    }
+
+    #[test]
+    fn version_other_than_1_is_skipped_but_absent_is_accepted() {
+        let mut t = PeerTable::default();
+        let hex = PEER.to_hex();
+        let mut go = |v: Option<Option<&[u8]>>| {
+            apply_resolved(&mut t, &ME, "a._x", v, Some(&hex), "pc", 1, &[ip(1)])
+        };
+        assert!(go(Some(Some(b"2"))).is_none());
+        assert!(go(Some(None)).is_none(), "present without a value");
+        assert!(go(Some(Some(b"\xff\xfe"))).is_none());
+        assert!(go(None).is_some());
+    }
+
+    #[test]
+    fn unusable_announcements_are_ignored() {
+        let mut t = PeerTable::default();
+        assert!(resolve(&mut t, "a._x", &PEER, 47600, &[]).is_none());
+        assert!(resolve(&mut t, "a._x", &PEER, 0, &[ip(1)]).is_none());
+        let bad = [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 251),
+        ];
+        assert!(resolve(&mut t, "a._x", &PEER, 47600, &bad).is_none());
+        assert!(t.entries.is_empty());
+        // Link-local is kept, bad addresses are filtered out of a mixed list.
+        let ll = Ipv4Addr::new(169, 254, 3, 4);
+        let p = resolve(&mut t, "a._x", &PEER, 47600, &[Ipv4Addr::LOCALHOST, ll]).unwrap();
+        assert_eq!(p.addrs, vec![SocketAddr::new(IpAddr::V4(ll), 47600)]);
+        // Bad id.
+        let r = apply_resolved(&mut t, &ME, "b._x", None, Some("zz"), "pc", 1, &[ip(1)]);
+        assert!(r.is_none());
+    }
+
+    #[test]
+    fn ourselves_are_skipped() {
+        let mut t = PeerTable::default();
+        assert!(resolve(&mut t, "me._x", &ME, 47600, &[ip(1)]).is_none());
+        assert!(t.snapshot().is_empty());
+    }
+
+    #[test]
+    fn removal_is_by_fullname() {
+        let mut t = PeerTable::default();
+        resolve(&mut t, "a._x", &PEER, 47600, &[ip(1)]).unwrap();
+        assert_eq!(apply_removed(&mut t, "other._x"), None);
+        assert_eq!(t.snapshot().len(), 1);
+        assert_eq!(apply_removed(&mut t, "a._x"), Some(PEER));
+        assert!(t.snapshot().is_empty());
+        assert_eq!(apply_removed(&mut t, "a._x"), None);
+    }
+
+    #[test]
+    fn spoofed_announcement_cannot_evict_or_replace_the_real_peer() {
+        let mut t = PeerTable::default();
+        resolve(&mut t, "real._x", &PEER, 47600, &[ip(1)]).unwrap();
+        // A hostile host claims the same id with its own address, then leaves.
+        resolve(&mut t, "evil._x", &PEER, 9, &[ip(66)]).unwrap();
+        let both = t.snapshot();
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].addrs, vec![sa(1, 47600), sa(66, 9)]);
+        assert_eq!(apply_removed(&mut t, "evil._x"), Some(PEER));
+        let after = t.snapshot();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].addrs, vec![sa(1, 47600)]);
+    }
+
+    #[test]
+    fn same_fullname_re_resolve_replaces_its_addresses() {
+        let mut t = PeerTable::default();
+        resolve(&mut t, "a._x", &PEER, 47600, &[ip(1)]).unwrap();
+        let p = resolve(&mut t, "a._x", &PEER, 47600, &[ip(2)]).unwrap();
+        assert_eq!(p.addrs, vec![sa(2, 47600)]);
+        assert_eq!(t.entries.len(), 1);
+        // The same fullname may change the id it claims: the old id is gone.
+        let other = DeviceId([0x33; 32]);
+        resolve(&mut t, "a._x", &other, 47600, &[ip(2)]).unwrap();
+        assert_eq!(
+            t.snapshot().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![other]
+        );
+    }
+
+    #[test]
+    fn unchanged_resolution_is_not_reported_again() {
+        let mut t = PeerTable::default();
+        assert!(resolve(&mut t, "a._x", &PEER, 47600, &[ip(1)]).is_some());
+        assert!(resolve(&mut t, "a._x", &PEER, 47600, &[ip(1)]).is_none());
+        // A second announcement adding nothing new to the merged peer is quiet too.
+        assert!(resolve(&mut t, "b._x", &PEER, 47600, &[ip(1)]).is_none());
+        assert!(resolve(&mut t, "b._x", &PEER, 47600, &[ip(2)]).is_some());
+    }
+
+    #[test]
+    fn merged_addresses_are_capped_and_sorted() {
+        let mut t = PeerTable::default();
+        for i in 0..5u8 {
+            let ips = [ip(10 + 2 * i), ip(11 + 2 * i)];
+            resolve(&mut t, &format!("f{i}._x"), &PEER, 1, &ips);
+        }
+        let p = &t.snapshot()[0];
+        assert_eq!(p.addrs.len(), MAX_ADDRS_PER_PEER);
+        assert!(p.addrs.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn name_comes_from_the_most_recent_announcement() {
+        let mut t = PeerTable::default();
+        let hex = PEER.to_hex();
+        for (full, name) in [("a._x", "old"), ("b._x", "new")] {
+            apply_resolved(&mut t, &ME, full, None, Some(&hex), name, 1, &[ip(1)]);
+        }
+        assert_eq!(t.snapshot()[0].name, "new");
+    }
+
+    #[test]
+    fn full_table_evicts_the_least_recently_resolved() {
+        let mut t = PeerTable::default();
+        let id = |i: usize| {
+            let mut b = [0x44u8; 32];
+            b[0] = (i % 256) as u8;
+            b[1] = (i / 256) as u8;
+            DeviceId(b)
+        };
+        for i in 0..MAX_PEERS {
+            resolve(&mut t, &format!("n{i}._x"), &id(i), 1, &[ip(1)]).unwrap();
+        }
+        assert_eq!(t.entries.len(), MAX_PEERS);
+        // Refresh n0 so n1 becomes the oldest.
+        resolve(&mut t, "n0._x", &id(0), 1, &[ip(2)]).unwrap();
+        resolve(&mut t, "new._x", &id(1000), 1, &[ip(1)]).unwrap();
+        assert_eq!(t.entries.len(), MAX_PEERS);
+        assert!(t.entries.contains_key("n0._x"));
+        assert!(t.entries.contains_key("new._x"));
+        assert!(!t.entries.contains_key("n1._x"));
     }
 
     #[test]
     fn hostname_is_dns_safe() {
         let id = DeviceId([0xef; 32]);
-        assert_eq!(host_name("PC de Jé", &id), "PC-de-J--efefefef.local.");
+        assert_eq!(host_name("PC de Jé", &id), "PC-de-J-efefefef.local.");
+        assert_eq!(host_name("  --pc--  ", &id), "pc-efefefef.local.");
         let h = host_name(&"x".repeat(200), &id);
         assert!(h.len() <= 63 + ".local.".len() && h.ends_with("-efefefef.local."));
-        assert_eq!(host_name("", &id), "device-efefefef.local.");
+        assert_eq!(host_name("", &id), "pc-efefefef.local.");
+        let h = host_name(&format!("{}-tail", "x".repeat(53)), &id);
+        assert!(!h.contains("--"), "{h}");
     }
 
     #[tokio::test]
