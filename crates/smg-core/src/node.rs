@@ -766,6 +766,7 @@ impl State {
                 proto_major: PROTO_MAJOR,
                 proto_minor: PROTO_MINOR,
                 device_name: self.config.device_name.clone(),
+                clock: self.engine.clock(),
             })),
         }
     }
@@ -1083,6 +1084,7 @@ impl State {
         if let Some(info) = self.pending.remove(&gen) {
             match env.body {
                 Some(Body::Hello(hello)) if versions_compatible(PROTO_MAJOR, hello.proto_major) => {
+                    self.feed(SyncInput::ObserveClock(hello.clock));
                     self.establish(info);
                 }
                 Some(Body::Hello(hello)) => {
@@ -1554,6 +1556,7 @@ async fn host_pairing(
                     ok: false,
                     confirm: Vec::new(),
                     entries: Vec::new(),
+                    reason: 0,
                 })),
             };
             let _ = write_frame(&mut send, &refusal).await;

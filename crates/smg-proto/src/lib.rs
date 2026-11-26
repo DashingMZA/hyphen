@@ -12,7 +12,7 @@ pub mod v1 {
 }
 
 pub const PROTO_MAJOR: u32 = 1;
-pub const PROTO_MINOR: u32 = 0;
+pub const PROTO_MINOR: u32 = 1;
 /// Maximum size of one framed control message (16 MiB), checked before any allocation.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -128,6 +128,7 @@ mod tests {
                 proto_major: 1,
                 proto_minor: 0,
                 device_name: "pc-a".into(),
+                clock: 0,
             })),
         }
     }

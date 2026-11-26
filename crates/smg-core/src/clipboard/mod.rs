@@ -60,6 +60,9 @@ pub struct ClipboardSnapshot {
     /// Set when the content was written by us from a remote offer.
     pub origin: Option<OfferId>,
     pub owner_exe: Option<String>,
+    /// The text is too large to be shared (it was not even decoded; `content.text`
+    /// is then `None`). Independent of `markers`.
+    pub oversized: bool,
 }
 
 pub trait Clipboard: Send + Sync + 'static {

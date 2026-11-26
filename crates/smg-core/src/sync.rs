@@ -15,8 +15,9 @@ use crate::identity::DeviceId;
 /// Maximum number of remote offers accepted from one peer per window.
 pub const RATE_LIMIT_OFFERS: usize = 20;
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
-/// A remote offer whose clock is further than this ahead of both our logical clock and
-/// the wall clock is refused, so one faulty peer cannot push the clock to the end of time.
+/// A remote offer (or an observed `Hello` clock) further than this ahead of our wall
+/// clock is refused, so one faulty peer cannot push the clock to the end of time. The
+/// bound is against wall time only: accepting a value at the bound never raises it.
 pub const MAX_CLOCK_SKEW_MS: u64 = 30 * 24 * 3600 * 1000;
 
 pub struct SyncConfig {
@@ -27,10 +28,19 @@ pub struct SyncConfig {
 
 pub enum SyncInput {
     Local(ClipboardSnapshot),
-    Remote { from: DeviceId, offer: Offer },
-    WriteDone { offer: OfferId, seq: u32 },
+    Remote {
+        from: DeviceId,
+        offer: Offer,
+    },
+    WriteDone {
+        offer: OfferId,
+        seq: u32,
+    },
     ExpiryDue(OfferId),
     SetPaused(bool),
+    /// A peer's logical clock (from its `Hello`): our next copy must order after it.
+    /// Values beyond the skew bound are ignored.
+    ObserveClock(u64),
 }
 
 #[derive(Debug, PartialEq)]
@@ -121,7 +131,27 @@ impl SyncEngine {
                 self.paused = paused;
                 vec![]
             }
+            SyncInput::ObserveClock(clock) => {
+                if !clock_too_far(clock, wall_ms) {
+                    self.clock = self.clock.max(clock);
+                }
+                vec![]
+            }
         }
+    }
+
+    /// Current logical clock (sent in our `Hello`).
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// True while a received offer may still be on the clipboard (not replaced by a
+    /// local copy, not expired). Its id is returned.
+    pub fn live_remote_offer(&self) -> Option<OfferId> {
+        self.current
+            .as_ref()
+            .filter(|c| c.live && c.author != self.cfg.me)
+            .map(|c| OfferId(c.id))
     }
 
     /// The clipboard no longer holds the current offer (the user copied something else).
@@ -159,6 +189,9 @@ impl SyncEngine {
             .is_some_and(|exe| self.is_excluded(exe))
         {
             return vec![];
+        }
+        if snapshot.oversized {
+            return vec![SyncEffect::Notify(SkipReason::TooLarge)];
         }
         let len = match snapshot.content.text.as_deref() {
             None | Some("") => return vec![],
@@ -243,10 +276,11 @@ impl SyncEngine {
     ) -> Result<([u8; 16], String), SkipReason> {
         let id =
             <[u8; 16]>::try_from(offer.id.as_slice()).map_err(|_| SkipReason::Malformed(from))?;
-        let Some(len) = offer.text.as_ref().map(String::len) else {
-            return Err(SkipReason::Malformed(from));
+        let len = match offer.text.as_ref().map(String::len) {
+            None | Some(0) => return Err(SkipReason::Malformed(from)),
+            Some(len) => len,
         };
-        if offer.clock > self.clock.max(wall_ms).saturating_add(MAX_CLOCK_SKEW_MS) {
+        if clock_too_far(offer.clock, wall_ms) {
             return Err(SkipReason::Malformed(from));
         }
         if len > MAX_INLINE_BYTES {
@@ -281,6 +315,11 @@ impl SyncEngine {
         window.notified = false;
         None
     }
+}
+
+/// True when a peer-supplied clock is beyond the skew bound of our wall clock.
+fn clock_too_far(clock: u64, wall_ms: u64) -> bool {
+    clock > wall_ms.saturating_add(MAX_CLOCK_SKEW_MS)
 }
 
 fn new_offer_id() -> OfferId {
@@ -846,6 +885,130 @@ mod tests {
             remote_from(&mut e, PEER_LO, offer_with(WALL + 9, 1)),
             vec![]
         );
+    }
+
+    #[test]
+    fn observed_clock_orders_the_next_local_copy_after_it() {
+        // A restarted engine (clock 0) learns a peer's clock from its Hello.
+        let mut e = engine();
+        assert_eq!(
+            e.handle(SyncInput::ObserveClock(WALL + 5000), t0(), WALL),
+            vec![]
+        );
+        let fx = e.handle(SyncInput::Local(local(1, "x")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL + 5001));
+        // An older observed clock never moves it back.
+        e.handle(SyncInput::ObserveClock(3), t0(), WALL);
+        let fx = e.handle(SyncInput::Local(local(2, "y")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL + 5002));
+    }
+
+    #[test]
+    fn copy_after_restart_wins() {
+        // a (clock ahead of b's wall clock) copied "one"; b restarts with a fresh engine.
+        let mut a = engine();
+        a.handle(SyncInput::Local(local(1, "one")), t0(), WALL + 5000);
+        let mut b = engine();
+        // Without the Hello clock, b's copy (wall clock WALL) would lose on a.
+        b.handle(SyncInput::ObserveClock(a.clock()), t0(), WALL);
+        let fx = b.handle(SyncInput::Local(local(1, "two")), t0(), WALL);
+        let [SyncEffect::Broadcast(o)] = &fx[..] else {
+            panic!("expected a broadcast")
+        };
+        let fx = remote_from(&mut a, PEER_HI, o.clone());
+        assert!(matches!(&fx[..], [SyncEffect::Write { .. }, ..]), "{fx:?}");
+    }
+
+    #[test]
+    fn live_remote_offer_tracks_what_sits_on_the_clipboard() {
+        let mut e = engine();
+        assert_eq!(e.live_remote_offer(), None);
+        e.handle(SyncInput::Local(local(1, "mine")), t0(), WALL);
+        assert_eq!(e.live_remote_offer(), None, "local content is not remote");
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(WALL + 1, "yo")));
+        assert_eq!(e.live_remote_offer(), Some(offer));
+        e.handle(SyncInput::ExpiryDue(offer), t0(), WALL);
+        assert_eq!(e.live_remote_offer(), None);
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(WALL + 2, "yo")));
+        assert_eq!(e.live_remote_offer(), Some(offer));
+        e.handle(SyncInput::Local(local(5, "recopied")), t0(), WALL);
+        assert_eq!(e.live_remote_offer(), None);
+    }
+
+    #[test]
+    fn observed_clock_beyond_the_skew_bound_is_ignored() {
+        let mut e = engine();
+        e.handle(
+            SyncInput::ObserveClock(WALL + MAX_CLOCK_SKEW_MS + 1),
+            t0(),
+            WALL,
+        );
+        let fx = e.handle(SyncInput::Local(local(1, "x")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL));
+        e.handle(
+            SyncInput::ObserveClock(WALL + MAX_CLOCK_SKEW_MS),
+            t0(),
+            WALL,
+        );
+        let fx = e.handle(SyncInput::Local(local(2, "y")), t0(), WALL);
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL + MAX_CLOCK_SKEW_MS + 1)
+        );
+    }
+
+    #[test]
+    fn skew_bound_is_against_wall_time_only() {
+        // An accepted offer at the bound must not raise the bound for the next one
+        // (no +30-day ratchet through our own logical clock).
+        let mut e = engine();
+        let fx = remote_from(&mut e, PEER_LO, offer_with(WALL + MAX_CLOCK_SKEW_MS, 1));
+        assert!(matches!(&fx[..], [SyncEffect::Write { .. }, ..]));
+        let fx = remote_from(
+            &mut e,
+            PEER_LO,
+            offer_with(WALL + MAX_CLOCK_SKEW_MS + 10, 2),
+        );
+        assert_eq!(fx, vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]);
+    }
+
+    #[test]
+    fn remote_offer_with_empty_text_is_malformed() {
+        let fx = remote_from(&mut engine(), PEER_LO, remote(1, ""));
+        assert_eq!(fx, vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]);
+    }
+
+    #[test]
+    fn oversized_snapshot_notifies_without_broadcast() {
+        let snap = ClipboardSnapshot {
+            seq: 1,
+            oversized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            engine().handle(SyncInput::Local(snap), t0(), WALL),
+            vec![SyncEffect::Notify(SkipReason::TooLarge)]
+        );
+        // Filters still win: an oversized copy from an excluded app stays silent.
+        let secret = ClipboardSnapshot {
+            seq: 1,
+            oversized: true,
+            owner_exe: Some("KeePass.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine().handle(SyncInput::Local(secret), t0(), WALL),
+            vec![]
+        );
+        // And it cancels a pending expiry like any local copy.
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        let big = ClipboardSnapshot {
+            seq: 2,
+            oversized: true,
+            ..Default::default()
+        };
+        e.handle(SyncInput::Local(big), t0(), WALL);
+        assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0(), WALL), vec![]);
     }
 
     #[test]

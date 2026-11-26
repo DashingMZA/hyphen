@@ -12,7 +12,8 @@ message Envelope {
     PairResult pair_result = 13;
   }
 }
-message Hello { uint32 proto_major = 1; uint32 proto_minor = 2; string device_name = 3; }
+// `clock`: the sender's logical clock, so a restarted peer orders its next copy after it.
+message Hello { uint32 proto_major = 1; uint32 proto_minor = 2; string device_name = 3; uint64 clock = 4; }
 message Offer { bytes id = 1; uint64 clock = 2; optional string text = 3; }
 
 message SignedEntry { bytes payload = 1; bytes signer = 2; bytes signature = 3; }
@@ -29,4 +30,6 @@ message MembershipSync { repeated SignedEntry entries = 1; }
 message PairStart { bytes spake = 1; string device_name = 2; }
 message PairReply { bytes spake = 1; }
 message PairConfirm { bytes confirm = 1; }
-message PairResult { bool ok = 1; bytes confirm = 2; repeated SignedEntry entries = 3; }
+// `reason` (when `ok` is false): 0 = wrong code or generic, 1 = revoked, 2 = group full,
+// 3 = window closed or expired, 4 = too many attempts.
+message PairResult { bool ok = 1; bytes confirm = 2; repeated SignedEntry entries = 3; uint32 reason = 4; }

@@ -289,6 +289,7 @@ where
         ok: true,
         confirm: confirm_tag(&req.key, CONFIRM_B),
         entries,
+        reason: 0,
     };
     send(w, Body::PairResult(result), PAIR_STEP_TIMEOUT).await
 }
@@ -362,6 +363,7 @@ fn refusal() -> Body {
         ok: false,
         confirm: Vec::new(),
         entries: Vec::new(),
+        reason: 0,
     })
 }
 
@@ -681,6 +683,7 @@ mod tests {
                     ok: true,
                     confirm: vec![0; 32],
                     entries: vec![SignedEntry::default()],
+                    reason: 0,
                 })),
             };
             write_frame(&mut hw, &bogus).await.unwrap();

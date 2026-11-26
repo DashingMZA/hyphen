@@ -262,6 +262,7 @@ async fn incompatible_major_version_is_refused() {
             proto_major: 2,
             proto_minor: 0,
             device_name: "b".into(),
+            clock: 0,
         })),
     };
     smg_proto::write_frame(&mut send, &hello).await.unwrap();
@@ -361,6 +362,7 @@ async fn revocation_closes_a_peer_that_stops_reading() {
             proto_major: 1,
             proto_minor: 0,
             device_name: "c".into(),
+            clock: 0,
         })),
     };
     smg_proto::write_frame(&mut send, &hello).await.unwrap();

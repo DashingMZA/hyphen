@@ -96,11 +96,36 @@ fn parse_origin(bytes: &[u8]) -> Option<super::OfferId> {
     bytes.try_into().ok().map(super::OfferId)
 }
 
+/// Largest `CF_UNICODETEXT` block that is decoded: 2 MiB of UTF-8 is at most 4 MiB of
+/// UTF-16 (ASCII doubles), plus the terminating NUL. Larger text is reported as
+/// oversized without being decoded.
+pub const MAX_TEXT_BLOCK_BYTES: usize = 4 * 1024 * 1024 + 2;
+
+/// True when a `CF_UNICODETEXT` block of `size` bytes is too large to be shared.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn text_block_oversized(size: usize) -> bool {
+    size > MAX_TEXT_BLOCK_BYTES
+}
+
 /// `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard`: a `DWORD` equal to 0
 /// means "disallowed".
 #[cfg_attr(not(windows), allow(dead_code))]
 fn dword_is_zero(bytes: &[u8]) -> bool {
     bytes.get(..4) == Some(&[0, 0, 0, 0][..])
+}
+
+/// Whether a history/cloud marker disallows sharing, failing closed: when the format
+/// is present (`available`) but its data is unreadable (`None`) or shorter than a
+/// `DWORD`, the content is treated as marked.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dword_marker_set(available: bool, data: Option<&[u8]>) -> bool {
+    if !available {
+        return false;
+    }
+    match data {
+        Some(bytes) if bytes.len() >= 4 => dword_is_zero(bytes),
+        _ => true,
+    }
 }
 
 #[cfg(windows)]
@@ -141,8 +166,8 @@ mod imp {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
     use super::{
-        decode_unicode_text, dword_is_zero, parse_origin, write_formats, Slot, CALL_TIMEOUT,
-        OPEN_RETRIES, OPEN_RETRY_DELAY, ORIGIN_FORMAT,
+        decode_unicode_text, dword_marker_set, parse_origin, text_block_oversized, write_formats,
+        Slot, CALL_TIMEOUT, OPEN_RETRIES, OPEN_RETRY_DELAY, ORIGIN_FORMAT,
     };
     use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, Markers, OfferId};
 
@@ -531,13 +556,19 @@ mod imp {
         unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
     }
 
-    /// True when the format holds a `DWORD` whose value is 0.
-    fn read_dword_is_zero(fmt: u32) -> bool {
-        data(fmt).is_some_and(|d| dword_is_zero(d.bytes()))
+    /// True when the format disallows sharing (fails closed, see `dword_marker_set`).
+    fn read_dword_marker(fmt: u32) -> bool {
+        let locked = data(fmt);
+        dword_marker_set(available(fmt), locked.as_ref().map(Locked::bytes))
     }
 
-    fn read_text() -> Option<String> {
-        data(CF_UNICODETEXT.0 as u32).map(|d| decode_unicode_text(d.bytes()))
+    /// The clipboard text and whether it was too large to decode.
+    fn read_text() -> (Option<String>, bool) {
+        match data(CF_UNICODETEXT.0 as u32) {
+            Some(d) if text_block_oversized(d.len) => (None, true),
+            Some(d) => (Some(decode_unicode_text(d.bytes())), false),
+            None => (None, false),
+        }
     }
 
     fn read_origin(fmt: u32) -> Option<OfferId> {
@@ -587,17 +618,19 @@ mod imp {
         let f = state.formats;
         // SAFETY: plain FFI query.
         let seq = unsafe { GetClipboardSequenceNumber() };
+        let (text, oversized) = read_text();
         let snapshot = ClipboardSnapshot {
             seq,
-            content: ClipboardContent { text: read_text() },
+            content: ClipboardContent { text },
             markers: Markers {
                 exclude_monitor: available(f.exclude_monitor),
                 viewer_ignore: available(f.viewer_ignore),
-                history_disabled: read_dword_is_zero(f.history),
-                cloud_disabled: read_dword_is_zero(f.cloud),
+                history_disabled: read_dword_marker(f.history),
+                cloud_disabled: read_dword_marker(f.cloud),
             },
             origin: read_origin(f.origin),
             owner_exe: owner_exe(),
+            oversized,
         };
         drop(_guard);
         tracing::debug!(
@@ -777,6 +810,32 @@ mod tests {
         assert_eq!(bytes, [0xE9, 0, 0xAC, 0x20, 0, 0]);
         assert_eq!(bytes.capacity(), bytes.len());
         assert_eq!(decode_unicode_text(&bytes), "é€");
+    }
+
+    #[test]
+    fn markers_fail_closed() {
+        let zero = 0u32.to_ne_bytes();
+        let one = 1u32.to_ne_bytes();
+        assert!(!dword_marker_set(false, None), "absent format: not marked");
+        assert!(dword_marker_set(true, Some(&zero)));
+        assert!(!dword_marker_set(true, Some(&one)));
+        assert!(dword_marker_set(true, None), "present but unreadable");
+        assert!(
+            dword_marker_set(true, Some(&[1, 0])),
+            "shorter than a DWORD"
+        );
+        assert!(dword_marker_set(true, Some(&[])));
+    }
+
+    #[test]
+    fn text_above_4_mib_plus_nul_is_oversized() {
+        assert!(!text_block_oversized(0));
+        assert!(!text_block_oversized(4 * 1024 * 1024 + 2));
+        assert!(text_block_oversized(4 * 1024 * 1024 + 3));
+        // The largest shareable UTF-8 text (2 MiB of ASCII) fits.
+        assert!(!text_block_oversized(
+            encode_unicode_text(&"a".repeat(crate::config::MAX_INLINE_BYTES)).len()
+        ));
     }
 
     #[test]

@@ -318,6 +318,7 @@ mod tests {
                 proto_major: 1,
                 proto_minor: 0,
                 device_name: "pc-a".into(),
+                clock: 0,
             })),
         };
         let expected = hello.clone();
