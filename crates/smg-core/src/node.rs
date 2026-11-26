@@ -6,10 +6,17 @@
 //! I/O runs in its own task and reports back through a single channel.
 //! [`NodeHandle`] sends commands to that task and waits for the replies.
 //!
-//! Connections: whoever dials opens the control stream; each side sends `Hello`
-//! then its full `MembershipSync`. A connection counts as established once the
-//! peer's compatible `Hello` arrives. When two connections to the same peer are
-//! established, the one dialed by the smaller device id is kept on both sides.
+//! Connections: each side writes on one stream it opens itself and reads the
+//! one stream the peer opens. Its first frame is its full `MembershipSync`, then
+//! its `Hello` (carrying its logical clock). A side that does not know the peer
+//! as an active member sends nothing at all until the peer's first frame, a log
+//! of at most 1 MiB received within 5 s, is accepted: merged into a copy of our
+//! log, it must keep our group, make the peer active and keep every member
+//! active today; otherwise the connection is closed with `CLOSE_NOT_MEMBER`.
+//! This lets a member introduced while we were offline reach us. A connection
+//! counts as established once the peer's compatible `Hello` arrives. When two
+//! connections to the same peer are established, the one dialed by the smaller
+//! device id is kept on both sides.
 //!
 //! Logs carry metadata only (peer ids, sizes, error kinds), never clipboard text,
 //! pairing material or `Debug` of `Pair*` messages.
@@ -22,10 +29,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use quinn::{Connection, RecvStream, SendStream};
+use quinn::{Connection, SendStream};
 use smg_proto::v1::envelope::Body;
 use smg_proto::v1::{Envelope, Hello, MembershipSync, PairResult, SignedEntry};
-use smg_proto::{read_frame, versions_compatible, write_frame, PROTO_MAJOR, PROTO_MINOR};
+use smg_proto::{
+    read_frame, read_frame_max, versions_compatible, write_frame, PROTO_MAJOR, PROTO_MINOR,
+};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -33,7 +42,7 @@ use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, OfferId};
 use crate::config::Config;
 use crate::discovery::{DiscoveredPeer, Discovery};
 use crate::identity::{DeviceId, Identity};
-use crate::membership::{MemberInfo, Membership, MembershipError};
+use crate::membership::{MemberInfo, Membership, MembershipError, MergeOutcome};
 use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
 use crate::store::Protector;
 use crate::sync::{SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput};
@@ -53,8 +62,12 @@ const DIAL_TICK: Duration = Duration::from_millis(200);
 /// Bound on one QUIC connection attempt (an unreachable address would otherwise
 /// wait for the idle timeout).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// The peer's control stream and `Hello` must arrive within this delay.
+/// The peer's stream and `Hello` must arrive within this delay.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// A peer we do not know must present its log (first frame) within this delay.
+const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest presented log accepted from a peer we do not know, checked before reading.
+const MAX_PRESENTATION_BYTES: usize = 1024 * 1024;
 /// How long the final frame may take to reach a peer before a deliberate close;
 /// past it the connection is force-closed whatever the writer is doing.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -512,6 +525,9 @@ struct ConnInfo {
     initiator: DeviceId,
     gen: u64,
     dial: Option<DialTarget>,
+    /// The peer is (or was accepted as) a member: frames may be sent to it.
+    /// `false` while an unknown peer's presentation is awaited.
+    authorized: bool,
 }
 
 impl ConnInfo {
@@ -948,6 +964,50 @@ impl State {
         if self.membership.entries().len() == before {
             return;
         }
+        self.after_merge(from, outcome);
+    }
+
+    /// Membership presentation of a peer we do not know (yet): its first frame
+    /// is merged into a copy of our log, adopted only if that copy keeps our
+    /// group, makes the peer active and keeps every member active today. Nothing
+    /// has been sent to the peer before this check; on success our log and
+    /// `Hello` are queued.
+    fn on_presentation(&mut self, mut info: ConnInfo, entries: Vec<SignedEntry>) {
+        let peer = info.peer;
+        let mut candidate = self.membership.clone();
+        let before = candidate.entries().len();
+        let outcome = candidate.merge(entries);
+        let accepted = candidate.group_id().is_some()
+            && candidate.group_id() == self.membership.group_id()
+            && candidate.is_active(&peer)
+            && self
+                .membership
+                .active_members()
+                .iter()
+                .all(|m| candidate.is_active(&m.id));
+        if !accepted {
+            tracing::debug!(peer = %peer.short(), "presented log refused");
+            info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
+        tracing::info!(peer = %peer.short(), "peer presented a log admitting it");
+        let changed = candidate.entries().len() != before;
+        self.membership = candidate;
+        if changed {
+            self.after_merge(peer, outcome);
+        }
+        info.authorized = true;
+        let queued = info.queue(self.sync_envelope()) && info.queue(self.hello());
+        if !queued {
+            info.conn.close(CLOSE_SLOW.into(), b"too slow");
+            return;
+        }
+        self.pending.insert(info.gen, info);
+    }
+
+    /// Saves the log and reacts to a merge that changed it: events, revocations,
+    /// re-broadcast to the other peers.
+    fn after_merge(&mut self, from: DeviceId, outcome: MergeOutcome) {
         // Applied in memory even if saving fails, so that revocations are enforced.
         if let Err(e) = self.membership.save(&self.data_dir) {
             tracing::warn!(error = %e, "cannot save the membership log");
@@ -983,11 +1043,12 @@ impl State {
         let Incoming { conn, peer, alpn } = inc;
         match alpn {
             Alpn::Sync => {
-                if !self.membership.is_active(&self.me) || !self.membership.is_active(&peer) {
-                    tracing::debug!(peer = %peer.short(), "refusing a non-member");
+                if peer == self.me || !self.membership.is_active(&self.me) {
+                    tracing::debug!(peer = %peer.short(), "refusing a connection: not in a group");
                     conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
                     return;
                 }
+                // A peer we do not know gets to present its log first.
                 self.start_conn(conn, peer, peer, None);
             }
             Alpn::Pair => self.on_pair_incoming(conn, peer),
@@ -1043,7 +1104,9 @@ impl State {
         });
     }
 
-    /// Registers an authenticated member connection and starts its I/O task.
+    /// Registers an authenticated connection and starts its I/O task. A member
+    /// gets our log then our `Hello` at once; a peer we do not know gets nothing
+    /// until its presented log is accepted (see [`State::on_presentation`]).
     fn start_conn(
         &mut self,
         conn: Connection,
@@ -1055,14 +1118,16 @@ impl State {
         self.next_gen += 1;
         let (tx, rx) = mpsc::channel(OUT_CAPACITY);
         let (close_tx, close_rx) = oneshot::channel();
-        let _ = tx.try_send(self.hello());
-        let _ = tx.try_send(self.sync_envelope());
-        let opener = initiator == self.me;
+        let authorized = self.membership.is_active(&peer);
+        if authorized {
+            let _ = tx.try_send(self.sync_envelope());
+            let _ = tx.try_send(self.hello());
+        }
         self.tasks.spawn(run_conn(
             conn.clone(),
-            opener,
             peer,
             gen,
+            !authorized,
             (rx, close_rx),
             self.msg_tx.clone(),
         ));
@@ -1076,12 +1141,34 @@ impl State {
                 initiator,
                 gen,
                 dial,
+                authorized,
             },
         );
     }
 
     fn on_frame(&mut self, peer: DeviceId, gen: u64, env: Envelope) {
-        if let Some(info) = self.pending.remove(&gen) {
+        if let Some(info) = self.pending.get(&gen) {
+            if !info.authorized {
+                let Some(info) = self.pending.remove(&gen) else {
+                    return;
+                };
+                match env.body {
+                    Some(Body::Membership(sync)) => self.on_presentation(info, sync.entries),
+                    _ => {
+                        tracing::debug!(peer = %peer.short(), "unknown peer did not present a log");
+                        info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                    }
+                }
+                return;
+            }
+            // A member's log may come before its `Hello`.
+            if let Some(Body::Membership(sync)) = env.body {
+                self.on_membership(peer, sync.entries);
+                return;
+            }
+            let Some(info) = self.pending.remove(&gen) else {
+                return;
+            };
             match env.body {
                 Some(Body::Hello(hello)) if versions_compatible(PROTO_MAJOR, hello.proto_major) => {
                     self.feed(SyncInput::ObserveClock(hello.clock));
@@ -1098,7 +1185,7 @@ impl State {
                     self.emit(NodeEvent::IncompatiblePeer(peer));
                 }
                 _ => {
-                    tracing::debug!(peer = %peer.short(), "first frame is not Hello");
+                    tracing::debug!(peer = %peer.short(), "expected Hello");
                     info.conn.close(0u32.into(), b"protocol error");
                 }
             }
@@ -1111,7 +1198,12 @@ impl State {
         }
         match env.body {
             Some(Body::Membership(sync)) => self.on_membership(peer, sync.entries),
-            Some(Body::Offer(offer)) => self.feed(SyncInput::Remote { from: peer, offer }),
+            Some(Body::Offer(offer)) if self.membership.is_active(&peer) => {
+                self.feed(SyncInput::Remote { from: peer, offer });
+            }
+            Some(Body::Offer(_)) => {
+                tracing::debug!(peer = %peer.short(), "offer from a non-member dropped");
+            }
             Some(Body::Hello(_)) => {}
             _ => tracing::debug!(peer = %peer.short(), "unexpected message ignored"),
         }
@@ -1334,14 +1426,12 @@ impl State {
         if let DialTarget::Manual(addr) = target {
             self.manual_ids.insert(addr, peer);
         }
-        if peer == self.me
-            || !self.membership.is_active(&self.me)
-            || !self.membership.is_active(&peer)
-        {
-            tracing::debug!(peer = %peer.short(), "dialed device is not a member");
+        if peer == self.me || !self.membership.is_active(&self.me) {
+            tracing::debug!(peer = %peer.short(), "dialed device cannot be used");
             conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
             return;
         }
+        // An unknown device answering at a manual address may present a log.
         self.start_conn(conn, peer, self.me, Some(target));
     }
 
@@ -1421,77 +1511,131 @@ async fn clipboard_worker(
     }
 }
 
-/// I/O of one member connection: the dialer opens the control stream; frames
-/// are read in one future and written from `out` in another.
+/// I/O of one connection. Each side writes on a stream it opens itself, lazily on
+/// its first frame (so nothing at all reaches a peer we have not accepted), and
+/// reads the one stream the peer opens. Frames are read in one future and written
+/// from `out` in another. `presentation`: the peer is unknown and its first frame
+/// (its log) is bounded by `PRESENTATION_TIMEOUT` and `MAX_PRESENTATION_BYTES`.
 async fn run_conn(
     conn: Connection,
-    opener: bool,
     peer: DeviceId,
     gen: u64,
+    presentation: bool,
     out: (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
     tx: mpsc::UnboundedSender<Msg>,
 ) {
-    let streams = if opener {
-        conn.open_bi().await.ok()
-    } else {
-        tokio::time::timeout(HELLO_TIMEOUT, conn.accept_bi())
-            .await
-            .ok()
-            .and_then(Result::ok)
-    };
-    let Some((send, recv)) = streams else {
-        conn.close(0u32.into(), b"no control stream");
-        let _ = tx.send(Msg::ConnClosed { peer, gen });
-        return;
-    };
     tokio::join!(
-        read_loop(recv, &conn, peer, gen, &tx),
-        write_loop(send, &conn, out)
+        read_loop(&conn, peer, gen, presentation, &tx),
+        write_loop(&conn, out)
     );
 }
 
 async fn read_loop(
-    mut recv: RecvStream,
     conn: &Connection,
     peer: DeviceId,
     gen: u64,
+    presentation: bool,
     tx: &mpsc::UnboundedSender<Msg>,
 ) {
-    let mut first = true;
+    let code = read_frames(conn, peer, gen, presentation, tx).await;
+    conn.close(code.into(), b"");
+    let _ = tx.send(Msg::ConnClosed { peer, gen });
+}
+
+/// Forwards the peer's frames until its stream ends; returns the close code.
+async fn read_frames(
+    conn: &Connection,
+    peer: DeviceId,
+    gen: u64,
+    presentation: bool,
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> u32 {
+    let (first_wait, first_max, refused) = if presentation {
+        (
+            PRESENTATION_TIMEOUT,
+            MAX_PRESENTATION_BYTES,
+            CLOSE_NOT_MEMBER,
+        )
+    } else {
+        (HELLO_TIMEOUT, smg_proto::MAX_FRAME_LEN, 0)
+    };
+    let first = tokio::time::timeout(first_wait, async {
+        // The send half of the peer's stream is unused: we answer on our own stream.
+        let (_unused, mut recv) = conn.accept_bi().await.ok()?;
+        let frame = read_frame_max(&mut recv, first_max).await;
+        Some((recv, frame))
+    })
+    .await;
+    let (mut recv, mut frame) = match first {
+        Ok(Some(first)) => first,
+        Ok(None) => return 0,
+        Err(_) => {
+            tracing::debug!(peer = %peer.short(), presentation, "no first frame in time");
+            return refused;
+        }
+    };
+    if presentation && frame.is_err() {
+        tracing::debug!(peer = %peer.short(), "unusable presentation");
+        return refused;
+    }
+    // Until its `Hello`, the peer is bounded by `HELLO_TIMEOUT`.
+    let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    let mut hello_seen = false;
     loop {
-        let frame = if first {
-            first = false;
-            match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut recv)).await {
-                Ok(frame) => frame,
-                Err(_) => {
-                    tracing::debug!(peer = %peer.short(), "no Hello in time");
-                    break;
-                }
-            }
-        } else {
-            read_frame(&mut recv).await
-        };
         match frame {
             Ok(env) => {
+                hello_seen |= matches!(env.body, Some(Body::Hello(_)));
                 if tx.send(Msg::Frame { peer, gen, env }).is_err() {
-                    break;
+                    return 0;
                 }
             }
             Err(e) => {
                 tracing::debug!(peer = %peer.short(), error = %e, "control stream ended");
-                break;
+                return 0;
             }
         }
+        frame = if hello_seen {
+            read_frame(&mut recv).await
+        } else {
+            match tokio::time::timeout_at(hello_deadline, read_frame(&mut recv)).await {
+                Ok(frame) => frame,
+                Err(_) => {
+                    tracing::debug!(peer = %peer.short(), "no Hello in time");
+                    return 0;
+                }
+            }
+        };
     }
-    conn.close(0u32.into(), b"");
-    let _ = tx.send(Msg::ConnClosed { peer, gen });
+}
+
+/// Our sending stream, opened on first use.
+async fn send_stream<'a>(
+    conn: &Connection,
+    send: &'a mut Option<SendStream>,
+) -> Option<&'a mut SendStream> {
+    if send.is_none() {
+        // The receive half stays unused: the peer answers on its own stream.
+        *send = Some(conn.open_bi().await.ok()?.0);
+    }
+    send.as_mut()
+}
+
+async fn write_on(
+    conn: &Connection,
+    send: &mut Option<SendStream>,
+    env: &Envelope,
+) -> Result<(), String> {
+    let stream = send_stream(conn, send)
+        .await
+        .ok_or_else(|| "cannot open a stream".to_string())?;
+    write_frame(stream, env).await.map_err(|e| e.to_string())
 }
 
 async fn write_loop(
-    mut send: SendStream,
     conn: &Connection,
     (mut out, mut close): (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
 ) {
+    let mut send: Option<SendStream> = None;
     loop {
         tokio::select! {
             // A close request wins over queued frames, which are then discarded.
@@ -1500,19 +1644,26 @@ async fn write_loop(
                 // `Err`: the central task dropped this connection; it closes it itself.
                 if let Ok(CloseReq { last, code }) = req {
                     if let Some(env) = last {
-                        let _ = tokio::time::timeout(FLUSH_TIMEOUT, write_frame(&mut send, &env)).await;
+                        let _ = tokio::time::timeout(FLUSH_TIMEOUT, write_on(conn, &mut send, &env)).await;
                     }
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(FLUSH_TIMEOUT, send.stopped()).await;
+                    if let Some(stream) = send.as_mut() {
+                        let _ = stream.finish();
+                        let _ = tokio::time::timeout(FLUSH_TIMEOUT, stream.stopped()).await;
+                    }
                     conn.close(code.into(), b"");
                 }
                 return;
             }
             item = out.recv() => {
                 let Some(env) = item else { return };
-                match tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut send, &env)).await {
+                match tokio::time::timeout(WRITE_TIMEOUT, write_on(conn, &mut send, &env)).await {
                     Ok(Ok(())) => {}
-                    Ok(Err(_)) => return,
+                    // A connection that cannot write any more must not stay open, mute.
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "write failed, connection closed");
+                        conn.close(CLOSE_SLOW.into(), b"write failed");
+                        return;
+                    }
                     Err(_) => {
                         tracing::warn!("write stalled, connection closed");
                         conn.close(CLOSE_SLOW.into(), b"too slow");

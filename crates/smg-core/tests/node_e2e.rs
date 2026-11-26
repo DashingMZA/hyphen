@@ -12,13 +12,14 @@ use quinn::ConnectionError;
 use smg_core::clipboard::fake::FakeClipboard;
 use smg_core::config::Config;
 use smg_core::identity::{DeviceId, Identity};
+use smg_core::membership::Membership;
 use smg_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use smg_core::pairing::PairError;
 use smg_core::store::PlainProtector;
 use smg_core::transport::{
     Alpn, Transport, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
 };
-use smg_proto::v1::{envelope::Body, Envelope, Hello};
+use smg_proto::v1::{envelope::Body, Envelope, Hello, MembershipSync, Offer, SignedEntry};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
@@ -115,6 +116,38 @@ async fn connected_to(node: &NodeHandle, peer: DeviceId) -> bool {
         .await
         .iter()
         .any(|m| m.info.id == peer && m.connected)
+}
+
+fn sync_env(entries: Vec<SignedEntry>) -> Envelope {
+    Envelope {
+        body: Some(Body::Membership(MembershipSync { entries })),
+    }
+}
+
+/// Connects a raw client with `identity` to `node`, presents `entries` as its first
+/// frame and returns how the node closed the connection and whether the node ever
+/// opened a stream towards the client (it must send nothing before accepting).
+async fn present(identity: &Identity, node: &NodeHandle, entries: Vec<SignedEntry>) -> (u32, bool) {
+    let raw = Transport::bind(identity, localhost()).unwrap();
+    let (conn, _) = raw
+        .connect(node.local_addr(), Alpn::Sync, Some(node.device_id()))
+        .await
+        .unwrap();
+    let watcher = conn.clone();
+    let streams = tokio::spawn(async move {
+        tokio::select! {
+            bi = watcher.accept_bi() => bi.is_ok(),
+            uni = watcher.accept_uni() => uni.is_ok(),
+        }
+    });
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    smg_proto::write_frame(&mut send, &sync_env(entries))
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(8), conn.closed())
+        .await
+        .expect("connection not closed");
+    (close_code(err), streams.await.unwrap())
 }
 
 fn close_code(err: ConnectionError) -> u32 {
@@ -222,11 +255,69 @@ async fn stranger_is_rejected_before_any_data() {
         .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
         .await
         .unwrap();
-    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+    // A stranger that presents nothing is closed once the presentation delay (5 s) ends.
+    let err = tokio::time::timeout(Duration::from_secs(8), conn.closed())
         .await
         .expect("connection not closed");
     assert_eq!(close_code(err), CLOSE_NOT_MEMBER);
     assert_eq!(ca.remote_writes(), 0);
+}
+
+#[tokio::test]
+async fn stranger_presenting_foreign_log_is_rejected() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    let x = Identity::generate("x");
+    let foreign = Membership::create_group(&x, "x", 1);
+    let (code, opened) = present(&x, &a, foreign.entries()).await;
+    assert_eq!(code, CLOSE_NOT_MEMBER);
+    assert!(!opened, "the node wrote to a stranger");
+    assert_eq!(a.members().await.len(), 2);
+}
+
+#[tokio::test]
+async fn presented_log_that_revokes_us_members_is_rejected() {
+    let [(_a, _ca, da), (b, _cb, _db), (c, _cc, _dc)] = three_connected().await;
+    // A log of the right group that adds d but also revokes c, signed by a.
+    let a_identity = Identity::load_or_create(da.path(), &PlainProtector, "a").unwrap();
+    let d = Identity::generate("d");
+    let mut log = Membership::load(da.path()).unwrap();
+    log.add(&a_identity, d.device_id(), "d", 10).unwrap();
+    log.revoke(&a_identity, c.device_id(), 11).unwrap();
+    let (code, opened) = present(&d, &b, log.entries()).await;
+    assert_eq!(code, CLOSE_NOT_MEMBER);
+    assert!(!opened, "the node wrote before accepting the log");
+    let members = b.members().await;
+    assert!(members.iter().any(|m| m.info.id == c.device_id()));
+    assert!(!members.iter().any(|m| m.info.id == d.device_id()));
+}
+
+#[tokio::test]
+async fn member_introduced_while_offline_is_reached_later() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (c, cc, _dc) = spawn("c").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    let (b_id, b_addr) = (b.device_id(), b.local_addr());
+    b.shutdown().await;
+    // c joins while b is offline: b never hears of c from a.
+    pair(&a, &c).await;
+    eventually(Duration::from_secs(3), || connected_to(&c, a.device_id())).await;
+    a.shutdown().await;
+    let (b, cb) = start_at("b", db.path(), b_addr, config("b")).await;
+    assert!(!b.members().await.iter().any(|m| m.info.id == c.device_id()));
+    c.add_manual_peer(b_addr).await;
+    eventually(Duration::from_secs(5), || async {
+        connected_to(&c, b_id).await && connected_to(&b, c.device_id()).await
+    })
+    .await;
+    cc.copy_text("from c");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("from c")
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -386,27 +477,53 @@ async fn revocation_closes_a_peer_that_stops_reading() {
 
 #[tokio::test]
 async fn offers_from_revoked_peer_are_refused() {
-    let [(a, ca, _da), (b, cb, _db), (c, cc, _dc)] = three_connected().await;
-    let mut c_events = c.events();
+    let [(a, _ca, _da), (b, cb, _db), (c, _cc, dc)] = three_connected().await;
     let c_id = c.device_id();
+    c.shutdown().await;
+    // c comes back as a raw client connected to b, which it can drive frame by frame.
+    let identity = Identity::load_or_create(dc.path(), &PlainProtector, "c").unwrap();
+    let raw = Transport::bind(&identity, localhost()).unwrap();
+    let (conn, _) = raw
+        .connect(b.local_addr(), Alpn::Sync, Some(b.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 1,
+            device_name: "c".into(),
+            clock: 0,
+        })),
+    };
+    smg_proto::write_frame(&mut send, &hello).await.unwrap();
+    eventually(Duration::from_secs(3), || connected_to(&b, c_id)).await;
+    let b_writes = cb.remote_writes();
     a.revoke(c_id).await.unwrap();
-    expect_event(&mut c_events, Duration::from_secs(2), |e| {
-        *e == NodeEvent::SelfRevoked
-    })
-    .await;
     eventually(Duration::from_secs(2), || async {
         !b.members().await.iter().any(|m| m.info.id == c_id)
     })
     .await;
-    let (a_writes, b_writes) = (ca.remote_writes(), cb.remote_writes());
-    cc.copy_text("from the revoked machine");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(ca.remote_writes(), a_writes);
+    // Right after b learned the revocation, c still sends an offer.
+    let offer = Envelope {
+        body: Some(Body::Offer(Offer {
+            id: vec![7; 16],
+            // Newer than anything b holds, and within the skew bound.
+            clock: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 60_000,
+            text: Some("from the revoked machine".into()),
+        })),
+    };
+    let _ = smg_proto::write_frame(&mut send, &offer).await;
+    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("revoked peer still connected");
+    assert_eq!(close_code(err), CLOSE_REVOKED);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(cb.remote_writes(), b_writes);
-    assert_ne!(
-        ca.current_text().as_deref(),
-        Some("from the revoked machine")
-    );
     assert_ne!(
         cb.current_text().as_deref(),
         Some("from the revoked machine")

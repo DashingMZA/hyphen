@@ -78,6 +78,16 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
 /// Reads one frame. The announced length is validated before any payload allocation.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<v1::Envelope, FrameError> {
+    read_frame_max(r, MAX_FRAME_LEN).await
+}
+
+/// Reads one frame of at most `max` bytes (capped at [`MAX_FRAME_LEN`]); the
+/// announced length is checked before any payload is read.
+pub async fn read_frame_max<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> Result<v1::Envelope, FrameError> {
+    let max = max.min(MAX_FRAME_LEN);
     let mut len_buf = [0u8; 4];
     match r.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -85,7 +95,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<v1::Envelope,
         Err(e) => return Err(e.into()),
     }
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME_LEN {
+    if len > max {
         return Err(FrameError::TooLarge(len));
     }
     // `take` + `read_to_end` grows the buffer as data actually arrives, so a peer
@@ -148,6 +158,19 @@ mod tests {
             matches!(read_frame(&mut b).await, Err(FrameError::TooLarge(n)) if n == MAX_FRAME_LEN + 1)
         );
     }
+    #[tokio::test]
+    async fn local_limit_is_checked_before_reading() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&1025u32.to_be_bytes()).await.unwrap();
+        assert!(matches!(
+            read_frame_max(&mut b, 1024).await,
+            Err(FrameError::TooLarge(1025))
+        ));
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        write_frame(&mut a, &hello()).await.unwrap();
+        assert_eq!(read_frame_max(&mut b, 1024).await.unwrap(), hello());
+    }
+
     #[tokio::test]
     async fn eof_before_length_is_closed() {
         let (a, mut b) = tokio::io::duplex(64);
