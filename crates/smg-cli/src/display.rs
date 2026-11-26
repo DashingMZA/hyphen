@@ -1,0 +1,181 @@
+//! French user-facing text. Nothing here ever receives clipboard content.
+
+use smg_core::identity::DeviceId;
+use smg_core::node::{MemberStatus, NodeError, NodeEvent};
+use smg_core::pairing::PairError;
+use smg_core::sync::SkipReason;
+
+use smg_core::membership::MembershipError;
+
+pub const HELP: &str = "\
+Commandes :
+  add                          ouvre un code d'appairage (valable 2 minutes) pour une autre machine
+  nearby                       liste les machines détectées sur le réseau local
+  join <n° ou ip:port> <code>  rejoint le groupe d'une machine (n° = numéro donné par `nearby`)
+  peers                        liste les machines du groupe et leur état
+  connect <ip:port>            ajoute une adresse à contacter
+  revoke <début d'identifiant> exclut une machine du groupe
+  leave                        quitte le groupe
+  pause / resume               suspend / reprend la synchronisation
+  help                         affiche cette aide
+  quit                         quitte (Ctrl+C fonctionne aussi)";
+
+/// `123456` -> `123 456`.
+pub fn format_code(code: &str) -> String {
+    match code.len() {
+        6 if code.is_ascii() => format!("{} {}", &code[..3], &code[3..]),
+        _ => code.to_string(),
+    }
+}
+
+pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> String {
+    match event {
+        NodeEvent::PeerConnected(id) => format!("{} est connecté.", name(id)),
+        NodeEvent::PeerDisconnected(id) => format!("{} est déconnecté.", name(id)),
+        NodeEvent::MemberJoined { name: n, .. } => format!("{n} a rejoint le groupe."),
+        NodeEvent::MemberRevoked(id) => format!("{} a été révoqué du groupe.", name(id)),
+        NodeEvent::SelfRevoked => {
+            "Cette machine a été révoquée du groupe par un autre membre.".to_string()
+        }
+        NodeEvent::Skipped(SkipReason::TooLarge) => {
+            "Contenu ignoré : trop volumineux (2 Mio au maximum).".to_string()
+        }
+        NodeEvent::Skipped(SkipReason::RateLimited(id)) => format!(
+            "Contenu de {} ignoré : trop d'envois en peu de temps.",
+            name(id)
+        ),
+        NodeEvent::Skipped(SkipReason::Malformed(id)) => {
+            format!("Contenu de {} ignoré : message invalide.", name(id))
+        }
+        NodeEvent::IncompatiblePeer(id) => format!(
+            "{} utilise une version incompatible de Share My Glue.",
+            name(id)
+        ),
+    }
+}
+
+pub fn describe_error(error: &NodeError) -> String {
+    match error {
+        NodeError::Membership(e) => match e {
+            MembershipError::NoGroup => {
+                "Cette machine n'appartient à aucun groupe (utilisez `add` ou `join`).".to_string()
+            }
+            MembershipError::AlreadyInGroup => {
+                "Cette machine appartient déjà à un groupe (utilisez `leave` pour le quitter)."
+                    .to_string()
+            }
+            MembershipError::NotMember => "Cette machine n'est pas membre du groupe.".to_string(),
+            MembershipError::SelfRevoke => {
+                "Impossible de se révoquer soi-même (utilisez `leave`).".to_string()
+            }
+            MembershipError::LastPeer => {
+                "Impossible de révoquer la dernière machine du groupe.".to_string()
+            }
+            MembershipError::GroupFull => {
+                "Le groupe est complet (10 machines au maximum).".to_string()
+            }
+            MembershipError::Revoked => {
+                "Cette machine a été révoquée de ce groupe et ne peut pas y revenir.".to_string()
+            }
+        },
+        NodeError::Pair(e) => match e {
+            PairError::WrongCode => "Appairage refusé : code incorrect.".to_string(),
+            PairError::Expired => "Appairage refusé : le code a expiré.".to_string(),
+            PairError::TooManyAttempts => {
+                "Appairage refusé : trop de tentatives, demandez un nouveau code avec `add`."
+                    .to_string()
+            }
+            PairError::Protocol => "Appairage échoué : réponse inattendue.".to_string(),
+            PairError::Io => "Appairage échoué : connexion impossible ou interrompue.".to_string(),
+        },
+        NodeError::Transport(e) => format!("Erreur réseau : {e}"),
+        NodeError::Io(e) => format!("Erreur : {e}"),
+    }
+}
+
+/// One line per member, ourselves first as listed by the node.
+pub fn format_peers(members: &[MemberStatus]) -> String {
+    if members.iter().all(|m| m.is_self) {
+        return "Aucune autre machine dans le groupe.".to_string();
+    }
+    let mut out = String::from("Machines du groupe :");
+    for m in members {
+        let state = if m.is_self {
+            "cette machine"
+        } else if m.connected {
+            "connecté"
+        } else {
+            "non connecté"
+        };
+        out.push_str(&format!(
+            "\n  {}  {}  ({state})",
+            m.info.id.short(),
+            m.info.name
+        ));
+        if m.info.introducer_revoked {
+            out.push_str(" — introduit par une machine révoquée");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smg_core::membership::MemberInfo;
+
+    fn status(byte: u8, name: &str, connected: bool, is_self: bool, revoked: bool) -> MemberStatus {
+        MemberStatus {
+            info: MemberInfo {
+                id: DeviceId([byte; 32]),
+                name: name.into(),
+                introduced_by: None,
+                introducer_revoked: revoked,
+            },
+            connected,
+            is_self,
+        }
+    }
+
+    #[test]
+    fn code_is_grouped_by_three() {
+        assert_eq!(format_code("123456"), "123 456");
+    }
+
+    #[test]
+    fn peers_show_state_and_revoked_introducer() {
+        let text = format_peers(&[
+            status(1, "pc-a", false, true, false),
+            status(2, "pc-b", true, false, false),
+            status(3, "pc-c", false, false, true),
+        ]);
+        assert!(text.contains("pc-a  (cette machine)"));
+        assert!(text.contains("pc-b  (connecté)"));
+        assert!(text.contains("pc-c  (non connecté) — introduit par une machine révoquée"));
+        assert_eq!(
+            format_peers(&[status(1, "pc-a", false, true, false)]),
+            "Aucune autre machine dans le groupe."
+        );
+    }
+
+    #[test]
+    fn events_are_short_french_sentences() {
+        let id = DeviceId([7; 32]);
+        let name = |_: &DeviceId| "pc-b".to_string();
+        assert_eq!(
+            describe_event(
+                &NodeEvent::MemberJoined {
+                    member: id,
+                    name: "pc-b".into(),
+                    via: id
+                },
+                name
+            ),
+            "pc-b a rejoint le groupe."
+        );
+        assert!(
+            describe_event(&NodeEvent::Skipped(SkipReason::TooLarge), name)
+                .contains("trop volumineux")
+        );
+    }
+}

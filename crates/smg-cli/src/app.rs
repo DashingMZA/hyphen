@@ -1,0 +1,249 @@
+//! Windows-only application: argument handling, node start-up and the command loop.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::pin;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::Parser;
+use smg_core::clipboard::windows::WindowsClipboard;
+use smg_core::clipboard::Clipboard;
+use smg_core::config::Config;
+use smg_core::discovery::DiscoveredPeer;
+use smg_core::identity::DeviceId;
+use smg_core::node::{Node, NodeEvent, NodeHandle, NodeOptions};
+use smg_core::store::{default_data_dir, DpapiProtector};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::command::{parse_command, resolve_join_target, resolve_revoke, Command};
+use crate::display::{describe_error, describe_event, format_code, format_peers, HELP};
+
+/// Presse-papiers partagé entre PC Windows du réseau local (texte seul).
+#[derive(Parser, Debug)]
+#[command(name = "smg", version)]
+struct Args {
+    /// Dossier des données (par défaut : %LOCALAPPDATA%\ShareMyGlue)
+    #[arg(long, value_name = "DOSSIER")]
+    data_dir: Option<PathBuf>,
+    /// Port UDP d'écoute (remplace celui de config.toml ; défaut : 47600)
+    #[arg(long, value_name = "N")]
+    port: Option<u16>,
+    /// Désactive la découverte automatique (mDNS)
+    #[arg(long)]
+    no_mdns: bool,
+    /// Journaux détaillés (niveau debug)
+    #[arg(long)]
+    verbose: bool,
+}
+
+pub fn run() -> ExitCode {
+    let args = Args::parse();
+    tracing_subscriber::fmt()
+        .with_max_level(if args.verbose {
+            tracing::Level::DEBUG
+        } else {
+            tracing::Level::INFO
+        })
+        .with_writer(std::io::stderr)
+        .init();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Impossible de démarrer l'exécution asynchrone : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(main_async(args));
+    // A pending stdin read sits on a blocking thread that cannot be cancelled:
+    // do not wait for it.
+    runtime.shutdown_background();
+    code
+}
+
+async fn main_async(args: Args) -> ExitCode {
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let mut config = Config::load(&data_dir);
+    if let Some(port) = args.port {
+        config.port = port;
+    }
+    let bind = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let device_name = config.device_name.clone();
+
+    let clipboard = match WindowsClipboard::start() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Impossible d'accéder au presse-papiers Windows : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let node = match Node::start(NodeOptions {
+        data_dir,
+        config,
+        bind,
+        mdns: !args.no_mdns,
+        protector: Arc::new(DpapiProtector),
+        clipboard: Arc::clone(&clipboard) as Arc<dyn Clipboard>,
+    })
+    .await
+    {
+        Ok(node) => node,
+        Err(e) => {
+            eprintln!("Démarrage impossible : {}", describe_error(&e));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "Share My Glue : {device_name} ({}), à l'écoute sur {}.",
+        node.device_id().short(),
+        node.local_addr()
+    );
+    println!("Tapez `help` pour la liste des commandes.");
+
+    let printer = tokio::spawn(print_events(node.clone(), node.events()));
+    command_loop(&node).await;
+
+    println!("Arrêt en cours...");
+    printer.abort();
+    node.shutdown().await;
+    drop(clipboard);
+    ExitCode::SUCCESS
+}
+
+/// Reads commands until `quit`, end of input or Ctrl+C.
+async fn command_loop(node: &NodeHandle) {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
+    let mut session = Session {
+        node: node.clone(),
+        nearby: Vec::new(),
+    };
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line,
+            _ = &mut ctrl_c => return,
+        };
+        let Ok(Some(line)) = line else { return };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let keep_going = tokio::select! {
+            keep = session.handle_line(&line) => keep,
+            _ = &mut ctrl_c => false,
+        };
+        if !keep_going {
+            return;
+        }
+    }
+}
+
+/// Prints node events as they arrive. Runs apart from the command loop so a slow
+/// command (such as `join`) never delays them.
+async fn print_events(node: NodeHandle, mut events: broadcast::Receiver<NodeEvent>) {
+    let mut names: HashMap<DeviceId, String> = HashMap::new();
+    loop {
+        let event = match events.recv().await {
+            Ok(event) => event,
+            Err(RecvError::Lagged(missed)) => {
+                println!("({missed} événements non affichés)");
+                continue;
+            }
+            Err(RecvError::Closed) => return,
+        };
+        // Remember names while the member is still listed: a revoked one is not.
+        for member in node.members().await {
+            names.insert(member.info.id, member.info.name);
+        }
+        let name = |id: &DeviceId| names.get(id).cloned().unwrap_or_else(|| id.short());
+        println!("{}", describe_event(&event, name));
+    }
+}
+
+struct Session {
+    node: NodeHandle,
+    /// The list shown by the most recent `nearby`; `join <n>` indexes into it.
+    nearby: Vec<DiscoveredPeer>,
+}
+
+impl Session {
+    /// Runs one line. Returns `false` to leave the program.
+    async fn handle_line(&mut self, line: &str) -> bool {
+        let command = match parse_command(line) {
+            Ok(command) => command,
+            Err(message) => {
+                println!("{message}");
+                return true;
+            }
+        };
+        match command {
+            Command::Add => match self.node.open_pairing().await {
+                Ok(code) => println!("Code : {} (valable 2 minutes)", format_code(code.as_str())),
+                Err(e) => println!("{}", describe_error(&e)),
+            },
+            Command::Nearby => {
+                self.nearby = self.node.discovered().await;
+                if self.nearby.is_empty() {
+                    println!("Aucune machine détectée sur le réseau local.");
+                }
+                for (i, peer) in self.nearby.iter().enumerate() {
+                    let addr = peer
+                        .addrs
+                        .first()
+                        .map_or_else(|| "adresse inconnue".to_string(), ToString::to_string);
+                    println!("{}. {} ({}) — {addr}", i + 1, peer.name, peer.id.short());
+                }
+            }
+            Command::Join { target, code } => match resolve_join_target(&target, &self.nearby) {
+                Ok(addr) => match self.node.join(addr, &code).await {
+                    Ok(()) => println!("Groupe rejoint. Tapez `peers` pour voir les machines."),
+                    Err(e) => println!("{}", describe_error(&e)),
+                },
+                Err(message) => println!("{message}"),
+            },
+            Command::Peers => println!("{}", format_peers(&self.node.members().await)),
+            Command::Connect(addr) => {
+                self.node.add_manual_peer(addr).await;
+                println!("Adresse {addr} ajoutée, connexion en cours.");
+            }
+            Command::Revoke(prefix) => {
+                let members = self.node.members().await;
+                match resolve_revoke(&prefix, &members) {
+                    Ok(id) => match self.node.revoke(id).await {
+                        Ok(()) => {
+                            let name = members
+                                .iter()
+                                .find(|m| m.info.id == id)
+                                .map_or_else(|| id.short(), |m| m.info.name.clone());
+                            println!("{name} a été révoqué du groupe.");
+                        }
+                        Err(e) => println!("{}", describe_error(&e)),
+                    },
+                    Err(message) => println!("{message}"),
+                }
+            }
+            Command::Leave => match self.node.leave_group().await {
+                Ok(()) => println!("Vous avez quitté le groupe."),
+                Err(e) => println!("{}", describe_error(&e)),
+            },
+            Command::Pause => {
+                self.node.set_paused(true).await;
+                println!("Synchronisation en pause.");
+            }
+            Command::Resume => {
+                self.node.set_paused(false).await;
+                println!("Synchronisation reprise.");
+            }
+            Command::Help => println!("{HELP}"),
+            Command::Quit => return false,
+        }
+        true
+    }
+}

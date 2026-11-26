@@ -1,0 +1,15 @@
+[package]
+name = "smg-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "smg"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+smg-core = { version = "0.1.0", path = "../smg-core" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "signal", "sync", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi"] }

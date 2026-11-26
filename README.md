@@ -1,0 +1,105 @@
+# Share My Glue
+
+Share My Glue partage le presse-papiers entre plusieurs PC Windows d'un même réseau local : on copie sur un PC, on colle sur l'autre. Les échanges sont chiffrés et authentifiés (QUIC avec TLS mutuel) ; les machines se font confiance par appairage avec un code à 6 chiffres.
+
+## Limites actuelles
+
+Cette première version est volontairement réduite :
+
+- **texte seul** : pas d'images, de HTML, de RTF ni de fichiers ;
+- **Windows 11 uniquement** ;
+- **réseau local uniquement** (pas de passage par Internet) ;
+- **10 machines au maximum** par groupe ;
+- interface en ligne de commande (`smg`), pas d'interface graphique ni d'installateur.
+
+Le contenu du presse-papiers n'apparaît jamais dans les journaux. Les copies provenant de gestionnaires de mots de passe connus (KeePass, KeePassXC, 1Password, Bitwarden, liste modifiable dans `config.toml`) ne sont pas partagées.
+
+## Compilation
+
+Il faut la chaîne Rust stable (cible MSVC) :
+
+```
+cargo build --release -p smg-cli
+```
+
+Le programme est produit dans `target\release\smg.exe`.
+
+## Première utilisation
+
+Lancer `smg.exe` dans un terminal sur chaque PC, avec les mêmes droits qu'un utilisateur normal (aucun droit administrateur n'est nécessaire à l'exécution).
+
+1. **Pare-feu (une seule fois par PC).** Dans un terminal ouvert **en administrateur**, autoriser le programme (remplacer `<chemin>` par le dossier de `smg.exe`) :
+
+   ```
+   netsh advfirewall firewall add rule name="ShareMyGlue" dir=in action=allow program="<chemin>\smg.exe" profile=private,domain remoteip=localsubnet
+   ```
+
+2. **PC A** : lancer `smg`, puis taper `add`. Le programme affiche un code, par exemple `Code : 123 456 (valable 2 minutes)`.
+3. **PC B** : lancer `smg`, taper `nearby` pour lister les machines détectées, puis `join 1 123456` (1 = numéro de PC A dans la liste, suivi du code ; le code peut aussi s'écrire `123 456` ou `123-456`).
+4. Sur A s'affiche « *nom-de-B* a rejoint le groupe ». `peers` montre l'autre machine connectée des deux côtés.
+5. Copier du texte sur un PC, le coller sur l'autre.
+
+Si la détection automatique ne fonctionne pas (réseau qui filtre le multicast, par exemple), utiliser l'adresse directement : `join 192.168.1.20:47600 123456`.
+
+Aux lancements suivants, les machines se reconnectent seules : l'appairage n'est à faire qu'une fois. Le code est valable 2 minutes et n'accepte que 3 essais.
+
+## Commandes
+
+Une commande par ligne, à taper dans la fenêtre de `smg` :
+
+| Commande | Effet |
+|---|---|
+| `add` | ouvre un code d'appairage (valable 2 minutes) pour une autre machine |
+| `nearby` | liste numérotée des machines détectées sur le réseau local |
+| `join <n° ou ip:port> <code>` | rejoint le groupe d'une machine ; `<n°>` est le numéro donné par le dernier `nearby` |
+| `peers` | liste les membres du groupe et leur état de connexion |
+| `connect <ip:port>` | ajoute une adresse à contacter (conservée dans `config.toml`) |
+| `revoke <début d'identifiant>` | exclut une machine du groupe ; l'identifiant est affiché par `peers` (préfixe ambigu refusé) |
+| `leave` | quitte le groupe |
+| `pause` / `resume` | suspend / reprend la synchronisation |
+| `help` | affiche l'aide |
+| `quit` | quitte (Ctrl+C et la fin de l'entrée fonctionnent aussi) |
+
+Options de lancement : `smg [--data-dir <dossier>] [--port <n>] [--no-mdns] [--verbose]`.
+
+- `--data-dir` : dossier des données (voir ci-dessous) ;
+- `--port` : port UDP d'écoute, prioritaire sur `config.toml` (47600 par défaut) ;
+- `--no-mdns` : désactive la détection automatique ;
+- `--verbose` : journaux détaillés (niveau `debug`).
+
+## Où sont les données
+
+Tout est stocké en local dans `%LOCALAPPDATA%\ShareMyGlue` (jamais dans le profil itinérant) : identité de la machine (clé privée protégée par Windows DPAPI, liée à votre compte), journal du groupe et `config.toml`.
+
+`config.toml` se modifie à la main, `smg` arrêté. Il contient notamment le nom de la machine, le port, la liste des applications exclues et les adresses ajoutées par `connect`.
+
+## Expiration du texte reçu
+
+Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60 secondes** (si le presse-papiers n'a pas changé entre-temps), et il n'est pas placé dans l'historique Windows (Win+V). La durée se règle dans `config.toml` (`text_expiry_secs`, entre 10 et 600) et l'expiration se désactive avec `text_expiry_enabled = false`.
+
+## Tests manuels à faire
+
+Certaines vérifications ne peuvent pas être automatisées (presse-papiers réel, plusieurs PC).
+
+1. **Matrice du spike** : les essais décrits dans `docs/superpowers/specs/2026-11-26-spike-results.md`.
+2. **Tests du presse-papiers Windows**, à lancer depuis un terminal normal (une session de bureau interactive est nécessaire) :
+
+   ```
+   cargo test -p smg-core --test clipboard_windows -- --ignored --test-threads=1
+   ```
+
+3. **Essai sur deux PC** :
+
+   | Vérification | Résultat attendu |
+   |---|---|
+   | `add` sur A, `nearby` sur B | A apparaît dans la liste de B |
+   | `join 1 <code>` sur B | « pc-b a rejoint le groupe » sur A ; `peers` montre l'autre machine connectée des deux côtés |
+   | Copier du texte dans Notepad sur A, coller sur B | Le texte est collé, accents compris |
+   | Même essai de B vers A | Idem |
+   | Attendre 60 s sur la machine réceptrice | Son presse-papiers est vide ; celui de la source est intact |
+   | Copier un mot de passe depuis KeePass sur A | Rien n'arrive sur B |
+   | Ouvrir Win+V sur la machine réceptrice | Le texte reçu n'est pas dans l'historique |
+   | `pause` sur B, copier sur A | Rien n'arrive sur B ; `resume` rétablit |
+   | Débrancher le réseau de B 30 s, rebrancher | La connexion revient seule en moins de 60 s |
+   | Fermer `smg` sur B, relancer | Reconnexion sans nouvel appairage |
+   | `join` avec un mauvais code, trois fois | Refus ; le quatrième essai, même avec le bon code, est refusé |
