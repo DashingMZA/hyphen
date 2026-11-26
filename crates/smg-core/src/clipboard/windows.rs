@@ -16,22 +16,78 @@ pub const ORIGIN_FORMAT: &str = "ShareMyGlue.Origin";
 pub const OPEN_RETRIES: u32 = 5;
 /// Delay between two `OpenClipboard` attempts.
 pub const OPEN_RETRY_DELAY: Duration = Duration::from_millis(20);
+/// Longest wait for the clipboard thread to answer `write_remote` / `clear_if_origin`.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Decodes `CF_UNICODETEXT` bytes: UTF-16LE cut at the first NUL, lossy. Never reads
 /// past `bytes` (an odd trailing byte is ignored). The temporary buffer is wiped.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn decode_unicode_text(bytes: &[u8]) -> String {
     use zeroize::Zeroize;
-    let mut units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .take_while(|&u| u != 0)
-        .collect();
+    // Exact capacity up front: no reallocation can leave an unwiped copy behind.
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
+    units.extend(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&u| u != 0),
+    );
     let text = String::from_utf16_lossy(&units);
     units.zeroize();
     text
+}
+
+/// Encodes `text` as NUL-terminated UTF-16LE bytes for `CF_UNICODETEXT`.
+/// The buffer has its exact final capacity, so no reallocation copies the text.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_unicode_text(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity((text.encode_utf16().count() + 1) * 2);
+    bytes.extend(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    bytes
+}
+
+/// One clipboard format written by `write_remote`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Origin,
+    History,
+    Cloud,
+    Text,
+}
+
+/// Sets every format of a remote write, on an open and emptied clipboard.
+///
+/// The origin and both privacy markers go first and the text last. If any `put` fails,
+/// `empty` is called before returning the error, so the clipboard is never published
+/// with the text but without its origin tag or its privacy markers.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_formats(
+    offer: &super::OfferId,
+    text: Option<&str>,
+    put: &mut dyn FnMut(Slot, &[u8]) -> std::io::Result<()>,
+    empty: &mut dyn FnMut(),
+) -> std::io::Result<()> {
+    use zeroize::Zeroize;
+    let mut body = || -> std::io::Result<()> {
+        put(Slot::Origin, &offer.0)?;
+        put(Slot::History, &0u32.to_ne_bytes())?;
+        put(Slot::Cloud, &0u32.to_ne_bytes())?;
+        if let Some(text) = text {
+            let mut bytes = encode_unicode_text(text);
+            let result = put(Slot::Text, &bytes);
+            bytes.zeroize();
+            result?;
+        }
+        Ok(())
+    };
+    let result = body();
+    if result.is_err() {
+        empty();
+    }
+    result
 }
 
 /// The origin format must hold exactly the 16 bytes of an offer id.
@@ -73,21 +129,20 @@ mod imp {
     };
     use ::windows::Win32::System::Ole::CF_UNICODETEXT;
     use ::windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use ::windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage,
-        HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE,
-        WM_DESTROY, WNDCLASSW,
+        GetWindowThreadProcessId, PostMessageW, PostQuitMessage, PostThreadMessageW,
+        RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+        WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSW,
     };
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-    use zeroize::Zeroize;
 
     use super::{
-        decode_unicode_text, dword_is_zero, parse_origin, OPEN_RETRIES, OPEN_RETRY_DELAY,
-        ORIGIN_FORMAT,
+        decode_unicode_text, dword_is_zero, parse_origin, write_formats, Slot, CALL_TIMEOUT,
+        OPEN_RETRIES, OPEN_RETRY_DELAY, ORIGIN_FORMAT,
     };
     use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, Markers, OfferId};
 
@@ -159,6 +214,7 @@ mod imp {
     /// first `watch()` are dropped.
     pub struct WindowsClipboard {
         hwnd: isize,
+        thread_id: u32,
         sink: Sink,
         requests: Mutex<mpsc::Sender<Request>>,
         thread: Mutex<Option<JoinHandle<()>>>,
@@ -169,13 +225,13 @@ mod imp {
         pub fn start() -> io::Result<Arc<Self>> {
             let sink: Sink = Arc::new(Mutex::new(None));
             let (req_tx, req_rx) = mpsc::channel();
-            let (init_tx, init_rx) = mpsc::channel::<io::Result<isize>>();
+            let (init_tx, init_rx) = mpsc::channel::<io::Result<(isize, u32)>>();
             let thread_sink = sink.clone();
             let thread = std::thread::Builder::new()
                 .name("smg-clipboard".into())
                 .spawn(move || run_thread(thread_sink, req_rx, init_tx))?;
-            let hwnd = match init_rx.recv() {
-                Ok(Ok(hwnd)) => hwnd,
+            let (hwnd, thread_id) = match init_rx.recv() {
+                Ok(Ok(ids)) => ids,
                 Ok(Err(e)) => {
                     let _ = thread.join();
                     return Err(e);
@@ -187,6 +243,7 @@ mod imp {
             };
             Ok(Arc::new(Self {
                 hwnd,
+                thread_id,
                 sink,
                 requests: Mutex::new(req_tx),
                 thread: Mutex::new(Some(thread)),
@@ -197,7 +254,9 @@ mod imp {
             HWND(self.hwnd as *mut _)
         }
 
-        /// Sends a request to the clipboard thread and waits for its answer.
+        /// Sends a request to the clipboard thread and waits for its answer, at most
+        /// `CALL_TIMEOUT` (then `ErrorKind::TimedOut`), so a hung foreign clipboard owner
+        /// cannot block the caller forever.
         fn call<T>(
             &self,
             make: impl FnOnce(mpsc::Sender<io::Result<T>>) -> Request,
@@ -212,18 +271,32 @@ mod imp {
             // SAFETY: posting to a window owned by our thread; fails cleanly if destroyed.
             unsafe { PostMessageW(Some(self.hwnd()), WM_SMG_REQUEST, WPARAM(0), LPARAM(0)) }
                 .map_err(io::Error::from)?;
-            reply_rx.recv().map_err(|_| gone())?
+            match reply_rx.recv_timeout(CALL_TIMEOUT) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "clipboard thread did not answer in time",
+                )),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(gone()),
+            }
         }
     }
 
     impl Drop for WindowsClipboard {
         fn drop(&mut self) {
-            // SAFETY: the window may already be gone; the error is then ignored.
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            if let Some(thread) = self.thread.lock().ok().and_then(|mut t| t.take()) {
+            // SAFETY: posting to our window, else to its thread; failures handled below.
+            let posted = unsafe {
+                PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+                    || PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok()
+            };
+            let Some(thread) = self.thread.lock().ok().and_then(|mut t| t.take()) else {
+                return;
+            };
+            if posted || thread.is_finished() {
                 let _ = thread.join();
+            } else {
+                // Joining could hang forever: leave the thread detached.
+                tracing::warn!("clipboard thread could not be told to stop; not joined");
             }
         }
     }
@@ -246,6 +319,9 @@ mod imp {
             })
         }
 
+        /// Empties the clipboard only if it still holds this offer. Emptying is itself a
+        /// clipboard change: watchers then get a snapshot with `text: None` and
+        /// `origin: None`.
         fn clear_if_origin(&self, offer: OfferId) -> io::Result<bool> {
             self.call(|reply| Request::Clear { offer, reply })
         }
@@ -254,7 +330,7 @@ mod imp {
     fn run_thread(
         sink: Sink,
         requests: mpsc::Receiver<Request>,
-        init: mpsc::Sender<io::Result<isize>>,
+        init: mpsc::Sender<io::Result<(isize, u32)>>,
     ) {
         let hwnd = match create_window() {
             Ok(hwnd) => hwnd,
@@ -290,11 +366,14 @@ mod imp {
             let _ = init.send(Err(e.into()));
             return;
         }
-        let _ = init.send(Ok(hwnd.0 as isize));
+        // SAFETY: plain FFI query.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let _ = init.send(Ok((hwnd.0 as isize, thread_id)));
         let mut msg = MSG::default();
         // SAFETY: standard message loop on the thread that owns the window.
         unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            // 0 is WM_QUIT and -1 an error: both end the loop (no spinning on -1).
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -576,19 +655,26 @@ mod imp {
             let _guard = OpenGuard::open(state.hwnd)?;
             // SAFETY: clipboard open by this thread.
             unsafe { EmptyClipboard()? };
-            if let Some(text) = &content.text {
-                let mut bytes: Vec<u8> = text
-                    .encode_utf16()
-                    .chain([0])
-                    .flat_map(u16::to_le_bytes)
-                    .collect();
-                let result = put(CF_UNICODETEXT.0 as u32, &bytes);
-                bytes.zeroize();
-                result?;
-            }
-            put(f.origin, &offer.0)?;
-            put(f.history, &0u32.to_ne_bytes())?;
-            put(f.cloud, &0u32.to_ne_bytes())?;
+            // Origin and privacy markers first, text last; on any failure the clipboard
+            // is emptied again before the guard closes it, so text is never published
+            // untagged or without its markers.
+            write_formats(
+                &offer,
+                content.text.as_deref(),
+                &mut |slot, bytes| {
+                    let fmt = match slot {
+                        Slot::Origin => f.origin,
+                        Slot::History => f.history,
+                        Slot::Cloud => f.cloud,
+                        Slot::Text => CF_UNICODETEXT.0 as u32,
+                    };
+                    put(fmt, bytes)
+                },
+                // SAFETY: clipboard still open by this thread.
+                &mut || unsafe {
+                    let _ = EmptyClipboard();
+                },
+            )?;
         }
         // SAFETY: plain FFI query, right after CloseClipboard.
         let seq = unsafe { GetClipboardSequenceNumber() };
@@ -639,6 +725,58 @@ mod tests {
         assert_eq!(parse_origin(&[3; 16]), Some(super::super::OfferId([3; 16])));
         assert_eq!(parse_origin(&[3; 15]), None);
         assert_eq!(parse_origin(&[3; 17]), None);
+    }
+
+    /// Runs `write_formats` against a fake clipboard whose `fail_at`-th put (1-based)
+    /// fails. Returns the slots successfully put and whether the clipboard was emptied.
+    fn fake_write(fail_at: Option<usize>) -> (std::io::Result<()>, Vec<Slot>, bool) {
+        let mut stored = Vec::new();
+        let mut calls = 0;
+        let mut emptied = false;
+        let result = write_formats(
+            &crate::clipboard::OfferId([3; 16]),
+            Some("secret"),
+            &mut |slot, _| {
+                calls += 1;
+                if Some(calls) == fail_at {
+                    return Err(std::io::Error::other("injected"));
+                }
+                stored.push(slot);
+                Ok(())
+            },
+            &mut || emptied = true,
+        );
+        (result, stored, emptied)
+    }
+
+    #[test]
+    fn remote_write_sets_tag_and_markers_before_text() {
+        let (result, stored, emptied) = fake_write(None);
+        assert!(result.is_ok() && !emptied);
+        assert_eq!(
+            stored,
+            [Slot::Origin, Slot::History, Slot::Cloud, Slot::Text]
+        );
+    }
+
+    #[test]
+    fn failed_remote_write_empties_the_clipboard() {
+        for fail_at in 1..=4 {
+            let (result, stored, emptied) = fake_write(Some(fail_at));
+            assert!(result.is_err(), "put #{fail_at}");
+            assert!(emptied, "put #{fail_at}: clipboard must be emptied");
+            // Text goes last: it was never put before the failure.
+            assert!(!stored.contains(&Slot::Text), "put #{fail_at}: text put");
+            assert_eq!(stored.len(), fail_at - 1);
+        }
+    }
+
+    #[test]
+    fn text_encoding_is_nul_terminated_and_exactly_sized() {
+        let bytes = encode_unicode_text("é€");
+        assert_eq!(bytes, [0xE9, 0, 0xAC, 0x20, 0, 0]);
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(decode_unicode_text(&bytes), "é€");
     }
 
     #[test]
