@@ -1,11 +1,13 @@
 //! Core of share-my-glue: device identity, protected storage, configuration and
-//! the signed group-membership log, and the QUIC transport with mutual TLS.
+//! the signed group-membership log, the QUIC transport with mutual TLS, pairing,
+//! discovery, clipboard sync and the node runtime that assembles them.
 
 pub mod clipboard;
 pub mod config;
 pub mod discovery;
 pub mod identity;
 pub mod membership;
+pub mod node;
 pub mod pairing;
 pub mod store;
 pub mod sync;

@@ -241,6 +241,14 @@ impl Membership {
         Ok(m)
     }
 
+    /// Deletes `membership.pb` from `dir` (a missing file is not an error).
+    pub fn delete(dir: &Path) -> io::Result<()> {
+        match std::fs::remove_file(dir.join(FILE_NAME)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         let sync = MembershipSync {
             entries: self.entries(),

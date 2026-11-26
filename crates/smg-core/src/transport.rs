@@ -189,6 +189,12 @@ impl Transport {
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"");
     }
+
+    /// Waits until every connection on the endpoint has been fully closed (after
+    /// [`Transport::close`], this lets the close frames reach the peers).
+    pub async fn wait_idle(&self) {
+        self.endpoint.wait_idle().await;
+    }
 }
 
 impl Drop for Transport {

@@ -24,6 +24,11 @@ pub struct Config {
     pub text_expiry_secs: u64,
     pub excluded_apps: Vec<String>,
     pub manual_peers: Vec<SocketAddr>,
+    /// Test-only expiry that bypasses the 10..=600 s bound (see `Config::with_text_expiry`).
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub text_expiry_override: Option<Duration>,
 }
 
 impl Default for Config {
@@ -45,6 +50,8 @@ impl Default for Config {
             .map(String::from)
             .to_vec(),
             manual_peers: Vec::new(),
+            #[cfg(feature = "test-util")]
+            text_expiry_override: None,
         }
     }
 }
@@ -69,8 +76,20 @@ impl Config {
         write_atomic(&dir.join(CONFIG_FILE), text.as_bytes())
     }
 
+    /// Test helper: forces the lifetime of received text, ignoring the 10..=600 s
+    /// bound and `text_expiry_enabled`. Never serialized.
+    #[cfg(feature = "test-util")]
+    pub fn with_text_expiry(mut self, d: Duration) -> Self {
+        self.text_expiry_override = Some(d);
+        self
+    }
+
     /// Lifetime of received text, or `None` if expiry is disabled.
     pub fn text_expiry(&self) -> Option<Duration> {
+        #[cfg(feature = "test-util")]
+        if let Some(d) = self.text_expiry_override {
+            return Some(d);
+        }
         self.text_expiry_enabled
             .then(|| Duration::from_secs(self.text_expiry_secs))
     }
@@ -142,6 +161,19 @@ mod tests {
         };
         c.save(&dir.path().join("nested")).unwrap();
         assert_eq!(Config::load(&dir.path().join("nested")), c);
+    }
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn test_expiry_override_wins_and_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::default().with_text_expiry(Duration::from_millis(200));
+        assert_eq!(c.text_expiry(), Some(Duration::from_millis(200)));
+        c.save(dir.path()).unwrap();
+        assert_eq!(
+            Config::load(dir.path()).text_expiry(),
+            Some(Duration::from_secs(60))
+        );
     }
 
     #[test]

@@ -1,0 +1,432 @@
+//! End-to-end tests of the node runtime: real QUIC on localhost, fake clipboards.
+//! Run with `cargo test -p smg-core --features test-util --test node_e2e`.
+#![cfg(feature = "test-util")]
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use quinn::ConnectionError;
+use smg_core::clipboard::fake::FakeClipboard;
+use smg_core::config::Config;
+use smg_core::identity::{DeviceId, Identity};
+use smg_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
+use smg_core::pairing::PairError;
+use smg_core::store::PlainProtector;
+use smg_core::transport::{
+    Alpn, Transport, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED,
+};
+use smg_proto::v1::{envelope::Body, Envelope, Hello};
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+
+fn localhost() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+fn config(name: &str) -> Config {
+    Config {
+        device_name: name.to_string(),
+        ..Config::default()
+    }
+}
+
+async fn start_at(
+    name: &str,
+    dir: &Path,
+    bind: SocketAddr,
+    config: Config,
+) -> (NodeHandle, Arc<FakeClipboard>) {
+    let clipboard = FakeClipboard::new();
+    // A just-released port can take a moment to become bindable again.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let opts = NodeOptions {
+            data_dir: dir.to_path_buf(),
+            config: config.clone(),
+            bind,
+            mdns: false,
+            protector: Arc::new(PlainProtector),
+            clipboard: clipboard.clone(),
+        };
+        match Node::start(opts).await {
+            Ok(node) => return (node, clipboard),
+            Err(NodeError::Transport(_)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("node {name} failed to start: {e:?}"),
+        }
+    }
+}
+
+async fn spawn_with(name: &str, config: Config) -> (NodeHandle, Arc<FakeClipboard>, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, clipboard) = start_at(name, dir.path(), localhost(), config).await;
+    (node, clipboard, dir)
+}
+
+async fn spawn(name: &str) -> (NodeHandle, Arc<FakeClipboard>, TempDir) {
+    spawn_with(name, config(name)).await
+}
+
+async fn pair(a: &NodeHandle, b: &NodeHandle) {
+    let code = a.open_pairing().await.unwrap();
+    b.join(a.local_addr(), code.as_str()).await.unwrap();
+}
+
+async fn eventually<F, Fut>(d: Duration, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + d;
+    loop {
+        if cond().await {
+            return;
+        }
+        assert!(Instant::now() < deadline, "condition not met within {d:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits for an event matching `pred`, skipping others.
+async fn expect_event(
+    rx: &mut broadcast::Receiver<NodeEvent>,
+    d: Duration,
+    pred: impl Fn(&NodeEvent) -> bool,
+) -> NodeEvent {
+    tokio::time::timeout(d, async {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if pred(&ev) => return ev,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("expected event did not arrive")
+}
+
+async fn connected_to(node: &NodeHandle, peer: DeviceId) -> bool {
+    node.members()
+        .await
+        .iter()
+        .any(|m| m.info.id == peer && m.connected)
+}
+
+fn close_code(err: ConnectionError) -> u32 {
+    match err {
+        ConnectionError::ApplicationClosed(close) => close.error_code.into_inner() as u32,
+        other => panic!("unexpected close: {other:?}"),
+    }
+}
+
+/// Three nodes a, b, c in one group, all connected to each other.
+async fn three_connected() -> [(NodeHandle, Arc<FakeClipboard>, TempDir); 3] {
+    let (a, ca, da) = spawn("a").await;
+    let (b, cb, db) = spawn("b").await;
+    let (c, cc, dc) = spawn("c").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    pair(&a, &c).await;
+    c.add_manual_peer(b.local_addr()).await;
+    eventually(Duration::from_secs(5), || async {
+        connected_to(&c, a.device_id()).await
+            && connected_to(&c, b.device_id()).await
+            && connected_to(&a, c.device_id()).await
+            && connected_to(&b, c.device_id()).await
+            && connected_to(&b, a.device_id()).await
+    })
+    .await;
+    [(a, ca, da), (b, cb, db), (c, cc, dc)]
+}
+
+#[tokio::test]
+async fn pair_then_text_flows_under_300ms() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || async {
+        b.members().await.iter().any(|m| m.connected)
+    })
+    .await;
+    let t = Instant::now();
+    ca.copy_text("hello");
+    eventually(Duration::from_millis(300), || async {
+        cb.current_text().as_deref() == Some("hello")
+    })
+    .await;
+    assert!(t.elapsed() < Duration::from_millis(300));
+    assert_eq!(cb.remote_writes(), 1);
+    assert_eq!(ca.remote_writes(), 0); // no echo
+}
+
+#[tokio::test]
+async fn wrong_code_does_not_join() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    let code = a.open_pairing().await.unwrap();
+    let wrong = if code.as_str() == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    let r = b.join(a.local_addr(), wrong).await;
+    assert!(
+        matches!(r, Err(NodeError::Pair(PairError::WrongCode))),
+        "{r:?}"
+    );
+    assert!(b.members().await.is_empty());
+}
+
+#[tokio::test]
+async fn third_machine_joins_by_introduction() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    let (c, cc, _dc) = spawn("c").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&b, a.device_id())).await;
+    let mut b_events = b.events();
+    pair(&a, &c).await;
+    c.add_manual_peer(b.local_addr()).await;
+    let (c_id, a_id) = (c.device_id(), a.device_id());
+    expect_event(&mut b_events, Duration::from_secs(5), |e| {
+        matches!(e, NodeEvent::MemberJoined { member, via, .. } if *member == c_id && *via == a_id)
+    })
+    .await;
+    let t = Instant::now();
+    // c may have to retry b once (b may not have known c at c's first attempt).
+    eventually(Duration::from_secs(5), || async {
+        connected_to(&c, a.device_id()).await && connected_to(&c, b.device_id()).await
+    })
+    .await;
+    cc.copy_text("from c");
+    let left = Duration::from_secs(5).saturating_sub(t.elapsed()) + Duration::from_millis(500);
+    eventually(left, || async {
+        ca.current_text().as_deref() == Some("from c")
+            && cb.current_text().as_deref() == Some("from c")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stranger_is_rejected_before_any_data() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    let stranger = Transport::bind(&Identity::generate("x"), localhost()).unwrap();
+    let (conn, _) = stranger
+        .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("connection not closed");
+    assert_eq!(close_code(err), CLOSE_NOT_MEMBER);
+    assert_eq!(ca.remote_writes(), 0);
+}
+
+#[tokio::test]
+async fn pair_alpn_is_refused_when_no_code_is_shown() {
+    let (a, _ca, _da) = spawn("a").await;
+    let raw = Transport::bind(&Identity::generate("x"), localhost()).unwrap();
+    let (conn, _) = raw.connect(a.local_addr(), Alpn::Pair, None).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("connection not closed");
+    assert_eq!(close_code(err), CLOSE_PAIRING_CLOSED);
+}
+
+#[tokio::test]
+async fn incompatible_major_version_is_refused() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    let b_id = b.device_id();
+    b.shutdown().await;
+    let mut a_events = a.events();
+    let identity = Identity::load_or_create(db.path(), &PlainProtector, "b").unwrap();
+    assert_eq!(identity.device_id(), b_id);
+    let raw = Transport::bind(&identity, localhost()).unwrap();
+    let (conn, _) = raw
+        .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 2,
+            proto_minor: 0,
+            device_name: "b".into(),
+        })),
+    };
+    smg_proto::write_frame(&mut send, &hello).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("connection not closed");
+    assert_eq!(close_code(err), CLOSE_INCOMPATIBLE);
+    expect_event(&mut a_events, Duration::from_secs(3), |e| {
+        *e == NodeEvent::IncompatiblePeer(b_id)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoking_connected_peer_drops_connection() {
+    let [(a, ca, _da), (b, cb, _db), (c, cc, _dc)] = three_connected().await;
+    let mut c_events = c.events();
+    let c_id = c.device_id();
+    a.revoke(c_id).await.unwrap();
+    expect_event(&mut c_events, Duration::from_secs(2), |e| {
+        *e == NodeEvent::SelfRevoked
+    })
+    .await;
+    eventually(Duration::from_secs(2), || async {
+        !a.members().await.iter().any(|m| m.info.id == c_id)
+            && !b.members().await.iter().any(|m| m.info.id == c_id)
+    })
+    .await;
+    let c_writes = cc.remote_writes();
+    ca.copy_text("after revocation");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("after revocation")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cc.remote_writes(), c_writes);
+    assert_ne!(cc.current_text().as_deref(), Some("after revocation"));
+}
+
+#[tokio::test]
+async fn simultaneous_dials_leave_one_connection() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    eventually(Duration::from_secs(3), || connected_to(&b, a.device_id())).await;
+    let (mut a_events, mut b_events) = (a.events(), b.events());
+    tokio::join!(
+        a.add_manual_peer(b.local_addr()),
+        b.add_manual_peer(a.local_addr())
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(connected_to(&a, b.device_id()).await && connected_to(&b, a.device_id()).await);
+    ca.copy_text("once");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("once")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cb.remote_writes(), 1);
+    // The duplicate was resolved without either side ever losing the peer.
+    for rx in [&mut a_events, &mut b_events] {
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, NodeEvent::PeerDisconnected(_)), "{ev:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconnects_after_peer_restart() {
+    let (a, ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    // `join` recorded the host's address as a manual peer, in config.toml.
+    assert_eq!(Config::load(db.path()).manual_peers, vec![a.local_addr()]);
+    let b_addr = b.local_addr();
+    b.shutdown().await;
+    let (b, cb) = start_at("b", db.path(), b_addr, config("b")).await;
+    a.add_manual_peer(b_addr).await;
+    assert_eq!(Config::load(da.path()).manual_peers, vec![b_addr]);
+    let t = Instant::now();
+    eventually(Duration::from_secs(5), || connected_to(&a, b.device_id())).await;
+    ca.copy_text("again");
+    let left = Duration::from_secs(5).saturating_sub(t.elapsed()) + Duration::from_millis(500);
+    eventually(left, || async {
+        cb.current_text().as_deref() == Some("again")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn received_text_expires_only_on_receiver() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn_with(
+        "b",
+        config("b").with_text_expiry(Duration::from_millis(200)),
+    )
+    .await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    ca.copy_text("x");
+    // The text lands on b (one remote write), then expires there within 1 s.
+    eventually(Duration::from_secs(2), || async { cb.remote_writes() == 1 }).await;
+    eventually(Duration::from_secs(1), || async {
+        cb.current_text().is_none()
+    })
+    .await;
+    assert_eq!(ca.current_text().as_deref(), Some("x"));
+}
+
+#[tokio::test]
+async fn paused_node_neither_sends_nor_receives() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    b.set_paused(true).await;
+    ca.copy_text("to b");
+    cb.copy_text("to a");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cb.remote_writes(), 0);
+    assert_eq!(ca.remote_writes(), 0);
+    assert_eq!(cb.current_text().as_deref(), Some("to a"));
+    // Resuming restores both directions.
+    b.set_paused(false).await;
+    ca.copy_text("resumed");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("resumed")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn leaving_erases_the_log_but_keeps_the_identity() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    let b_id = b.device_id();
+    b.leave_group().await.unwrap();
+    assert!(b.members().await.is_empty());
+    assert!(!db.path().join("membership.pb").exists());
+    eventually(Duration::from_secs(3), || async {
+        !connected_to(&a, b_id).await
+    })
+    .await;
+    // Still the same machine: it can pair again (as a joiner, since it has no group).
+    pair(&a, &b).await;
+    assert_eq!(b.device_id(), b_id);
+    eventually(Duration::from_secs(3), || connected_to(&a, b_id)).await;
+}
+
+#[tokio::test]
+async fn membership_survives_restart() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    let a_id = a.device_id();
+    a.shutdown().await;
+    let (a, _ca) = start_at("a", da.path(), localhost(), config("a")).await;
+    assert_eq!(a.device_id(), a_id);
+    let members = a.members().await;
+    assert!(members
+        .iter()
+        .any(|m| m.info.id == b.device_id() && !m.is_self));
+    assert!(members.iter().any(|m| m.info.id == a_id && m.is_self));
+}

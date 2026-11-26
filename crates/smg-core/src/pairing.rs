@@ -175,6 +175,11 @@ impl PairingWindow {
         self.attempts_left
     }
 
+    /// Time left before the code expires (zero once expired).
+    pub fn remaining(&self, now: Instant) -> Duration {
+        CODE_TTL.saturating_sub(now.saturating_duration_since(self.opened))
+    }
+
     pub fn check(&self, now: Instant) -> Result<(), PairError> {
         if self.attempts_left == 0 {
             return Err(PairError::TooManyAttempts);

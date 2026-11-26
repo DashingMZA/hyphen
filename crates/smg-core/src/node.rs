@@ -1,0 +1,1438 @@
+//! Node runtime: assembles identity, membership, QUIC transport, pairing,
+//! discovery, the clipboard and the sync engine.
+//!
+//! One central task owns all the state (membership log, sync engine, connection
+//! table, pairing window, manual peers, dial schedule) and never blocks: every
+//! I/O runs in its own task and reports back through a single channel.
+//! [`NodeHandle`] sends commands to that task and waits for the replies.
+//!
+//! Connections: whoever dials opens the control stream; each side sends `Hello`
+//! then its full `MembershipSync`. A connection counts as established once the
+//! peer's compatible `Hello` arrives. When two connections to the same peer are
+//! established, the one dialed by the smaller device id is kept on both sides.
+//!
+//! Logs carry metadata only (peer ids, sizes, error kinds), never clipboard text,
+//! pairing material or `Debug` of `Pair*` messages.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use quinn::{Connection, RecvStream, SendStream};
+use smg_proto::v1::envelope::Body;
+use smg_proto::v1::{Envelope, Hello, MembershipSync, PairResult, SignedEntry};
+use smg_proto::{read_frame, versions_compatible, write_frame, PROTO_MAJOR, PROTO_MINOR};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, OfferId};
+use crate::config::Config;
+use crate::discovery::{DiscoveredPeer, Discovery};
+use crate::identity::{DeviceId, Identity};
+use crate::membership::{MemberInfo, Membership, MembershipError};
+use crate::pairing::{self, PairError, PairingCode, PairingWindow};
+use crate::store::Protector;
+use crate::sync::{SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput};
+use crate::transport::{
+    Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE, CLOSE_INCOMPATIBLE,
+    CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
+};
+
+/// First wait between two dial attempts to the same target.
+pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// Longest wait between two dial attempts to the same target.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+const EVENT_CAPACITY: usize = 64;
+/// How often the dial schedule is re-examined.
+const DIAL_TICK: Duration = Duration::from_millis(200);
+/// Bound on one QUIC connection attempt (an unreachable address would otherwise
+/// wait for the idle timeout).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The peer's control stream and `Hello` must arrive within this delay.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long queued frames may take to reach a peer before a deliberate close.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Lower bound of the overall host-side pairing deadline.
+const MIN_PAIRING_DEADLINE: Duration = Duration::from_secs(5);
+/// How long the host waits for the joiner to close a finished pairing connection.
+const PAIRING_LINGER: Duration = Duration::from_secs(2);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_NAME_BYTES: usize = 64;
+
+pub struct NodeOptions {
+    pub data_dir: PathBuf,
+    pub config: Config,
+    pub bind: SocketAddr,
+    pub mdns: bool,
+    pub protector: Arc<dyn Protector>,
+    pub clipboard: Arc<dyn Clipboard>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeEvent {
+    PeerConnected(DeviceId),
+    PeerDisconnected(DeviceId),
+    MemberJoined {
+        member: DeviceId,
+        name: String,
+        via: DeviceId,
+    },
+    MemberRevoked(DeviceId),
+    SelfRevoked,
+    Skipped(SkipReason),
+    IncompatiblePeer(DeviceId),
+}
+
+#[derive(Clone, Debug)]
+pub struct MemberStatus {
+    pub info: MemberInfo,
+    /// Always `false` for ourselves.
+    pub connected: bool,
+    pub is_self: bool,
+}
+
+#[derive(Debug)]
+pub enum NodeError {
+    Membership(MembershipError),
+    Pair(PairError),
+    Transport(TransportError),
+    Io(io::Error),
+}
+
+impl fmt::Display for NodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NodeError::Membership(e) => write!(f, "membership error: {e:?}"),
+            NodeError::Pair(e) => write!(f, "{e}"),
+            NodeError::Transport(e) => write!(f, "{e}"),
+            NodeError::Io(e) => write!(f, "i/o error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for NodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            NodeError::Pair(e) => Some(e),
+            NodeError::Transport(e) => Some(e),
+            NodeError::Io(e) => Some(e),
+            NodeError::Membership(_) => None,
+        }
+    }
+}
+
+impl From<MembershipError> for NodeError {
+    fn from(e: MembershipError) -> Self {
+        NodeError::Membership(e)
+    }
+}
+
+impl From<PairError> for NodeError {
+    fn from(e: PairError) -> Self {
+        NodeError::Pair(e)
+    }
+}
+
+impl From<TransportError> for NodeError {
+    fn from(e: TransportError) -> Self {
+        NodeError::Transport(e)
+    }
+}
+
+impl From<io::Error> for NodeError {
+    fn from(e: io::Error) -> Self {
+        NodeError::Io(e)
+    }
+}
+
+fn stopped() -> NodeError {
+    NodeError::Io(io::Error::other("node stopped"))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().try_into().unwrap_or(u64::MAX))
+}
+
+/// Makes a peer-supplied device name safe to store: no control characters,
+/// trimmed, at most 64 bytes (cut on a character boundary), never empty.
+fn sanitize_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let mut end = trimmed.len().min(MAX_NAME_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name = trimmed[..end].trim_end();
+    if name.is_empty() {
+        "machine".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Duplicate rule between an established connection (dialed by `old`) and a
+/// newly established one (dialed by `new`) to the same peer: true keeps the new.
+fn keep_new(me: DeviceId, peer: DeviceId, old: DeviceId, new: DeviceId) -> bool {
+    let winner = me.min(peer);
+    !(old == winner && new != winner)
+}
+
+pub struct Node;
+
+impl Node {
+    /// Loads (or creates) the identity and membership in `data_dir`, binds the
+    /// transport and starts the runtime. Must be called within a Tokio runtime.
+    pub async fn start(opts: NodeOptions) -> Result<NodeHandle, NodeError> {
+        let NodeOptions {
+            data_dir,
+            config,
+            bind,
+            mdns,
+            protector,
+            clipboard,
+        } = opts;
+        std::fs::create_dir_all(&data_dir)?;
+        let identity =
+            Identity::load_or_create(&data_dir, protector.as_ref(), &config.device_name)?;
+        let me = identity.device_id();
+        let membership = Membership::load(&data_dir)?;
+        let transport = Arc::new(Transport::bind(&identity, bind)?);
+        let local_addr = transport.local_addr();
+
+        let discovery = if mdns {
+            match Discovery::start(me, &config.device_name, local_addr.port()) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mDNS discovery unavailable; manual peers only");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let watcher = Arc::clone(&clipboard);
+        let snapshots = tokio::task::spawn_blocking(move || watcher.watch())
+            .await
+            .map_err(|e| NodeError::Io(io::Error::other(e)))?;
+
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        let (clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let engine = SyncEngine::new(SyncConfig {
+            me,
+            text_expiry: config.text_expiry(),
+            excluded_apps: config.excluded_apps.clone(),
+        });
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
+        tasks.spawn(forward_clipboard(snapshots, msg_tx.clone()));
+        tasks.spawn(clipboard_worker(clipboard, clip_rx, msg_tx.clone()));
+
+        let state = State {
+            me,
+            identity,
+            data_dir,
+            config,
+            local_addr,
+            membership,
+            engine,
+            transport,
+            discovery,
+            events: events.clone(),
+            msg_tx: msg_tx.clone(),
+            clip_tx,
+            tasks,
+            next_gen: 0,
+            pending: HashMap::new(),
+            peers: HashMap::new(),
+            window: None,
+            window_gen: 0,
+            pairing_busy: false,
+            dials: HashMap::new(),
+            manual_ids: HashMap::new(),
+        };
+        let central = tokio::spawn(state.run(msg_rx));
+        tracing::info!(id = %me.short(), %local_addr, "node started");
+        Ok(NodeHandle {
+            inner: Arc::new(Inner {
+                me,
+                local_addr,
+                tx: msg_tx,
+                events,
+                central: Mutex::new(Some(central)),
+            }),
+        })
+    }
+}
+
+struct Inner {
+    me: DeviceId,
+    local_addr: SocketAddr,
+    tx: mpsc::UnboundedSender<Msg>,
+    events: broadcast::Sender<NodeEvent>,
+    central: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+pub struct NodeHandle {
+    inner: Arc<Inner>,
+}
+
+impl NodeHandle {
+    pub fn device_id(&self) -> DeviceId {
+        self.inner.me
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.inner.local_addr
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<NodeEvent> {
+        self.inner.events.subscribe()
+    }
+
+    async fn request<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.tx.send(Msg::Cmd(make(tx))).ok()?;
+        rx.await.ok()
+    }
+
+    /// Opens a pairing window (creating the group if there is none) and returns its code.
+    pub async fn open_pairing(&self) -> Result<PairingCode, NodeError> {
+        self.request(Cmd::OpenPairing)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Joins the group of the member at `addr` with the code it shows.
+    /// Fails with `AlreadyInGroup` if this machine already belongs to a group.
+    pub async fn join(&self, addr: SocketAddr, code: &str) -> Result<(), NodeError> {
+        let code = PairingCode::parse(code).ok_or(NodeError::Pair(PairError::WrongCode))?;
+        self.request(|reply| Cmd::Join { addr, code, reply })
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Active members, ourselves included.
+    pub async fn members(&self) -> Vec<MemberStatus> {
+        self.request(Cmd::Members).await.unwrap_or_default()
+    }
+
+    pub async fn discovered(&self) -> Vec<DiscoveredPeer> {
+        self.request(Cmd::Discovered).await.unwrap_or_default()
+    }
+
+    /// Adds an address to dial (saved in `config.toml`) and dials it right away.
+    pub async fn add_manual_peer(&self, addr: SocketAddr) {
+        self.request(|reply| Cmd::AddManualPeer(addr, reply)).await;
+    }
+
+    pub async fn revoke(&self, id: DeviceId) -> Result<(), NodeError> {
+        self.request(|reply| Cmd::Revoke(id, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Closes every connection and erases the local membership log; the identity is kept.
+    pub async fn leave_group(&self) -> Result<(), NodeError> {
+        self.request(Cmd::Leave)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    pub async fn set_paused(&self, paused: bool) {
+        self.request(|reply| Cmd::SetPaused(paused, reply)).await;
+    }
+
+    /// Stops every task, closes the transport and waits (bounded) for the runtime to end.
+    pub async fn shutdown(self) {
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.request(Cmd::Shutdown)).await;
+        let central = self
+            .inner
+            .central
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(central) = central {
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, central).await;
+        }
+    }
+}
+
+enum Cmd {
+    OpenPairing(oneshot::Sender<Result<PairingCode, NodeError>>),
+    Join {
+        addr: SocketAddr,
+        code: PairingCode,
+        reply: oneshot::Sender<Result<(), NodeError>>,
+    },
+    Members(oneshot::Sender<Vec<MemberStatus>>),
+    Discovered(oneshot::Sender<Vec<DiscoveredPeer>>),
+    AddManualPeer(SocketAddr, oneshot::Sender<()>),
+    Revoke(DeviceId, oneshot::Sender<Result<(), NodeError>>),
+    Leave(oneshot::Sender<Result<(), NodeError>>),
+    SetPaused(bool, oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// Everything the central task reacts to. Deliberately not `Debug`: it carries
+/// clipboard content and offers.
+enum Msg {
+    Cmd(Cmd),
+    Incoming(Incoming),
+    Clip(ClipboardSnapshot),
+    WriteDone {
+        offer: OfferId,
+        seq: u32,
+    },
+    Expired(OfferId),
+    Dialed {
+        target: DialTarget,
+        result: Result<(Connection, DeviceId), TransportError>,
+    },
+    Frame {
+        peer: DeviceId,
+        gen: u64,
+        env: Envelope,
+    },
+    ConnClosed {
+        peer: DeviceId,
+        gen: u64,
+    },
+    PairAdd {
+        peer: DeviceId,
+        name: String,
+        reply: oneshot::Sender<Result<Vec<SignedEntry>, NodeError>>,
+    },
+    PairDone {
+        window: Option<PairingWindow>,
+        window_gen: u64,
+        added: bool,
+    },
+    JoinDone {
+        addr: SocketAddr,
+        result: Result<Vec<SignedEntry>, NodeError>,
+        reply: oneshot::Sender<Result<(), NodeError>>,
+    },
+}
+
+/// Outgoing work for a connection's writer.
+enum Out {
+    Env(Envelope),
+    /// Finish the stream, give queued frames a moment to arrive, then close.
+    Close(u32),
+}
+
+enum ClipOp {
+    Write(OfferId, ClipboardContent),
+    Clear(OfferId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DialTarget {
+    /// A member, at its discovered addresses.
+    Member(DeviceId),
+    /// A manual address, whatever identity answers there.
+    Manual(SocketAddr),
+}
+
+struct DialState {
+    next: Instant,
+    backoff: Duration,
+    in_flight: bool,
+}
+
+struct ConnInfo {
+    conn: Connection,
+    tx: mpsc::UnboundedSender<Out>,
+    peer: DeviceId,
+    /// Device that dialed this connection.
+    initiator: DeviceId,
+    gen: u64,
+    dial: Option<DialTarget>,
+}
+
+struct State {
+    me: DeviceId,
+    identity: Identity,
+    data_dir: PathBuf,
+    config: Config,
+    local_addr: SocketAddr,
+    membership: Membership,
+    engine: SyncEngine,
+    transport: Arc<Transport>,
+    discovery: Option<Discovery>,
+    events: broadcast::Sender<NodeEvent>,
+    msg_tx: mpsc::UnboundedSender<Msg>,
+    clip_tx: mpsc::UnboundedSender<ClipOp>,
+    tasks: JoinSet<()>,
+    next_gen: u64,
+    /// Authenticated member connections waiting for the peer's `Hello`, by generation.
+    pending: HashMap<u64, ConnInfo>,
+    /// Established connections, one per peer.
+    peers: HashMap<DeviceId, ConnInfo>,
+    window: Option<PairingWindow>,
+    window_gen: u64,
+    pairing_busy: bool,
+    dials: HashMap<DialTarget, DialState>,
+    /// Identity last seen answering at each manual address.
+    manual_ids: HashMap<SocketAddr, DeviceId>,
+}
+
+impl State {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
+        let mut tick = tokio::time::interval(DIAL_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(Msg::Cmd(Cmd::Shutdown(reply))) => {
+                        self.shutdown().await;
+                        let _ = reply.send(());
+                        return;
+                    }
+                    Some(msg) => self.handle(msg),
+                    None => {
+                        self.shutdown().await;
+                        return;
+                    }
+                },
+                _ = tick.tick() => self.schedule_dials(),
+                Some(res) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    if let Err(e) = res {
+                        if e.is_panic() {
+                            tracing::error!("node task panicked");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        self.close_all(0);
+        self.window = None;
+        self.transport.close();
+        // Let the close frames reach the peers so they notice at once.
+        let _ = tokio::time::timeout(FLUSH_TIMEOUT, self.transport.wait_idle()).await;
+        self.discovery = None;
+        self.tasks.shutdown().await;
+        tracing::info!(id = %self.me.short(), "node stopped");
+    }
+
+    fn emit(&self, event: NodeEvent) {
+        // No subscriber is not an error.
+        let _ = self.events.send(event);
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Cmd(cmd) => self.on_command(cmd),
+            Msg::Incoming(inc) => self.on_incoming(inc),
+            Msg::Clip(snapshot) => self.feed(SyncInput::Local(snapshot)),
+            Msg::WriteDone { offer, seq } => self.feed(SyncInput::WriteDone { offer, seq }),
+            Msg::Expired(offer) => self.feed(SyncInput::ExpiryDue(offer)),
+            Msg::Dialed { target, result } => self.on_dialed(target, result),
+            Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
+            Msg::ConnClosed { peer, gen } => self.on_conn_closed(peer, gen),
+            Msg::PairAdd { peer, name, reply } => {
+                let _ = reply.send(self.add_member(peer, &name));
+            }
+            Msg::PairDone {
+                window,
+                window_gen,
+                added,
+            } => self.on_pair_done(window, window_gen, added),
+            Msg::JoinDone {
+                addr,
+                result,
+                reply,
+            } => {
+                let _ = reply.send(result.and_then(|entries| self.finish_join(addr, entries)));
+            }
+        }
+    }
+
+    fn on_command(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::OpenPairing(reply) => {
+                let _ = reply.send(self.open_pairing());
+            }
+            Cmd::Join { addr, code, reply } => self.start_join(addr, code, reply),
+            Cmd::Members(reply) => {
+                let _ = reply.send(self.members());
+            }
+            Cmd::Discovered(reply) => {
+                let peers = self
+                    .discovery
+                    .as_ref()
+                    .map(|d| d.peers())
+                    .unwrap_or_default();
+                let _ = reply.send(peers);
+            }
+            Cmd::AddManualPeer(addr, reply) => {
+                self.add_manual_peer(addr);
+                let _ = reply.send(());
+            }
+            Cmd::Revoke(id, reply) => {
+                let _ = reply.send(self.revoke(id));
+            }
+            Cmd::Leave(reply) => {
+                let _ = reply.send(self.leave());
+            }
+            Cmd::SetPaused(paused, reply) => {
+                self.feed(SyncInput::SetPaused(paused));
+                let _ = reply.send(());
+            }
+            // Handled by `run`.
+            Cmd::Shutdown(reply) => {
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    // --- Sync engine ---
+
+    fn feed(&mut self, input: SyncInput) {
+        let effects = self.engine.handle(input, Instant::now(), now_ms());
+        for effect in effects {
+            match effect {
+                SyncEffect::Broadcast(offer) => {
+                    let env = Envelope {
+                        body: Some(Body::Offer(offer)),
+                    };
+                    self.broadcast(&env, None);
+                }
+                SyncEffect::Write { offer, content } => {
+                    let _ = self.clip_tx.send(ClipOp::Write(offer, content));
+                }
+                SyncEffect::ArmExpiry { offer, after } => {
+                    let tx = self.msg_tx.clone();
+                    self.tasks.spawn(async move {
+                        tokio::time::sleep(after).await;
+                        let _ = tx.send(Msg::Expired(offer));
+                    });
+                }
+                SyncEffect::Clear { offer } => {
+                    let _ = self.clip_tx.send(ClipOp::Clear(offer));
+                }
+                SyncEffect::Notify(reason) => self.emit(NodeEvent::Skipped(reason)),
+            }
+        }
+    }
+
+    // --- Membership ---
+
+    fn members(&self) -> Vec<MemberStatus> {
+        self.membership
+            .active_members()
+            .into_iter()
+            .map(|info| MemberStatus {
+                connected: info.id != self.me && self.peers.contains_key(&info.id),
+                is_self: info.id == self.me,
+                info,
+            })
+            .collect()
+    }
+
+    fn hello(&self) -> Envelope {
+        Envelope {
+            body: Some(Body::Hello(Hello {
+                proto_major: PROTO_MAJOR,
+                proto_minor: PROTO_MINOR,
+                device_name: self.config.device_name.clone(),
+            })),
+        }
+    }
+
+    fn sync_envelope(&self) -> Envelope {
+        Envelope {
+            body: Some(Body::Membership(MembershipSync {
+                entries: self.membership.entries(),
+            })),
+        }
+    }
+
+    fn broadcast(&self, env: &Envelope, except: Option<DeviceId>) {
+        for (id, conn) in &self.peers {
+            if Some(*id) != except {
+                let _ = conn.tx.send(Out::Env(env.clone()));
+            }
+        }
+    }
+
+    fn open_pairing(&mut self) -> Result<PairingCode, NodeError> {
+        if self.membership.group_id().is_none() {
+            let name = sanitize_name(&self.config.device_name);
+            let m = Membership::create_group(&self.identity, &name, now_ms());
+            m.save(&self.data_dir)?;
+            self.membership = m;
+            tracing::info!("group created");
+        }
+        if !self.membership.is_active(&self.me) {
+            return Err(MembershipError::NotMember.into());
+        }
+        let window = PairingWindow::open(Instant::now());
+        let code = window.code().clone();
+        self.window = Some(window);
+        self.window_gen += 1;
+        Ok(code)
+    }
+
+    /// Host side of a pairing: adds the new machine and persists the log.
+    fn add_member(&mut self, peer: DeviceId, name: &str) -> Result<Vec<SignedEntry>, NodeError> {
+        let was_active = self.membership.is_active(&peer);
+        let mut m = self.membership.clone();
+        m.add(&self.identity, peer, name, now_ms())?;
+        m.save(&self.data_dir)?;
+        self.membership = m;
+        if !was_active {
+            tracing::info!(peer = %peer.short(), "member added by pairing");
+            self.emit(NodeEvent::MemberJoined {
+                member: peer,
+                name: name.to_string(),
+                via: self.me,
+            });
+        }
+        Ok(self.membership.entries())
+    }
+
+    fn on_pair_done(&mut self, window: Option<PairingWindow>, window_gen: u64, added: bool) {
+        self.pairing_busy = false;
+        if added {
+            let sync = self.sync_envelope();
+            self.broadcast(&sync, None);
+        }
+        // A failed attempt gives the window back, unless a newer one was opened.
+        if let Some(window) = window {
+            if window_gen == self.window_gen
+                && self.window.is_none()
+                && window.check(Instant::now()).is_ok()
+            {
+                self.window = Some(window);
+            }
+        }
+    }
+
+    fn start_join(
+        &mut self,
+        addr: SocketAddr,
+        code: PairingCode,
+        reply: oneshot::Sender<Result<(), NodeError>>,
+    ) {
+        if self.membership.group_id().is_some() {
+            let _ = reply.send(Err(MembershipError::AlreadyInGroup.into()));
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let tx = self.msg_tx.clone();
+        let me = self.me;
+        let name = self.config.device_name.clone();
+        self.tasks.spawn(async move {
+            let result = join_remote(&transport, addr, &code, me, &name).await;
+            let _ = tx.send(Msg::JoinDone {
+                addr,
+                result,
+                reply,
+            });
+        });
+    }
+
+    fn finish_join(
+        &mut self,
+        addr: SocketAddr,
+        entries: Vec<SignedEntry>,
+    ) -> Result<(), NodeError> {
+        if self.membership.group_id().is_some() {
+            return Err(MembershipError::AlreadyInGroup.into());
+        }
+        let m = Membership::from_entries(entries);
+        if !m.is_active(&self.me) {
+            tracing::warn!("pairing: received log does not admit this machine");
+            return Err(PairError::Protocol.into());
+        }
+        m.save(&self.data_dir)?;
+        self.membership = m;
+        tracing::info!(
+            members = self.membership.active_members().len(),
+            "joined group"
+        );
+        self.add_manual_peer(addr);
+        Ok(())
+    }
+
+    fn revoke(&mut self, id: DeviceId) -> Result<(), NodeError> {
+        let mut m = self.membership.clone();
+        m.revoke(&self.identity, id, now_ms())?;
+        m.save(&self.data_dir)?;
+        self.membership = m;
+        tracing::info!(peer = %id.short(), "member revoked");
+        self.emit(NodeEvent::MemberRevoked(id));
+        let sync = self.sync_envelope();
+        self.drop_peer_flushed(id, &sync, CLOSE_REVOKED);
+        self.broadcast(&sync, None);
+        Ok(())
+    }
+
+    fn leave(&mut self) -> Result<(), NodeError> {
+        Membership::delete(&self.data_dir)?;
+        self.close_all(0);
+        self.membership = Membership::empty();
+        self.window = None;
+        tracing::info!("left the group");
+        Ok(())
+    }
+
+    fn on_membership(&mut self, from: DeviceId, entries: Vec<SignedEntry>) {
+        let before = self.membership.entries().len();
+        let outcome = self.membership.merge(entries);
+        if self.membership.entries().len() == before {
+            return;
+        }
+        // Applied in memory even if saving fails, so that revocations are enforced.
+        if let Err(e) = self.membership.save(&self.data_dir) {
+            tracing::warn!(error = %e, "cannot save the membership log");
+        }
+        for info in outcome.joined.iter().filter(|m| m.id != self.me) {
+            self.emit(NodeEvent::MemberJoined {
+                member: info.id,
+                name: info.name.clone(),
+                via: info.introduced_by.unwrap_or(from),
+            });
+        }
+        let sync = self.sync_envelope();
+        let me = self.me;
+        for id in outcome.revoked.iter().filter(|id| **id != me) {
+            tracing::info!(peer = %id.short(), "member revoked (learned from peer)");
+            self.emit(NodeEvent::MemberRevoked(*id));
+            self.drop_peer_flushed(*id, &sync, CLOSE_REVOKED);
+        }
+        if outcome.revoked.contains(&self.me) {
+            tracing::warn!("this machine was revoked from the group");
+            self.emit(NodeEvent::SelfRevoked);
+            self.close_all(CLOSE_REVOKED);
+            self.window = None;
+            return;
+        }
+        self.broadcast(&sync, Some(from));
+        self.schedule_dials();
+    }
+
+    // --- Connections ---
+
+    fn on_incoming(&mut self, inc: Incoming) {
+        let Incoming { conn, peer, alpn } = inc;
+        match alpn {
+            Alpn::Sync => {
+                if !self.membership.is_active(&self.me) || !self.membership.is_active(&peer) {
+                    tracing::debug!(peer = %peer.short(), "refusing a non-member");
+                    conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                    return;
+                }
+                self.start_conn(conn, peer, peer, None);
+            }
+            Alpn::Pair => self.on_pair_incoming(conn, peer),
+        }
+    }
+
+    fn on_pair_incoming(&mut self, conn: Connection, peer: DeviceId) {
+        let now = Instant::now();
+        let usable = !self.pairing_busy
+            && self.membership.is_active(&self.me)
+            && self.window.as_ref().is_some_and(|w| w.check(now).is_ok());
+        let window = match self.window.take() {
+            Some(window) if usable => window,
+            other => {
+                self.window = other;
+                tracing::debug!(peer = %peer.short(), "pairing connection refused: no open window");
+                conn.close(CLOSE_PAIRING_CLOSED.into(), b"pairing closed");
+                return;
+            }
+        };
+        self.pairing_busy = true;
+        let deadline = window.remaining(now).max(MIN_PAIRING_DEADLINE);
+        let (me, tx, window_gen) = (self.me, self.msg_tx.clone(), self.window_gen);
+        self.tasks.spawn(async move {
+            let mut window = window;
+            let mut added = false;
+            let outcome = tokio::time::timeout(
+                deadline,
+                host_pairing(&conn, &mut window, me, peer, &tx, &mut added),
+            )
+            .await;
+            let paired = match outcome {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    tracing::debug!(peer = %peer.short(), error = %e, "pairing failed");
+                    false
+                }
+                Err(_) => {
+                    tracing::debug!(peer = %peer.short(), "pairing timed out");
+                    conn.close(0u32.into(), b"timeout");
+                    false
+                }
+            };
+            // Let the joiner read our last message and close first.
+            let _ = tokio::time::timeout(PAIRING_LINGER, conn.closed()).await;
+            conn.close(0u32.into(), b"");
+            let _ = tx.send(Msg::PairDone {
+                window: (!paired).then_some(window),
+                window_gen,
+                added,
+            });
+        });
+    }
+
+    /// Registers an authenticated member connection and starts its I/O task.
+    fn start_conn(
+        &mut self,
+        conn: Connection,
+        peer: DeviceId,
+        initiator: DeviceId,
+        dial: Option<DialTarget>,
+    ) {
+        let gen = self.next_gen;
+        self.next_gen += 1;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(Out::Env(self.hello()));
+        let _ = tx.send(Out::Env(self.sync_envelope()));
+        let opener = initiator == self.me;
+        self.tasks.spawn(run_conn(
+            conn.clone(),
+            opener,
+            peer,
+            gen,
+            rx,
+            self.msg_tx.clone(),
+        ));
+        self.pending.insert(
+            gen,
+            ConnInfo {
+                conn,
+                tx,
+                peer,
+                initiator,
+                gen,
+                dial,
+            },
+        );
+    }
+
+    fn on_frame(&mut self, peer: DeviceId, gen: u64, env: Envelope) {
+        if let Some(info) = self.pending.remove(&gen) {
+            match env.body {
+                Some(Body::Hello(hello)) if versions_compatible(PROTO_MAJOR, hello.proto_major) => {
+                    self.establish(info);
+                }
+                Some(Body::Hello(hello)) => {
+                    tracing::info!(
+                        peer = %peer.short(),
+                        major = hello.proto_major,
+                        "incompatible protocol version"
+                    );
+                    info.conn
+                        .close(CLOSE_INCOMPATIBLE.into(), b"incompatible version");
+                    self.emit(NodeEvent::IncompatiblePeer(peer));
+                }
+                _ => {
+                    tracing::debug!(peer = %peer.short(), "first frame is not Hello");
+                    info.conn.close(0u32.into(), b"protocol error");
+                }
+            }
+            return;
+        }
+        if !self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
+            return; // Stale connection (replaced or closed).
+        }
+        match env.body {
+            Some(Body::Membership(sync)) => self.on_membership(peer, sync.entries),
+            Some(Body::Offer(offer)) => self.feed(SyncInput::Remote { from: peer, offer }),
+            Some(Body::Hello(_)) => {}
+            _ => tracing::debug!(peer = %peer.short(), "unexpected message ignored"),
+        }
+    }
+
+    fn establish(&mut self, info: ConnInfo) {
+        let peer = info.peer;
+        if !self.membership.is_active(&self.me) || !self.membership.is_active(&peer) {
+            info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
+        self.reset_backoff(peer, info.dial);
+        if let Some(existing) = self.peers.get(&peer) {
+            let existing_alive = existing.conn.close_reason().is_none();
+            if existing_alive && !self.prefer_new(&info, existing) {
+                tracing::debug!(peer = %peer.short(), "duplicate connection closed");
+                info.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                return;
+            }
+            if let Some(old) = self.peers.insert(peer, info) {
+                tracing::debug!(peer = %peer.short(), "connection replaced by a duplicate");
+                old.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+            }
+            return;
+        }
+        tracing::info!(peer = %peer.short(), "peer connected");
+        self.peers.insert(peer, info);
+        self.emit(NodeEvent::PeerConnected(peer));
+    }
+
+    /// Duplicate rule, applied identically on both sides: keep the connection
+    /// dialed by the smaller device id; between two dialed by the same side,
+    /// keep the newer.
+    fn prefer_new(&self, new: &ConnInfo, old: &ConnInfo) -> bool {
+        keep_new(self.me, new.peer, old.initiator, new.initiator)
+    }
+
+    fn on_conn_closed(&mut self, peer: DeviceId, gen: u64) {
+        if self.pending.remove(&gen).is_some() {
+            return;
+        }
+        if self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
+            if let Some(c) = self.peers.remove(&peer) {
+                c.conn.close(0u32.into(), b"");
+            }
+            tracing::info!(peer = %peer.short(), "peer disconnected");
+            self.emit(NodeEvent::PeerDisconnected(peer));
+        }
+    }
+
+    /// Sends `last` to `peer`, then closes its connection with `code`.
+    fn drop_peer_flushed(&mut self, peer: DeviceId, last: &Envelope, code: u32) {
+        self.pending.retain(|_, c| {
+            if c.peer == peer {
+                c.conn.close(code.into(), b"");
+            }
+            c.peer != peer
+        });
+        if let Some(c) = self.peers.remove(&peer) {
+            let _ = c.tx.send(Out::Env(last.clone()));
+            let _ = c.tx.send(Out::Close(code));
+            self.emit(NodeEvent::PeerDisconnected(peer));
+        }
+    }
+
+    fn close_all(&mut self, code: u32) {
+        for (_, c) in self.pending.drain() {
+            c.conn.close(code.into(), b"");
+        }
+        let peers: Vec<_> = self.peers.drain().collect();
+        for (id, c) in peers {
+            c.conn.close(code.into(), b"");
+            self.emit(NodeEvent::PeerDisconnected(id));
+        }
+    }
+
+    // --- Dialing ---
+
+    fn add_manual_peer(&mut self, addr: SocketAddr) {
+        if !self.config.manual_peers.contains(&addr) {
+            self.config.manual_peers.push(addr);
+            if let Err(e) = self.config.save(&self.data_dir) {
+                tracing::warn!(error = %e, "cannot save config.toml");
+            }
+        }
+        if let Some(st) = self.dials.get_mut(&DialTarget::Manual(addr)) {
+            st.next = Instant::now();
+        }
+        self.schedule_dials();
+    }
+
+    /// Starts the dial attempts that are due: members not connected at their
+    /// discovered addresses, and manual addresses not known to be connected.
+    fn schedule_dials(&mut self) {
+        if !self.membership.is_active(&self.me) {
+            return;
+        }
+        let now = Instant::now();
+        let discovered = self
+            .discovery
+            .as_ref()
+            .map(|d| d.peers())
+            .unwrap_or_default();
+        for p in discovered {
+            if p.id == self.me
+                || p.addrs.is_empty()
+                || !self.membership.is_active(&p.id)
+                || self.peers.contains_key(&p.id)
+            {
+                continue;
+            }
+            let target = DialTarget::Member(p.id);
+            if self.take_due(target, now) {
+                self.spawn_dial(target, p.addrs, Some(p.id));
+            }
+        }
+        for addr in self.config.manual_peers.clone() {
+            if addr == self.local_addr {
+                continue;
+            }
+            if self
+                .manual_ids
+                .get(&addr)
+                .is_some_and(|id| self.peers.contains_key(id))
+            {
+                continue;
+            }
+            let target = DialTarget::Manual(addr);
+            if self.take_due(target, now) {
+                self.spawn_dial(target, vec![addr], None);
+            }
+        }
+    }
+
+    /// True (and marks the target in flight) when a dial attempt is due.
+    fn take_due(&mut self, target: DialTarget, now: Instant) -> bool {
+        let st = self.dials.entry(target).or_insert(DialState {
+            next: now,
+            backoff: BACKOFF_MIN,
+            in_flight: false,
+        });
+        if st.in_flight || now < st.next {
+            return false;
+        }
+        st.in_flight = true;
+        true
+    }
+
+    fn spawn_dial(
+        &mut self,
+        target: DialTarget,
+        addrs: Vec<SocketAddr>,
+        expected: Option<DeviceId>,
+    ) {
+        let transport = Arc::clone(&self.transport);
+        let tx = self.msg_tx.clone();
+        self.tasks.spawn(async move {
+            let mut last = TransportError::Connect("no address".into());
+            for addr in addrs {
+                let attempt = transport.connect(addr, Alpn::Sync, expected);
+                match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+                    Ok(Ok(ok)) => {
+                        let _ = tx.send(Msg::Dialed {
+                            target,
+                            result: Ok(ok),
+                        });
+                        return;
+                    }
+                    Ok(Err(e)) => last = e,
+                    Err(_) => last = TransportError::Connect("timed out".into()),
+                }
+            }
+            let _ = tx.send(Msg::Dialed {
+                target,
+                result: Err(last),
+            });
+        });
+    }
+
+    fn on_dialed(
+        &mut self,
+        target: DialTarget,
+        result: Result<(Connection, DeviceId), TransportError>,
+    ) {
+        // Pessimistic: the backoff only resets once the connection is established.
+        if let Some(st) = self.dials.get_mut(&target) {
+            st.in_flight = false;
+            st.next = Instant::now() + st.backoff;
+            st.backoff = (st.backoff * 2).min(BACKOFF_MAX);
+        }
+        let (conn, peer) = match result {
+            Ok(ok) => ok,
+            Err(e) => {
+                tracing::debug!(?target, error = %e, "dial failed");
+                return;
+            }
+        };
+        if let DialTarget::Manual(addr) = target {
+            self.manual_ids.insert(addr, peer);
+        }
+        if peer == self.me
+            || !self.membership.is_active(&self.me)
+            || !self.membership.is_active(&peer)
+        {
+            tracing::debug!(peer = %peer.short(), "dialed device is not a member");
+            conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
+        self.start_conn(conn, peer, self.me, Some(target));
+    }
+
+    fn reset_backoff(&mut self, peer: DeviceId, dial: Option<DialTarget>) {
+        let next = Instant::now() + BACKOFF_MIN;
+        let manual: Vec<DialTarget> = self
+            .manual_ids
+            .iter()
+            .filter(|(_, id)| **id == peer)
+            .map(|(addr, _)| DialTarget::Manual(*addr))
+            .collect();
+        let targets = manual
+            .into_iter()
+            .chain([DialTarget::Member(peer)])
+            .chain(dial);
+        for target in targets {
+            if let Some(st) = self.dials.get_mut(&target) {
+                st.backoff = BACKOFF_MIN;
+                st.next = st.next.max(next);
+            }
+        }
+    }
+}
+
+// --- Tasks ---
+
+async fn accept_loop(transport: Arc<Transport>, tx: mpsc::UnboundedSender<Msg>) {
+    while let Some(inc) = transport.accept().await {
+        if tx.send(Msg::Incoming(inc)).is_err() {
+            break;
+        }
+    }
+}
+
+async fn forward_clipboard(
+    mut snapshots: mpsc::UnboundedReceiver<ClipboardSnapshot>,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    while let Some(snapshot) = snapshots.recv().await {
+        if tx.send(Msg::Clip(snapshot)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Runs clipboard calls one at a time, off the async threads (they block).
+async fn clipboard_worker(
+    clipboard: Arc<dyn Clipboard>,
+    mut ops: mpsc::UnboundedReceiver<ClipOp>,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    while let Some(op) = ops.recv().await {
+        let cb = Arc::clone(&clipboard);
+        match op {
+            ClipOp::Write(offer, content) => {
+                match tokio::task::spawn_blocking(move || cb.write_remote(offer, &content)).await {
+                    Ok(Ok(seq)) => {
+                        let _ = tx.send(Msg::WriteDone { offer, seq });
+                    }
+                    // TimedOut means "outcome unknown": nothing more to do.
+                    Ok(Err(e)) => {
+                        tracing::warn!(kind = ?e.kind(), error = %e, "clipboard write failed")
+                    }
+                    Err(e) => tracing::warn!(error = %e, "clipboard write task failed"),
+                }
+            }
+            ClipOp::Clear(offer) => {
+                match tokio::task::spawn_blocking(move || cb.clear_if_origin(offer)).await {
+                    Ok(Ok(cleared)) => tracing::debug!(cleared, "expired text handled"),
+                    Ok(Err(e)) => {
+                        tracing::warn!(kind = ?e.kind(), error = %e, "clipboard clear failed")
+                    }
+                    Err(e) => tracing::warn!(error = %e, "clipboard clear task failed"),
+                }
+            }
+        }
+    }
+}
+
+/// I/O of one member connection: the dialer opens the control stream; frames
+/// are read in one future and written from `out` in another.
+async fn run_conn(
+    conn: Connection,
+    opener: bool,
+    peer: DeviceId,
+    gen: u64,
+    out: mpsc::UnboundedReceiver<Out>,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    let streams = if opener {
+        conn.open_bi().await.ok()
+    } else {
+        tokio::time::timeout(HELLO_TIMEOUT, conn.accept_bi())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    };
+    let Some((send, recv)) = streams else {
+        conn.close(0u32.into(), b"no control stream");
+        let _ = tx.send(Msg::ConnClosed { peer, gen });
+        return;
+    };
+    tokio::join!(
+        read_loop(recv, &conn, peer, gen, &tx),
+        write_loop(send, &conn, out)
+    );
+}
+
+async fn read_loop(
+    mut recv: RecvStream,
+    conn: &Connection,
+    peer: DeviceId,
+    gen: u64,
+    tx: &mpsc::UnboundedSender<Msg>,
+) {
+    let mut first = true;
+    loop {
+        let frame = if first {
+            first = false;
+            match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut recv)).await {
+                Ok(frame) => frame,
+                Err(_) => {
+                    tracing::debug!(peer = %peer.short(), "no Hello in time");
+                    break;
+                }
+            }
+        } else {
+            read_frame(&mut recv).await
+        };
+        match frame {
+            Ok(env) => {
+                if tx.send(Msg::Frame { peer, gen, env }).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::debug!(peer = %peer.short(), error = %e, "control stream ended");
+                break;
+            }
+        }
+    }
+    conn.close(0u32.into(), b"");
+    let _ = tx.send(Msg::ConnClosed { peer, gen });
+}
+
+async fn write_loop(
+    mut send: SendStream,
+    conn: &Connection,
+    mut out: mpsc::UnboundedReceiver<Out>,
+) {
+    while let Some(item) = out.recv().await {
+        match item {
+            Out::Env(env) => {
+                if write_frame(&mut send, &env).await.is_err() {
+                    return;
+                }
+            }
+            Out::Close(code) => {
+                let _ = send.finish();
+                let _ = tokio::time::timeout(FLUSH_TIMEOUT, send.stopped()).await;
+                conn.close(code.into(), b"");
+                return;
+            }
+        }
+    }
+}
+
+/// Host side of one pairing connection. `added` is set once the new machine is
+/// in the log, even if the final message cannot be delivered.
+async fn host_pairing(
+    conn: &Connection,
+    window: &mut PairingWindow,
+    me: DeviceId,
+    peer: DeviceId,
+    tx: &mpsc::UnboundedSender<Msg>,
+    added: &mut bool,
+) -> Result<(), PairError> {
+    let (mut send, mut recv) = conn.accept_bi().await.map_err(|_| PairError::Io)?;
+    let req =
+        pairing::host_handshake(&mut recv, &mut send, window, Instant::now(), me, peer).await?;
+    let name = sanitize_name(&req.device_name);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(Msg::PairAdd {
+        peer,
+        name,
+        reply: reply_tx,
+    })
+    .map_err(|_| PairError::Io)?;
+    match reply_rx.await {
+        Ok(Ok(entries)) => {
+            *added = true;
+            pairing::host_finish(&mut send, &req, entries).await
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(peer = %peer.short(), error = %e, "pairing: cannot add the machine");
+            let refusal = Envelope {
+                body: Some(Body::PairResult(PairResult {
+                    ok: false,
+                    confirm: Vec::new(),
+                    entries: Vec::new(),
+                })),
+            };
+            let _ = write_frame(&mut send, &refusal).await;
+            Err(PairError::Protocol)
+        }
+        Err(_) => Err(PairError::Io),
+    }
+}
+
+/// Joiner side: pairs with the member at `addr` and returns the group log.
+async fn join_remote(
+    transport: &Transport,
+    addr: SocketAddr,
+    code: &PairingCode,
+    me: DeviceId,
+    name: &str,
+) -> Result<Vec<SignedEntry>, NodeError> {
+    let (conn, host) =
+        tokio::time::timeout(CONNECT_TIMEOUT, transport.connect(addr, Alpn::Pair, None))
+            .await
+            .map_err(|_| TransportError::Connect("timed out".into()))??;
+    let result = async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|_| PairError::Io)?;
+        pairing::join_handshake(&mut recv, &mut send, code, me, name, host).await
+    }
+    .await;
+    conn.close(0u32.into(), b"");
+    Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_sanitized() {
+        assert_eq!(sanitize_name("  pc-b \n"), "pc-b");
+        assert_eq!(sanitize_name("a\u{0}b\u{7}c"), "abc");
+        assert_eq!(sanitize_name("\t\r\n "), "machine");
+        assert_eq!(sanitize_name(""), "machine");
+        let long = "é".repeat(100);
+        let s = sanitize_name(&long);
+        assert!(s.len() <= MAX_NAME_BYTES && s.chars().all(|c| c == 'é'));
+        assert_eq!(s.len(), 64);
+    }
+
+    #[test]
+    fn duplicate_rule_agrees_on_both_sides() {
+        let lo = DeviceId([1; 32]);
+        let hi = DeviceId([9; 32]);
+        // Connection dialed by lo vs connection dialed by hi, in both arrival orders.
+        for (old, new) in [(lo, hi), (hi, lo)] {
+            let on_lo = keep_new(lo, hi, old, new);
+            let on_hi = keep_new(hi, lo, old, new);
+            assert_eq!(on_lo, on_hi);
+            assert_eq!(on_lo, new == lo);
+        }
+        // Two connections dialed by the same side: the newer one wins.
+        assert!(keep_new(lo, hi, hi, hi) && keep_new(hi, lo, lo, lo));
+    }
+
+    #[test]
+    fn backoff_bounds() {
+        assert_eq!(BACKOFF_MIN, Duration::from_secs(1));
+        assert_eq!(BACKOFF_MAX, Duration::from_secs(60));
+        let mut b = BACKOFF_MIN;
+        for _ in 0..10 {
+            b = (b * 2).min(BACKOFF_MAX);
+        }
+        assert_eq!(b, BACKOFF_MAX);
+    }
+}
