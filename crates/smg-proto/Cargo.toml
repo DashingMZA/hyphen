@@ -1,0 +1,15 @@
+[package]
+name = "smg-proto"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+prost = "0.14.6"
+tokio = { version = "1.54.1", features = ["io-util"] }
+
+[build-dependencies]
+prost-build = "0.14.6"
+protox = "0.10.0"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt", "io-util"] }

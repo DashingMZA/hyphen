@@ -1,0 +1,32 @@
+syntax = "proto3";
+package smg.v1;
+
+message Envelope {
+  oneof body {
+    Hello hello = 1;
+    MembershipSync membership = 2;
+    Offer offer = 3;
+    PairStart pair_start = 10;
+    PairReply pair_reply = 11;
+    PairConfirm pair_confirm = 12;
+    PairResult pair_result = 13;
+  }
+}
+message Hello { uint32 proto_major = 1; uint32 proto_minor = 2; string device_name = 3; }
+message Offer { bytes id = 1; uint64 clock = 2; optional string text = 3; }
+
+message SignedEntry { bytes payload = 1; bytes signer = 2; bytes signature = 3; }
+message Entry {
+  bytes group_id = 1;
+  uint64 created_ms = 2;
+  oneof kind { Genesis genesis = 3; Add add = 4; Revoke revoke = 5; }
+}
+message Genesis { string founder_name = 1; }
+message Add { bytes subject = 1; string subject_name = 2; }
+message Revoke { bytes subject = 1; repeated bytes keeps = 2; }
+message MembershipSync { repeated SignedEntry entries = 1; }
+
+message PairStart { bytes spake = 1; string device_name = 2; }
+message PairReply { bytes spake = 1; }
+message PairConfirm { bytes confirm = 1; }
+message PairResult { bool ok = 1; bytes confirm = 2; repeated SignedEntry entries = 3; }
