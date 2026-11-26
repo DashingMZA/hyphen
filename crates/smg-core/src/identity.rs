@@ -30,7 +30,8 @@ impl DeviceId {
     }
 
     pub fn from_hex(s: &str) -> Option<Self> {
-        if s.len() != 64 || !s.is_ascii() {
+        // `u8::from_str_radix` accepts a leading '+', so every byte is checked first.
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let mut out = [0u8; 32];
@@ -364,6 +365,28 @@ mod tests {
             .device_id();
         assert_eq!(a, b);
         assert!(!dir.path().join("identity.key.corrupt").exists());
+    }
+
+    #[test]
+    fn from_hex_rejects_plus_sign() {
+        let hex = Identity::generate("pc-a").device_id().to_hex();
+        let plus = format!("+{}", &hex[1..]);
+        assert_eq!(plus.len(), 64);
+        assert_eq!(DeviceId::from_hex(&plus), None);
+        let inner = format!("{}+f{}", &hex[..10], &hex[12..]);
+        assert_eq!(DeviceId::from_hex(&inner), None);
+        assert_eq!(DeviceId::from_hex(&hex[..62]), None);
+        assert!(DeviceId::from_hex(&hex.to_uppercase()).is_some());
+    }
+
+    #[test]
+    fn device_id_from_ecdsa_cert_is_none() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(Vec::<String>::new())
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        assert_eq!(device_id_from_cert(cert.der()), None);
     }
 
     #[test]
