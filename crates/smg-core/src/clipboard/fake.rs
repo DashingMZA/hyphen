@@ -108,6 +108,12 @@ impl Clipboard for FakeClipboard {
         st.seq += 1;
         st.text = None;
         st.origin = None;
+        // Like Windows, clearing the clipboard is itself a clipboard change.
+        let snapshot = ClipboardSnapshot {
+            seq: st.seq,
+            ..Default::default()
+        };
+        let _ = st.tx.send(snapshot);
         Ok(true)
     }
 }
@@ -151,7 +157,11 @@ mod tests {
         assert_eq!(fake.current_text().as_deref(), Some("local"));
 
         fake.write_remote(offer, &content).unwrap();
+        while rx.try_recv().is_ok() {}
         assert!(fake.clear_if_origin(offer).unwrap());
         assert_eq!(fake.current_text(), None);
+        let cleared = rx.try_recv().unwrap();
+        assert!(cleared.content.text.is_none() && cleared.origin.is_none());
+        assert!(rx.try_recv().is_err());
     }
 }

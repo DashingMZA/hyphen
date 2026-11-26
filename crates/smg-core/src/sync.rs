@@ -15,6 +15,9 @@ use crate::identity::DeviceId;
 /// Maximum number of remote offers accepted from one peer per window.
 pub const RATE_LIMIT_OFFERS: usize = 20;
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
+/// A remote offer whose clock is further than this ahead of both our logical clock and
+/// the wall clock is refused, so one faulty peer cannot push the clock to the end of time.
+pub const MAX_CLOCK_SKEW_MS: u64 = 30 * 24 * 3600 * 1000;
 
 pub struct SyncConfig {
     pub me: DeviceId,
@@ -54,12 +57,14 @@ pub enum SkipReason {
     Malformed(DeviceId),
 }
 
-/// Current logical content: ordering key `(clock, author)` and, when it is a known
-/// offer that is still on the clipboard, its id.
+/// Current logical content. `(clock, author, id)` is a total order used to resolve
+/// conflicts; `live` tells whether that offer is still what sits on the clipboard
+/// (only then may an expiry clear it). Clearing `live` never changes the key.
 struct Current {
     clock: u64,
     author: DeviceId,
-    offer: Option<OfferId>,
+    id: [u8; 16],
+    live: bool,
 }
 
 #[derive(Default)]
@@ -89,10 +94,12 @@ impl SyncEngine {
         }
     }
 
-    pub fn handle(&mut self, input: SyncInput, now: Instant) -> Vec<SyncEffect> {
+    /// `now` drives the rate limit; `wall_ms` is the Unix time in milliseconds. Both are
+    /// supplied by the caller: the engine never reads a clock.
+    pub fn handle(&mut self, input: SyncInput, now: Instant, wall_ms: u64) -> Vec<SyncEffect> {
         match input {
-            SyncInput::Local(snapshot) => self.on_local(snapshot),
-            SyncInput::Remote { from, offer } => self.on_remote(from, offer, now),
+            SyncInput::Local(snapshot) => self.on_local(snapshot, wall_ms),
+            SyncInput::Remote { from, offer } => self.on_remote(from, offer, now, wall_ms),
             SyncInput::WriteDone { seq, .. } => {
                 self.last_write_seq = Some(seq);
                 vec![]
@@ -101,12 +108,10 @@ impl SyncEngine {
                 let still_current = self
                     .current
                     .as_ref()
-                    .is_some_and(|c| c.offer == Some(offer));
+                    .is_some_and(|c| c.live && c.id == offer.0);
                 if still_current {
                     // The clipboard is about to be emptied: nothing known remains on it.
-                    if let Some(c) = &mut self.current {
-                        c.offer = None;
-                    }
+                    self.forget_current_offer();
                     vec![SyncEffect::Clear { offer }]
                 } else {
                     vec![]
@@ -119,10 +124,11 @@ impl SyncEngine {
         }
     }
 
-    /// The current content is no longer a known offer (the user copied something else).
+    /// The clipboard no longer holds the current offer (the user copied something else).
+    /// The ordering key is kept: only expiry/clear stop acting on it.
     fn forget_current_offer(&mut self) {
         if let Some(c) = &mut self.current {
-            c.offer = None;
+            c.live = false;
         }
     }
 
@@ -133,7 +139,7 @@ impl SyncEngine {
             .any(|app| app.eq_ignore_ascii_case(exe))
     }
 
-    fn on_local(&mut self, mut snapshot: ClipboardSnapshot) -> Vec<SyncEffect> {
+    fn on_local(&mut self, mut snapshot: ClipboardSnapshot, wall_ms: u64) -> Vec<SyncEffect> {
         // Echo of our own write: neither broadcast nor a change of current content.
         if snapshot.origin.is_some() || self.last_write_seq == Some(snapshot.seq) {
             return vec![];
@@ -162,12 +168,13 @@ impl SyncEngine {
             return vec![SyncEffect::Notify(SkipReason::TooLarge)];
         }
 
-        self.clock += 1;
+        self.clock = self.clock.saturating_add(1).max(wall_ms);
         let id = new_offer_id();
         self.current = Some(Current {
             clock: self.clock,
             author: self.cfg.me,
-            offer: Some(id),
+            id: id.0,
+            live: true,
         });
         vec![SyncEffect::Broadcast(Offer {
             id: id.0.to_vec(),
@@ -177,18 +184,24 @@ impl SyncEngine {
         })]
     }
 
-    fn on_remote(&mut self, from: DeviceId, mut offer: Offer, now: Instant) -> Vec<SyncEffect> {
+    fn on_remote(
+        &mut self,
+        from: DeviceId,
+        mut offer: Offer,
+        now: Instant,
+        wall_ms: u64,
+    ) -> Vec<SyncEffect> {
+        let (id, text) = match self.validate_remote(from, &mut offer, wall_ms) {
+            Ok(valid) => valid,
+            // Pause produces no effects at all, not even notifications.
+            Err(_) if self.paused => return vec![],
+            Err(reason) => return vec![SyncEffect::Notify(reason)],
+        };
+        // Every well-formed, in-bound offer advances the logical clock, even when it is
+        // then ignored (paused, rate limited, stale): our next copy must order after it.
+        self.clock = self.clock.max(offer.clock);
         if self.paused {
             return vec![];
-        }
-        let Ok(id) = <[u8; 16]>::try_from(offer.id.as_slice()) else {
-            return vec![SyncEffect::Notify(SkipReason::Malformed(from))];
-        };
-        let Some(text) = offer.text.take() else {
-            return vec![SyncEffect::Notify(SkipReason::Malformed(from))];
-        };
-        if text.len() > MAX_INLINE_BYTES {
-            return vec![SyncEffect::Notify(SkipReason::TooLarge)];
         }
         if let Some(effects) = self.rate_limit(from, now) {
             return effects;
@@ -197,16 +210,16 @@ impl SyncEngine {
         let newer = self
             .current
             .as_ref()
-            .is_none_or(|c| (offer.clock, from) > (c.clock, c.author));
+            .is_none_or(|c| (offer.clock, from, id) > (c.clock, c.author, c.id));
         if !newer {
             return vec![];
         }
         let offer_id = OfferId(id);
-        self.clock = self.clock.max(offer.clock);
         self.current = Some(Current {
             clock: offer.clock,
             author: from,
-            offer: Some(offer_id),
+            id,
+            live: true,
         });
         let mut effects = vec![SyncEffect::Write {
             offer: offer_id,
@@ -219,6 +232,32 @@ impl SyncEngine {
             });
         }
         effects
+    }
+
+    /// Structural checks on a remote offer; on success the text is moved out of it.
+    fn validate_remote(
+        &self,
+        from: DeviceId,
+        offer: &mut Offer,
+        wall_ms: u64,
+    ) -> Result<([u8; 16], String), SkipReason> {
+        let id =
+            <[u8; 16]>::try_from(offer.id.as_slice()).map_err(|_| SkipReason::Malformed(from))?;
+        let Some(len) = offer.text.as_ref().map(String::len) else {
+            return Err(SkipReason::Malformed(from));
+        };
+        if offer.clock > self.clock.max(wall_ms).saturating_add(MAX_CLOCK_SKEW_MS) {
+            return Err(SkipReason::Malformed(from));
+        }
+        if len > MAX_INLINE_BYTES {
+            return Err(SkipReason::TooLarge);
+        }
+        Ok((id, offer.text.take().unwrap_or_default()))
+    }
+
+    #[cfg(test)]
+    fn current_key(&self) -> Option<(u64, DeviceId, [u8; 16])> {
+        self.current.as_ref().map(|c| (c.clock, c.author, c.id))
     }
 
     /// Sliding-window rate limit. Returns `Some(effects)` when the offer must be dropped.
@@ -263,6 +302,7 @@ mod tests {
     const ME: DeviceId = DeviceId([5; 32]);
     const PEER_LO: DeviceId = DeviceId([1; 32]);
     const PEER_HI: DeviceId = DeviceId([9; 32]);
+    const WALL: u64 = 1_800_000_000_000;
 
     fn t0() -> Instant {
         static T0: OnceLock<Instant> = OnceLock::new();
@@ -306,10 +346,10 @@ mod tests {
     }
 
     #[test]
-    fn plain_local_copy_is_broadcast_with_clock_1() {
-        let fx = engine().handle(SyncInput::Local(local(1, "hi")), t0());
+    fn plain_local_copy_is_broadcast_with_wall_clock() {
+        let fx = engine().handle(SyncInput::Local(local(1, "hi")), t0(), WALL);
         assert!(
-            matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == 1 && o.text.as_deref() == Some("hi") && o.id.len() == 16)
+            matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL && o.text.as_deref() == Some("hi") && o.id.len() == 16)
         );
     }
 
@@ -354,7 +394,7 @@ mod tests {
             },
             local(1, ""),
         ] {
-            assert_eq!(engine().handle(SyncInput::Local(snap), t0()), vec![]);
+            assert_eq!(engine().handle(SyncInput::Local(snap), t0(), WALL), vec![]);
         }
     }
 
@@ -362,12 +402,12 @@ mod tests {
     fn oversized_local_text_notifies_instead_of_broadcasting() {
         let big = "a".repeat(MAX_INLINE_BYTES + 1);
         assert_eq!(
-            engine().handle(SyncInput::Local(local(1, &big)), t0()),
+            engine().handle(SyncInput::Local(local(1, &big)), t0(), WALL),
             vec![SyncEffect::Notify(SkipReason::TooLarge)]
         );
         let ok = "a".repeat(MAX_INLINE_BYTES);
         assert!(matches!(
-            &engine().handle(SyncInput::Local(local(1, &ok)), t0())[..],
+            &engine().handle(SyncInput::Local(local(1, &ok)), t0(), WALL)[..],
             [SyncEffect::Broadcast(_)]
         ));
     }
@@ -380,6 +420,7 @@ mod tests {
                 offer: remote(1, "yo"),
             },
             t0(),
+            WALL,
         );
         assert!(
             matches!(&fx[..], [SyncEffect::Write { content, .. }, SyncEffect::ArmExpiry { after, .. }]
@@ -396,10 +437,14 @@ mod tests {
                 offer: remote(1, "yo"),
             },
             t0(),
+            WALL,
         );
         let offer = written_offer(&fx);
-        e.handle(SyncInput::WriteDone { offer, seq: 42 }, t0());
-        assert_eq!(e.handle(SyncInput::Local(local(42, "yo")), t0()), vec![]);
+        e.handle(SyncInput::WriteDone { offer, seq: 42 }, t0(), WALL);
+        assert_eq!(
+            e.handle(SyncInput::Local(local(42, "yo")), t0(), WALL),
+            vec![]
+        );
     }
 
     #[test]
@@ -411,42 +456,45 @@ mod tests {
                 offer: remote(1, "yo"),
             },
             t0(),
+            WALL,
         );
         let offer = written_offer(&fx);
-        e.handle(SyncInput::WriteDone { offer, seq: 42 }, t0());
+        e.handle(SyncInput::WriteDone { offer, seq: 42 }, t0(), WALL);
         let echo = ClipboardSnapshot {
             origin: Some(offer),
             ..local(42, "yo")
         };
-        assert_eq!(e.handle(SyncInput::Local(echo), t0()), vec![]);
+        assert_eq!(e.handle(SyncInput::Local(echo), t0(), WALL), vec![]);
         assert_eq!(
-            e.handle(SyncInput::ExpiryDue(offer), t0()),
+            e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
             vec![SyncEffect::Clear { offer }]
         );
     }
 
     #[test]
     fn crossing_offers_converge() {
-        // ME and PEER_HI copy at the same time: both offers have clock == 1.
+        // ME and PEER_HI copy at the same time: both offers have clock == WALL.
         let mut me = engine();
-        me.handle(SyncInput::Local(local(1, "mine")), t0());
+        me.handle(SyncInput::Local(local(1, "mine")), t0(), WALL);
         let fx = me.handle(
             SyncInput::Remote {
                 from: PEER_HI,
-                offer: remote(1, "theirs"),
+                offer: remote(WALL, "theirs"),
             },
             t0(),
+            WALL,
         );
         assert!(matches!(&fx[..], [SyncEffect::Write { .. }, ..])); // the greater id wins
         let mut me2 = engine();
-        me2.handle(SyncInput::Local(local(1, "mine")), t0());
+        me2.handle(SyncInput::Local(local(1, "mine")), t0(), WALL);
         assert_eq!(
             me2.handle(
                 SyncInput::Remote {
                     from: PEER_LO,
-                    offer: remote(1, "theirs"),
+                    offer: remote(WALL, "theirs"),
                 },
-                t0()
+                t0(),
+                WALL
             ),
             vec![]
         );
@@ -458,22 +506,24 @@ mod tests {
         e.handle(
             SyncInput::Remote {
                 from: PEER_LO,
-                offer: remote(5, "new"),
+                offer: remote(WALL + 5, "new"),
             },
             t0(),
+            WALL,
         );
         assert_eq!(
             e.handle(
                 SyncInput::Remote {
                     from: PEER_LO,
-                    offer: remote(3, "old"),
+                    offer: remote(WALL + 3, "old"),
                 },
-                t0()
+                t0(),
+                WALL
             ),
             vec![]
         );
-        let fx = e.handle(SyncInput::Local(local(9, "mine")), t0());
-        assert!(matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == 6));
+        let fx = e.handle(SyncInput::Local(local(9, "mine")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL + 6));
     }
 
     #[test]
@@ -485,10 +535,11 @@ mod tests {
                 offer: remote(1, "yo"),
             },
             t0(),
+            WALL,
         );
         let offer = written_offer(&fx);
         assert_eq!(
-            e.handle(SyncInput::ExpiryDue(offer), t0()),
+            e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
             vec![SyncEffect::Clear { offer }]
         );
     }
@@ -502,10 +553,11 @@ mod tests {
                 offer: remote(1, "yo"),
             },
             t0(),
+            WALL,
         );
         let offer = written_offer(&fx);
-        e.handle(SyncInput::Local(local(2, "recopied")), t0());
-        assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0()), vec![]);
+        e.handle(SyncInput::Local(local(2, "recopied")), t0(), WALL);
+        assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0(), WALL), vec![]);
     }
 
     #[test]
@@ -517,14 +569,15 @@ mod tests {
                 offer: remote(1, "yo"),
             },
             t0(),
+            WALL,
         );
         let offer = written_offer(&fx);
         let secret = ClipboardSnapshot {
             owner_exe: Some("KeePass.exe".into()),
             ..local(2, "pw")
         };
-        assert_eq!(e.handle(SyncInput::Local(secret), t0()), vec![]);
-        assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0()), vec![]);
+        assert_eq!(e.handle(SyncInput::Local(secret), t0(), WALL), vec![]);
+        assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0(), WALL), vec![]);
     }
 
     #[test]
@@ -540,6 +593,7 @@ mod tests {
                 offer: remote(1, "yo"),
             },
             t0(),
+            WALL,
         );
         assert!(matches!(&fx[..], [SyncEffect::Write { .. }]));
     }
@@ -547,20 +601,26 @@ mod tests {
     #[test]
     fn pause_blocks_both_directions() {
         let mut e = engine();
-        e.handle(SyncInput::SetPaused(true), t0());
-        assert_eq!(e.handle(SyncInput::Local(local(1, "x")), t0()), vec![]);
+        e.handle(SyncInput::SetPaused(true), t0(), WALL);
+        assert_eq!(
+            e.handle(SyncInput::Local(local(1, "x")), t0(), WALL),
+            vec![]
+        );
         assert_eq!(
             e.handle(
                 SyncInput::Remote {
                     from: PEER_LO,
                     offer: remote(1, "y"),
                 },
-                t0()
+                t0(),
+                WALL
             ),
             vec![]
         );
-        e.handle(SyncInput::SetPaused(false), t0());
-        assert!(!e.handle(SyncInput::Local(local(2, "x")), t0()).is_empty());
+        e.handle(SyncInput::SetPaused(false), t0(), WALL);
+        assert!(!e
+            .handle(SyncInput::Local(local(2, "x")), t0(), WALL)
+            .is_empty());
     }
 
     #[test]
@@ -576,7 +636,8 @@ mod tests {
                     from: PEER_LO,
                     offer: bad_id,
                 },
-                t0()
+                t0(),
+                WALL
             ),
             vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]
         );
@@ -591,7 +652,8 @@ mod tests {
                     from: PEER_LO,
                     offer: no_text,
                 },
-                t0()
+                t0(),
+                WALL
             ),
             vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]
         );
@@ -602,7 +664,8 @@ mod tests {
                     from: PEER_LO,
                     offer: big,
                 },
-                t0()
+                t0(),
+                WALL
             ),
             vec![SyncEffect::Notify(SkipReason::TooLarge)]
         );
@@ -618,7 +681,8 @@ mod tests {
                         from: PEER_LO,
                         offer: remote(c, "x"),
                     },
-                    t0()
+                    t0(),
+                    WALL
                 )
                 .is_empty());
         }
@@ -628,7 +692,8 @@ mod tests {
                     from: PEER_LO,
                     offer: remote(21, "x"),
                 },
-                t0()
+                t0(),
+                WALL
             ),
             vec![SyncEffect::Notify(SkipReason::RateLimited(PEER_LO))]
         );
@@ -638,7 +703,8 @@ mod tests {
                     from: PEER_LO,
                     offer: remote(22, "x"),
                 },
-                t0()
+                t0(),
+                WALL
             ),
             vec![]
         );
@@ -648,7 +714,8 @@ mod tests {
                     from: PEER_LO,
                     offer: remote(23, "x"),
                 },
-                t0() + Duration::from_secs(11)
+                t0() + Duration::from_secs(11),
+                WALL
             )
             .is_empty());
     }
@@ -656,7 +723,7 @@ mod tests {
     #[test]
     fn rate_limit_is_per_peer_and_ignores_paused_offers() {
         let mut e = engine();
-        e.handle(SyncInput::SetPaused(true), t0());
+        e.handle(SyncInput::SetPaused(true), t0(), WALL);
         for c in 1..=30 {
             e.handle(
                 SyncInput::Remote {
@@ -664,9 +731,10 @@ mod tests {
                     offer: remote(c, "x"),
                 },
                 t0(),
+                WALL,
             );
         }
-        e.handle(SyncInput::SetPaused(false), t0());
+        e.handle(SyncInput::SetPaused(false), t0(), WALL);
         // Paused offers were not counted: 20 more are still accepted.
         for c in 31..=50 {
             assert!(!e
@@ -675,7 +743,8 @@ mod tests {
                         from: PEER_LO,
                         offer: remote(c, "x"),
                     },
-                    t0()
+                    t0(),
+                    WALL
                 )
                 .is_empty());
         }
@@ -686,8 +755,124 @@ mod tests {
                     from: PEER_HI,
                     offer: remote(60, "x"),
                 },
-                t0()
+                t0(),
+                WALL
             )
             .is_empty());
+    }
+
+    fn remote_from(e: &mut SyncEngine, from: DeviceId, offer: Offer) -> Vec<SyncEffect> {
+        e.handle(SyncInput::Remote { from, offer }, t0(), WALL)
+    }
+
+    fn offer_with(clock: u64, id: u8) -> Offer {
+        Offer {
+            id: vec![id; 16],
+            clock,
+            text: Some(format!("t{clock}-{id}")),
+        }
+    }
+
+    #[test]
+    fn huge_remote_clock_is_malformed_and_does_not_panic() {
+        let mut e = engine();
+        let fx = remote_from(&mut e, PEER_LO, offer_with(u64::MAX, 1));
+        assert_eq!(fx, vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]);
+        let fx = e.handle(SyncInput::Local(local(1, "still works")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL));
+    }
+
+    #[test]
+    fn clock_at_skew_bound_is_accepted() {
+        let mut e = engine();
+        let fx = remote_from(&mut e, PEER_LO, offer_with(WALL + MAX_CLOCK_SKEW_MS, 1));
+        assert!(matches!(&fx[..], [SyncEffect::Write { .. }, ..]));
+        let mut e = engine();
+        let fx = remote_from(&mut e, PEER_LO, offer_with(WALL + MAX_CLOCK_SKEW_MS + 1, 1));
+        assert_eq!(fx, vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]);
+    }
+
+    #[test]
+    fn paused_offers_still_advance_the_clock() {
+        let mut e = engine();
+        e.handle(SyncInput::SetPaused(true), t0(), WALL);
+        assert_eq!(
+            remote_from(&mut e, PEER_LO, offer_with(WALL + 5000, 1)),
+            vec![]
+        );
+        e.handle(SyncInput::SetPaused(false), t0(), WALL);
+        let fx = e.handle(SyncInput::Local(local(1, "x")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL + 5001));
+    }
+
+    #[test]
+    fn restarted_engine_beats_old_content_via_wall_clock() {
+        // A fresh engine (logical clock back to 0) still orders after older content.
+        let mut fresh = engine();
+        let fx = fresh.handle(SyncInput::Local(local(1, "after restart")), t0(), WALL + 10);
+        let [SyncEffect::Broadcast(o)] = &fx[..] else {
+            panic!("expected a broadcast")
+        };
+        assert_eq!(o.clock, WALL + 10);
+        let mut holder = engine();
+        remote_from(&mut holder, PEER_HI, offer_with(WALL, 3));
+        let fx = remote_from(&mut holder, ME, o.clone());
+        assert!(matches!(&fx[..], [SyncEffect::Write { .. }, ..]));
+    }
+
+    #[test]
+    fn same_clock_same_author_tiebreaks_on_offer_id() {
+        let (a, b) = (offer_with(WALL, 1), offer_with(WALL, 2));
+        let mut e1 = engine();
+        assert!(!remote_from(&mut e1, PEER_LO, a.clone()).is_empty());
+        assert!(!remote_from(&mut e1, PEER_LO, b.clone()).is_empty());
+        let mut e2 = engine();
+        assert!(!remote_from(&mut e2, PEER_LO, b).is_empty());
+        assert_eq!(remote_from(&mut e2, PEER_LO, a), vec![]);
+        assert_eq!(e1.current_key(), e2.current_key());
+        assert_eq!(e1.current_key().map(|k| k.2), Some([2; 16]));
+    }
+
+    #[test]
+    fn filtered_local_copy_keeps_the_ordering_key() {
+        let mut e = engine();
+        remote_from(&mut e, PEER_HI, offer_with(WALL + 10, 1));
+        let secret = ClipboardSnapshot {
+            owner_exe: Some("KeePass.exe".into()),
+            ..local(2, "pw")
+        };
+        e.handle(SyncInput::Local(secret), t0(), WALL);
+        assert_eq!(
+            remote_from(&mut e, PEER_LO, offer_with(WALL + 9, 1)),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn engines_converge_whatever_the_delivery_order() {
+        let offers = [
+            (PEER_LO, offer_with(WALL + 3, 1)),
+            (PEER_HI, offer_with(WALL + 3, 1)),
+            (PEER_LO, offer_with(WALL + 5, 4)),
+            (PEER_LO, offer_with(WALL + 5, 2)),
+            (PEER_HI, offer_with(WALL + 2, 9)),
+        ];
+        let orders: [[usize; 5]; 4] = [
+            [0, 1, 2, 3, 4],
+            [4, 3, 2, 1, 0],
+            [2, 0, 4, 3, 1],
+            [3, 2, 1, 4, 0],
+        ];
+        let mut finals = vec![];
+        for order in orders {
+            let mut e = engine();
+            for i in order {
+                let (from, offer) = offers[i].clone();
+                remote_from(&mut e, from, offer);
+            }
+            finals.push(e.current_key());
+        }
+        assert!(finals.iter().all(|k| *k == finals[0]));
+        assert_eq!(finals[0], Some((WALL + 5, PEER_LO, [4; 16])));
     }
 }
