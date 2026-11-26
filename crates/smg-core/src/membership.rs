@@ -3,8 +3,23 @@
 //! The log is an unordered set of signed entries (`Genesis`, `Add`, `Revoke`).
 //! Every peer-supplied entry is validated (lengths, payload decoding, signature
 //! over `b"smg-entry/1" || payload`) before it is stored, and the derived state
-//! (admitted and active members) is a pure function of the stored set, so the
-//! result never depends on merge order.
+//! is a pure function of the stored set, so the result never depends on merge order.
+//!
+//! The group is defined by the first Genesis known (on an empty log: the smallest
+//! valid Genesis by full entry key); its signer is the founder. Entries of other
+//! groups, and any other Genesis, are ignored. Validity is stratified and grounded:
+//!
+//! 1. `A` = closure from the founder over all stored `Add`s whose signer is in `A`
+//!    (revocations ignored in this step).
+//! 2. `Rv` = subjects of `Revoke`s whose signer is in `A` and differs from the
+//!    subject. Self-revokes are ignored entirely, including their `keeps`.
+//! 3. An `Add` is valid iff its signer is in `A` and either the signer is not in
+//!    `Rv`, or the subject is in the `keeps` of some `Revoke` targeting that signer
+//!    whose own signer is not in `Rv`.
+//! 4. `A'` = closure from the founder over valid `Add`s only.
+//! 5. Active members = `A' \ Rv` (the founder included, unless revoked).
+//!
+//! There is no iteration to a fixed point: each step uses only the previous ones.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -39,6 +54,8 @@ pub enum MembershipError {
     SelfRevoke,
     LastPeer,
     GroupFull,
+    /// The subject has been revoked from this group and cannot be added again.
+    Revoked,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -100,7 +117,10 @@ struct Group {
 /// State derived from the entry set.
 #[derive(Clone, Debug, Default)]
 struct Derived {
-    admitted: BTreeSet<DeviceId>,
+    /// `Rv`: subjects of revokes that count.
+    revoked: BTreeSet<DeviceId>,
+    /// Valid adds (step 3) as (signer, subject), in entry order.
+    valid_adds: Vec<(DeviceId, DeviceId)>,
     /// Active members, sorted by id.
     active: BTreeMap<DeviceId, MemberInfo>,
 }
@@ -193,12 +213,18 @@ impl Membership {
         m
     }
 
-    /// Loads `membership.pb` from `dir`. Missing or unreadable file → empty;
-    /// corrupt file → quarantined (`membership.pb.corrupt`) and empty.
-    pub fn load(dir: &Path) -> Self {
+    /// Loads `membership.pb` from `dir`.
+    ///
+    /// Missing file → `Ok(empty)`. Undecodable content (or entries yielding no
+    /// valid group) → the file is quarantined (`membership.pb.corrupt`) and
+    /// `Ok(empty)` is returned. Any other I/O error, including a failed
+    /// quarantine, is returned so that a later `save` cannot destroy the file.
+    pub fn load(dir: &Path) -> io::Result<Self> {
         let path = dir.join(FILE_NAME);
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Self::empty();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::empty()),
+            Err(e) => return Err(e),
         };
         let decoded = MembershipSync::decode(bytes.as_slice());
         let m = match &decoded {
@@ -210,9 +236,9 @@ impl Membership {
             Ok(sync) => !sync.entries.is_empty() && m.group.is_none(),
         };
         if corrupt {
-            let _ = quarantine(&path);
+            quarantine(&path)?;
         }
-        m
+        Ok(m)
     }
 
     pub fn save(&self, dir: &Path) -> io::Result<()> {
@@ -236,16 +262,16 @@ impl Membership {
     pub fn merge(&mut self, entries: Vec<SignedEntry>) -> MergeOutcome {
         let checked: Vec<Checked> = entries.iter().filter_map(check).collect();
         if self.group.is_none() {
-            // The group is defined by the smallest valid Genesis (created_ms, payload).
+            // The group is defined by the smallest valid Genesis by full entry key
+            // (created_ms, payload, signer, signature): a total order, so the choice
+            // does not depend on input order.
             self.group = checked
                 .iter()
                 .filter_map(|c| match &c.parsed {
                     Parsed::Genesis { founder_name } => Some((c, founder_name)),
                     _ => None,
                 })
-                .min_by(|(x, _), (y, _)| {
-                    (x.key.created_ms, &x.key.payload).cmp(&(y.key.created_ms, &y.key.payload))
-                })
+                .min_by(|(x, _), (y, _)| x.key.cmp(&y.key))
                 .map(|(c, founder_name)| Group {
                     id: c.group_id,
                     founder: c.key.signer,
@@ -308,6 +334,9 @@ impl Membership {
         if self.is_active(&subject) {
             return Ok(());
         }
+        if self.derived.revoked.contains(&subject) {
+            return Err(MembershipError::Revoked);
+        }
         if self.derived.active.len() >= MAX_MEMBERS {
             return Err(MembershipError::GroupFull);
         }
@@ -347,13 +376,14 @@ impl Membership {
             return Err(MembershipError::LastPeer);
         }
         // Keep every active machine that the subject validly introduced.
-        let revocations = self.revocations(&self.derived.admitted);
         let keeps: BTreeSet<DeviceId> = self
-            .valid_adds(&self.derived.admitted, &revocations)
-            .filter(|(signer, add_subject, _)| {
-                *signer == subject && self.is_active(add_subject) && *add_subject != subject
+            .derived
+            .valid_adds
+            .iter()
+            .filter(|(signer, add_subject)| {
+                *signer == subject && *add_subject != subject && self.is_active(add_subject)
             })
-            .map(|(_, s, _)| s)
+            .map(|&(_, s)| s)
             .collect();
         let entry = sign(
             identity,
@@ -370,101 +400,68 @@ impl Membership {
         Ok(())
     }
 
-    /// Valid revokes given an admitted set: subject → union of their `keeps`.
-    fn revocations(&self, admitted: &BTreeSet<DeviceId>) -> BTreeMap<DeviceId, BTreeSet<DeviceId>> {
-        let mut out: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
-        for (key, parsed) in &self.entries {
-            if let Parsed::Revoke { subject, keeps } = parsed {
-                if admitted.contains(&key.signer) {
-                    out.entry(*subject)
-                        .or_default()
-                        .extend(keeps.iter().copied());
-                }
-            }
-        }
-        out
-    }
-
-    /// Valid adds (signer, subject, name) given an admitted set and its revocations,
-    /// in entry order (created_ms, then payload).
-    fn valid_adds<'a>(
-        &'a self,
-        admitted: &'a BTreeSet<DeviceId>,
-        revocations: &'a BTreeMap<DeviceId, BTreeSet<DeviceId>>,
-    ) -> impl Iterator<Item = (DeviceId, DeviceId, &'a str)> + 'a {
-        self.entries
-            .iter()
-            .filter_map(move |(key, parsed)| match parsed {
-                Parsed::Add { subject, name } => {
-                    let signer_ok = admitted.contains(&key.signer)
-                        && revocations
-                            .get(&key.signer)
-                            .is_none_or(|keeps| keeps.contains(subject));
-                    signer_ok.then_some((key.signer, *subject, name.as_str()))
-                }
-                _ => None,
-            })
-    }
-
-    /// One application of the admission rule.
-    fn step(&self, founder: DeviceId, admitted: &BTreeSet<DeviceId>) -> BTreeSet<DeviceId> {
-        let revocations = self.revocations(admitted);
-        let mut next: BTreeSet<DeviceId> = self
-            .valid_adds(admitted, &revocations)
-            .map(|(_, s, _)| s)
-            .collect();
-        next.insert(founder);
-        next
-    }
-
-    /// Computes the admitted set as a fixed point, then the active members.
-    ///
-    /// The admission rule is not monotone (a revocation can invalidate adds that
-    /// made its own signer admitted). Iteration starts from `{founder}`; if it
-    /// cycles instead of converging, the intersection of the cycle is taken, then
-    /// shrunk until every remaining member is justified by a valid add. The
-    /// result is a pure function of the entry set.
+    /// Computes the active members with the stratified rules of the module doc.
     fn recompute(&mut self) {
         let Some(group) = self.group.clone() else {
             self.derived = Derived::default();
             return;
         };
         let founder = group.founder;
-        let mut history: Vec<BTreeSet<DeviceId>> = vec![BTreeSet::from([founder])];
-        let cap = 2 * self.entries.len() + 4;
-        let mut admitted = loop {
-            let last = history.last().expect("history is never empty");
-            let next = self.step(founder, last);
-            if let Some(pos) = history.iter().position(|h| *h == next) {
-                break history[pos..]
-                    .iter()
-                    .skip(1)
-                    .fold(history[pos].clone(), |acc, h| &acc & h);
+
+        // Stored adds and revokes, in entry order (created_ms, then full key).
+        let mut adds: Vec<(DeviceId, DeviceId, &str)> = Vec::new();
+        let mut revokes: Vec<(DeviceId, DeviceId, &BTreeSet<DeviceId>)> = Vec::new();
+        for (key, parsed) in &self.entries {
+            match parsed {
+                Parsed::Add { subject, name } => adds.push((key.signer, *subject, name)),
+                Parsed::Revoke { subject, keeps } => revokes.push((key.signer, *subject, keeps)),
+                Parsed::Genesis { .. } => {}
             }
-            if history.len() >= cap {
-                // Unreachable in practice; fall back to the most conservative answer.
-                break BTreeSet::from([founder]);
-            }
-            history.push(next);
-        };
-        loop {
-            let shrunk = &self.step(founder, &admitted) & &admitted;
-            if shrunk == admitted {
-                break;
-            }
-            admitted = shrunk;
         }
 
-        let revocations = self.revocations(&admitted);
-        let revoked: BTreeSet<DeviceId> = revocations.keys().copied().collect();
-        // Earliest valid add per subject (entries iterate by created_ms, then payload).
-        let mut first_add: BTreeMap<DeviceId, (DeviceId, String)> = BTreeMap::new();
-        for (signer, subject, name) in self.valid_adds(&admitted, &revocations) {
-            first_add
-                .entry(subject)
-                .or_insert_with(|| (signer, name.to_string()));
+        // 1. A: closure over all adds, revocations ignored.
+        let a = closure(founder, adds.iter().map(|&(s, t, _)| (s, t)));
+
+        // 2. Rv: revokes by a member of A, self-revokes ignored entirely.
+        let counted: Vec<_> = revokes
+            .iter()
+            .filter(|(signer, subject, _)| a.contains(signer) && signer != subject)
+            .collect();
+        let revoked: BTreeSet<DeviceId> = counted.iter().map(|&&(_, subject, _)| subject).collect();
+        // Keeps granted by revokers that are not themselves revoked: target → kept.
+        let mut kept: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
+        for &&(signer, subject, keeps) in &counted {
+            if !revoked.contains(&signer) {
+                kept.entry(subject)
+                    .or_default()
+                    .extend(keeps.iter().copied());
+            }
         }
-        let active = admitted
+
+        // 3. Valid adds.
+        let valid: Vec<(DeviceId, DeviceId, &str)> = adds
+            .iter()
+            .copied()
+            .filter(|(signer, subject, _)| {
+                a.contains(signer)
+                    && (!revoked.contains(signer)
+                        || kept.get(signer).is_some_and(|k| k.contains(subject)))
+            })
+            .collect();
+
+        // 4. A': closure over valid adds only.
+        let grounded = closure(founder, valid.iter().map(|&(s, t, _)| (s, t)));
+
+        // Earliest valid add per subject whose signer is grounded.
+        let mut first_add: BTreeMap<DeviceId, (DeviceId, &str)> = BTreeMap::new();
+        for &(signer, subject, name) in &valid {
+            if grounded.contains(&signer) {
+                first_add.entry(subject).or_insert((signer, name));
+            }
+        }
+
+        // 5. Active = A' \ Rv.
+        let active = grounded
             .iter()
             .filter(|id| !revoked.contains(id))
             .filter_map(|&id| {
@@ -476,11 +473,11 @@ impl Membership {
                         introducer_revoked: false,
                     }
                 } else {
-                    // Always present after the shrink loop above; skipped defensively.
-                    let (introducer, name) = first_add.get(&id).cloned()?;
+                    // Every non-founder of A' has a valid add from a member of A'.
+                    let &(introducer, name) = first_add.get(&id)?;
                     MemberInfo {
                         id,
-                        name,
+                        name: name.to_string(),
                         introduced_by: Some(introducer),
                         introducer_revoked: revoked.contains(&introducer),
                     }
@@ -488,8 +485,34 @@ impl Membership {
                 Some((id, info))
             })
             .collect();
-        self.derived = Derived { admitted, active };
+        let valid_adds = valid.iter().map(|&(s, t, _)| (s, t)).collect();
+        self.derived = Derived {
+            revoked,
+            valid_adds,
+            active,
+        };
     }
+}
+
+/// Members reachable from `founder` through `(signer, subject)` edges.
+fn closure(
+    founder: DeviceId,
+    edges: impl Iterator<Item = (DeviceId, DeviceId)>,
+) -> BTreeSet<DeviceId> {
+    let mut by_signer: BTreeMap<DeviceId, Vec<DeviceId>> = BTreeMap::new();
+    for (signer, subject) in edges {
+        by_signer.entry(signer).or_default().push(subject);
+    }
+    let mut reached = BTreeSet::from([founder]);
+    let mut stack = vec![founder];
+    while let Some(id) = stack.pop() {
+        for &subject in by_signer.get(&id).into_iter().flatten() {
+            if reached.insert(subject) {
+                stack.push(subject);
+            }
+        }
+    }
+    reached
 }
 
 #[cfg(test)]
@@ -631,7 +654,7 @@ mod tests {
     fn corrupted_log_is_quarantined() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("membership.pb"), [0xff; 40]).unwrap();
-        assert_eq!(Membership::load(dir.path()).group_id(), None);
+        assert_eq!(Membership::load(dir.path()).unwrap().group_id(), None);
         assert!(dir.path().join("membership.pb.corrupt").exists());
     }
 
@@ -641,7 +664,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = Membership::create_group(&a, "pc-a", 1);
         m.save(dir.path()).unwrap();
-        assert_eq!(Membership::load(dir.path()).group_id(), m.group_id());
+        assert_eq!(
+            Membership::load(dir.path()).unwrap().group_id(),
+            m.group_id()
+        );
     }
 
     // --- Additional hardening tests (beyond the brief) ---
@@ -768,8 +794,9 @@ mod tests {
 
     #[test]
     fn self_undermining_revoke_resolves_deterministically() {
-        // c, introduced by b, revokes b without keeping itself (a modified client):
-        // naive iteration oscillates; the result must be conservative and stable.
+        // c, introduced by b, revokes b without keeping itself (a modified client).
+        // Under the grounded rules, c is in A so its revoke of b counts; b's add of c
+        // is then invalid, so c is not grounded either. Only a remains.
         let (a, b, c, _) = ids();
         let mut m = Membership::create_group(&a, "pc-a", 1);
         m.add(&a, b.device_id(), "pc-b", 2).unwrap();
@@ -790,9 +817,221 @@ mod tests {
         all.push(rogue);
         let forward = Membership::from_entries(all.clone());
         let backward = Membership::from_entries(all.into_iter().rev().collect());
-        assert!(forward.is_active(&b.device_id()));
-        assert!(!forward.is_active(&c.device_id()));
+        assert_eq!(active_set(&forward), BTreeSet::from([a.device_id()]));
         assert_eq!(forward.active_members(), backward.active_members());
+    }
+
+    // --- Fix round 1: grounded validity rules ---
+
+    fn active_set(m: &Membership) -> BTreeSet<DeviceId> {
+        m.active_members().into_iter().map(|x| x.id).collect()
+    }
+
+    fn add_e(signer: &Identity, gid: &GroupId, ms: u64, subject: &Identity) -> SignedEntry {
+        sign_entry(
+            signer,
+            &Entry {
+                group_id: gid.to_vec(),
+                created_ms: ms,
+                kind: Some(Kind::Add(Add {
+                    subject: subject.device_id().0.to_vec(),
+                    subject_name: "n".into(),
+                })),
+            },
+        )
+    }
+
+    fn revoke_e(
+        signer: &Identity,
+        gid: &GroupId,
+        ms: u64,
+        subject: &Identity,
+        keeps: &[&Identity],
+    ) -> SignedEntry {
+        sign_entry(
+            signer,
+            &Entry {
+                group_id: gid.to_vec(),
+                created_ms: ms,
+                kind: Some(Kind::Revoke(Revoke {
+                    subject: subject.device_id().0.to_vec(),
+                    keeps: keeps.iter().map(|k| k.device_id().0.to_vec()).collect(),
+                })),
+            },
+        )
+    }
+
+    /// A group founded by `a`, plus the given entries, loaded in both orders.
+    fn build(a: &Identity, extra: impl FnOnce(&GroupId) -> Vec<SignedEntry>) -> Membership {
+        let base = Membership::create_group(a, "pc-a", 1);
+        let gid = base.group_id().unwrap();
+        let mut all = base.entries();
+        all.extend(extra(&gid));
+        let forward = Membership::from_entries(all.clone());
+        let backward = Membership::from_entries(all.into_iter().rev().collect());
+        assert_eq!(forward.active_members(), backward.active_members());
+        forward
+    }
+
+    #[test]
+    fn self_revoke_with_keeps_cannot_admit_outsiders() {
+        let (a, b, r, evil) = ids();
+        let m = build(&a, |g| {
+            vec![
+                add_e(&a, g, 2, &b),
+                add_e(&a, g, 3, &r),
+                revoke_e(&a, g, 4, &r, &[]),
+                revoke_e(&r, g, 5, &r, &[&evil]),
+                add_e(&r, g, 6, &evil),
+            ]
+        });
+        assert!(!m.is_active(&evil.device_id()));
+        assert!(!m.is_active(&r.device_id()));
+        assert_eq!(
+            active_set(&m),
+            BTreeSet::from([a.device_id(), b.device_id()])
+        );
+    }
+
+    #[test]
+    fn revoked_machines_cannot_keep_each_other() {
+        let (a, b, r1, r2) = ids();
+        let (e1, e2) = (Identity::generate("e1"), Identity::generate("e2"));
+        let m = build(&a, |g| {
+            vec![
+                add_e(&a, g, 2, &b),
+                add_e(&a, g, 3, &r1),
+                add_e(&a, g, 4, &r2),
+                revoke_e(&a, g, 5, &r1, &[]),
+                revoke_e(&a, g, 6, &r2, &[]),
+                revoke_e(&r1, g, 7, &r2, &[&e2]),
+                revoke_e(&r2, g, 8, &r1, &[&e1]),
+                add_e(&r1, g, 9, &e1),
+                add_e(&r2, g, 10, &e2),
+            ]
+        });
+        assert!(!m.is_active(&e1.device_id()));
+        assert!(!m.is_active(&e2.device_id()));
+        assert_eq!(
+            active_set(&m),
+            BTreeSet::from([a.device_id(), b.device_id()])
+        );
+    }
+
+    #[test]
+    fn genesis_tie_break_is_order_independent() {
+        let (a, c, ..) = ids();
+        let ga = Membership::create_group(&a, "pc-a", 1).entries().remove(0);
+        // The same Genesis payload re-signed by another key is a distinct valid Genesis.
+        let mut msg = b"smg-entry/1".to_vec();
+        msg.extend_from_slice(&ga.payload);
+        let gc = SignedEntry {
+            payload: ga.payload.clone(),
+            signer: c.device_id().0.to_vec(),
+            signature: c.sign(&msg).to_vec(),
+        };
+        let x = Membership::from_entries(vec![ga.clone(), gc.clone()]);
+        let y = Membership::from_entries(vec![gc, ga]);
+        let expected = a.device_id().min(c.device_id());
+        assert_eq!(active_set(&x), BTreeSet::from([expected]));
+        assert_eq!(x.active_members(), y.active_members());
+        assert_eq!(x.entries(), y.entries());
+    }
+
+    #[test]
+    fn revoked_machine_is_never_reinstated() {
+        let (a, b, c, r) = ids();
+        let x = Identity::generate("x");
+        let m = build(&a, |g| {
+            vec![
+                add_e(&a, g, 2, &b),
+                add_e(&a, g, 3, &c),
+                add_e(&b, g, 4, &r),
+                add_e(&c, g, 5, &x),
+                revoke_e(&x, g, 6, &r, &[]),
+                revoke_e(&r, g, 7, &c, &[]),
+            ]
+        });
+        assert_eq!(
+            active_set(&m),
+            BTreeSet::from([a.device_id(), b.device_id()])
+        );
+    }
+
+    #[test]
+    fn circular_adds_are_not_grounded() {
+        let (a, p, b, c) = ids();
+        let (x, y) = (Identity::generate("x"), Identity::generate("y"));
+        let m = build(&a, |g| {
+            vec![
+                add_e(&a, g, 2, &p),
+                add_e(&p, g, 3, &b),
+                add_e(&b, g, 4, &c),
+                add_e(&b, g, 5, &x),
+                add_e(&x, g, 6, &y),
+                add_e(&y, g, 7, &x),
+                revoke_e(&c, g, 8, &p, &[]),
+            ]
+        });
+        assert_eq!(active_set(&m), BTreeSet::from([a.device_id()]));
+    }
+
+    #[test]
+    fn adding_a_revoked_machine_is_refused() {
+        let (a, b, c, _) = ids();
+        let mut m = Membership::create_group(&a, "pc-a", 1);
+        m.add(&a, b.device_id(), "pc-b", 2).unwrap();
+        m.add(&a, c.device_id(), "pc-c", 3).unwrap();
+        m.revoke(&a, b.device_id(), 4).unwrap();
+        assert_eq!(
+            m.add(&a, b.device_id(), "pc-b", 5),
+            Err(MembershipError::Revoked)
+        );
+        assert!(!m.is_active(&b.device_id()));
+    }
+
+    #[test]
+    fn three_batches_in_different_sequences_agree() {
+        let (a, b, c, d) = ids();
+        let e = Identity::generate("e");
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let batch1 = {
+            let mut v = base.entries();
+            v.extend([add_e(&a, &g, 2, &b), add_e(&a, &g, 3, &c)]);
+            v
+        };
+        let batch2 = vec![add_e(&b, &g, 4, &d), revoke_e(&a, &g, 5, &b, &[&d])];
+        let batch3 = vec![add_e(&b, &g, 6, &e), add_e(&c, &g, 7, &e)];
+        let mut x = Membership::from_entries(batch1.clone());
+        x.merge(batch2.clone());
+        x.merge(batch3.clone());
+        let mut y = Membership::from_entries(batch1);
+        y.merge(batch3);
+        y.merge(batch2);
+        assert_eq!(x.active_members(), y.active_members());
+        assert_eq!(x.entries(), y.entries());
+        assert_eq!(
+            active_set(&x),
+            BTreeSet::from([a.device_id(), c.device_id(), d.device_id(), e.device_id()])
+        );
+        let e_info = x
+            .active_members()
+            .into_iter()
+            .find(|m| m.id == e.device_id())
+            .unwrap();
+        assert_eq!(e_info.introduced_by, Some(c.device_id()));
+    }
+
+    #[test]
+    fn load_reports_non_notfound_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in place of the file: reading it fails with an error other than NotFound.
+        std::fs::create_dir(dir.path().join("membership.pb")).unwrap();
+        assert!(Membership::load(dir.path()).is_err());
+        assert!(dir.path().join("membership.pb").exists());
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(Membership::load(empty.path()).unwrap().group_id(), None);
     }
 
     #[test]
