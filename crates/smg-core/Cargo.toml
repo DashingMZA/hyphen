@@ -10,6 +10,7 @@ test-util = []
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "alloc", "zeroize", "rand_core"] }
 getrandom = "0.4.3"
 hmac = { version = "0.13.0", features = ["zeroize"] }
+mdns-sd = "0.22.0"
 prost = "0.14.6"
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }

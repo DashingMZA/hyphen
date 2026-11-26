@@ -3,6 +3,7 @@
 
 pub mod clipboard;
 pub mod config;
+pub mod discovery;
 pub mod identity;
 pub mod membership;
 pub mod pairing;
