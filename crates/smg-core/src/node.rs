@@ -35,6 +35,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,7 +43,7 @@ use quinn::{Connection, SendStream};
 use smg_proto::v1::envelope::Body;
 use smg_proto::v1::{Envelope, Hello, MembershipSync, SignedEntry};
 use smg_proto::{
-    read_frame, read_frame_max, versions_compatible, write_frame, PROTO_MAJOR, PROTO_MINOR,
+    read_frame_max, versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -617,9 +618,9 @@ impl EarlyFrames {
 }
 
 /// Largest frame read next on a connection: a presenting peer is held to a small
-/// limit until its `Hello`.
-fn next_frame_limit(presentation: bool, hello_seen: bool) -> usize {
-    if presentation && !hello_seen {
+/// limit until its log is accepted (`admitted`), whatever it sent meanwhile.
+fn next_frame_limit(presentation: bool, admitted: bool) -> usize {
+    if presentation && !admitted {
         MAX_PRE_HELLO_FRAME_BYTES
     } else {
         smg_proto::MAX_FRAME_LEN
@@ -640,6 +641,9 @@ struct ConnInfo {
     /// The peer is (or was accepted as) a member: frames may be sent to it.
     /// `false` while an unknown peer's presentation is awaited.
     authorized: bool,
+    /// Shared with the reader: set once the peer is accepted, which lifts the
+    /// small pre-admission frame limit.
+    admitted: Arc<AtomicBool>,
 }
 
 impl ConnInfo {
@@ -1219,6 +1223,7 @@ impl State {
             self.after_merge(peer, outcome);
         }
         info.authorized = true;
+        info.admitted.store(true, Ordering::SeqCst);
         let queued = info.queue(self.sync_envelope()) && info.queue(self.hello());
         if !queued {
             info.conn.close(CLOSE_SLOW.into(), b"too slow");
@@ -1370,11 +1375,12 @@ impl State {
             let _ = tx.try_send(self.sync_envelope());
             let _ = tx.try_send(self.hello());
         }
+        let admitted = Arc::new(AtomicBool::new(authorized));
         self.tasks.spawn(run_conn(
             conn.clone(),
             peer,
             gen,
-            !authorized,
+            (!authorized, Arc::clone(&admitted)),
             (rx, close_rx),
             self.msg_tx.clone(),
         ));
@@ -1389,6 +1395,7 @@ impl State {
                 gen,
                 dial,
                 authorized,
+                admitted,
             },
         );
     }
@@ -1789,12 +1796,12 @@ async fn run_conn(
     conn: Connection,
     peer: DeviceId,
     gen: u64,
-    presentation: bool,
+    (presentation, admitted): (bool, Arc<AtomicBool>),
     out: (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
     tx: mpsc::UnboundedSender<Msg>,
 ) {
     tokio::join!(
-        read_loop(&conn, peer, gen, presentation, &tx),
+        read_loop(&conn, peer, gen, (presentation, &admitted), &tx),
         write_loop(&conn, out)
     );
 }
@@ -1803,7 +1810,7 @@ async fn read_loop(
     conn: &Connection,
     peer: DeviceId,
     gen: u64,
-    presentation: bool,
+    presentation: (bool, &AtomicBool),
     tx: &mpsc::UnboundedSender<Msg>,
 ) {
     let code = read_frames(conn, peer, gen, presentation, tx).await;
@@ -1816,7 +1823,7 @@ async fn read_frames(
     conn: &Connection,
     peer: DeviceId,
     gen: u64,
-    presentation: bool,
+    (presentation, admitted): (bool, &AtomicBool),
     tx: &mpsc::UnboundedSender<Msg>,
 ) -> u32 {
     let (first_wait, first_max, refused) = if presentation {
@@ -1858,14 +1865,18 @@ async fn read_frames(
                     return 0;
                 }
             }
+            Err(FrameError::TooLarge(len)) if presentation && !admitted.load(Ordering::SeqCst) => {
+                tracing::debug!(peer = %peer.short(), len, "frame too large before admission");
+                return refused;
+            }
             Err(e) => {
                 tracing::debug!(peer = %peer.short(), error = %e, "control stream ended");
                 return 0;
             }
         }
-        let limit = next_frame_limit(presentation, hello_seen);
+        let limit = next_frame_limit(presentation, admitted.load(Ordering::SeqCst));
         frame = if hello_seen {
-            read_frame(&mut recv).await
+            read_frame_max(&mut recv, limit).await
         } else {
             match tokio::time::timeout_at(hello_deadline, read_frame_max(&mut recv, limit)).await {
                 Ok(frame) => frame,
@@ -2052,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn presenting_peers_read_small_frames_until_hello() {
+    fn presenting_peers_read_small_frames_until_admitted() {
         assert_eq!(next_frame_limit(true, false), MAX_PRE_HELLO_FRAME_BYTES);
         assert_eq!(next_frame_limit(true, true), smg_proto::MAX_FRAME_LEN);
         assert_eq!(next_frame_limit(false, false), smg_proto::MAX_FRAME_LEN);

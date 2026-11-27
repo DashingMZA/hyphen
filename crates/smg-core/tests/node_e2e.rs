@@ -330,35 +330,118 @@ async fn one_unknown_identity_holds_one_presentation_slot() {
     assert!(conn.close_reason().is_none(), "second identity refused");
 }
 
+/// `n` well-signed Adds of the group `gid` by an outsider (no Add makes it a
+/// member): they change nothing but each costs a signature check.
+fn outsider_padding(gid: &[u8], n: usize) -> Vec<SignedEntry> {
+    use prost::Message;
+    let x = Identity::generate("outsider");
+    (0..n)
+        .map(|i| {
+            let mut subject = [0x5Au8; 32];
+            subject[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let payload = smg_proto::v1::Entry {
+                group_id: gid.to_vec(),
+                created_ms: 100 + i as u64,
+                kind: Some(smg_proto::v1::entry::Kind::Add(smg_proto::v1::Add {
+                    subject: subject.to_vec(),
+                    subject_name: "p".into(),
+                })),
+            }
+            .encode_to_vec();
+            let mut msg = b"smg-entry/1".to_vec();
+            msg.extend_from_slice(&payload);
+            SignedEntry {
+                signature: x.sign(&msg).to_vec(),
+                signer: x.device_id().0.to_vec(),
+                payload,
+            }
+        })
+        .collect()
+}
+
+/// A presenting raw client `d`, admitted by `a`'s log: sends its log, then
+/// `frames`, the log padded with `padding` outsider entries (slower to verify).
+async fn present_then(
+    a: &NodeHandle,
+    da: &Path,
+    d: &Identity,
+    frames: Vec<Envelope>,
+    padding: usize,
+) -> (Transport, quinn::Connection, quinn::SendStream) {
+    let a_identity = Identity::load_or_create(da, &PlainProtector, "a").unwrap();
+    let mut log = Membership::load(da).unwrap();
+    log.add(&a_identity, d.device_id(), "d", 10).unwrap();
+    let raw = Transport::bind(d, localhost()).unwrap();
+    let conn = silent_conn(&raw, a).await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let mut entries = log.entries();
+    entries.extend(outsider_padding(&log.group_id().unwrap(), padding));
+    smg_proto::write_frame(&mut send, &sync_env(entries))
+        .await
+        .unwrap();
+    for env in frames {
+        smg_proto::write_frame(&mut send, &env).await.unwrap();
+    }
+    (raw, conn, send)
+}
+
+fn hello_named(name: String) -> Envelope {
+    Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 1,
+            device_name: name,
+            clock: 0,
+        })),
+    }
+}
+
 #[tokio::test]
 async fn presenting_peer_cannot_send_a_large_frame_before_hello() {
     let (a, _ca, da) = spawn("a").await;
     a.open_pairing().await.unwrap();
-    // d is in a log signed by a, so its presentation is accepted.
-    let a_identity = Identity::load_or_create(da.path(), &PlainProtector, "a").unwrap();
+    // Control: the same flow with a small Hello connects.
+    let ok = Identity::generate("ok");
+    let (_raw_ok, _conn_ok, _send_ok) =
+        present_then(&a, da.path(), &ok, vec![hello_named("ok".into())], 0).await;
+    eventually(Duration::from_secs(5), || connected_to(&a, ok.device_id())).await;
+    // A Hello padded to 100 KiB: above the pre-admission frame limit.
     let d = Identity::generate("d");
-    let mut log = Membership::load(da.path()).unwrap();
-    log.add(&a_identity, d.device_id(), "d", 10).unwrap();
-    let raw = Transport::bind(&d, localhost()).unwrap();
-    let conn = silent_conn(&raw, &a).await;
-    let (mut send, _recv) = conn.open_bi().await.unwrap();
-    smg_proto::write_frame(&mut send, &sync_env(log.entries()))
+    let (_raw, conn, _send) = present_then(
+        &a,
+        da.path(),
+        &d,
+        vec![hello_named("d".repeat(100 * 1024))],
+        0,
+    )
+    .await;
+    let err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
         .await
-        .unwrap();
-    // A Hello padded to 100 KiB: above the pre-Hello frame limit.
-    let hello = Envelope {
-        body: Some(Body::Hello(Hello {
-            proto_major: 1,
-            proto_minor: 1,
-            device_name: "d".repeat(100 * 1024),
-            clock: 0,
-        })),
-    };
-    smg_proto::write_frame(&mut send, &hello).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), conn.closed())
-        .await
-        .expect("oversized pre-Hello frame accepted");
+        .expect("oversized pre-admission frame accepted");
+    assert_eq!(close_code(err), CLOSE_NOT_MEMBER);
     assert!(!connected_to(&a, d.device_id()).await);
+}
+
+#[tokio::test]
+async fn small_hello_does_not_lift_the_limit_before_admission() {
+    let (a, _ca, da) = spawn("a").await;
+    a.open_pairing().await.unwrap();
+    // A small Hello first, then a large frame, all sent before the node could
+    // have admitted the log: the Hello alone must not lift the small limit.
+    let d = Identity::generate("d");
+    let (_raw, conn, _send) = present_then(
+        &a,
+        da.path(),
+        &d,
+        vec![hello_named("d".into()), hello_named("d".repeat(100 * 1024))],
+        // About 900 signature checks: admission comes well after both frames.
+        900,
+    )
+    .await;
+    let err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("large frame after a small Hello accepted before admission");
+    assert_eq!(close_code(err), CLOSE_NOT_MEMBER);
 }
 
 #[tokio::test]
