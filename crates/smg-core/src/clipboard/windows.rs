@@ -21,8 +21,10 @@ pub const PNG_FORMAT: &str = "PNG";
 pub const OPEN_RETRIES: u32 = 5;
 /// Delay between two `OpenClipboard` attempts.
 pub const OPEN_RETRY_DELAY: Duration = Duration::from_millis(20);
-/// Longest wait for the clipboard thread to answer `write_remote` / `expire_text_if_origin`.
-pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for the clipboard thread to answer `write_remote` / `expire_text_if_origin`
+/// (and the other requests): longer than a delayed render, which holds that thread for up
+/// to `RENDER_TIMEOUT`, so a request queued behind a paste still gets its answer.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(RENDER_TIMEOUT.as_secs() + 2);
 
 /// Decodes `CF_UNICODETEXT` bytes: UTF-16LE cut at the first NUL, lossy. Never reads
 /// past `bytes` (an odd trailing byte is ignored). The temporary buffer is wiped.
@@ -60,6 +62,10 @@ enum Slot {
     Origin,
     History,
     Cloud,
+    /// `Preferred DropEffect` (a DWORD, with CF_HDROP).
+    DropEffect,
+    /// CF_HDROP (a DROPFILES block).
+    Hdrop,
     Png,
     Dib,
     Rtf,
@@ -189,9 +195,115 @@ fn kept_png(origin_parsed: bool, png_block: Option<&[u8]>) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
-/// Largest "PNG" block that is read: 2 MiB plus room for `GlobalSize` rounding. The
-/// exact 2 MiB check applies to the PNG once trimmed.
-pub const MAX_PNG_BLOCK_BYTES: usize = crate::config::MAX_INLINE_BYTES + 4096;
+/// Largest "PNG" block that is read: `MAX_TRANSFER_BYTES` (a PNG over the inline budget
+/// is offered on demand) plus room for `GlobalSize` rounding. The exact check applies to
+/// the PNG once trimmed.
+pub const MAX_PNG_BLOCK_BYTES: usize = crate::transfer::MAX_TRANSFER_BYTES as usize + 4096;
+
+/// Registered format telling the paste target to copy (not move) the CF_HDROP files.
+pub const DROP_EFFECT_FORMAT: &str = "Preferred DropEffect";
+/// `DROPEFFECT_COPY`, the `Preferred DropEffect` DWORD we set with CF_HDROP.
+#[cfg_attr(not(windows), allow(dead_code))]
+const DROPEFFECT_COPY: u32 = 1;
+/// Largest CF_HDROP block read.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_HDROP_BYTES: usize = 16 * 1024 * 1024;
+/// Size of the `DROPFILES` header.
+const DROPFILES_HEADER: usize = 20;
+
+/// Longest a paste waits for a delayed format (spec §6.4: 10 s). Same value as the
+/// node's `transfer::RENDER_TIMEOUT`, which `Render` implementations enforce themselves;
+/// kept here so the adapter's own bounds do not depend on the node.
+const RENDER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Extra time the clipboard thread grants a `Render` past `RENDER_TIMEOUT` before it
+/// gives up on it (a render that does not honour its own bound).
+#[cfg_attr(not(windows), allow(dead_code))]
+const RENDER_GRACE: Duration = Duration::from_millis(500);
+
+/// UTF-16 units of a path (no terminator).
+fn path_units(path: &std::path::Path) -> Vec<u16> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().encode_utf16().collect()
+    }
+}
+
+/// A path from its UTF-16 units (unpaired surrogates kept on Windows).
+fn path_from_units(units: &[u16]) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(units).into()
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf16_lossy(units).into()
+    }
+}
+
+/// DROPFILES (20-byte header, pFiles offset, fWide = 1) + NUL-separated UTF-16 paths +
+/// final NUL.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_dropfiles(paths: &[std::path::PathBuf]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DROPFILES_HEADER + 2);
+    out.extend_from_slice(&(DROPFILES_HEADER as u32).to_le_bytes()); // pFiles
+    out.extend_from_slice(&[0; 8]); // pt
+    out.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    out.extend_from_slice(&1u32.to_le_bytes()); // fWide
+    for path in paths {
+        for unit in path_units(path).into_iter().chain([0]) {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// Reverse of `encode_dropfiles`; `None` for ANSI lists (fWide = 0), a bad or misaligned
+/// offset, no terminator or no path. More than `MAX_ENTRIES` paths -> the first
+/// `MAX_ENTRIES` and `truncated = true`. Bytes after the terminator (`GlobalSize`
+/// rounding) are ignored.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_dropfiles(block: &[u8]) -> Option<super::FileDrop> {
+    use crate::transfer::MAX_ENTRIES;
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(block.get(at..at + 4)?.try_into().ok()?))
+    };
+    let start = word(0)? as usize;
+    if word(16)? == 0 || start < DROPFILES_HEADER || start > block.len() || !start.is_multiple_of(2)
+    {
+        return None;
+    }
+    let mut drop = super::FileDrop::default();
+    let mut current: Vec<u16> = Vec::new();
+    for unit in block[start..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+    {
+        if unit != 0 {
+            current.push(unit);
+            continue;
+        }
+        if current.is_empty() {
+            // The final terminator.
+            return (!drop.paths.is_empty()).then_some(drop);
+        }
+        if drop.paths.len() < MAX_ENTRIES {
+            drop.paths.push(path_from_units(&current));
+        } else {
+            drop.truncated = true;
+        }
+        current.clear();
+    }
+    None
+}
 
 /// Outcome of reading a local "PNG" block.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -199,7 +311,7 @@ pub const MAX_PNG_BLOCK_BYTES: usize = crate::config::MAX_INLINE_BYTES + 4096;
 enum PngRead<'a> {
     /// The PNG, trimmed after IEND.
     Image(&'a [u8]),
-    /// Too large to be shared inline.
+    /// Too large to be shared, even on demand.
     Oversized,
     /// Not a complete PNG (the DIB is tried instead).
     Invalid,
@@ -211,7 +323,7 @@ fn read_png_block(block: &[u8]) -> PngRead<'_> {
         return PngRead::Oversized;
     }
     match super::image::trim_png(block) {
-        Some(png) if png.len() > crate::config::MAX_INLINE_BYTES => PngRead::Oversized,
+        Some(png) if png.len() as u64 > crate::transfer::MAX_TRANSFER_BYTES => PngRead::Oversized,
         Some(png) => PngRead::Image(png),
         None => PngRead::Invalid,
     }
@@ -324,7 +436,8 @@ mod imp {
 
     use ::windows::core::{w, HSTRING, PWSTR};
     use ::windows::Win32::Foundation::{
-        CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM,
+        CloseHandle, GlobalFree, SetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WIN32_ERROR,
+        WPARAM,
     };
     use ::windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -335,7 +448,7 @@ mod imp {
     use ::windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
-    use ::windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT};
+    use ::windows::Win32::System::Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
     use ::windows::Win32::System::Threading::{
         GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -344,24 +457,27 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetWindowThreadProcessId, PostMessageW, PostQuitMessage, PostThreadMessageW,
         RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-        WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSW,
+        WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_QUIT,
+        WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
     };
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
     use super::{
-        block_fits, decode_unicode_text, dib_block_oversized, dword_marker_set, expire_plan,
-        join_bounded, kept_png, parse_origin, payloads, read_png_block, read_rich, should_clear,
-        text_block_oversized, write_formats, ExpirePlan, PngRead, Slot, WipedPayloads,
-        CALL_TIMEOUT, DROP_JOIN_TIMEOUT, HTML_FORMAT, OPEN_RETRIES, OPEN_RETRY_DELAY,
-        ORIGIN_FORMAT, PNG_FORMAT, RTF_FORMAT,
+        block_fits, decode_unicode_text, dib_block_oversized, dword_marker_set, encode_dropfiles,
+        expire_plan, join_bounded, kept_png, parse_dropfiles, parse_origin, payloads,
+        read_png_block, read_rich, should_clear, text_block_oversized, write_formats, ExpirePlan,
+        PngRead, Slot, WipedPayloads, CALL_TIMEOUT, DROPEFFECT_COPY, DROP_EFFECT_FORMAT,
+        DROP_JOIN_TIMEOUT, HTML_FORMAT, MAX_HDROP_BYTES, OPEN_RETRIES, OPEN_RETRY_DELAY,
+        ORIGIN_FORMAT, PNG_FORMAT, RENDER_GRACE, RENDER_TIMEOUT, RTF_FORMAT,
     };
     use crate::clipboard::html::{
         parse_cf_html, parse_rtf_block, MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES,
     };
     use crate::clipboard::{
-        Clipboard, ClipboardContent, ClipboardSnapshot, Html, ImageGate, Markers, OfferId,
-        OnDemand, RawImage,
+        Clipboard, ClipboardContent, ClipboardSnapshot, FileDrop, Html, ImageGate, Markers,
+        OfferId, OnDemand, RawImage, Render, RenderKind, Rendered,
     };
+    use crate::transfer::FetchFailure;
 
     /// Posted to the window when a request is waiting in the channel.
     const WM_SMG_REQUEST: u32 = WM_APP + 1;
@@ -374,10 +490,12 @@ mod imp {
     type HookWindow = Arc<Mutex<isize>>;
 
     enum Request {
-        /// `payloads` is non-empty, encoded by the caller (see `write_remote`).
+        /// `payloads` (encoded by the caller, see `write_remote`) and `delayed` are not
+        /// both empty.
         Write {
             offer: OfferId,
             payloads: WipedPayloads,
+            delayed: Option<DelayedSpec>,
             reply: mpsc::Sender<io::Result<u32>>,
         },
         /// `offer: None` clears whatever offer the origin format names.
@@ -385,6 +503,111 @@ mod imp {
             offer: Option<OfferId>,
             reply: mpsc::Sender<io::Result<bool>>,
         },
+        /// `clear_unrendered`.
+        ClearUnrendered {
+            reply: mpsc::Sender<io::Result<bool>>,
+        },
+    }
+
+    /// The delayed formats a write declares (at least one kind).
+    struct DelayedSpec {
+        files: bool,
+        image: bool,
+        render: Arc<dyn Render>,
+    }
+
+    /// Delayed formats declared for our current offer. Set right after the write that
+    /// declared them, dropped on `WM_DESTROYCLIPBOARD` (someone else, or our own next
+    /// `EmptyClipboard`, replaced the content) and `WM_RENDERALLFORMATS`.
+    #[derive(Clone)]
+    struct Deferred {
+        offer: OfferId,
+        files: bool,
+        image: bool,
+        /// Declared formats already rendered (their data is on the clipboard).
+        rendered: Vec<u32>,
+        render: Arc<dyn Render>,
+    }
+
+    /// Formats to declare with NULL data, in order: CF_HDROP; PNG then CF_DIBV5.
+    fn deferred_formats(files: bool, image: bool, f: &Formats) -> Vec<u32> {
+        let mut out = Vec::with_capacity(3);
+        if files {
+            out.push(CF_HDROP.0 as u32);
+        }
+        if image {
+            out.push(f.png);
+            out.push(CF_DIBV5.0 as u32);
+        }
+        out
+    }
+
+    /// `WM_RENDERALLFORMATS` / `clear_unrendered`: empty only if something declared is
+    /// unrendered.
+    fn must_empty(d: Option<&Deferred>, formats: &Formats) -> bool {
+        d.is_some_and(|d| {
+            deferred_formats(d.files, d.image, formats)
+                .iter()
+                .any(|fmt| !d.rendered.contains(fmt))
+        })
+    }
+
+    /// What `write_remote_on_demand` hands to the clipboard thread: the inline payloads,
+    /// plus `Preferred DropEffect` and CF_HDROP for immediate files (the drop effect
+    /// alone for delayed files: CF_HDROP is declared), and the delayed kinds. A delayed
+    /// image replaces any inline one. Nothing at all: `InvalidData`.
+    fn on_demand_parts(
+        content: &ClipboardContent,
+        on_demand: OnDemand,
+    ) -> io::Result<(WipedPayloads, Option<DelayedSpec>)> {
+        let mut payloads = WipedPayloads(payloads(content));
+        let drop_effect = || (Slot::DropEffect, DROPEFFECT_COPY.to_le_bytes().to_vec());
+        let delayed = match on_demand {
+            OnDemand::Files(paths) => {
+                if !paths.is_empty() {
+                    payloads.0.push(drop_effect());
+                    payloads.0.push((Slot::Hdrop, encode_dropfiles(&paths)));
+                }
+                None
+            }
+            OnDemand::Deferred {
+                files,
+                image,
+                render,
+            } => {
+                if files {
+                    payloads.0.push(drop_effect());
+                }
+                if image {
+                    payloads
+                        .0
+                        .retain(|(s, _)| !matches!(s, Slot::Png | Slot::Dib));
+                }
+                (files || image).then_some(DelayedSpec {
+                    files,
+                    image,
+                    render,
+                })
+            }
+        };
+        if payloads.0.is_empty() && delayed.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "nothing to write to the clipboard",
+            ));
+        }
+        Ok((payloads, delayed))
+    }
+
+    /// The kind a delayed format renders from.
+    fn render_kind(fmt: u32, f: &Formats) -> Option<RenderKind> {
+        if fmt == CF_HDROP.0 as u32 {
+            Some(RenderKind::Files)
+        } else if fmt == f.png || fmt == CF_DIBV5.0 as u32 {
+            Some(RenderKind::Image)
+        } else {
+            None
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -397,6 +620,7 @@ mod imp {
         html: u32,
         rtf: u32,
         png: u32,
+        drop_effect: u32,
     }
 
     impl Formats {
@@ -405,6 +629,8 @@ mod imp {
                 Slot::Origin => self.origin,
                 Slot::History => self.history,
                 Slot::Cloud => self.cloud,
+                Slot::DropEffect => self.drop_effect,
+                Slot::Hdrop => CF_HDROP.0 as u32,
                 Slot::Png => self.png,
                 Slot::Dib => CF_DIBV5.0 as u32,
                 Slot::Rtf => self.rtf,
@@ -432,6 +658,7 @@ mod imp {
                 html: reg(HTML_FORMAT)?,
                 rtf: reg(RTF_FORMAT)?,
                 png: reg(PNG_FORMAT)?,
+                drop_effect: reg(DROP_EFFECT_FORMAT)?,
             })
         }
     }
@@ -449,6 +676,15 @@ mod imp {
         /// Sequence number of the last change reported in full (not deferred): a
         /// re-read finding it again has nothing new to report.
         last_complete_seq: Cell<Option<u32>>,
+        /// Never locked across a Win32 call (it may re-enter the window procedure,
+        /// e.g. `EmptyClipboard` sends `WM_DESTROYCLIPBOARD`) nor across `render`.
+        deferred: Mutex<Option<Deferred>>,
+    }
+
+    impl ThreadState {
+        fn deferred(&self) -> std::sync::MutexGuard<'_, Option<Deferred>> {
+            self.deferred.lock().unwrap_or_else(PoisonError::into_inner)
+        }
     }
 
     thread_local! {
@@ -610,13 +846,16 @@ mod imp {
             self.call(|reply| Request::Write {
                 offer,
                 payloads,
+                delayed: None,
                 reply,
             })
         }
 
         /// Removes the text-like parts if the clipboard still holds this offer: emptied,
-        /// then (when it has a valid PNG) the image is put back with the same origin and
-        /// privacy markers, in the same clipboard session. Emptying is itself a clipboard
+        /// then its image and on-demand formats are put back with the same origin and
+        /// privacy markers, in the same clipboard session (rendered ones with their data,
+        /// still delayed ones declared again: nothing is rendered by an expiry). With
+        /// nothing to keep the clipboard stays empty. Emptying is itself a clipboard
         /// change: watchers then get a snapshot of what is left.
         fn expire_text_if_origin(&self, offer: OfferId) -> io::Result<bool> {
             self.call(|reply| Request::Clear {
@@ -631,25 +870,30 @@ mod imp {
             self.call(|reply| Request::Clear { offer: None, reply })
         }
 
-        /// Not yet supported by this adapter (delayed rendering comes later).
+        /// Like `write_remote` (inline payloads encoded here), plus a real CF_HDROP for
+        /// `Files` or the delayed formats for `Deferred` (declared with no data; Windows
+        /// asks for them with `WM_RENDERFORMAT` on the first paste), and
+        /// `Preferred DropEffect = DROPEFFECT_COPY` whenever CF_HDROP is written or
+        /// declared. Nothing to write at all (`InvalidData`) leaves the clipboard untouched.
         fn write_remote_on_demand(
             &self,
-            _offer: OfferId,
-            _content: &ClipboardContent,
-            _on_demand: OnDemand,
+            offer: OfferId,
+            content: &ClipboardContent,
+            on_demand: OnDemand,
         ) -> io::Result<u32> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "on-demand clipboard writes are not supported yet",
-            ))
+            let (payloads, delayed) = on_demand_parts(content, on_demand)?;
+            self.call(|reply| Request::Write {
+                offer,
+                payloads,
+                delayed,
+                reply,
+            })
         }
 
-        /// Not yet supported by this adapter (delayed rendering comes later).
+        /// Empties the clipboard if it holds our offer with a declared delayed format
+        /// not rendered yet (and we still own it); never renders.
         fn clear_unrendered(&self) -> io::Result<bool> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "delayed clipboard formats are not supported yet",
-            ))
+            self.call(|reply| Request::ClearUnrendered { reply })
         }
 
         /// Held from the copy of an image block until the node releases that raw
@@ -693,6 +937,7 @@ mod imp {
                 gate,
                 hook_window: hook_window.clone(),
                 last_complete_seq: Cell::new(None),
+                deferred: Mutex::new(None),
             });
         });
         // SAFETY: window created on this thread.
@@ -785,6 +1030,34 @@ mod imp {
                         while let Ok(req) = state.requests.try_recv() {
                             handle_request(state, req);
                         }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_RENDERFORMAT => {
+                // `try_with`: the window can be destroyed while thread-locals are torn down.
+                let _ = STATE.try_with(|s| {
+                    if let Some(state) = s.get() {
+                        on_render_format(state, wparam.0 as u32);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_RENDERALLFORMATS => {
+                let _ = STATE.try_with(|s| {
+                    if let Some(state) = s.get() {
+                        if let Err(e) = empty_if_unrendered(state) {
+                            tracing::warn!(error = %e, "unrendered offer could not be cleared");
+                        }
+                        *state.deferred() = None;
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_DESTROYCLIPBOARD => {
+                let _ = STATE.try_with(|s| {
+                    if let Some(state) = s.get() {
+                        *state.deferred() = None;
                     }
                 });
                 LRESULT(0)
@@ -971,24 +1244,29 @@ mod imp {
         } else {
             (None, None)
         };
+        // Our own writes (origin present) are never read past text and origin: their
+        // delayed formats are never requested by us.
+        let file_drop = if rich { read_file_drop() } else { None };
         // Source cap: while the node still holds the previous raw image, no other
         // block (up to `MAX_DIB_BYTES`) is copied; the change is re-read on release.
+        // Files take precedence over an image in the offer: with a file list, the
+        // image is not copied at all.
         let mut image_deferred = false;
-        let (image, image_oversized) = if rich && (available(f.png) || available(CF_DIBV5.0 as u32))
-        {
-            if state.gate.acquire_or_defer() {
-                let read = read_image(f.png);
-                if read.0.is_none() {
-                    state.gate.release();
+        let (image, image_oversized) =
+            if rich && file_drop.is_none() && (available(f.png) || available(CF_DIBV5.0 as u32)) {
+                if state.gate.acquire_or_defer() {
+                    let read = read_image(f.png);
+                    if read.0.is_none() {
+                        state.gate.release();
+                    }
+                    read
+                } else {
+                    image_deferred = true;
+                    (None, false)
                 }
-                read
             } else {
-                image_deferred = true;
                 (None, false)
-            }
-        } else {
-            (None, false)
-        };
+            };
         let snapshot = ClipboardSnapshot {
             seq,
             content: ClipboardContent {
@@ -1004,13 +1282,13 @@ mod imp {
             image,
             image_oversized,
             image_deferred,
-            // CF_HDROP is read in a later step.
-            file_drop: None,
+            file_drop,
             files: None,
             large_png: None,
         };
         drop(_guard);
         let c = &snapshot.content;
+        let file_count = snapshot.file_drop.as_ref().map(|d| d.paths.len());
         tracing::debug!(
             seq,
             text_len = c.text.as_ref().map_or(0, |t| t.len()),
@@ -1026,6 +1304,8 @@ mod imp {
             }),
             image_oversized,
             image_deferred,
+            files = file_count,
+            files_truncated = snapshot.file_drop.as_ref().is_some_and(|d| d.truncated),
             remote = snapshot.origin.is_some(),
             "clipboard change"
         );
@@ -1058,6 +1338,27 @@ mod imp {
             .flatten()
     }
 
+    /// The local CF_HDROP list, if any and parsable; a block over `MAX_HDROP_BYTES` is
+    /// reported truncated with no path (the offer is refused as too large). The
+    /// clipboard must be open.
+    fn read_file_drop() -> Option<FileDrop> {
+        if !available(CF_HDROP.0 as u32) {
+            return None;
+        }
+        let d = data(CF_HDROP.0 as u32)?;
+        if !block_fits(d.len, MAX_HDROP_BYTES) {
+            return Some(FileDrop {
+                paths: vec![],
+                truncated: true,
+            });
+        }
+        let parsed = parse_dropfiles(d.bytes());
+        if parsed.is_none() {
+            tracing::debug!(len = d.len, "unusable CF_HDROP block ignored");
+        }
+        parsed
+    }
+
     /// The raw local image and whether it is too large: the "PNG" block first, else
     /// `CF_DIBV5` (synthesized by Windows from `CF_DIB` / `CF_BITMAP`). The clipboard
     /// must be open.
@@ -1085,19 +1386,25 @@ mod imp {
             Request::Write {
                 offer,
                 payloads,
+                delayed,
                 reply,
             } => {
-                let result = write_remote(state, offer, &payloads.0);
+                let result = write_remote(state, offer, &payloads.0, delayed);
                 drop(payloads); // wipes the text-like buffers before answering
                 let _ = reply.send(result);
             }
             Request::Clear { offer, reply } => {
                 let _ = reply.send(expire_if_origin(state, offer));
             }
+            Request::ClearUnrendered { reply } => {
+                let _ = reply.send(empty_if_unrendered(state));
+            }
         }
     }
 
-    /// Hands `bytes` to the clipboard under `fmt`. The clipboard must be open and emptied.
+    /// Hands `bytes` to the clipboard under `fmt`. The clipboard must be open and emptied
+    /// by this thread, or this thread must be answering `WM_RENDERFORMAT` (the clipboard
+    /// is then open by the application that asked, and must not be opened here).
     fn put(fmt: u32, bytes: &[u8]) -> io::Result<()> {
         // SAFETY: allocation sized for `bytes`; ownership passes to the system on
         // success, otherwise the block is freed here.
@@ -1133,26 +1440,188 @@ mod imp {
         )
     }
 
-    /// One clipboard session: open, empty, every format, close.
+    /// Declares `fmt` with no data (delayed rendering). The clipboard must be open and
+    /// emptied by this thread.
+    fn declare(fmt: u32) -> io::Result<()> {
+        // SAFETY: plain FFI calls; a NULL handle declares the format. Success returns
+        // NULL too, which the binding reports as an error carrying no error code.
+        unsafe {
+            SetLastError(WIN32_ERROR(0));
+            match SetClipboardData(fmt, None) {
+                Ok(_) => Ok(()),
+                Err(e) if e.code().is_ok() => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
+    /// Declares every format of `delayed` after `put_all`; on failure the clipboard is
+    /// emptied (nothing half-declared is published).
+    fn declare_all(delayed: &[u32]) -> io::Result<()> {
+        for &fmt in delayed {
+            if let Err(e) = declare(fmt) {
+                // SAFETY: clipboard still open by this thread.
+                unsafe {
+                    let _ = EmptyClipboard();
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// One clipboard session: open, empty, origin and markers, every payload, the
+    /// delayed formats (declared last), close. `EmptyClipboard` drops the previous
+    /// `Deferred` (through `WM_DESTROYCLIPBOARD`); the new one is stored once declared.
     fn write_remote(
         state: &ThreadState,
         offer: OfferId,
         payloads: &[(Slot, Vec<u8>)],
+        delayed: Option<DelayedSpec>,
     ) -> io::Result<u32> {
+        let f = state.formats;
+        let declared = delayed
+            .as_ref()
+            .map_or_else(Vec::new, |d| deferred_formats(d.files, d.image, &f));
         {
             let _guard = OpenGuard::open(state.hwnd)?;
-            // SAFETY: clipboard open by this thread.
+            // SAFETY: clipboard open by this thread; the deferred lock is not held.
             unsafe { EmptyClipboard()? };
-            put_all(&state.formats, &offer, payloads)?;
+            put_all(&f, &offer, payloads)?;
+            declare_all(&declared)?;
+            if let Some(d) = delayed {
+                *state.deferred() = Some(Deferred {
+                    offer,
+                    files: d.files,
+                    image: d.image,
+                    rendered: Vec::new(),
+                    render: d.render,
+                });
+            }
         }
         // SAFETY: plain FFI query, right after CloseClipboard.
         let seq = unsafe { GetClipboardSequenceNumber() };
         tracing::debug!(
             seq,
             formats = payloads.len(),
+            delayed = declared.len(),
             "remote content written to clipboard"
         );
         Ok(seq)
+    }
+
+    /// Answers `WM_RENDERFORMAT(fmt)` for our current offer: `render` outside the lock,
+    /// bounded (see `render_bounded`), then the data set without opening the clipboard
+    /// (the Win32 rule for this message). A failed render, an unexpected answer or a
+    /// failed conversion sets nothing: the application gets no data (the node has
+    /// notified the failure).
+    fn on_render_format(state: &ThreadState, fmt: u32) {
+        let f = state.formats;
+        let Some(kind) = render_kind(fmt, &f) else {
+            return;
+        };
+        let job = state
+            .deferred()
+            .as_ref()
+            .filter(|d| {
+                deferred_formats(d.files, d.image, &f).contains(&fmt) && !d.rendered.contains(&fmt)
+            })
+            .map(|d| (d.offer, d.render.clone()));
+        let Some((offer, render)) = job else {
+            tracing::debug!(?kind, "render asked for a format we do not hold; ignored");
+            return;
+        };
+        let started = std::time::Instant::now();
+        tracing::debug!(?kind, "render");
+        let result = render_bounded(render, offer, kind);
+        let set = match (&result, kind) {
+            (Ok(Rendered::Files(paths)), RenderKind::Files) if !paths.is_empty() => {
+                put(fmt, &encode_dropfiles(paths))
+            }
+            (Ok(Rendered::Png(png)), RenderKind::Image) if fmt == f.png => put(fmt, png),
+            (Ok(Rendered::Png(png)), RenderKind::Image) => {
+                match crate::clipboard::image::png_to_dibv5(png) {
+                    Ok(dib) if !dib.is_empty() => put(fmt, &dib),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "rendered PNG could not be converted",
+                    )),
+                }
+            }
+            (Ok(_), _) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "render answered with another kind",
+            )),
+            (Err(failure), _) => {
+                tracing::debug!(?kind, ?failure, "render failed; format left empty");
+                return;
+            }
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match set {
+            Ok(()) => {
+                if let Some(d) = state.deferred().as_mut().filter(|d| d.offer == offer) {
+                    if !d.rendered.contains(&fmt) {
+                        d.rendered.push(fmt);
+                    }
+                }
+                tracing::debug!(?kind, elapsed_ms, "rendered");
+            }
+            Err(e) => {
+                tracing::warn!(?kind, elapsed_ms, error = %e, "render not set; format left empty");
+            }
+        }
+    }
+
+    /// Runs `render` on a helper thread and waits at most `RENDER_TIMEOUT` plus a grace:
+    /// the window thread is never held longer, even by a render that ignores its own
+    /// bound (it then finishes, unheard, on its thread), and a panic in it cannot cross
+    /// the window procedure.
+    fn render_bounded(
+        render: Arc<dyn Render>,
+        offer: OfferId,
+        kind: RenderKind,
+    ) -> Result<Rendered, FetchFailure> {
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("smg-render".into())
+            .spawn(move || {
+                let _ = tx.send(render.render(offer, kind));
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "render thread could not start");
+            return Err(FetchFailure::Io);
+        }
+        match rx.recv_timeout(RENDER_TIMEOUT + RENDER_GRACE) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(?kind, "render did not answer in time");
+                Err(FetchFailure::Timeout)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(FetchFailure::SourceGone),
+        }
+    }
+
+    /// `WM_RENDERALLFORMATS` / `clear_unrendered`: if a declared format of our offer is
+    /// still unrendered and we still own the clipboard, empties it (never renders).
+    /// Returns whether it did.
+    fn empty_if_unrendered(state: &ThreadState) -> io::Result<bool> {
+        let unrendered = must_empty(state.deferred().as_ref(), &state.formats);
+        if !unrendered {
+            return Ok(false);
+        }
+        let _guard = OpenGuard::open(state.hwnd)?;
+        // SAFETY: plain FFI query, clipboard open by this thread.
+        let owner = unsafe { GetClipboardOwner() }.ok();
+        if owner != Some(state.hwnd) {
+            return Ok(false);
+        }
+        // SAFETY: clipboard open by this thread; the deferred lock is not held
+        // (`WM_DESTROYCLIPBOARD` drops the `Deferred`).
+        unsafe { EmptyClipboard()? };
+        *state.deferred() = None;
+        tracing::debug!("unrendered offer cleared from the clipboard");
+        Ok(true)
     }
 
     /// Removes the text-like parts if the clipboard holds `offer` (or, with `None`, any
@@ -1171,13 +1640,22 @@ mod imp {
         let present = available(f.origin).then_some(parsed);
         let matches = should_clear(offer, present);
         let text_like = available(CF_UNICODETEXT.0 as u32) || available(f.html) || available(f.rtf);
-        let keep_png: Option<Vec<u8>> = if matches && text_like {
-            let block = data(f.png);
-            kept_png(parsed.is_some(), block.as_ref().map(Locked::bytes))
-        } else {
-            None
+        if !(matches && text_like) {
+            return Ok(false);
+        }
+        // Delayed formats of this very offer (we own the clipboard: a newer owner would
+        // have dropped them through `WM_DESTROYCLIPBOARD`).
+        let delayed: Option<Deferred> = state
+            .deferred()
+            .as_ref()
+            .filter(|d| parsed == Some(d.offer))
+            .cloned();
+        let kept = match &delayed {
+            Some(d) => kept_on_demand(&f, d),
+            None => kept_inline(&f, parsed.is_some()),
         };
-        match expire_plan(matches, text_like, keep_png.is_some()) {
+        let keep_any = !kept.data.is_empty() || !kept.redeclare.is_empty();
+        match expire_plan(matches, text_like, keep_any) {
             ExpirePlan::Nothing => Ok(false),
             ExpirePlan::Empty => {
                 // SAFETY: clipboard open by this thread; no block is locked.
@@ -1185,34 +1663,215 @@ mod imp {
                 Ok(true)
             }
             ExpirePlan::KeepImage => {
-                let keep_dib: Option<Vec<u8>> = {
-                    let block = data(CF_DIBV5.0 as u32);
-                    block
-                        .as_ref()
-                        .filter(|d| !dib_block_oversized(d.len))
-                        .map(|d| d.bytes().to_vec())
-                };
-                let keep: Vec<(Slot, Vec<u8>)> = keep_png
-                    .map(|p| (Slot::Png, p))
-                    .into_iter()
-                    .chain(keep_dib.map(|d| (Slot::Dib, d)))
-                    .collect();
-                // SAFETY: clipboard open by this thread; no block is locked.
+                // SAFETY: clipboard open by this thread; no block is locked and the
+                // deferred lock is not held (`WM_DESTROYCLIPBOARD` drops the `Deferred`).
                 unsafe { EmptyClipboard()? };
-                // KeepImage implies a parsed origin (`kept_png`).
+                // KeepImage implies a parsed origin (`kept_png`, or `delayed` matched it).
                 if let Some(origin) = parsed {
-                    if let Err(e) = put_all(&f, &origin, &keep) {
+                    let put_back = put_all(&f, &origin, &kept.data)
+                        .and_then(|()| declare_all(&kept.redeclare));
+                    if let Err(e) = put_back {
                         tracing::warn!(
-                            lost_formats = keep.len(),
+                            lost_formats = kept.data.len() + kept.redeclare.len(),
                             error = %e,
                             "received text expired but the image could not be put back"
                         );
                         return Err(e);
                     }
+                    if let Some(d) = delayed {
+                        let declared = deferred_formats(d.files, d.image, &f);
+                        let rendered = kept
+                            .data
+                            .iter()
+                            .map(|(slot, _)| f.of(*slot))
+                            .filter(|fmt| declared.contains(fmt))
+                            .collect();
+                        *state.deferred() = Some(Deferred { rendered, ..d });
+                    }
                 }
-                tracing::debug!(formats = keep.len(), "received text expired, image kept");
+                tracing::debug!(
+                    formats = kept.data.len(),
+                    delayed = kept.redeclare.len(),
+                    "received text expired, image kept"
+                );
                 Ok(true)
             }
+        }
+    }
+
+    /// What an expiry puts back after emptying: blocks copied out of the clipboard, and
+    /// delayed formats to declare again.
+    struct Kept {
+        data: Vec<(Slot, Vec<u8>)>,
+        redeclare: Vec<u32>,
+    }
+
+    /// Copies the block of `fmt`, at most `cap` bytes. The clipboard must be open; `fmt`
+    /// must not be one of our unrendered delayed formats (reading it would render it).
+    fn copy_block(fmt: u32, cap: usize) -> Option<Vec<u8>> {
+        let block = data(fmt)?;
+        block_fits(block.len, cap).then(|| block.bytes().to_vec())
+    }
+
+    /// Without delayed formats (plan 2's rule): a complete PNG of a parsed origin, with
+    /// its CF_DIBV5; immediate CF_HDROP files with their drop effect.
+    fn kept_inline(f: &Formats, origin_parsed: bool) -> Kept {
+        let mut out = Vec::new();
+        if origin_parsed && available(CF_HDROP.0 as u32) {
+            if let Some(hdrop) = copy_block(CF_HDROP.0 as u32, MAX_HDROP_BYTES) {
+                out.push((Slot::DropEffect, DROPEFFECT_COPY.to_le_bytes().to_vec()));
+                out.push((Slot::Hdrop, hdrop));
+            }
+        }
+        let keep_png = {
+            let block = data(f.png);
+            kept_png(origin_parsed, block.as_ref().map(Locked::bytes))
+        };
+        if let Some(png) = keep_png {
+            out.push((Slot::Png, png));
+            let dib = copy_block(CF_DIBV5.0 as u32, crate::clipboard::image::MAX_DIB_BYTES);
+            if let Some(dib) = dib {
+                out.push((Slot::Dib, dib));
+            }
+        }
+        Kept {
+            data: out,
+            redeclare: Vec::new(),
+        }
+    }
+
+    /// With delayed formats: each declared one is copied when rendered, else declared
+    /// again (nothing is rendered by an expiry); the drop effect goes with CF_HDROP.
+    fn kept_on_demand(f: &Formats, d: &Deferred) -> Kept {
+        let mut kept = Kept {
+            data: Vec::new(),
+            redeclare: Vec::new(),
+        };
+        if d.files {
+            kept.data
+                .push((Slot::DropEffect, DROPEFFECT_COPY.to_le_bytes().to_vec()));
+        }
+        for fmt in deferred_formats(d.files, d.image, f) {
+            let (slot, cap) = if fmt == CF_HDROP.0 as u32 {
+                (Slot::Hdrop, MAX_HDROP_BYTES)
+            } else if fmt == f.png {
+                (Slot::Png, super::MAX_PNG_BLOCK_BYTES)
+            } else {
+                (Slot::Dib, crate::clipboard::image::MAX_DIB_BYTES)
+            };
+            let copied = d
+                .rendered
+                .contains(&fmt)
+                .then(|| copy_block(fmt, cap))
+                .flatten();
+            match copied {
+                Some(bytes) => kept.data.push((slot, bytes)),
+                None => kept.redeclare.push(fmt),
+            }
+        }
+        kept
+    }
+
+    #[cfg(test)]
+    mod deferred_tests {
+        use super::*;
+        use crate::clipboard::{RenderKind, Rendered};
+        use crate::transfer::FetchFailure;
+
+        struct Never;
+        impl crate::clipboard::Render for Never {
+            fn render(&self, _: OfferId, _: RenderKind) -> Result<Rendered, FetchFailure> {
+                Err(FetchFailure::SourceGone)
+            }
+        }
+
+        fn formats() -> Formats {
+            Formats {
+                origin: 0xC001,
+                exclude_monitor: 0xC002,
+                viewer_ignore: 0xC003,
+                history: 0xC004,
+                cloud: 0xC005,
+                html: 0xC006,
+                rtf: 0xC007,
+                png: 0xC008,
+                drop_effect: 0xC009,
+            }
+        }
+
+        fn deferred(files: bool, image: bool, rendered: Vec<u32>) -> Deferred {
+            Deferred {
+                offer: OfferId([1; 16]),
+                files,
+                image,
+                rendered,
+                render: Arc::new(Never),
+            }
+        }
+
+        #[test]
+        fn deferred_formats_and_must_empty() {
+            let f = formats();
+            let (hdrop, dib) = (CF_HDROP.0 as u32, CF_DIBV5.0 as u32);
+            assert_eq!(deferred_formats(true, false, &f), [hdrop]);
+            assert_eq!(deferred_formats(false, true, &f), [f.png, dib]);
+            assert_eq!(deferred_formats(true, true, &f), [hdrop, f.png, dib]);
+            assert!(deferred_formats(false, false, &f).is_empty());
+
+            assert!(!must_empty(None, &f));
+            assert!(must_empty(Some(&deferred(true, false, vec![])), &f));
+            assert!(!must_empty(Some(&deferred(true, false, vec![hdrop])), &f));
+            assert!(!must_empty(
+                Some(&deferred(true, true, vec![dib, hdrop, f.png])),
+                &f
+            ));
+            assert!(must_empty(Some(&deferred(false, true, vec![dib])), &f));
+            assert!(!must_empty(Some(&deferred(false, false, vec![])), &f));
+        }
+
+        #[test]
+        fn on_demand_parts_add_the_drop_effect_with_cf_hdrop() {
+            let slots = |p: &WipedPayloads| p.0.iter().map(|(s, _)| *s).collect::<Vec<_>>();
+            let deferred = |files, image| OnDemand::Deferred {
+                files,
+                image,
+                render: Arc::new(Never),
+            };
+            let empty = ClipboardContent::default();
+            let path = std::path::PathBuf::from(r"C:\x");
+
+            let (p, d) = on_demand_parts(&empty, OnDemand::Files(vec![path.clone()])).unwrap();
+            assert_eq!(slots(&p), [Slot::DropEffect, Slot::Hdrop]);
+            assert_eq!(p.0[0].1, 1u32.to_le_bytes());
+            assert_eq!(
+                super::super::parse_dropfiles(&p.0[1].1).unwrap().paths,
+                [path]
+            );
+            assert!(d.is_none());
+
+            let (p, d) = on_demand_parts(&empty, deferred(true, false)).unwrap();
+            assert_eq!(slots(&p), [Slot::DropEffect]);
+            let d = d.unwrap();
+            assert!(d.files && !d.image);
+
+            let text = ClipboardContent::from_text("t");
+            let (p, d) = on_demand_parts(&text, deferred(false, true)).unwrap();
+            assert_eq!(slots(&p), [Slot::Text]);
+            assert!(d.is_some_and(|d| d.image && !d.files));
+
+            for nothing in [OnDemand::Files(vec![]), deferred(false, false)] {
+                let err = on_demand_parts(&empty, nothing).err().unwrap();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+
+        #[test]
+        fn render_kinds_follow_the_format() {
+            let f = formats();
+            assert_eq!(render_kind(CF_HDROP.0 as u32, &f), Some(RenderKind::Files));
+            assert_eq!(render_kind(f.png, &f), Some(RenderKind::Image));
+            assert_eq!(render_kind(CF_DIBV5.0 as u32, &f), Some(RenderKind::Image));
+            assert_eq!(render_kind(CF_UNICODETEXT.0 as u32, &f), None);
         }
     }
 
@@ -1484,22 +2143,28 @@ mod tests {
     }
 
     #[test]
-    fn png_block_is_trimmed_then_checked_against_2_mib() {
+    fn png_block_is_trimmed_then_checked_against_the_transfer_cap() {
         use crate::config::MAX_INLINE_BYTES;
+        use crate::transfer::MAX_TRANSFER_BYTES;
+        let cap = MAX_TRANSFER_BYTES as usize;
         let png = tiny_png();
         let mut rounded = png.clone();
         rounded.extend_from_slice(&[0; 7]);
         assert_eq!(read_png_block(&rounded), PngRead::Image(&png[..]));
         assert_eq!(read_png_block(b"junk"), PngRead::Invalid);
         // A whole block past the cap is oversized without being walked.
-        assert_eq!(MAX_PNG_BLOCK_BYTES, MAX_INLINE_BYTES + 4096);
+        assert_eq!(MAX_PNG_BLOCK_BYTES, cap + 4096);
         let huge = vec![0u8; MAX_PNG_BLOCK_BYTES + 1];
         assert_eq!(read_png_block(&huge), PngRead::Oversized);
-        // Within the block cap but the PNG itself is larger than 2 MiB.
-        let big = png_with_padding(MAX_INLINE_BYTES + 1);
-        assert_eq!(big.len(), MAX_INLINE_BYTES + 1);
+        // Over the inline budget: still read (it is offered on demand).
+        let large = png_with_padding(MAX_INLINE_BYTES + 1);
+        assert_eq!(read_png_block(&large), PngRead::Image(&large[..]));
+        // Within the block cap but the PNG itself is larger than the transfer cap.
+        let big = png_with_padding(cap + 1);
+        assert_eq!(big.len(), cap + 1);
         assert_eq!(read_png_block(&big), PngRead::Oversized);
-        let max = png_with_padding(MAX_INLINE_BYTES);
+        drop(big);
+        let max = png_with_padding(cap);
         assert_eq!(read_png_block(&max), PngRead::Image(&max[..]));
     }
 
@@ -1602,6 +2267,116 @@ mod tests {
         assert!(!text_block_oversized(
             encode_unicode_text(&"a".repeat(crate::config::MAX_INLINE_BYTES)).len()
         ));
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn dropfiles_roundtrip_and_layout() {
+        use std::path::PathBuf;
+        let paths = vec![PathBuf::from(r"C:\a\é.txt"), PathBuf::from(r"D:\b")];
+        let bytes = encode_dropfiles(&paths);
+        assert_eq!(u32_at(&bytes, 0), 20, "pFiles");
+        assert_eq!(u32_at(&bytes, 8), 0, "pt.y");
+        assert_eq!(u32_at(&bytes, 12), 0, "fNC");
+        assert_eq!(u32_at(&bytes, 16), 1, "fWide");
+        assert!(bytes.ends_with(&[0, 0, 0, 0]));
+        // Header + "C:\a\é.txt\0" + "D:\b\0" + "\0", in UTF-16.
+        assert_eq!(bytes.len(), 20 + 2 * (11 + 5 + 1));
+        assert_eq!(
+            parse_dropfiles(&bytes),
+            Some(crate::clipboard::FileDrop {
+                paths: paths.clone(),
+                truncated: false,
+            })
+        );
+        // GlobalSize rounding: trailing bytes after the terminator are ignored.
+        let mut rounded = bytes.clone();
+        rounded.extend_from_slice(&[0xAB; 6]);
+        assert_eq!(parse_dropfiles(&rounded).unwrap().paths, paths);
+    }
+
+    #[test]
+    fn hostile_dropfiles_are_none() {
+        use std::path::PathBuf;
+        let valid = encode_dropfiles(&[PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]);
+        let with = |at: usize, v: u32| {
+            let mut b = valid.clone();
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            b
+        };
+        assert_eq!(
+            parse_dropfiles(&with(0, valid.len() as u32 + 2)),
+            None,
+            "pFiles past the end"
+        );
+        assert_eq!(
+            parse_dropfiles(&with(0, 4)),
+            None,
+            "pFiles inside the header"
+        );
+        assert_eq!(parse_dropfiles(&with(0, 21)), None, "pFiles misaligned");
+        assert_eq!(parse_dropfiles(&with(16, 0)), None, "ANSI list (fWide = 0)");
+        assert_eq!(
+            parse_dropfiles(&valid[..valid.len() - 2]),
+            None,
+            "missing final terminator"
+        );
+        assert_eq!(
+            parse_dropfiles(&valid[..valid.len() - 1]),
+            None,
+            "odd length"
+        );
+        assert_eq!(parse_dropfiles(&[]), None, "empty");
+        assert_eq!(parse_dropfiles(&valid[..19]), None, "short header");
+        assert_eq!(parse_dropfiles(&encode_dropfiles(&[])), None, "no path");
+        // Never panics on mutations of a valid block (bytes flipped, cut or extended).
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..2000 {
+            let mut b = valid.clone();
+            for _ in 0..1 + next() % 4 {
+                let i = (next() as usize) % b.len();
+                b[i] = next() as u8;
+            }
+            match next() % 3 {
+                0 => b.truncate((next() as usize) % (b.len() + 1)),
+                1 => {
+                    let n = next() % 8;
+                    for _ in 0..n {
+                        b.push(next() as u8);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(drop) = parse_dropfiles(&b) {
+                // A flipped unit can split a path: still bounded by the block.
+                assert!(!drop.paths.is_empty() && drop.paths.len() <= b.len() / 4);
+                assert!(drop.paths.iter().all(|p| !p.as_os_str().is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn more_than_max_entries_is_truncated() {
+        use crate::transfer::MAX_ENTRIES;
+        use std::path::PathBuf;
+        let paths: Vec<PathBuf> = (0..MAX_ENTRIES + 1)
+            .map(|i| PathBuf::from(format!(r"C:\{i}")))
+            .collect();
+        let drop = parse_dropfiles(&encode_dropfiles(&paths)).unwrap();
+        assert!(drop.truncated);
+        assert_eq!(drop.paths.len(), MAX_ENTRIES);
+        assert_eq!(drop.paths[..], paths[..MAX_ENTRIES]);
+        let exact = parse_dropfiles(&encode_dropfiles(&paths[..MAX_ENTRIES])).unwrap();
+        assert!(!exact.truncated && exact.paths.len() == MAX_ENTRIES);
     }
 
     #[test]

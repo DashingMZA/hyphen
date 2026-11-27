@@ -6,7 +6,7 @@ Share My Glue partage le presse-papiers entre plusieurs PC Windows d'un même r�
 
 Cette première version est volontairement réduite :
 
-- **texte, HTML, RTF et images jusqu'à 2 Mio** (pas de fichiers) ; une image plus grande n'est pas partagée (un message le signale) ;
+- **texte, HTML, RTF, images, fichiers et dossiers** : le texte et les images jusqu'à 2 Mio partent avec la copie ; les images au-delà de 2 Mio, ainsi que les fichiers et dossiers (jusqu'à **50 Mio** et **10 000 éléments** par copie), sont transférés à la demande (voir « Fichiers et dossiers ») ; au-delà, rien n'est partagé et un message le signale ;
 - **Windows 11 uniquement** ;
 - **réseau local uniquement** (pas de passage par Internet) ;
 - **10 machines au maximum** par groupe ;
@@ -85,11 +85,35 @@ Tout est stocké en local dans `%LOCALAPPDATA%\ShareMyGlue` (jamais dans le prof
 
 `config.toml` se modifie à la main, `smg` arrêté. Il contient notamment le nom de la machine, le port, la liste des applications exclues et les adresses ajoutées par `connect`.
 
+## Fichiers et dossiers
+
+Des fichiers ou dossiers copiés dans l'Explorateur sur un PC se collent sur un autre : dans l'Explorateur, comme pièce jointe (Outlook, Teams), dans Word ou dans un champ d'envoi de fichier d'un navigateur. Une copie fait au plus **50 Mio** et **10 000 éléments** (dossiers compris) ; au-delà, elle n'est pas partagée et un message le signale. Les images de plus de 2 Mio (une capture d'écran 4K, par exemple) suivent le même chemin : seule leur description part avec la copie, le contenu est envoyé au moment du collage.
+
+**Mode de transfert** (`file_transfer` dans `config.toml`) :
+
+- `"differe"` (par défaut) : rien n'est téléchargé à la copie ; Windows demande le contenu au moment où une application colle (rendu différé), et le collage attend le transfert (10 s au plus, sinon il échoue avec un message). Ouvrir Win+V ou faire un clic droit dans un dossier sans coller ne déclenche aucun téléchargement ;
+- `"immediat"` : les fichiers sont téléchargés dès la réception de la copie, puis posés dans le presse-papiers. À choisir si les essais du spike (`docs/superpowers/specs/2026-11-26-spike-results.md`) montrent des rendus sans collage ou un Explorateur figé jusqu'à 4 s pendant le collage.
+
+**Où vont les fichiers reçus.** Dans `%LOCALAPPDATA%\ShareMyGlue\recus\<identifiant de la copie>\`. Le collage dans l'Explorateur les copie de là vers le dossier choisi. Ce dossier est vidé quand une nouvelle copie remplace la précédente (sur ce PC ou sur un autre), et au plus tard 24 h après la réception.
+
+**Sécurité.** Chaque fichier reçu porte le Mark-of-the-Web (zone Internet, comme un téléchargement) : SmartScreen et le mode protégé d'Office s'appliquent. Les noms dangereux (`..`, chemins absolus, noms réservés comme `CON`, flux alternatifs) sont refusés, jamais réécrits.
+
+**Ce qui est partagé ou non à la source :**
+
+- les liens symboliques et les jonctions ne sont pas suivis : une copie qui en contient est refusée (un message le signale) ;
+- les fichiers OneDrive présents sur le disque sont partagés ; les fichiers « uniquement en ligne » (non téléchargés) sont refusés, pour ne pas déclencher leur téléchargement ;
+- les fichiers compressés par Windows (WOF, « compact ») et les fichiers dédupliqués sont partagés normalement ;
+- si le fichier source est modifié ou supprimé entre la copie et le collage, le collage échoue avec un message, sans laisser de fichier partiel.
+
+Si la machine source a copié autre chose ou s'est éteinte, le collage échoue avec une notification (en moins de 10 s). Fermer `smg` alors qu'une copie reçue n'a pas encore été collée vide le presse-papiers : il ne reste pas de fichier « fantôme » impossible à coller.
+
+Deux grandes captures d'écran faites coup sur coup : la seconde arrive bien (la copie est relue dès que la première est traitée).
+
 ## Expiration du texte reçu
 
 Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60 secondes** (si le presse-papiers n'a pas changé entre-temps), et il n'est pas placé dans l'historique Windows (Win+V). Il est aussi effacé quand `smg` s'arrête, et au lancement suivant s'il était resté dans le presse-papiers (arrêt brutal, plantage). La durée se règle dans `config.toml` (`text_expiry_secs`, entre 10 et 600) et l'expiration se désactive avec `text_expiry_enabled = false`.
 
-La mise en forme reçue (HTML, RTF) expire avec le texte. Une image reçue n'est pas effacée : ni au bout du délai, ni à l'arrêt de `smg`, ni au lancement suivant ; elle n'est pas non plus placée dans l'historique Windows.
+La mise en forme reçue (HTML, RTF) expire avec le texte. Une image reçue n'est pas effacée : ni au bout du délai, ni à l'arrêt de `smg`, ni au lancement suivant ; elle n'est pas non plus placée dans l'historique Windows. C'est vrai aussi d'une grande image transférée à la demande : quand le texte qui l'accompagne expire, l'image reste disponible au collage. Seule exception : à l'arrêt de `smg`, une image ou des fichiers reçus à la demande et pas encore collés sont retirés du presse-papiers, puisqu'ils ne pourraient plus être transférés. Les fichiers reçus n'expirent pas (seule la purge de `recus` les retire).
 
 Une machine encore en version précédente reçoit toujours le texte des copies (sans mise en forme ni image) ; une copie d'image seule ne lui est pas envoyée.
 
@@ -127,3 +151,22 @@ Certaines vérifications ne peuvent pas être automatisées (presse-papiers rée
    | Copier sur A, puis fermer `smg` sur B avant 60 s | Le texte reçu disparaît du presse-papiers de B |
    | B éteint, C rejoint le groupe via A, A éteint, B relancé, `connect <B>` sur C | B et C se connectent ; une copie sur C arrive sur B |
    | `join` avec un mauvais code, trois fois | Refus ; le quatrième essai, même avec le bon code, est refusé |
+
+4. **Fichiers et grandes images, sur deux PC.** Faire chaque essai dans les deux modes (`file_transfer = "differe"` puis `"immediat"`), et avec l'historique Win+V activé puis désactivé (Paramètres > Système > Presse-papiers). Lancer `smg --verbose` sur B pour suivre le journal debug.
+
+   | Vérification | Résultat attendu |
+   |---|---|
+   | Copier un dossier (sous-dossiers compris) dans l'Explorateur sur A, coller dans l'Explorateur sur B | Le dossier est collé à l'identique ; les fichiers portent le Mark-of-the-Web (Propriétés > « Débloquer ») |
+   | Copier un fichier sur A, le coller comme pièce jointe dans un message Outlook sur B | La pièce jointe est ajoutée |
+   | Même essai dans une conversation Teams, puis dans un document Word | Le fichier est joint (Teams) ou inséré (Word) |
+   | Copier un fichier sur A, le coller dans un champ d'envoi de fichier sur B (Chrome, puis Edge) | Le fichier est sélectionné pour l'envoi |
+   | Mode différé : copier un fichier sur A, puis sur B ouvrir Win+V, ou faire un clic droit dans un dossier sans coller | Aucun téléchargement : pas de ligne « render » dans le journal debug de B, `recus` ne contient pas la copie |
+   | Copier un fichier sur A, fermer `smg` sur B sans avoir collé | Le presse-papiers de B est vide |
+   | Copier un fichier sur A, puis copier autre chose sur A (ou éteindre A), coller sur B | Notification « Collage impossible… » sur B en moins de 10 s |
+   | Capture d'écran 4K (PNG de plus de 2 Mio) sur A, coller dans Paint sur B | L'image est collée |
+   | Deux grandes captures d'écran coup sur coup sur A, coller sur B | La seconde capture est collée |
+   | Un fichier OneDrive présent sur le disque, puis un fichier OneDrive « uniquement en ligne », copiés sur A | Le premier se colle sur B ; le second est refusé avec un message sur A, sans être téléchargé |
+   | Copier un dossier contenant un lien symbolique ou une jonction sur A | Copie refusée avec un message ; rien n'arrive sur B |
+   | Copier un fichier de 50 Mio sur A, le coller sur B en filaire puis en Wi-Fi ; noter le temps de collage | Le fichier est collé ; noter les deux temps |
+   | Même transfert de 50 Mio comparé à `quic-echo` entre les deux PC | Débit d'au moins 80 % de celui de `quic-echo` |
+   | Copier plus de 50 Mio, ou plus de 10 000 éléments, sur A | Copie refusée avec un message sur A ; rien n'arrive sur B |

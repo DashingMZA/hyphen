@@ -3,16 +3,22 @@
 //! `cargo test -p smg-core --test clipboard_windows -- --ignored --test-threads=1`.
 #![cfg(windows)]
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use smg_core::clipboard::html::{encode_cf_html, encode_rtf_block, parse_cf_html};
 use smg_core::clipboard::image::{decode_png, dib_to_rgba, encode_png, trim_png, Rgba};
 use smg_core::clipboard::windows::{
-    WindowsClipboard, HTML_FORMAT, ORIGIN_FORMAT, PNG_FORMAT, RTF_FORMAT,
+    WindowsClipboard, DROP_EFFECT_FORMAT, HTML_FORMAT, ORIGIN_FORMAT, PNG_FORMAT, RTF_FORMAT,
 };
 use smg_core::clipboard::{
-    Clipboard, ClipboardContent, ClipboardSnapshot, Html, Markers, OfferId, RawImage,
+    Clipboard, ClipboardContent, ClipboardSnapshot, Html, Markers, OfferId, OnDemand, RawImage,
+    Render, RenderKind, Rendered,
 };
+use smg_core::transfer::FetchFailure;
 use tokio::sync::mpsc::UnboundedReceiver;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
@@ -24,7 +30,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HWND_MESSAGE, WINDOW_EX_STYLE,
     WINDOW_STYLE, WNDCLASSW,
@@ -638,4 +644,323 @@ async fn expiry_with_truncated_png_empties_the_clipboard() {
     assert_eq!(read_raw(Format::named(PNG_FORMAT)), None);
     assert_eq!(read_raw(Format::named(ORIGIN_FORMAT)), None);
     assert_eq!(read_raw(Format::Std(CF_DIBV5.0 as u32)), None);
+}
+
+// ---- Files and delayed rendering (plan 3) ----
+
+/// DROPFILES block (a copy of the adapter's private encoder): 20-byte header with
+/// pFiles = 20 and fWide = 1, NUL-separated UTF-16 paths, final NUL.
+fn dropfiles(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = Vec::new();
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&[0; 12]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    for path in paths {
+        for unit in path.as_os_str().encode_wide().chain([0]) {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// Paths of a DROPFILES block (wide only, as the adapter writes it).
+fn parse_drop(block: &[u8]) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    assert_eq!(block[16..20], 1u32.to_le_bytes(), "fWide");
+    let start = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
+    let units: Vec<u16> = block[start..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    units
+        .split(|&u| u == 0)
+        .take_while(|p| !p.is_empty())
+        .map(|p| std::ffi::OsString::from_wide(p).into())
+        .collect()
+}
+
+fn hdrop() -> Format {
+    Format::Std(CF_HDROP.0 as u32)
+}
+
+/// A `Render` that returns a fixed answer and counts its calls.
+struct CountingRender {
+    answer: Result<Rendered, FetchFailure>,
+    calls: AtomicUsize,
+}
+
+impl CountingRender {
+    fn new(answer: Result<Rendered, FetchFailure>) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Render for CountingRender {
+    fn render(&self, _offer: OfferId, _kind: RenderKind) -> Result<Rendered, FetchFailure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.answer.clone()
+    }
+}
+
+fn deferred(files: bool, image: bool, render: &Arc<CountingRender>) -> OnDemand {
+    OnDemand::Deferred {
+        files,
+        image,
+        render: render.clone(),
+    }
+}
+
+/// Two temporary files (kept alive by the returned directory).
+fn two_files() -> (tempfile::TempDir, Vec<PathBuf>) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = ["a.txt", "b é.txt"]
+        .iter()
+        .map(|n| dir.path().join(n))
+        .collect();
+    for p in &paths {
+        std::fs::write(p, b"x").unwrap();
+    }
+    (dir, paths)
+}
+
+fn origin_is(o: OfferId) -> bool {
+    read_raw(Format::named(ORIGIN_FORMAT)).is_some_and(|b| b[..16] == o.0)
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_file_drop_is_read() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    let (_dir, paths) = two_files();
+    set_raw(None, vec![(hdrop(), dropfiles(&paths))], Duration::ZERO);
+    let s = next(&mut rx).await;
+    let drop = s.file_drop.clone().expect("file drop read");
+    assert_eq!(drop.paths, paths);
+    assert!(!drop.truncated);
+    assert_eq!(s.origin, None);
+}
+
+#[tokio::test]
+#[ignore]
+async fn immediate_files_write_hdrop_and_copy_effect() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    let (_dir, paths) = two_files();
+    let o = OfferId([0x21; 16]);
+    cb.write_remote_on_demand(
+        o,
+        &ClipboardContent::default(),
+        OnDemand::Files(vec![paths[0].clone()]),
+    )
+    .unwrap();
+    // Our own write: the file list is not read back.
+    let s = next(&mut rx).await;
+    assert_eq!(s.origin, Some(o));
+    assert!(s.file_drop.is_none());
+    assert_eq!(
+        parse_drop(&read_raw(hdrop()).expect("CF_HDROP")),
+        [paths[0].clone()]
+    );
+    let effect = read_raw(Format::named(DROP_EFFECT_FORMAT)).expect("drop effect");
+    assert_eq!(effect[..4], 1u32.to_le_bytes(), "DROPEFFECT_COPY");
+    assert!(origin_is(o));
+    assert!(dword_zero("CanIncludeInClipboardHistory"));
+    assert!(dword_zero("CanUploadToCloudClipboard"));
+    // An offer with files carries no text: nothing to expire.
+    assert!(!cb.expire_text_if_origin(o).unwrap());
+}
+
+#[tokio::test]
+#[ignore]
+async fn deferred_files_render_on_first_read_only() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    let (_dir, paths) = two_files();
+    let render = CountingRender::new(Ok(Rendered::Files(paths.clone())));
+    let o = OfferId([0x22; 16]);
+    cb.write_remote_on_demand(
+        o,
+        &ClipboardContent::default(),
+        deferred(true, false, &render),
+    )
+    .unwrap();
+    let s = next(&mut rx).await;
+    assert_eq!(s.origin, Some(o));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        render.calls(),
+        0,
+        "the listener never renders our own offer"
+    );
+    let effect = read_raw(Format::named(DROP_EFFECT_FORMAT)).expect("drop effect");
+    assert_eq!(effect[..4], 1u32.to_le_bytes());
+    assert_eq!(parse_drop(&read_raw(hdrop()).expect("rendered")), paths);
+    assert_eq!(render.calls(), 1);
+    assert_eq!(parse_drop(&read_raw(hdrop()).expect("kept")), paths);
+    assert_eq!(render.calls(), 1, "rendered once");
+    // Fully rendered: nothing to clear.
+    assert!(!cb.clear_unrendered().unwrap());
+    assert!(origin_is(o));
+}
+
+#[tokio::test]
+#[ignore]
+async fn deferred_image_renders_png_and_dibv5() {
+    let cb = WindowsClipboard::start().unwrap();
+    let png = encode_png(
+        &Rgba {
+            width: 3,
+            height: 3,
+            pixels: (0..36u8)
+                .map(|i| if i % 4 == 3 { 255 } else { i * 7 })
+                .collect(),
+        },
+        1 << 20,
+    )
+    .unwrap();
+    let render = CountingRender::new(Ok(Rendered::Png(Bytes::from(png.clone()))));
+    let o = OfferId([0x23; 16]);
+    cb.write_remote_on_demand(
+        o,
+        &ClipboardContent::default(),
+        deferred(false, true, &render),
+    )
+    .unwrap();
+    assert_eq!(render.calls(), 0);
+    let got = read_raw(Format::named(PNG_FORMAT)).expect("png rendered");
+    assert_eq!(trim_png(&got), Some(&png[..]));
+    let dib = read_raw(Format::Std(CF_DIBV5.0 as u32)).expect("dibv5 rendered");
+    assert_eq!(
+        dib_to_rgba(&dib).unwrap().pixels,
+        decode_png(&png).unwrap().pixels
+    );
+    assert_eq!(render.calls(), 2, "one render per format");
+    assert!(read_raw(hdrop()).is_none(), "no files declared");
+}
+
+#[tokio::test]
+#[ignore]
+async fn failed_render_leaves_no_data() {
+    let cb = WindowsClipboard::start().unwrap();
+    let render = CountingRender::new(Err(FetchFailure::SourceGone));
+    let o = OfferId([0x24; 16]);
+    cb.write_remote_on_demand(
+        o,
+        &ClipboardContent::default(),
+        deferred(true, false, &render),
+    )
+    .unwrap();
+    assert_eq!(read_raw(hdrop()), None);
+    assert_eq!(render.calls(), 1);
+    // The offer stays tagged and still unrendered.
+    assert!(origin_is(o));
+    assert!(cb.clear_unrendered().unwrap());
+}
+
+#[tokio::test]
+#[ignore]
+async fn clear_unrendered_and_closing_never_render() {
+    let (_dir, paths) = two_files();
+    let render = CountingRender::new(Ok(Rendered::Files(paths.clone())));
+    let o = OfferId([0x25; 16]);
+    let files = || deferred(true, false, &render);
+
+    let cb = WindowsClipboard::start().unwrap();
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), files())
+        .unwrap();
+    assert!(cb.clear_unrendered().unwrap());
+    assert!(read_raw(Format::named(ORIGIN_FORMAT)).is_none(), "emptied");
+    assert!(read_raw(hdrop()).is_none());
+    assert_eq!(render.calls(), 0);
+    assert!(!cb.clear_unrendered().unwrap(), "nothing left to clear");
+
+    // Closing with an unrendered offer (WM_RENDERALLFORMATS) empties it too.
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), files())
+        .unwrap();
+    drop(cb);
+    assert!(
+        read_raw(Format::named(ORIGIN_FORMAT)).is_none(),
+        "emptied on close"
+    );
+    assert!(read_raw(hdrop()).is_none());
+    assert_eq!(render.calls(), 0);
+
+    // A fully rendered offer is left as it is, also on close.
+    let cb = WindowsClipboard::start().unwrap();
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), files())
+        .unwrap();
+    assert_eq!(parse_drop(&read_raw(hdrop()).unwrap()), paths);
+    assert_eq!(render.calls(), 1);
+    assert!(!cb.clear_unrendered().unwrap());
+    assert_eq!(parse_drop(&read_raw(hdrop()).unwrap()), paths);
+    drop(cb);
+    assert_eq!(
+        parse_drop(&read_raw(hdrop()).expect("kept on close")),
+        paths
+    );
+    assert_eq!(render.calls(), 1);
+}
+
+/// F4: the text of an offer with an on-demand image still expires; the delayed image
+/// stays declared (the expiry renders nothing) with the origin and markers.
+#[tokio::test]
+#[ignore]
+async fn expiry_keeps_a_delayed_image_unrendered() {
+    let cb = WindowsClipboard::start().unwrap();
+    let render = CountingRender::new(Ok(Rendered::Png(Bytes::from(tiny_png()))));
+    let o = OfferId([0x26; 16]);
+    cb.write_remote_on_demand(
+        o,
+        &ClipboardContent::from_text("t"),
+        deferred(false, true, &render),
+    )
+    .unwrap();
+    assert!(cb.expire_text_if_origin(o).unwrap());
+    assert_eq!(render.calls(), 0, "the expiry renders nothing");
+    assert_eq!(read_raw(Format::Std(CF_UNICODETEXT.0 as u32)), None);
+    assert!(origin_is(o));
+    assert!(dword_zero("CanIncludeInClipboardHistory"));
+    assert!(dword_zero("CanUploadToCloudClipboard"));
+    let png = read_raw(Format::named(PNG_FORMAT)).expect("still delayed, rendered now");
+    assert_eq!(trim_png(&png), Some(&tiny_png()[..]));
+    assert_eq!(render.calls(), 1);
+    // Nothing text-like is left.
+    assert!(!cb.expire_text_if_origin(o).unwrap());
+    // The PNG is rendered, CF_DIBV5 is not: still unrendered.
+    assert!(cb.clear_unrendered().unwrap());
+}
+
+/// F4, rendered case: a PNG rendered before the expiry is put back with its data.
+#[tokio::test]
+#[ignore]
+async fn expiry_keeps_a_rendered_image() {
+    let cb = WindowsClipboard::start().unwrap();
+    let render = CountingRender::new(Ok(Rendered::Png(Bytes::from(tiny_png()))));
+    let o = OfferId([0x27; 16]);
+    cb.write_remote_on_demand(
+        o,
+        &ClipboardContent::from_text("t"),
+        deferred(false, true, &render),
+    )
+    .unwrap();
+    assert!(read_raw(Format::named(PNG_FORMAT)).is_some());
+    assert_eq!(render.calls(), 1);
+    assert!(cb.expire_text_if_origin(o).unwrap());
+    assert_eq!(read_raw(Format::Std(CF_UNICODETEXT.0 as u32)), None);
+    let png = read_raw(Format::named(PNG_FORMAT)).expect("kept");
+    assert_eq!(trim_png(&png), Some(&tiny_png()[..]));
+    assert_eq!(render.calls(), 1, "kept with its data, not rendered again");
+    assert!(origin_is(o));
 }
