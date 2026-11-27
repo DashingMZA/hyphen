@@ -468,9 +468,10 @@ impl Membership {
     /// counted. Surplus goes in this order:
     /// 1. ineffective entries, smallest (oldest) key first: those whose signer is
     ///    not reachable from the founder over the stored `Add`s (step 1 of the
-    ///    module doc), self-revokes, and `Revoke`s of a machine that is neither the
-    ///    founder nor the subject of any stored `Add`. None of them can change who
-    ///    is active;
+    ///    module doc), `Add`s that are not valid (step 3: signed by a revoked
+    ///    machine that no counted revocation keeps them for), self-revokes, and
+    ///    `Revoke`s of a machine that is neither the founder nor the subject of any
+    ///    stored `Add`. None of them can change who is active;
     /// 2. `Add`s, largest key first (the Genesis is always kept);
     /// 3. once no `Add` is left to drop, the `Revoke`s of a known machine (the
     ///    founder or an `Add` subject), smallest key first.
@@ -497,10 +498,20 @@ impl Membership {
         let reachable = closure(founder, adds.clone());
         // Machines a Revoke can matter for: the founder and every Add subject.
         let known: BTreeSet<DeviceId> = adds.map(|(_, subject)| subject).chain([founder]).collect();
+        // Valid Adds (step 3) of the uncapped log: an Add of a revoked signer
+        // that nobody kept is ineffective too.
+        self.recompute();
+        let valid_adds: BTreeSet<(DeviceId, DeviceId)> =
+            self.derived.valid_adds.iter().copied().collect();
         let ineffective = |key: &EntryKey, parsed: &Parsed| {
             !reachable.contains(&key.signer)
-                || matches!(parsed, Parsed::Revoke { subject, .. }
-                    if *subject == key.signer || !known.contains(subject))
+                || match parsed {
+                    Parsed::Revoke { subject, .. } => {
+                        *subject == key.signer || !known.contains(subject)
+                    }
+                    Parsed::Add { subject, .. } => !valid_adds.contains(&(key.signer, *subject)),
+                    Parsed::Genesis { .. } => false,
+                }
         };
         let ineffective_oldest_first = self.entries.iter().filter(|(k, p)| ineffective(k, p));
         let adds_largest_first = self
@@ -1316,6 +1327,44 @@ mod tests {
         assert_eq!(
             active_set(&m),
             BTreeSet::from([a.device_id(), b.device_id()])
+        );
+    }
+
+    #[test]
+    fn a_revoked_members_add_flood_does_not_evict_a_newer_valid_add() {
+        let (a, b, r, c) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let add_c = add_e(&a, &g, 5_000_000, &c); // newest key of all
+        let mut all = base.entries();
+        all.extend([
+            add_e(&a, &g, 2, &b),
+            add_e(&a, &g, 3, &r),
+            revoke_e(&a, &g, 4, &r, &[]),
+            add_c.clone(),
+        ]);
+        // r, revoked, still signs Adds with the smallest keys: all invalid.
+        for i in 0..(MAX_ENTRIES as u64 + 20) {
+            let mut subject = [0x77; 32];
+            subject[..8].copy_from_slice(&i.to_be_bytes());
+            all.push(sign_entry(
+                &r,
+                &Entry {
+                    group_id: g.to_vec(),
+                    created_ms: 5 + i,
+                    kind: Some(Kind::Add(Add {
+                        subject: subject.to_vec(),
+                        subject_name: "f".into(),
+                    })),
+                },
+            ));
+        }
+        let m = Membership::from_entries(all);
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        assert!(m.entries().contains(&add_c), "valid newer Add evicted");
+        assert_eq!(
+            active_set(&m),
+            BTreeSet::from([a.device_id(), b.device_id(), c.device_id()])
         );
     }
 
