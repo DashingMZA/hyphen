@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use super::{Clipboard, ClipboardContent, ClipboardSnapshot, OfferId};
+use super::{Clipboard, ClipboardContent, ClipboardSnapshot, Markers, OfferId};
 
 struct State {
     seq: u32,
@@ -105,31 +105,45 @@ impl Clipboard for FakeClipboard {
     }
 
     fn expire_text_if_origin(&self, offer: OfferId) -> io::Result<bool> {
-        if self.state.lock().unwrap().origin != Some(offer) {
-            return Ok(false);
-        }
-        self.expire_text_if_any_origin()
+        self.expire_text(Some(offer))
     }
 
     fn expire_text_if_any_origin(&self) -> io::Result<bool> {
+        self.expire_text(None)
+    }
+}
+
+impl FakeClipboard {
+    /// Check and mutation under one lock. `offer`: `Some` requires that origin, `None`
+    /// accepts any.
+    fn expire_text(&self, offer: Option<OfferId>) -> io::Result<bool> {
         let mut st = self.state.lock().unwrap();
-        if st.origin.is_none() || !st.content.has_text_like() {
+        let origin_ok = match offer {
+            Some(o) => st.origin == Some(o),
+            None => st.origin.is_some(),
+        };
+        if !origin_ok || !st.content.has_text_like() {
             return Ok(false);
         }
         st.seq += 1;
         // Like Windows, expiring is itself a clipboard change: an image of the offer
-        // stays (same origin), otherwise the clipboard is emptied.
+        // stays (same origin, history and cloud sync disabled as for received
+        // content), otherwise the clipboard is emptied.
         let kept = st.content.image_only();
+        let mut markers = Markers::default();
         if kept.is_empty() {
             st.content = ClipboardContent::default();
             st.origin = None;
         } else {
             st.content = kept;
+            markers.history_disabled = true;
+            markers.cloud_disabled = true;
         }
         let snapshot = ClipboardSnapshot {
             seq: st.seq,
             content: st.content.clone(),
             origin: st.origin,
+            markers,
             ..Default::default()
         };
         let _ = st.tx.send(snapshot);
@@ -232,13 +246,17 @@ mod tests {
         let fake = FakeClipboard::new();
         let mut rx = fake.watch();
         let o = OfferId([5; 16]);
-        fake.write_remote(o, &text_and_png("secret", b"png"))
+        let wrote = fake
+            .write_remote(o, &text_and_png("secret", b"png"))
             .unwrap();
         while rx.try_recv().is_ok() {}
         assert!(fake.expire_text_if_origin(o).unwrap());
         assert_eq!(fake.current(), png_only(b"png"));
         let snap = rx.try_recv().unwrap();
+        assert!(snap.seq > wrote);
         assert_eq!(snap.origin, Some(o));
+        assert!(snap.markers.history_disabled && snap.markers.cloud_disabled);
+        assert!(!snap.markers.exclude_monitor && !snap.markers.viewer_ignore);
         assert_eq!(snap.content, png_only(b"png"));
         assert!(rx.try_recv().is_err());
 
@@ -254,13 +272,15 @@ mod tests {
         let fake = FakeClipboard::new();
         let mut rx = fake.watch();
         let o = OfferId([6; 16]);
-        fake.write_remote(o, &ClipboardContent::from_text("t"))
+        let wrote = fake
+            .write_remote(o, &ClipboardContent::from_text("t"))
             .unwrap();
         while rx.try_recv().is_ok() {}
         assert!(fake.expire_text_if_origin(o).unwrap());
         assert_eq!(fake.current(), ClipboardContent::default());
         let snap = rx.try_recv().unwrap();
-        assert!(snap.origin.is_none() && snap.content.is_empty());
+        assert!(snap.seq > wrote);
+        assert!(snap.origin.is_none() && snap.content.is_empty() && !snap.markers.any());
         assert!(!fake.expire_text_if_any_origin().unwrap());
 
         let p = OfferId([7; 16]);
