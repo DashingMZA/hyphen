@@ -2667,6 +2667,32 @@ mod tests {
             })
         }
 
+        /// The generators of property 8 reach parsed lists, including truncated
+        /// ones past `MAX_ENTRIES` (deterministic seed).
+        #[test]
+        fn dropfiles_generators_reach_parsed_lists() {
+            use proptest::strategy::ValueTree;
+            use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
+            let mut runner = TestRunner::new_with_rng(
+                Default::default(),
+                TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+            );
+            let parsed = (0..200)
+                .filter(|_| {
+                    let b = mutated_block().new_tree(&mut runner).unwrap().current();
+                    parse_dropfiles(&b).is_some()
+                })
+                .count();
+            let truncated = (0..20)
+                .filter(|_| {
+                    let b = many_paths().new_tree(&mut runner).unwrap().current();
+                    parse_dropfiles(&b).is_some_and(|d| d.truncated)
+                })
+                .count();
+            assert!(parsed >= 20, "parsed {parsed}/200");
+            assert!(truncated >= 2, "truncated {truncated}/20");
+        }
+
         proptest! {
             #![proptest_config(config())]
 

@@ -380,23 +380,36 @@ mod tests {
                 poison in poison(),
                 at_top in any::<bool>(),
             ) {
-                let poisoned = if at_top {
-                    [bytes, poison].concat()
-                } else {
-                    // Inside the body: re-wrap `body ++ poison` as the same field.
-                    let env = Envelope::decode(bytes.as_slice()).unwrap();
-                    let (field, inner) = match env.body.unwrap() {
-                        Body::Membership(m) => (2u32, m.encode_to_vec()),
-                        Body::PairResult(p) => (13, p.encode_to_vec()),
-                        Body::Offer(o) => (3, o.encode_to_vec()),
-                        _ => unreachable!(),
-                    };
-                    let inner = [inner, poison].concat();
+                let env = Envelope::decode(bytes.as_slice()).unwrap();
+                // Only frames the scan would accept unpoisoned tell anything.
+                prop_assume!(within_caps(&env));
+                let (field, inner) = match env.body.clone().unwrap() {
+                    Body::Membership(m) => (2u32, m.encode_to_vec()),
+                    Body::PairResult(p) => (13, p.encode_to_vec()),
+                    Body::Offer(o) => (3, o.encode_to_vec()),
+                    _ => unreachable!(),
+                };
+                // Inside the body: re-wrap `body ++ extra` as the same field.
+                let rewrap = |extra: &[u8]| {
+                    let inner = [&inner[..], extra].concat();
                     let mut out = Vec::new();
-                    prost::encoding::encode_key(field, prost::encoding::WireType::LengthDelimited, &mut out);
+                    prost::encoding::encode_key(
+                        field,
+                        prost::encoding::WireType::LengthDelimited,
+                        &mut out,
+                    );
                     prost::encoding::encode_varint(inner.len() as u64, &mut out);
                     out.extend_from_slice(&inner);
                     out
+                };
+                // Control: the same construction without the poison passes, so
+                // the refusal below is the poison's doing.
+                prop_assert!(frame_within_caps(&bytes));
+                prop_assert_eq!(frame_within_caps(&rewrap(&[])), within_caps(&env));
+                let poisoned = if at_top {
+                    [bytes, poison].concat()
+                } else {
+                    rewrap(&poison)
                 };
                 prop_assert!(!frame_within_caps(&poisoned));
             }

@@ -57,4 +57,4 @@ cargo +nightly fuzz tmin envelope fuzz/artifacts/envelope/crash-<hash>
    ```
 
 2. Vérifier que le test échoue, corriger le décodeur, vérifier qu'il passe.
-3. Ne pas committer `fuzz/artifacts/` ni `fuzz/corpus/` (voir `.gitignore`).
+3. Ne pas committer `fuzz/artifacts/` ni `fuzz/corpus/` (voir `.gitignore`) ; `fuzz/Cargo.lock` est, lui, versionné.

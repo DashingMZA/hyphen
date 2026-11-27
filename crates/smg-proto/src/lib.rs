@@ -848,6 +848,47 @@ mod tests {
                 }
             }
 
+            /// 1. Same bounds through `read_frame_max` (any `max`) and
+            ///    `read_frame_with` (asked once, with the announced length): the
+            ///    effective limit is `min(limit, MAX_FRAME_LEN)`.
+            #[test]
+            fn caller_limits_are_clamped_and_checked_before_reading(
+                declared in declared_len(),
+                limit in prop_oneof![any::<usize>(), 0usize..4096, Just(usize::MAX)],
+                near in any::<bool>(),
+                with in any::<bool>(),
+                body in prop::collection::vec(any::<u8>(), 0..1024),
+            ) {
+                // Often a limit right at or below the announced length.
+                let limit = if near { (declared as usize).saturating_sub(limit % 2) } else { limit };
+                let endless = declared < 64 * 1024;
+                let mut data = declared.to_be_bytes().to_vec();
+                data.extend_from_slice(&body);
+                let mut r = Counting { data, pos: 0, endless, delivered: 0, largest_request: 0 };
+                let mut asked = Vec::new();
+                let result = if with {
+                    run(read_frame_with(&mut r, |announced| {
+                        asked.push(announced);
+                        limit
+                    }))
+                } else {
+                    run(read_frame_max(&mut r, limit))
+                };
+                let declared = declared as usize;
+                if with {
+                    prop_assert_eq!(asked, vec![declared]);
+                }
+                let effective = limit.min(MAX_FRAME_LEN);
+                prop_assert!(r.largest_request <= MAX_FRAME_LEN);
+                if declared > effective {
+                    prop_assert!(matches!(result, Err(FrameError::TooLarge(n)) if n == declared));
+                    prop_assert_eq!(r.delivered, 4);
+                } else {
+                    prop_assert!(!matches!(result, Err(FrameError::TooLarge(_))));
+                    prop_assert!(r.delivered <= 4 + declared);
+                }
+            }
+
             /// 1. Arbitrary bytes (any prefix) never panic and never hang.
             #[test]
             fn read_frame_returns_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..64)) {

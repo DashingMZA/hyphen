@@ -447,6 +447,18 @@ fn bounded<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
 
 const CASE_BOUND: Duration = Duration::from_secs(5);
 
+/// A fresh engine with text expiry on; only the varied fields are named.
+fn engine(immediate_transfers: bool, text_only: bool, max_transfer_bytes: u64) -> SyncEngine {
+    let me = DeviceId([0xAA; 32]);
+    SyncEngine::new(SyncConfig {
+        text_expiry: Some(Duration::from_secs(60)),
+        immediate_transfers,
+        text_only,
+        max_transfer_bytes,
+        ..SyncConfig::from_config(me, &smg_core::config::Config::default())
+    })
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -525,6 +537,34 @@ fn envelope_seeds() -> Vec<Vec<u8>> {
     .into_iter()
     .map(|body| Envelope { body: Some(body) }.encode_to_vec())
     .collect()
+}
+
+/// Each unmutated seed is pinned: it decodes and re-encodes to the same bytes,
+/// so property 2 mutates canonical wire encodings.
+#[test]
+fn envelope_seeds_are_canonical() {
+    for seed in envelope_seeds() {
+        let env = Envelope::decode(seed.as_slice()).unwrap();
+        assert_eq!(env.encode_to_vec(), seed);
+    }
+}
+
+/// The TXT `id` value of property 11 (often a valid id).
+fn txt_id() -> impl Strategy<Value = Option<String>> {
+    prop::option::of(prop_oneof![
+        "[0-9a-fA-F]{64}",
+        "[0-9a-fA-F+ -]{60,68}",
+        nasty_string(70),
+    ])
+}
+
+/// A typed pairing code of property 11.
+fn typed_code() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[0-9 \\-]{0,12}",
+        " *[0-9]{3}[ -]?[0-9]{3} *",
+        nasty_string(16),
+    ]
 }
 
 fn envelope_bytes() -> impl Strategy<Value = Vec<u8>> {
@@ -767,15 +807,7 @@ proptest! {
         cap in prop_oneof![3 => Just(MAX_TRANSFER_BYTES), 1 => Just(1024 * 1024u64)],
     ) {
         bounded(CASE_BOUND, || -> Result<(), TestCaseError> {
-            let mut engine = SyncEngine::new(SyncConfig {
-                me: DeviceId([0xAA; 32]),
-                text_expiry: Some(Duration::from_secs(60)),
-                excluded_apps: vec![],
-                immediate_transfers: immediate,
-                text_only,
-                max_transfer_bytes: cap,
-                disabled_peers: Default::default(),
-            });
+            let mut engine = engine(immediate, text_only, cap);
             let now = Instant::now();
             for (i, offer) in offers.into_iter().enumerate() {
                 let from = DeviceId([i as u8 + 1; 32]);
@@ -996,16 +1028,8 @@ proptest! {
     #[test]
     fn txt_properties_and_codes_are_validated(
         name in nasty_string(80),
-        id in prop::option::of(prop_oneof![
-            "[0-9a-fA-F]{64}",
-            "[0-9a-fA-F+ -]{60,68}",
-            nasty_string(70),
-        ]),
-        code in prop_oneof![
-            "[0-9 \\-]{0,12}",
-            " *[0-9]{3}[ -]?[0-9]{3} *",
-            nasty_string(16),
-        ],
+        id in txt_id(),
+        code in typed_code(),
     ) {
         if let Some(p) = peer_from_txt(&name, id.as_deref(), vec![]) {
             let id = id.unwrap();
@@ -1043,15 +1067,7 @@ fn generators_reach_the_accepting_paths() {
     });
     let writes = rate("offer written", 200, &mut |r| {
         let o = any_offer().new_tree(r).unwrap().current();
-        let mut e = SyncEngine::new(SyncConfig {
-            me: DeviceId([0xAA; 32]),
-            text_expiry: Some(Duration::from_secs(60)),
-            excluded_apps: vec![],
-            immediate_transfers: false,
-            text_only: false,
-            max_transfer_bytes: MAX_TRANSFER_BYTES,
-            disabled_peers: Default::default(),
-        });
+        let mut e = engine(false, false, MAX_TRANSFER_BYTES);
         e.handle(
             SyncInput::Remote {
                 from: DeviceId([1; 32]),
@@ -1070,15 +1086,7 @@ fn generators_reach_the_accepting_paths() {
     });
     let on_demand = rate("offer on demand", 200, &mut |r| {
         let o = any_offer().new_tree(r).unwrap().current();
-        let mut e = SyncEngine::new(SyncConfig {
-            me: DeviceId([0xAA; 32]),
-            text_expiry: Some(Duration::from_secs(60)),
-            excluded_apps: vec![],
-            immediate_transfers: false,
-            text_only: false,
-            max_transfer_bytes: MAX_TRANSFER_BYTES,
-            disabled_peers: Default::default(),
-        });
+        let mut e = engine(false, false, MAX_TRANSFER_BYTES);
         e.handle(
             SyncInput::Remote {
                 from: DeviceId([1; 32]),
@@ -1112,7 +1120,17 @@ fn generators_reach_the_accepting_paths() {
     let image = rate("image ref some", 200, &mut |r| {
         ImageRef::from_proto(&any_image().new_tree(r).unwrap().current()).is_some()
     });
-    for hits in [files, writes, on_demand, env, html, png, dib, image] {
+    let peer = rate("peer_from_txt some", 200, &mut |r| {
+        let name = nasty_string(80).new_tree(r).unwrap().current();
+        let id = txt_id().new_tree(r).unwrap().current();
+        peer_from_txt(&name, id.as_deref(), vec![]).is_some()
+    });
+    let code = rate("pairing code some", 200, &mut |r| {
+        PairingCode::parse(&typed_code().new_tree(r).unwrap().current()).is_some()
+    });
+    for hits in [
+        files, writes, on_demand, env, html, png, dib, image, peer, code,
+    ] {
         assert!(hits >= 10, "{hits}");
     }
 }
