@@ -2,3 +2,14 @@
 members = ["crates/*"]
 exclude = ["spikes"]
 resolver = "2"
+
+# Signature checks dominate the membership tests (a 1000-entry log is verified
+# several times); optimize the curve arithmetic even in debug builds.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

@@ -20,6 +20,11 @@
 //! 5. Active members = `A' \ Rv` (the founder included, unless revoked).
 //!
 //! There is no iteration to a fixed point: each step uses only the previous ones.
+//!
+//! Bounds: at most [`MAX_ENTRIES`] entries are stored (Genesis and every Revoke
+//! are always kept; surplus Adds are dropped, largest entry key first), and at most
+//! [`MAX_MEMBERS`] are active: the founder, then the members whose earliest valid
+//! Add has the smallest entry key. Both bounds are order independent.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -33,6 +38,8 @@ use crate::store::{quarantine, write_atomic};
 
 pub type GroupId = [u8; 16];
 pub const MAX_MEMBERS: usize = 10;
+/// Most entries stored (Genesis included); surplus `Add`s are dropped, largest key first.
+pub const MAX_ENTRIES: usize = 1000;
 
 const SIGN_CONTEXT: &[u8] = b"smg-entry/1";
 const FILE_NAME: &str = "membership.pb";
@@ -303,6 +310,7 @@ impl Membership {
             }
             self.entries.insert(c.key, c.parsed);
         }
+        self.enforce_entry_cap();
         self.recompute();
         MergeOutcome {
             joined: self
@@ -413,6 +421,28 @@ impl Membership {
         Ok(())
     }
 
+    /// Keeps at most `MAX_ENTRIES` stored entries (Genesis included). Genesis and
+    /// every `Revoke` are always kept; surplus `Add`s go, largest key first. The
+    /// number of `Add`s kept can only shrink as revokes accumulate, so the result is
+    /// the same whatever the merge order.
+    fn enforce_entry_cap(&mut self) {
+        let excess = (self.entries.len() + 1).saturating_sub(MAX_ENTRIES);
+        if excess == 0 {
+            return;
+        }
+        let surplus: Vec<EntryKey> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|(_, parsed)| matches!(parsed, Parsed::Add { .. }))
+            .take(excess)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in surplus {
+            self.entries.remove(&key);
+        }
+    }
+
     /// Computes the active members with the stratified rules of the module doc.
     fn recompute(&mut self) {
         let Some(group) = self.group.clone() else {
@@ -465,38 +495,47 @@ impl Membership {
         // 4. A': closure over valid adds only.
         let grounded = closure(founder, valid.iter().map(|&(s, t, _)| (s, t)));
 
-        // Earliest valid add per subject whose signer is grounded.
-        let mut first_add: BTreeMap<DeviceId, (DeviceId, &str)> = BTreeMap::new();
-        for &(signer, subject, name) in &valid {
+        // Earliest valid add per subject whose signer is grounded, with its rank in
+        // entry order (`valid` is sorted by entry key).
+        let mut first_add: BTreeMap<DeviceId, (usize, DeviceId, &str)> = BTreeMap::new();
+        for (rank, &(signer, subject, name)) in valid.iter().enumerate() {
             if grounded.contains(&signer) {
-                first_add.entry(subject).or_insert((signer, name));
+                first_add.entry(subject).or_insert((rank, signer, name));
             }
         }
 
         // 5. Active = A' \ Rv.
-        let active = grounded
+        let mut candidates: Vec<(usize, MemberInfo)> = grounded
             .iter()
             .filter(|id| !revoked.contains(id))
             .filter_map(|&id| {
-                let info = if id == founder {
-                    MemberInfo {
+                if id == founder {
+                    let info = MemberInfo {
                         id,
                         name: group.founder_name.clone(),
                         introduced_by: None,
                         introducer_revoked: false,
-                    }
-                } else {
-                    // Every non-founder of A' has a valid add from a member of A'.
-                    let &(introducer, name) = first_add.get(&id)?;
-                    MemberInfo {
-                        id,
-                        name: name.to_string(),
-                        introduced_by: Some(introducer),
-                        introducer_revoked: revoked.contains(&introducer),
-                    }
+                    };
+                    // The founder ranks before every add.
+                    return Some((0, info));
+                }
+                // Every non-founder of A' has a valid add from a member of A'.
+                let &(rank, introducer, name) = first_add.get(&id)?;
+                let info = MemberInfo {
+                    id,
+                    name: name.to_string(),
+                    introduced_by: Some(introducer),
+                    introducer_revoked: revoked.contains(&introducer),
                 };
-                Some((id, info))
+                Some((rank + 1, info))
             })
+            .collect();
+        // At most MAX_MEMBERS: the founder, then the earliest valid adds.
+        candidates.sort_by_key(|(rank, _)| *rank);
+        candidates.truncate(MAX_MEMBERS);
+        let active = candidates
+            .into_iter()
+            .map(|(_, info)| (info.id, info))
             .collect();
         let valid_adds = valid.iter().map(|&(s, t, _)| (s, t)).collect();
         self.derived = Derived {
@@ -1054,6 +1093,95 @@ mod tests {
         assert!(dir.path().join("membership.pb").exists());
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(Membership::load(empty.path()).unwrap().group_id(), None);
+    }
+
+    #[test]
+    fn stored_entries_are_capped_keeping_genesis_revokes_and_smallest_adds() {
+        let (a, b, c, d) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let mut extra = vec![
+            add_e(&a, &g, 2, &b),
+            add_e(&a, &g, 3, &c),
+            add_e(&a, &g, 4, &d),
+        ];
+        // Many re-adds of b, the largest keys of all (created late).
+        for ms in 0..(MAX_ENTRIES as u64 + 100) {
+            extra.push(add_e(&a, &g, 1_000 + ms, &b));
+        }
+        let revoke = revoke_e(&a, &g, 1_000_000, &c, &[]);
+        extra.push(revoke.clone());
+        let mut all = base.entries();
+        all.extend(extra);
+
+        let forward = Membership::from_entries(all.clone());
+        let backward = Membership::from_entries(all.iter().rev().cloned().collect());
+        let mut batched = Membership::from_entries(all[..600].to_vec());
+        batched.merge(all[600..].to_vec());
+        for m in [&forward, &backward, &batched] {
+            let kept = m.entries();
+            assert_eq!(kept.len(), MAX_ENTRIES);
+            assert_eq!(kept, forward.entries());
+            assert!(kept.contains(&base.entries()[0]), "genesis dropped");
+            assert!(kept.contains(&revoke), "revoke dropped");
+        }
+        // The early adds survive: membership is unchanged by the cap.
+        assert_eq!(
+            active_set(&forward),
+            BTreeSet::from([a.device_id(), b.device_id(), d.device_id()])
+        );
+        // The adds dropped are the ones with the largest keys.
+        let last_kept = 1_000 + (MAX_ENTRIES as u64 - 6);
+        let gid = g.to_vec();
+        let has_add_at = |ms: u64| {
+            forward.entries().iter().any(|e| {
+                let entry = Entry::decode(e.payload.as_slice()).unwrap();
+                entry.group_id == gid
+                    && entry.created_ms == ms
+                    && matches!(entry.kind, Some(Kind::Add(_)))
+            })
+        };
+        assert!(has_add_at(last_kept));
+        assert!(!has_add_at(last_kept + 1));
+    }
+
+    #[test]
+    fn more_than_ten_valid_members_keeps_the_ten_earliest() {
+        let (a, ..) = ids();
+        let others: Vec<Identity> = (0..12).map(|_| Identity::generate("x")).collect();
+        // Added out of order: created_ms decides, not the position in the log.
+        let m = build(&a, |g| {
+            others
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, o)| add_e(&a, g, 2 + i as u64, o))
+                .collect()
+        });
+        let expected: BTreeSet<DeviceId> = std::iter::once(a.device_id())
+            .chain(others[..MAX_MEMBERS - 1].iter().map(Identity::device_id))
+            .collect();
+        assert_eq!(active_set(&m), expected);
+        assert_eq!(m.active_members().len(), MAX_MEMBERS);
+    }
+
+    #[test]
+    fn founder_is_kept_even_when_others_fill_the_group() {
+        let (a, b, ..) = ids();
+        let others: Vec<Identity> = (0..12).map(|_| Identity::generate("x")).collect();
+        // b (added by a) adds everyone else with timestamps before its own add.
+        let m = build(&a, |g| {
+            let mut v = vec![add_e(&a, g, 500, &b)];
+            v.extend(
+                others
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| add_e(&b, g, 2 + i as u64, o)),
+            );
+            v
+        });
+        assert!(m.is_active(&a.device_id()));
+        assert_eq!(m.active_members().len(), MAX_MEMBERS);
     }
 
     #[test]
