@@ -3,28 +3,47 @@
 //! node), every received file is marked as coming from the Internet zone
 //! (Mark-of-the-Web), and old offer folders are purged.
 //!
-//! Confinement: the names come from a validated [`FileManifest`]; `root` and
-//! each of its parents must be plain directories (no link, junction or mount
-//! point); every folder below the offer folder is made with `create_dir` and
-//! every file with `create_new`, so a name that resolves to something already
-//! there (a case or 8.3 short-name alias) fails the whole download, which then
-//! removes the offer folder. All paths written are `\\?\` absolute paths, so a
-//! long profile path plus a `MAX_REL_PATH_UNITS` relative path is fine.
+//! Confinement: the names come from a validated [`FileManifest`]; `root`
+//! (`recus`), its parent (`ShareMyGlue`) and the offer folder must be plain
+//! directories (no link, junction or mount point); what is above
+//! `ShareMyGlue` (the profile, `%LOCALAPPDATA%`) is not checked, so a
+//! junctioned or redirected profile works. Every folder below the offer
+//! folder is made with `create_dir` and every file with `create_new`, so a
+//! name that resolves to something already there (a case or 8.3 short-name
+//! alias) fails the whole download, which then removes the offer folder. All
+//! paths written are `\\?\` absolute paths, so a long profile path plus a
+//! `MAX_REL_PATH_UNITS` relative path is fine.
+//!
+//! Threat model: every component a peer controls is created fresh by this
+//! module. Races (TOCTOU) against local processes of the same user are out of
+//! scope: they already have the user's rights over these folders.
+//!
+//! Same offer twice: an offer folder being filled is registered in this
+//! process; a second `create` of the same offer fails (`Io`) until the first
+//! `OfferDir` is finished or gone, and the purges leave it alone. A folder to
+//! remove (failed download, leftover, purge) is first renamed, synchronously,
+//! to a unique tombstone `<hex>.<n>.del` next to it, and only the tombstone is
+//! removed (possibly in the background): a removal never hits a newer folder
+//! of the same offer. Leftover tombstones are removed by the purges.
 //!
 //! Blocking: [`OfferDir::create`], [`OfferDir::finish`], [`free_space`],
 //! [`purge_except`] and [`purge_older_than`] do blocking file-system work
 //! (up to `MAX_ENTRIES` `create_dir`, or a `remove_dir_all`): from async code,
 //! call them inside `tokio::task::spawn_blocking`. [`OfferDir::write_next`]
-//! goes through `tokio::fs`. Dropping an unfinished `OfferDir` hands the
-//! removal of its folder to `spawn_blocking` when a Tokio runtime is current
-//! (it runs in the background), else removes it at once; use
-//! [`OfferDir::discard`] to wait for the removal.
+//! goes through `tokio::fs`. Dropping an unfinished `OfferDir` renames its
+//! folder to a tombstone (one quick rename) and hands the removal of the
+//! tombstone to `spawn_blocking` when a Tokio runtime is current, else removes
+//! it at once; use [`OfferDir::discard`] to wait for the removal. If the
+//! rename fails (a handle open inside), the folder is removed in place at
+//! once, still registered, so even then nothing races.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -46,11 +65,29 @@ pub const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
 const WRITE_BUF: usize = 256 * 1024;
 /// Length of an offer folder name.
 const OFFER_DIR_LEN: usize = 32;
+/// Suffix of a tombstone, after `<hex>.<n>`.
+const TOMB_SUFFIX: &str = ".del";
+
+/// Offer folders being filled in this process (`live_key` of their `\\?\` path).
+static LIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Source of the `<n>` of tombstone names.
+static TOMB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn live() -> MutexGuard<'static, Vec<String>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Windows paths compare without case.
+fn live_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
 
 /// `<root>\<offer hex>` being filled. Dropping it without `finish` removes the folder.
 pub struct OfferDir {
-    /// `\\?\` path of the offer folder, used for every write.
+    /// `\\?\` path of the offer folder, used for every write; empty once released.
     dir: PathBuf,
+    /// Its entry in `LIVE`.
+    key: String,
     /// The same folder as an ordinary absolute path, for `finish`.
     shown: PathBuf,
     manifest: FileManifest,
@@ -77,8 +114,10 @@ impl OfferDir {
     /// space >= manifest.total_bytes() + DISK_MARGIN (`NoSpace`), removes any leftover folder
     /// of this offer, creates it fresh with `create_dir` and every `Dir` entry in order.
     ///
-    /// Every parent of `root` must also be a plain directory. Any failure (`Io`) after the
-    /// offer folder is made removes it before returning. Blocking: see the module doc.
+    /// The parent of `root` (`ShareMyGlue`, created if missing) must also be a plain
+    /// directory; nothing above it is checked. The same offer already being filled in this
+    /// process -> `Io`. Any failure (`Io`) after the offer folder is made removes it before
+    /// returning. Blocking: see the module doc.
     pub fn create(
         root: &Path,
         offer: OfferId,
@@ -86,43 +125,89 @@ impl OfferDir {
     ) -> Result<OfferDir, FetchFailure> {
         let shown_root = std::path::absolute(root).map_err(|_| FetchFailure::Io)?;
         let vroot = verbatim(&shown_root).map_err(|_| FetchFailure::Io)?;
-        plain_dir_chain(&vroot, true).map_err(|_| FetchFailure::Io)?;
+        plain_root(&vroot, true).map_err(|_| FetchFailure::Io)?;
         let free = free_space(&vroot).map_err(|_| FetchFailure::Io)?;
         if !enough_space(free, manifest.total_bytes()) {
             return Err(FetchFailure::NoSpace);
         }
         let name = offer_dir_name(offer);
         let dir = vroot.join(&name);
-        match fs::symlink_metadata(&dir) {
-            Ok(_) => remove_entry(&dir).map_err(|_| FetchFailure::Io)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(FetchFailure::Io),
-        }
-        fs::create_dir(&dir).map_err(|_| FetchFailure::Io)?;
-        let made = (|| {
-            let meta = fs::symlink_metadata(&dir)?;
-            if !meta.is_dir() || is_reparse(&meta) {
-                return Err(io::Error::other("offer folder is not a plain directory"));
+        let key = live_key(&dir);
+        {
+            let mut live = live();
+            if live.contains(&key) {
+                return Err(FetchFailure::Io);
             }
-            for e in manifest.entries() {
-                if e.kind == EntryKind::Dir {
-                    fs::create_dir(join(&dir, &e.path))?;
-                }
-            }
-            Ok(())
-        })();
-        if made.is_err() {
-            let _ = remove_entry(&dir);
-            return Err(FetchFailure::Io);
+            live.push(key.clone());
         }
-        Ok(OfferDir {
+        // Registered: from here on, the drop of `od` releases it.
+        let mut od = OfferDir {
             dir,
+            key,
             shown: shown_root.join(name),
             manifest: manifest.clone(),
             next: 0,
             failed: false,
             finished: false,
-        })
+        };
+        if od.make_tree().is_err() {
+            od.release(None);
+            return Err(FetchFailure::Io);
+        }
+        Ok(od)
+    }
+
+    /// Replaces any leftover by a fresh offer folder holding every `Dir` entry.
+    fn make_tree(&self) -> io::Result<()> {
+        let dir = &self.dir;
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {
+                let tomb = entomb(dir)?;
+                let _ = remove_entry(&tomb); // a leftover tombstone goes with the purges
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::create_dir(dir)?;
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || is_reparse(&meta) {
+            return Err(io::Error::other("offer folder is not a plain directory"));
+        }
+        for e in self.manifest.entries() {
+            if e.kind == EntryKind::Dir {
+                fs::create_dir(join(dir, &e.path))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unregisters the folder and removes it: renamed to a tombstone first (under the
+    /// `LIVE` lock), then the tombstone removed through `rt`'s blocking pool, or at once
+    /// without `rt`. If the rename fails, removes the folder in place at once, while still
+    /// registered. Idempotent.
+    fn release(&mut self, rt: Option<tokio::runtime::Handle>) {
+        self.finished = true;
+        let dir = std::mem::take(&mut self.dir);
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let mut live = live();
+        let tomb = match entomb(&dir) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => {
+                remove_quietly(&dir);
+                None
+            }
+        };
+        live.retain(|k| *k != self.key);
+        drop(live);
+        if let Some(t) = tomb {
+            match rt {
+                Some(rt) => drop(rt.spawn_blocking(move || remove_quietly(&t))),
+                None => remove_quietly(&t),
+            }
+        }
     }
 
     /// Writes the next file of `manifest.files()` from `bytes` (async, exactly `size` bytes,
@@ -177,28 +262,63 @@ impl OfferDir {
             .map(|i| self.shown.join(&entries[i].path[0]))
             .collect();
         self.finished = true;
+        self.dir = PathBuf::new(); // the folder stays
+        live().retain(|k| *k != self.key);
         Ok(paths)
     }
 
     /// Removes the folder of an unfinished `OfferDir` and waits until it is gone.
     pub async fn discard(mut self) {
-        self.finished = true; // the drop has nothing left to do
-        let dir = std::mem::take(&mut self.dir);
-        let _ = tokio::task::spawn_blocking(move || remove_quietly(&dir)).await;
+        let mut od = OfferDir {
+            dir: std::mem::take(&mut self.dir),
+            key: std::mem::take(&mut self.key),
+            shown: PathBuf::new(),
+            manifest: self.manifest.clone(),
+            next: self.next,
+            failed: self.failed,
+            finished: false,
+        };
+        self.finished = true; // `od` now owns the folder
+        let _ = tokio::task::spawn_blocking(move || od.release(None)).await;
     }
 }
 
 impl Drop for OfferDir {
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        let dir = std::mem::take(&mut self.dir);
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) => drop(rt.spawn_blocking(move || remove_quietly(&dir))),
-            Err(_) => remove_quietly(&dir),
+        if !self.finished {
+            self.release(tokio::runtime::Handle::try_current().ok());
         }
     }
+}
+
+/// Renames `path` to a fresh `<name>.<n>.del` in the same folder; returns the new path.
+/// Never follows `path` (a link is renamed itself).
+fn entomb(path: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    for _ in 0..16 {
+        let n = (u64::from(std::process::id()) << 32)
+            | (TOMB_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF);
+        let tomb = parent.join(format!("{name}.{n}{TOMB_SUFFIX}"));
+        match fs::symlink_metadata(&tomb) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => continue, // taken (or unreadable): try another name
+        }
+        fs::rename(path, &tomb)?;
+        return Ok(tomb);
+    }
+    Err(io::Error::other("no free tombstone name"))
+}
+
+/// `<32 hex>.<anything>.del`: a tombstone made by `entomb`.
+fn is_tombstone(name: &str) -> bool {
+    name.len() > OFFER_DIR_LEN + 1 + TOMB_SUFFIX.len()
+        && name.is_char_boundary(OFFER_DIR_LEN)
+        && is_offer_dir_name(&name[..OFFER_DIR_LEN])
+        && name[OFFER_DIR_LEN..].starts_with('.')
+        && name.ends_with(TOMB_SUFFIX)
 }
 
 /// Creates `path` (`create_new`) with its Mark-of-the-Web, then copies exactly `size` bytes
@@ -313,7 +433,9 @@ pub fn free_space(_path: &Path) -> io::Result<u64> {
 /// Removes every offer folder in `root` except `keep`. Entries whose name is not 32 hex
 /// chars are left alone. Never follows links (`remove_dir_all`). Returns how many went.
 ///
-/// Nothing is removed unless `root` and its parents are plain directories. Blocking.
+/// Nothing is removed unless `root` and its parent are plain directories. An offer folder
+/// being filled (a live `OfferDir`) is left alone. Every tombstone (`<hex>.<n>.del`) is
+/// removed too, and not counted. Blocking.
 pub fn purge_except(root: &Path, keep: Option<OfferId>) -> usize {
     let keep = keep.map(offer_dir_name);
     purge(root, |name, _| keep.as_deref() != Some(name))
@@ -337,7 +459,7 @@ fn purge(root: &Path, doomed: impl Fn(&str, &Metadata) -> bool) -> usize {
     let Ok(vroot) = std::path::absolute(root).and_then(|a| verbatim(&a)) else {
         return 0;
     };
-    if plain_dir_chain(&vroot, false).is_err() {
+    if plain_root(&vroot, false).is_err() {
         return 0;
     }
     let Ok(list) = fs::read_dir(&vroot) else {
@@ -346,16 +468,35 @@ fn purge(root: &Path, doomed: impl Fn(&str, &Metadata) -> bool) -> usize {
     let mut removed = 0;
     for entry in list.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|n| is_offer_dir_name(n)) else {
+        let Some(name) = name.to_str() else {
             continue;
         };
         let path = vroot.join(name);
+        if is_tombstone(name) {
+            let _ = remove_entry(&path);
+            continue;
+        }
+        if !is_offer_dir_name(name) {
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if doomed(name, &meta) && remove_entry(&path).is_ok() {
-            removed += 1;
+        if !doomed(name, &meta) {
+            continue;
         }
+        let tomb = {
+            let live = live();
+            if live.contains(&live_key(&path)) {
+                continue;
+            }
+            match entomb(&path) {
+                Ok(t) => t,
+                Err(_) => continue,
+            }
+        };
+        removed += 1; // the offer folder is gone; a failed removal leaves a tombstone
+        let _ = remove_entry(&tomb);
     }
     removed
 }
@@ -403,13 +544,13 @@ fn verbatim(abs: &Path) -> io::Result<PathBuf> {
     Ok(abs.to_path_buf())
 }
 
-/// Each of `dir` and its parents (but the volume root) is a directory and not a
-/// reparse point. With `create`, missing ones are made with `create_dir`, top down,
-/// and checked once made; without it, a missing one is an error.
-fn plain_dir_chain(dir: &Path, create: bool) -> io::Result<()> {
-    let mut chain: Vec<&Path> = dir.ancestors().filter(|a| a.parent().is_some()).collect();
-    chain.reverse();
-    for d in chain {
+/// `root` (`recus`) and its parent (`ShareMyGlue`, unless it is the volume root) are
+/// directories and not reparse points; nothing above is checked. With `create`, a
+/// missing one is made with `create_dir` (parent first) and checked once made; without
+/// it, a missing one is an error.
+fn plain_root(root: &Path, create: bool) -> io::Result<()> {
+    let parent = root.parent().filter(|p| p.parent().is_some());
+    for d in parent.into_iter().chain(std::iter::once(root)) {
         let meta = match fs::symlink_metadata(d) {
             Ok(m) => m,
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
@@ -600,31 +741,18 @@ mod tests {
         assert!(!base.exists());
     }
 
-    fn make_junction(link: &Path, target: &Path) {
-        let status = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(link)
-            .arg(target)
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-
     #[test]
     fn reparse_root_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target");
         fs::create_dir(&target).unwrap();
         let root = tmp.path().join("recus");
-        make_junction(&root, &target);
+        junction::create(&target, &root).unwrap();
         assert_eq!(
             OfferDir::create(&root, O1, &sample()).err(),
             Some(FetchFailure::Io)
         );
-        // A junction among the parents is refused too.
+        // A junction as `ShareMyGlue` (the parent of `recus`) is refused too.
         assert_eq!(
             OfferDir::create(&root.join("inner"), O1, &sample()).err(),
             Some(FetchFailure::Io)
@@ -636,6 +764,29 @@ mod tests {
         assert!(target.join(offer_dir_name(O2)).exists());
     }
 
+    #[tokio::test]
+    async fn a_junction_above_share_my_glue_is_fine() {
+        // A junctioned profile: <link> -> <real>, root = <link>\ShareMyGlue\recus.
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("profile");
+        junction::create(&real, &link).unwrap();
+        let root = link.join("ShareMyGlue").join(RECEIVED_DIR);
+        let mut od = OfferDir::create(&root, O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let paths = od.finish().unwrap();
+        assert_eq!(paths[1], root.join(offer_dir_name(O1)).join("b"));
+        let landed = real
+            .join("ShareMyGlue")
+            .join(RECEIVED_DIR)
+            .join(offer_dir_name(O1))
+            .join("b");
+        assert_eq!(fs::read(landed).unwrap(), b"b");
+        assert_eq!(purge_except(&root, None), 1);
+    }
+
     #[test]
     fn not_enough_space_is_no_space() {
         assert!(enough_space(DISK_MARGIN + 10, 10));
@@ -643,6 +794,60 @@ mod tests {
         assert!(!enough_space(u64::MAX, u64::MAX));
         let tmp = tempfile::tempdir().unwrap();
         assert!(free_space(tmp.path()).unwrap() > 0);
+        let v = verbatim(&std::path::absolute(tmp.path()).unwrap()).unwrap();
+        assert!(v.to_str().unwrap().starts_with(r"\\?\"));
+        assert!(free_space(&v).unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_never_removes_the_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        for _ in 0..20 {
+            let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+            od.write_next(&mut &b"aa"[..]).await.unwrap();
+            assert!(od.write_next(&mut &b"x"[..]).await.is_err());
+            drop(od); // removal handed to the blocking pool
+            let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+            od.write_next(&mut &b"aa"[..]).await.unwrap();
+            od.write_next(&mut &b"b"[..]).await.unwrap();
+            od.finish().unwrap();
+            // Let every background removal run, then check the retry is whole.
+            let tombs_gone = async {
+                for _ in 0..500 {
+                    let n = fs::read_dir(tmp.path()).unwrap().count();
+                    if n == 1 {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            };
+            assert!(tombs_gone.await);
+            assert_eq!(fs::read(base.join("d").join("a")).unwrap(), b"aa");
+            assert_eq!(fs::read(base.join("b")).unwrap(), b"b");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_offer_folder_is_not_taken_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        assert_eq!(
+            OfferDir::create(tmp.path(), O1, &sample()).err(),
+            Some(FetchFailure::Io)
+        );
+        // Nor purged while it is filled.
+        assert_eq!(purge_except(tmp.path(), None), 0);
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        assert!(base.join("d").join("a").exists());
+        od.discard().await;
+        assert!(!base.exists());
+        // Released: the offer can be created again.
+        let od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.discard().await;
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -701,6 +906,13 @@ mod tests {
         fs::create_dir(root.join(offer_dir_name(O2))).unwrap();
         fs::create_dir(root.join("keep-me")).unwrap();
         fs::write(root.join("x"), b"x").unwrap();
+        // Leftover tombstones go too (uncounted); look-alikes stay.
+        let tomb = format!("{}.7{TOMB_SUFFIX}", offer_dir_name(O2));
+        fs::create_dir_all(root.join(&tomb).join("sub")).unwrap();
+        let tomb_file = format!("{}.8{TOMB_SUFFIX}", offer_dir_name(O2));
+        fs::write(root.join(&tomb_file), b"t").unwrap();
+        assert!(is_tombstone(&tomb) && !is_tombstone("keep-me.del"));
+        assert!(!is_tombstone(&format!("{}x1.del", offer_dir_name(O2))));
 
         assert_eq!(purge_except(root, Some(O1)), 1);
         let mut left: Vec<String> = fs::read_dir(root)
