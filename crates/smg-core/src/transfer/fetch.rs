@@ -311,7 +311,13 @@ impl ServeTasks {
     }
 
     fn reap(&mut self) {
-        while self.set.try_join_next().is_some() {}
+        while let Some(done) = self.set.try_join_next() {
+            if let Err(e) = done {
+                if e.is_panic() {
+                    tracing::warn!("a serve task panicked");
+                }
+            }
+        }
     }
 }
 
@@ -347,6 +353,10 @@ where
     }
     .await;
     match received {
+        // `finish` fails only when a write failed or a file is missing: here every
+        // file of the manifest was written, so it cannot. It consumes `dir`, so
+        // no `discard` can follow; were it to fail, its drop removes the folder
+        // (in the background).
         Ok(()) => dir.finish(),
         Err(e) => {
             dir.discard().await;
@@ -379,10 +389,17 @@ where
         .await
         .map_err(|_| FetchFailure::Corrupt)?;
     expect_end(&mut recv).await?;
-    if blake3::hash(&buf).as_bytes() != &image.hash
-        || png_dimensions(&buf) != Some((image.width, image.height))
-        || !dimensions_allowed(image.width, image.height)
-    {
+    // Hashing up to 50 MiB is CPU work: keep it off the runtime threads.
+    let image = *image;
+    let (ok, buf) = tokio::task::spawn_blocking(move || {
+        let ok = blake3::hash(&buf).as_bytes() == &image.hash
+            && png_dimensions(&buf) == Some((image.width, image.height))
+            && dimensions_allowed(image.width, image.height);
+        (ok, buf)
+    })
+    .await
+    .map_err(|_| FetchFailure::Io)?;
+    if !ok {
         return Err(FetchFailure::Corrupt);
     }
     Ok(Bytes::from(buf))
@@ -700,9 +717,12 @@ mod tests {
         assert!(!root.join(offer_dir_name(OFFER)).exists());
     }
 
-    /// Truncates `victim` on its first write call, then swallows everything.
+    /// Truncates `victim` to 10 bytes on write call number `at` (1-based),
+    /// swallows everything.
     struct Truncating {
         victim: Option<PathBuf>,
+        at: usize,
+        calls: usize,
     }
 
     impl AsyncWrite for Truncating {
@@ -711,6 +731,10 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
+            self.calls += 1;
+            if self.calls < self.at {
+                return Poll::Ready(Ok(buf.len()));
+            }
             if let Some(p) = self.victim.take() {
                 fs::OpenOptions::new()
                     .write(true)
@@ -743,11 +767,33 @@ mod tests {
         assert_eq!(got, Err(FetchFailure::Corrupt));
         assert!(!root.join(offer_dir_name(OFFER)).exists());
 
-        // The second file shrinks after the pre-check, before it is opened.
+        // The second file shrinks after the pre-check (first write: the status),
+        // before it is opened.
         let mut sink = Truncating {
             victim: Some(tmp.path().join("b")),
+            at: 1,
+            calls: 0,
         };
-        assert!(serve(&mut sink, ServeJob::AllFiles(files)).await.is_err());
+        let err = serve(&mut sink, ServeJob::AllFiles(files))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
+
+        // A file larger than CHUNK shrinks while it is streamed: after its first
+        // chunk was read and written (write 2), the next read comes up short.
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        assert!(files.sources[1].size > CHUNK as u64);
+        let mut sink = Truncating {
+            victim: Some(tmp.path().join("b")),
+            at: 2,
+            calls: 0,
+        };
+        let err = serve(&mut sink, ServeJob::File(files, 1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+        assert_eq!(sink.calls, 2);
     }
 
     #[tokio::test]
@@ -981,7 +1027,6 @@ mod tests {
         let (ta, tb) = transports().await;
         let addr = tb.local_addr();
         let png = Bytes::from(fake_png(2048, 1024, 8 * 1024 * 1024));
-        let image = image_ref(&png, 2048, 1024);
         let server_png = png.clone();
         let server = tokio::spawn(async move {
             let inc = tb.accept().await.unwrap();
@@ -1017,36 +1062,27 @@ mod tests {
         });
 
         let (conn, _) = ta.connect(addr, Alpn::Sync, None).await.unwrap();
-        for _ in 0..2 {
-            let (send, recv) = conn.open_bi().await.unwrap();
-            let slow = SlowStart {
-                sleep: Box::pin(tokio::time::sleep(Duration::from_millis(600))),
-                inner: recv,
+        // The raw stream must end in a reset with RESET_CODE: quinn alone would
+        // finish a dropped stream, which reads as a clean (short) end.
+        for case in ["deadline", "abort"] {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send_request(&mut send, Some(Item::Image(true))).await;
+            // Read nothing while the server stalls on flow control.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut read = 0usize;
+            let end = loop {
+                match recv.read(&mut buf).await {
+                    Ok(Some(n)) => read += n,
+                    other => break other,
+                }
             };
-            let got = fetch_image_on(send, slow, OFFER, &image).await;
-            // Reset after the status (Corrupt), or before it was read (SourceGone).
             assert!(
-                matches!(got, Err(FetchFailure::Corrupt | FetchFailure::SourceGone)),
-                "{got:?}"
+                matches!(end, Err(quinn::ReadError::Reset(code)) if code == quinn::VarInt::from_u32(RESET_CODE)),
+                "{case}: {end:?} after {read} bytes"
             );
+            assert!(read < png.len(), "{case}");
         }
         let _keep = server.await.unwrap();
-    }
-
-    /// Reads nothing for a while, then passes through.
-    struct SlowStart<R> {
-        sleep: Pin<Box<tokio::time::Sleep>>,
-        inner: R,
-    }
-
-    impl<R: AsyncRead + Unpin> AsyncRead for SlowStart<R> {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            std::task::ready!(self.sleep.as_mut().poll(cx));
-            Pin::new(&mut self.inner).poll_read(cx, buf)
-        }
     }
 }
