@@ -59,13 +59,28 @@ pub fn format_code(code: &str) -> String {
     }
 }
 
+/// Events the terminal does not print (`Received`: the clipboard itself shows it).
+pub fn is_silent(event: &NodeEvent) -> bool {
+    matches!(event, NodeEvent::Received { .. })
+}
+
 pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> String {
     match event {
         NodeEvent::PeerConnected(id) => format!("{} est connecté.", name(id)),
         NodeEvent::PeerDisconnected(id) => format!("{} est déconnecté.", name(id)),
+        NodeEvent::MemberJoined {
+            name: n,
+            sharing_enabled: false,
+            ..
+        } => format!(
+            "{} a rejoint le groupe (partage désactivé : appairage direct exigé).",
+            safe_name(n)
+        ),
         NodeEvent::MemberJoined { name: n, .. } => {
             format!("{} a rejoint le groupe.", safe_name(n))
         }
+        // Not printed (see `is_silent`).
+        NodeEvent::Received { .. } => String::new(),
         NodeEvent::MemberRevoked(id) => format!("{} a été révoqué du groupe.", name(id)),
         NodeEvent::SelfRevoked => {
             "Cette machine a été révoquée du groupe par un autre membre.".to_string()
@@ -347,6 +362,7 @@ mod tests {
                 member: id,
                 name: "x\u{200F}y\u{061C}".into(),
                 via: id,
+                sharing_enabled: true,
             },
             |_| String::new(),
         );
@@ -430,12 +446,27 @@ mod tests {
                 &NodeEvent::MemberJoined {
                     member: id,
                     name: "pc-b".into(),
-                    via: id
+                    via: id,
+                    sharing_enabled: true,
                 },
                 name
             ),
             "pc-b a rejoint le groupe."
         );
+        assert_eq!(
+            describe_event(
+                &NodeEvent::MemberJoined {
+                    member: id,
+                    name: "pc-b".into(),
+                    via: id,
+                    sharing_enabled: false,
+                },
+                name
+            ),
+            "pc-b a rejoint le groupe (partage désactivé : appairage direct exigé)."
+        );
+        assert!(is_silent(&NodeEvent::Received { from: id }));
+        assert!(!is_silent(&NodeEvent::PeerConnected(id)));
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::TooLarge), name),
             "Contenu non partagé : trop volumineux."

@@ -24,8 +24,8 @@ use crate::command::{
     is_confirmation, parse_command, resolve_join_target, resolve_revoke, Command,
 };
 use crate::display::{
-    connect_message, describe_error, describe_event, format_code, format_peers, join_hint,
-    nearby_empty_message, safe_name, stdin_error, ALREADY_RUNNING, HELP, INVALID_CONFIG,
+    connect_message, describe_error, describe_event, format_code, format_peers, is_silent,
+    join_hint, nearby_empty_message, safe_name, stdin_error, ALREADY_RUNNING, HELP, INVALID_CONFIG,
     RESET_WARNING,
 };
 use crate::input::ZeroizingLines;
@@ -223,6 +223,9 @@ async fn print_events(node: NodeHandle, mut events: broadcast::Receiver<NodeEven
             }
             Err(RecvError::Closed) => return,
         };
+        if is_silent(&event) {
+            continue;
+        }
         // Remember names while the member is still listed: a revoked one is not.
         for member in node.members().await {
             names.insert(member.info.id, safe_name(&member.info.name));

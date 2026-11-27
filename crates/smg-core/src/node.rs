@@ -39,7 +39,7 @@
 //! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
 //! render callback (`differe`), or at once (`immediat`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
@@ -151,6 +151,13 @@ pub enum NodeEvent {
         member: DeviceId,
         name: String,
         via: DeviceId,
+        /// `false` when sharing with it is off (in `disabled_peers`, or switched off
+        /// just now by `require_direct_pairing`).
+        sharing_enabled: bool,
+    },
+    /// A remote offer from `from` was written to the clipboard (once per offer).
+    Received {
+        from: DeviceId,
     },
     MemberRevoked(DeviceId),
     SelfRevoked,
@@ -165,6 +172,13 @@ pub enum NodeEvent {
         image: bool,
         failure: FetchFailure,
     },
+}
+
+/// Outcome of [`NodeHandle::apply_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applied {
+    /// The port or the device name changed: saved, used after a restart.
+    pub restart_required: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -382,7 +396,13 @@ impl Node {
             me,
             identity,
             data_dir,
+            device_name: config.device_name.clone(),
+            disabled: config.disabled_peer_ids(),
             config,
+            paused: false,
+            direct: HashSet::new(),
+            received: VecDeque::new(),
+            last_placed: None,
             local_addr,
             membership,
             engine,
@@ -535,6 +555,44 @@ impl NodeHandle {
         self.request(|reply| Cmd::SetPaused(paused, reply)).await;
     }
 
+    /// Whether sharing is paused (`set_paused`).
+    pub async fn is_paused(&self) -> bool {
+        self.request(Cmd::IsPaused).await.unwrap_or_default()
+    }
+
+    /// The configuration in use (including `manual_peers` and `disabled_peers` the
+    /// node changed).
+    pub async fn config(&self) -> Config {
+        self.request(Cmd::Config).await.unwrap_or_default()
+    }
+
+    /// Normalizes `new`, keeps the node's own `manual_peers`, `disabled_peers`,
+    /// `deskflow_reminder_shown` and `invalid_on_disk`, saves `config.toml` (an error
+    /// -> `Err(Io)`, nothing applied), then applies it live (sync engine, file
+    /// transfer mode). `restart_required`: the port or the device name differs from
+    /// the saved ones (both are used after a restart). A name change while in a
+    /// group -> `Err(Membership(AlreadyInGroup))`, nothing saved.
+    pub async fn apply_config(&self, new: Config) -> Result<Applied, NodeError> {
+        self.request(|reply| Cmd::ApplyConfig(Box::new(new), reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Switches sharing with `id` on or off (`disabled_peers`, saved first: an error
+    /// -> `Err(Io)`, nothing applied).
+    pub async fn set_peer_sharing(&self, id: DeviceId, enabled: bool) -> Result<(), NodeError> {
+        self.request(|reply| Cmd::SetPeerSharing(id, enabled, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Records that the one-time Deskflow reminder was shown (saved).
+    pub async fn mark_deskflow_reminder_shown(&self) -> Result<(), NodeError> {
+        self.request(Cmd::MarkDeskflowReminderShown)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
     /// Test helper: open connections to `peer` (established, standby and
     /// awaiting `Hello`).
     #[cfg(feature = "test-util")]
@@ -595,6 +653,11 @@ enum Cmd {
     Leave(oneshot::Sender<Result<(), NodeError>>),
     ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
     SetPaused(bool, oneshot::Sender<()>),
+    IsPaused(oneshot::Sender<bool>),
+    Config(oneshot::Sender<Config>),
+    ApplyConfig(Box<Config>, oneshot::Sender<Result<Applied, NodeError>>),
+    SetPeerSharing(DeviceId, bool, oneshot::Sender<Result<(), NodeError>>),
+    MarkDeskflowReminderShown(oneshot::Sender<Result<(), NodeError>>),
     #[cfg(feature = "test-util")]
     ConnectionCount(DeviceId, oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
@@ -847,7 +910,13 @@ enum ClipOp {
     WriteOnDemand(OfferId, ClipboardContent, OnDemand),
     /// Removes the text-like parts of a received offer (an image stays).
     ExpireText(OfferId),
+    /// `Clipboard::clear_unrendered` (a withdrawn offer's delayed formats).
+    ClearUnrendered,
 }
+
+/// Remote writes awaiting their report remembered for `Received` (the worker skips a
+/// write superseded by a queued one, which is then never reported).
+const MAX_UNREPORTED_WRITES: usize = 8;
 
 /// A target `schedule_dials` may dial, its addresses and expected identity.
 type DialCandidate = (DialTarget, Vec<SocketAddr>, Option<DeviceId>);
@@ -973,7 +1042,24 @@ struct State {
     me: DeviceId,
     identity: Identity,
     data_dir: PathBuf,
+    /// Settings in use (saved in `config.toml`); `manual_peers`, `disabled_peers`,
+    /// `deskflow_reminder_shown` and `invalid_on_disk` are owned here (F3).
     config: Config,
+    /// Device name at start (Hello, pairing): a renamed one is used after a restart.
+    device_name: String,
+    /// `config.disabled_peers` as ids: nothing is sent to them, nothing taken from them.
+    disabled: HashSet<DeviceId>,
+    /// Set through `set_paused`.
+    paused: bool,
+    /// Machines paired directly with this one during this run (host: the joiners we
+    /// added; joiner: our host). Members learned otherwise fall under
+    /// `require_direct_pairing`.
+    direct: HashSet<DeviceId>,
+    /// Remote writes sent to the clipboard worker and not yet reported, with their
+    /// author (for `Received`); bounded (a write the worker skips is never reported).
+    received: VecDeque<(OfferId, DeviceId)>,
+    /// The last remote offer whose write was sent to the clipboard worker.
+    last_placed: Option<OfferId>,
     local_addr: SocketAddr,
     membership: Membership,
     engine: SyncEngine,
@@ -1242,14 +1328,20 @@ impl State {
                 drop(delivery);
             }
             Msg::RetryImmediate => self.finish_immediate(),
-            Msg::WriteDone { offer, seq } => self.feed(SyncInput::WriteDone { offer, seq }),
+            Msg::WriteDone { offer, seq } => {
+                self.write_reported(offer, true);
+                self.feed(SyncInput::WriteDone { offer, seq });
+            }
             Msg::WriteFailed {
                 offer,
                 outcome_unknown,
-            } => self.feed(SyncInput::WriteFailed {
-                offer,
-                outcome_unknown,
-            }),
+            } => {
+                self.write_reported(offer, false);
+                self.feed(SyncInput::WriteFailed {
+                    offer,
+                    outcome_unknown,
+                });
+            }
             Msg::Expired(offer) => self.feed(SyncInput::ExpiryDue(offer)),
             Msg::Dialed { target, result } => self.on_dialed(target, result),
             Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
@@ -1337,7 +1429,33 @@ impl State {
             Cmd::ResetIdentity(reply) => {
                 let _ = reply.send(self.reset_identity());
             }
+            Cmd::IsPaused(reply) => {
+                let _ = reply.send(self.paused);
+            }
+            Cmd::Config(reply) => {
+                let _ = reply.send(self.config.clone());
+            }
+            Cmd::ApplyConfig(new, reply) => {
+                let _ = reply.send(self.apply_config(*new));
+            }
+            Cmd::SetPeerSharing(id, enabled, reply) => {
+                let mut new = self.config.clone();
+                let hex = id.to_hex();
+                new.disabled_peers.retain(|p| !p.eq_ignore_ascii_case(&hex));
+                if !enabled {
+                    // First: kept even when the list is at its cap (`normalized`).
+                    new.disabled_peers.insert(0, hex);
+                }
+                tracing::info!(peer = %id.short(), enabled, "peer sharing changed");
+                let _ = reply.send(self.commit_config(new.normalized()));
+            }
+            Cmd::MarkDeskflowReminderShown(reply) => {
+                let mut new = self.config.clone();
+                new.deskflow_reminder_shown = true;
+                let _ = reply.send(self.commit_config(new));
+            }
             Cmd::SetPaused(paused, reply) => {
+                self.paused = paused;
                 self.feed(SyncInput::SetPaused(paused));
                 // Pausing stops sharing: an immediate download in progress is
                 // abandoned (nothing is written while paused), silently.
@@ -1373,9 +1491,84 @@ impl State {
         }
     }
 
+    // --- Settings ---
+
+    /// See [`NodeHandle::apply_config`].
+    fn apply_config(&mut self, new: Config) -> Result<Applied, NodeError> {
+        let mut new = new.normalized();
+        // Node-owned (F3): never taken from a configuration read earlier.
+        new.manual_peers = self.config.manual_peers.clone();
+        new.disabled_peers = self.config.disabled_peers.clone();
+        new.deskflow_reminder_shown = self.config.deskflow_reminder_shown;
+        new.invalid_on_disk = self.config.invalid_on_disk;
+        // Compared with the saved values, never with the bound address (F1).
+        let renamed = new.device_name != self.config.device_name;
+        if renamed && self.membership.group_id().is_some() {
+            return Err(MembershipError::AlreadyInGroup.into());
+        }
+        let restart_required = renamed || new.port != self.config.port;
+        self.commit_config(new)?;
+        tracing::info!(restart_required, "settings applied");
+        Ok(Applied { restart_required })
+    }
+
+    /// Saves `new` (nothing changes if that fails), then applies it: the sync engine
+    /// is reconfigured and every effect it returns is carried out.
+    fn commit_config(&mut self, new: Config) -> Result<(), NodeError> {
+        if let Err(e) = new.save(&self.data_dir) {
+            tracing::warn!(kind = ?e.kind(), "cannot save config.toml: settings not applied");
+            return Err(e.into());
+        }
+        self.use_config(new);
+        Ok(())
+    }
+
+    /// Puts `new` in use: the sync engine is reconfigured and every effect it returns
+    /// is carried out (serving stopped, a refused received offer withdrawn).
+    fn use_config(&mut self, new: Config) {
+        self.config = new;
+        self.disabled = self.config.disabled_peer_ids();
+        let effects = self
+            .engine
+            .reconfigure(SyncConfig::from_config(self.me, &self.config));
+        self.apply(effects, None);
+    }
+
+    /// Switches sharing off for `ids` (not yet in `disabled_peers`), saved; on a save
+    /// failure they are still disabled for this run.
+    fn disable_peers(&mut self, ids: &[DeviceId]) {
+        let fresh: Vec<DeviceId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.config.sharing_disabled(id))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let mut new = self.config.clone();
+        for id in &fresh {
+            // First: kept even when the list is at its cap (`normalized`).
+            new.disabled_peers.insert(0, id.to_hex());
+        }
+        let new = new.normalized();
+        tracing::info!(
+            count = fresh.len(),
+            "sharing off for members not paired directly"
+        );
+        // Enforced even if it cannot be saved (privacy first), just not remembered.
+        if let Err(e) = new.save(&self.data_dir) {
+            tracing::warn!(kind = ?e.kind(), "cannot save config.toml");
+        }
+        self.use_config(new);
+    }
+
     // --- Sync engine ---
 
     fn feed(&mut self, input: SyncInput) {
+        let from = match &input {
+            SyncInput::Remote { from, .. } => Some(*from),
+            _ => None,
+        };
         let effects = self.engine.handle(input, Instant::now(), now_ms());
         if let Some(keep) = self.purge_for(&effects) {
             self.spawn_purge(keep);
@@ -1393,7 +1586,7 @@ impl State {
         if replaced {
             self.remote_replaced();
         }
-        self.apply(effects);
+        self.apply(effects, from);
         // `immediat`: an offer that is no longer live (replaced, or its text expired
         // before its image arrived) is never written, so its download is abandoned
         // now rather than finishing for nothing. Nobody waits on it: no notice.
@@ -1434,11 +1627,14 @@ impl State {
         self.remote = remote;
     }
 
-    fn apply(&mut self, effects: Vec<SyncEffect>) {
+    /// Carries out the engine's effects; `from`: the author of the remote offer the
+    /// effects answer (for `Received`).
+    fn apply(&mut self, effects: Vec<SyncEffect>, from: Option<DeviceId>) {
         for effect in effects {
             match effect {
                 SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
                 SyncEffect::Write { offer, content } => {
+                    self.placing(offer, from);
                     // No worker (it stopped): the write surely never happens; the
                     // engine must not keep holding local copies for it.
                     if self.clip_tx.send(ClipOp::Write(offer, content)).is_err() {
@@ -1470,9 +1666,53 @@ impl State {
                     content,
                     parts,
                 } => self.place_on_demand(offer, from, content, parts),
-                // Only `reconfigure` emits it; mapped by Task 3 (clear_unrendered + abort).
-                SyncEffect::WithdrawRemote { .. } => {}
+                SyncEffect::WithdrawRemote { offer } => self.withdraw_remote(offer),
             }
+        }
+    }
+
+    /// A write of the remote offer `offer` (by `from`) is about to be sent to the
+    /// clipboard worker.
+    fn placing(&mut self, offer: OfferId, from: Option<DeviceId>) {
+        self.last_placed = Some(offer);
+        if let Some(from) = from {
+            if self.received.len() >= MAX_UNREPORTED_WRITES {
+                self.received.pop_front();
+            }
+            self.received.push_back((offer, from));
+        }
+    }
+
+    /// The clipboard worker reported the write of `offer`: `Received` if it was a
+    /// remote offer still accepted.
+    fn write_reported(&mut self, offer: OfferId, done: bool) {
+        if let Some(i) = self.received.iter().position(|(o, _)| *o == offer) {
+            if let Some((_, from)) = self.received.remove(i) {
+                if done {
+                    self.emit(NodeEvent::Received { from });
+                }
+            }
+        }
+    }
+
+    /// `reconfigure` no longer accepts the live received offer `offer` (its author
+    /// was disabled, or text-only mode is on): its download stops (a paste waiting on
+    /// it gets `SourceGone`), an `immediat` write not sent yet never is, and its parts
+    /// not rendered yet leave the clipboard (queued behind its write, if in flight;
+    /// nothing pasted is touched). A write in flight is still reported to the engine.
+    fn withdraw_remote(&mut self, offer: OfferId) {
+        tracing::debug!("received offer withdrawn by the new settings");
+        if let Some(remote) = self.remote.take_if(|r| r.offer == offer) {
+            let waiting = remote.waiting() > 0;
+            drop(remote); // aborts its downloads, answers its pastes
+            if waiting {
+                self.transfer_failed(FetchFailure::SourceGone);
+            }
+        }
+        // No longer announced as received.
+        self.received.retain(|(o, _)| *o != offer);
+        if self.last_placed == Some(offer) {
+            let _ = self.clip_tx.send(ClipOp::ClearUnrendered);
         }
     }
 
@@ -1537,7 +1777,11 @@ impl State {
         request: &FetchRequest,
         reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
     ) {
-        let member = self.is_live(peer, gen) && self.membership.is_active(&peer);
+        // A peer sharing is switched off for is refused like a stale offer (`Gone`);
+        // a serve of it already running finishes.
+        let member = self.is_live(peer, gen)
+            && self.membership.is_active(&peer)
+            && !self.disabled.contains(&peer);
         let decision = decide_fetch(
             member,
             self.served.as_deref(),
@@ -1599,6 +1843,7 @@ impl State {
                     render,
                 },
             );
+            self.placing(offer, Some(from));
             if self.clip_tx.send(op).is_err() {
                 self.feed(SyncInput::WriteFailed {
                     offer,
@@ -1826,6 +2071,7 @@ impl State {
         };
         let files = std::mem::replace(&mut remote.files, Slot::Idle);
         let image = std::mem::replace(&mut remote.image, Slot::Idle);
+        let from = remote.from;
         drop(remote);
         let op = match (files, image) {
             (Slot::Done(Rendered::Files(paths)), _) => {
@@ -1841,6 +2087,7 @@ impl State {
         // From here on local copies wait for this write's report again, so one
         // read before it lands cannot pass for a new copy.
         self.feed(SyncInput::WriteStarting(offer));
+        self.placing(offer, Some(from));
         if self.clip_tx.send(op).is_err() {
             self.feed(SyncInput::WriteFailed {
                 offer,
@@ -1872,7 +2119,7 @@ impl State {
             body: Some(Body::Hello(Hello {
                 proto_major: PROTO_MAJOR,
                 proto_minor: PROTO_MINOR,
-                device_name: self.config.device_name.clone(),
+                device_name: self.device_name.clone(),
                 clock: self.engine.clock(),
             })),
         }
@@ -1891,9 +2138,14 @@ impl State {
     }
 
     /// Sends a local offer to each peer as its protocol version may receive it
-    /// ([`offer_for_minor`]; nothing when no part is left for it).
+    /// ([`offer_for_minor`]; nothing when no part is left for it). Peers sharing is
+    /// switched off for get nothing.
     fn broadcast_offer(&mut self, offer: Offer) {
+        let disabled = self.disabled.clone();
         self.send_to_peers(None, |conn| {
+            if disabled.contains(&conn.peer) {
+                return None;
+            }
             offer_for_minor(&offer, conn.proto_minor).map(|o| Envelope {
                 body: Some(Body::Offer(o)),
             })
@@ -1951,7 +2203,7 @@ impl State {
     fn open_pairing(&mut self) -> Result<PairingCode, NodeError> {
         self.check_identity_current()?;
         if self.membership.group_id().is_none() {
-            let name = sanitize_name(&self.config.device_name);
+            let name = sanitize_name(&self.device_name);
             let m = Membership::create_group(&self.identity, &name, now_ms());
             m.save(&self.data_dir)?;
             self.membership = m;
@@ -1974,12 +2226,15 @@ impl State {
         m.add(&self.identity, peer, name, now_ms())?;
         m.save(&self.data_dir)?;
         self.membership = m;
+        // Paired with us directly.
+        self.direct.insert(peer);
         if !was_active {
             tracing::info!(peer = %peer.short(), "member added by pairing");
             self.emit(NodeEvent::MemberJoined {
                 member: peer,
                 name: name.to_string(),
                 via: self.me,
+                sharing_enabled: !self.disabled.contains(&peer),
             });
         }
         Ok(self.membership.entries())
@@ -2021,7 +2276,7 @@ impl State {
         let transport = Arc::clone(&self.transport);
         let tx = self.msg_tx.clone();
         let me = self.me;
-        let name = self.config.device_name.clone();
+        let name = self.device_name.clone();
         self.tasks.spawn(async move {
             let result = join_remote(&transport, addr, &code, me, &name).await;
             let _ = tx.send(Msg::JoinDone {
@@ -2046,11 +2301,32 @@ impl State {
             return Err(PairError::Protocol.into());
         }
         m.save(&self.data_dir)?;
+        // Our host is the member that signed our admission.
+        let host = m
+            .active_members()
+            .into_iter()
+            .find(|i| i.id == self.me)
+            .and_then(|i| i.introduced_by);
         self.membership = m;
         tracing::info!(
             members = self.membership.active_members().len(),
             "joined group"
         );
+        if let Some(host) = host {
+            self.direct.insert(host);
+        }
+        // Members we got with the log were not paired with us (F2): no event here.
+        if self.config.require_direct_pairing {
+            let me = self.me;
+            let others: Vec<DeviceId> = self
+                .membership
+                .active_members()
+                .into_iter()
+                .map(|i| i.id)
+                .filter(|id| *id != me && Some(*id) != host)
+                .collect();
+            self.disable_peers(&others);
+        }
         self.add_manual_peer(addr);
         Ok(())
     }
@@ -2201,15 +2477,26 @@ impl State {
         if let Err(e) = self.membership.save(&self.data_dir) {
             tracing::warn!(error = %e, "cannot save the membership log");
         }
-        for info in outcome.joined.iter().filter(|m| m.id != self.me) {
+        let me = self.me;
+        let joined: Vec<&MemberInfo> = outcome.joined.iter().filter(|m| m.id != me).collect();
+        // `require_direct_pairing`: members introduced by someone else get nothing.
+        if self.config.require_direct_pairing {
+            let indirect: Vec<DeviceId> = joined
+                .iter()
+                .map(|m| m.id)
+                .filter(|id| !self.direct.contains(id))
+                .collect();
+            self.disable_peers(&indirect);
+        }
+        for info in joined {
             self.emit(NodeEvent::MemberJoined {
                 member: info.id,
                 name: sanitize_name(&info.name),
                 via: info.introduced_by.unwrap_or(from),
+                sharing_enabled: !self.disabled.contains(&info.id),
             });
         }
         let sync = self.sync_envelope();
-        let me = self.me;
         for id in outcome.revoked.iter().filter(|id| **id != me) {
             tracing::info!(peer = %id.short(), "member revoked (learned from peer)");
             self.emit(NodeEvent::MemberRevoked(*id));
@@ -2405,7 +2692,11 @@ impl State {
             match env.body {
                 Some(Body::Hello(hello)) if versions_compatible(PROTO_MAJOR, hello.proto_major) => {
                     info.proto_minor = hello.proto_minor;
-                    self.feed(SyncInput::ObserveClock(hello.clock));
+                    // Nothing is taken from a peer sharing is switched off for, its
+                    // clock included.
+                    if !self.disabled.contains(&peer) {
+                        self.feed(SyncInput::ObserveClock(hello.clock));
+                    }
                     self.establish(info);
                 }
                 Some(Body::Hello(hello)) => {
@@ -2993,6 +3284,15 @@ async fn clipboard_worker(
                         tracing::warn!(kind = ?e.kind(), error = %e, "clipboard text expiry failed")
                     }
                     Err(e) => tracing::warn!(error = %e, "clipboard text expiry task failed"),
+                }
+            }
+            ClipOp::ClearUnrendered => {
+                match tokio::task::spawn_blocking(move || cb.clear_unrendered()).await {
+                    Ok(Ok(cleared)) => tracing::debug!(cleared, "withdrawn formats handled"),
+                    Ok(Err(e)) => {
+                        tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear withdrawn formats")
+                    }
+                    Err(e) => tracing::warn!(error = %e, "clipboard clear task failed"),
                 }
             }
         }

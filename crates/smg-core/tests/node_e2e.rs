@@ -17,8 +17,8 @@ use smg_core::clipboard::{
 };
 use smg_core::config::{Config, FileTransfer};
 use smg_core::identity::{DeviceId, Identity};
-use smg_core::membership::Membership;
-use smg_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
+use smg_core::membership::{Membership, MembershipError};
+use smg_core::node::{Applied, Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use smg_core::pairing::PairError;
 use smg_core::store::PlainProtector;
 use smg_core::sync::SkipReason;
@@ -1830,6 +1830,20 @@ async fn raw_member(
     (Transport, quinn::Connection, Identity),
     tokio::sync::mpsc::UnboundedReceiver<Offer>,
 ) {
+    raw_member_with(minor, 0, false).await
+}
+
+/// Like `raw_member`, with the `Hello` clock the raw client announces and whether
+/// `a` switched sharing with it off before it came back.
+async fn raw_member_with(
+    minor: u32,
+    clock: u64,
+    disabled: bool,
+) -> (
+    Spawned,
+    (Transport, quinn::Connection, Identity),
+    tokio::sync::mpsc::UnboundedReceiver<Offer>,
+) {
     let (a, ca, da) = spawn("a").await;
     let (c, _cc, dc) = spawn("c").await;
     pair(&a, &c).await;
@@ -1840,6 +1854,9 @@ async fn raw_member(
         !connected_to(&a, c_id).await
     })
     .await;
+    if disabled {
+        a.set_peer_sharing(c_id, false).await.unwrap();
+    }
     let identity = Identity::load_or_create(dc.path(), &PlainProtector, "c").unwrap();
     let raw = Transport::bind(&identity, localhost()).unwrap();
     let (conn, _) = raw
@@ -1852,7 +1869,7 @@ async fn raw_member(
             proto_major: 1,
             proto_minor: minor,
             device_name: "c".into(),
-            clock: 0,
+            clock,
         })),
     };
     smg_proto::write_frame(&mut send, &hello).await.unwrap();
@@ -2218,4 +2235,393 @@ async fn pausing_abandons_an_immediate_download() {
         cb.current_text().as_deref() == Some("after")
     })
     .await;
+}
+
+// --- Live settings, per-peer sharing, direct pairing, received notice ---
+
+/// Waits `d` and tells whether an event matching `pred` arrived meanwhile.
+async fn saw_event(
+    rx: &mut broadcast::Receiver<NodeEvent>,
+    d: Duration,
+    pred: impl Fn(&NodeEvent) -> bool,
+) -> bool {
+    tokio::time::timeout(d, async {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if pred(&ev) => return,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+fn text_and_html(seq: u32, text: &str) -> ClipboardSnapshot {
+    ClipboardSnapshot {
+        seq,
+        content: ClipboardContent {
+            text: Some(text.into()),
+            html: Some(Html {
+                markup: "<html><body><b>t</b></body></html>".into(),
+                fragment: 12..20,
+                source_url: None,
+            }),
+            rtf: None,
+            png: None,
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn apply_config_is_live_and_saved() {
+    let ((a, ca, _da), (b, cb, db)) = paired(config("b")).await;
+    let applied = b
+        .apply_config(Config {
+            text_only: true,
+            ..b.config().await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        applied,
+        Applied {
+            restart_required: false
+        }
+    );
+    ca.copy(text_and_html(ca.seq() + 1, "t"));
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("t")
+    })
+    .await;
+    assert_eq!(cb.current().html, None);
+    let saved = Config::load(db.path());
+    assert!(saved.text_only);
+    // The address the join added is kept.
+    assert_eq!(saved.manual_peers, vec![a.local_addr()]);
+
+    let addr = b.local_addr();
+    let applied = b
+        .apply_config(Config {
+            port: 47_601,
+            ..b.config().await
+        })
+        .await
+        .unwrap();
+    assert!(applied.restart_required);
+    assert_eq!(b.local_addr(), addr);
+    assert_eq!(Config::load(db.path()).port, 47_601);
+    assert_eq!(b.config().await.port, 47_601);
+}
+
+#[tokio::test]
+async fn apply_config_keeps_node_owned_fields() {
+    // F3: a configuration read before the node changed its own fields never
+    // overwrites them.
+    let ((a, _ca, _da), (b, _cb, db)) = paired(config("b")).await;
+    let stale = b.config().await;
+    b.set_peer_sharing(a.device_id(), false).await.unwrap();
+    b.mark_deskflow_reminder_shown().await.unwrap();
+    b.apply_config(Config {
+        text_only: true,
+        manual_peers: Vec::new(),
+        disabled_peers: Vec::new(),
+        deskflow_reminder_shown: false,
+        ..stale
+    })
+    .await
+    .unwrap();
+    for c in [b.config().await, Config::load(db.path())] {
+        assert!(c.text_only);
+        assert_eq!(c.manual_peers, vec![a.local_addr()]);
+        assert_eq!(c.disabled_peers, vec![a.device_id().to_hex()]);
+        assert!(c.deskflow_reminder_shown);
+    }
+    b.set_peer_sharing(a.device_id(), true).await.unwrap();
+    assert!(Config::load(db.path()).disabled_peers.is_empty());
+}
+
+#[tokio::test]
+async fn apply_config_refuses_invalid_file_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "port = \"abc\"").unwrap();
+    let loaded = Config::load(dir.path());
+    assert!(loaded.invalid_on_disk);
+    let (b, _cb) = start_at(
+        "b",
+        dir.path(),
+        localhost(),
+        Config {
+            device_name: "b".into(),
+            ..loaded
+        },
+    )
+    .await;
+    let r = b
+        .apply_config(Config {
+            text_only: true,
+            ..b.config().await
+        })
+        .await;
+    assert!(matches!(r, Err(NodeError::Io(_))), "{r:?}");
+    // A configuration claiming the file is fine does not bypass it.
+    let r = b
+        .apply_config(Config {
+            text_only: true,
+            ..config("b")
+        })
+        .await;
+    assert!(matches!(r, Err(NodeError::Io(_))), "{r:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "port = \"abc\"");
+    assert!(!b.config().await.text_only);
+}
+
+#[tokio::test]
+async fn rename_refused_inside_a_group() {
+    let ((a, _ca, _da), (_b, _cb, _db)) = paired(config("b")).await;
+    let r = a
+        .apply_config(Config {
+            device_name: "autre".into(),
+            ..a.config().await
+        })
+        .await;
+    assert!(
+        matches!(
+            r,
+            Err(NodeError::Membership(MembershipError::AlreadyInGroup))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(a.config().await.device_name, "a");
+    let (c, _cc, dc) = spawn("c").await;
+    let applied = c
+        .apply_config(Config {
+            device_name: "autre".into(),
+            ..c.config().await
+        })
+        .await
+        .unwrap();
+    assert!(applied.restart_required);
+    assert_eq!(Config::load(dc.path()).device_name, "autre");
+}
+
+#[tokio::test]
+async fn disabled_peer_gets_nothing_and_is_ignored() {
+    let [(a, ca, da), (_b, cb, _db), (c, cc, _dc)] = three_connected().await;
+    a.set_peer_sharing(c.device_id(), false).await.unwrap();
+    assert_eq!(
+        Config::load(da.path()).disabled_peers,
+        vec![c.device_id().to_hex()]
+    );
+    ca.copy_text("x");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("x")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(cc.current_text().as_deref(), Some("x"));
+    cc.copy_text("y");
+    // b still gets c's copy; a ignores it.
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("y")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(ca.current_text().as_deref(), Some("x"));
+    assert!(connected_to(&a, c.device_id()).await);
+
+    a.set_peer_sharing(c.device_id(), true).await.unwrap();
+    ca.copy_text("z");
+    eventually(Duration::from_secs(2), || async {
+        cc.current_text().as_deref() == Some("z")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_peer_fetches_are_refused() {
+    let ((a, ca, _da), (raw, conn, identity), mut offers) = raw_member(3).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    let offer = tokio::time::timeout(Duration::from_secs(3), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    a.set_peer_sharing(identity.device_id(), false)
+        .await
+        .unwrap();
+    // Gone, as for an offer no longer current.
+    assert_eq!(
+        raw_fetch(&conn, &offer.id, Item::AllFiles(true)).await,
+        (1, 0)
+    );
+    assert_eq!(a.serves_started().await, 0);
+    drop(raw);
+}
+
+#[tokio::test]
+async fn disabled_peer_clock_is_ignored() {
+    let ahead = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 7 * 24 * 3600 * 1000;
+    let ((a, ca, _da), (raw, _conn, identity), mut offers) = raw_member_with(3, ahead, true).await;
+    a.set_peer_sharing(identity.device_id(), true)
+        .await
+        .unwrap();
+    ca.copy_text("k");
+    let offer = tokio::time::timeout(Duration::from_secs(3), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    assert!(offer.clock < ahead, "the disabled peer's clock was taken");
+    drop(raw);
+}
+
+#[tokio::test]
+async fn direct_pairing_required_disables_introduced_members() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    let (c, cc, dc) = spawn_with(
+        "c",
+        Config {
+            require_direct_pairing: true,
+            ..config("c")
+        },
+    )
+    .await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    pair(&a, &c).await;
+    // b came with the log: sharing off; a, the host, is not disabled (F2).
+    assert_eq!(
+        Config::load(dc.path()).disabled_peers,
+        vec![b.device_id().to_hex()]
+    );
+    c.add_manual_peer(b.local_addr()).await;
+    eventually(Duration::from_secs(5), || async {
+        connected_to(&c, a.device_id()).await && connected_to(&c, b.device_id()).await
+    })
+    .await;
+    cb.copy_text("t");
+    eventually(Duration::from_secs(2), || async {
+        ca.current_text().as_deref() == Some("t")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_ne!(cc.current_text().as_deref(), Some("t"));
+    ca.copy_text("u");
+    eventually(Duration::from_secs(2), || async {
+        cc.current_text().as_deref() == Some("u")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn introduced_member_is_announced_with_sharing_off() {
+    // a requires direct pairing; c joins through b: a learns it by a merge.
+    let (a, _ca, da) = spawn_with(
+        "a",
+        Config {
+            require_direct_pairing: true,
+            ..config("a")
+        },
+    )
+    .await;
+    let (b, _cb, _db) = spawn("b").await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let mut events = a.events();
+    pair(&a, &b).await;
+    let b_id = b.device_id();
+    expect_event(&mut events, Duration::from_secs(3), |e| {
+        matches!(e, NodeEvent::MemberJoined { member, sharing_enabled: true, .. } if *member == b_id)
+    })
+    .await;
+    eventually(Duration::from_secs(3), || connected_to(&b, a.device_id())).await;
+    pair(&b, &c).await;
+    let c_id = c.device_id();
+    expect_event(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, NodeEvent::MemberJoined { member, sharing_enabled: false, .. } if *member == c_id)
+    })
+    .await;
+    assert_eq!(Config::load(da.path()).disabled_peers, vec![c_id.to_hex()]);
+}
+
+#[tokio::test]
+async fn received_event_once_per_offer() {
+    let ((a, ca, _da), (b, _cb, _db)) = paired(config("b")).await;
+    let (mut a_events, mut b_events) = (a.events(), b.events());
+    ca.copy_text("x");
+    let a_id = a.device_id();
+    expect_event(&mut b_events, Duration::from_secs(1), |e| {
+        *e == NodeEvent::Received { from: a_id }
+    })
+    .await;
+    let is_received = |e: &NodeEvent| matches!(e, NodeEvent::Received { .. });
+    assert!(
+        !saw_event(&mut b_events, Duration::from_millis(500), is_received).await,
+        "a second Received for one offer"
+    );
+    assert!(
+        !saw_event(&mut a_events, Duration::from_millis(10), is_received).await,
+        "Received for our own copy"
+    );
+}
+
+#[tokio::test]
+async fn disabling_the_source_withdraws_its_unpasted_files() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, Duration::from_secs(2), None).await;
+    b.set_peer_sharing(a.device_id(), false).await.unwrap();
+    eventually(Duration::from_secs(2), || async {
+        cb.on_demand_kind().is_none()
+    })
+    .await;
+    assert_eq!(cb.origin(), None);
+    assert_eq!(a.serves_started().await, 0);
+}
+
+#[tokio::test]
+async fn text_only_withdraws_an_immediate_download() {
+    let ((_a, ca, _da), (b, cb, db)) = paired(immediat("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("big.bin");
+    std::fs::write(&file, noise_bytes(40 * 1024 * 1024, 31)).unwrap();
+    ca.copy_files(vec![file]);
+    eventually(Duration::from_secs(10), || async {
+        offer_folders(&db) == 1
+    })
+    .await;
+    b.apply_config(Config {
+        text_only: true,
+        ..b.config().await
+    })
+    .await
+    .unwrap();
+    eventually(Duration::from_secs(3), || async { offer_folders(&db) == 0 }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.downloads_done().await, 0, "the download went on");
+    assert_eq!(cb.remote_writes(), 0, "the withdrawn offer was written");
+    // Text still flows.
+    ca.copy_text("after");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("after")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pause_state_is_reported() {
+    let (a, _ca, _da) = spawn("a").await;
+    assert!(!a.is_paused().await);
+    a.set_paused(true).await;
+    assert!(a.is_paused().await);
+    a.set_paused(false).await;
+    assert!(!a.is_paused().await);
 }
