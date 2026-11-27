@@ -1,6 +1,6 @@
 //! French user-facing text. Nothing here ever receives clipboard content.
 
-use smg_core::identity::DeviceId;
+use smg_core::identity::{is_unreadable_identity, DeviceId};
 use smg_core::node::{MemberStatus, NodeError, NodeEvent};
 use smg_core::pairing::PairError;
 use smg_core::sync::SkipReason;
@@ -89,6 +89,8 @@ pub fn describe_error(error: &NodeError) -> String {
             PairError::Io => "Appairage échoué : connexion impossible ou interrompue.".to_string(),
         },
         NodeError::Transport(e) => format!("Erreur réseau : {e}"),
+        // Already a complete French message.
+        NodeError::Io(e) if is_unreadable_identity(e) => e.to_string(),
         NodeError::Io(e) => format!("Erreur : {e}"),
     }
 }
@@ -135,6 +137,16 @@ mod tests {
             connected,
             is_self,
         }
+    }
+
+    #[test]
+    fn unreadable_identity_is_explained_in_french() {
+        let e = NodeError::Io(std::io::Error::other(
+            smg_core::identity::UnreadableIdentity,
+        ));
+        let text = describe_error(&e);
+        assert!(text.starts_with("identité illisible"), "{text}");
+        assert!(text.contains("membership.pb"), "{text}");
     }
 
     #[test]

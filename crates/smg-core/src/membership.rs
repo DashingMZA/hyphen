@@ -216,7 +216,7 @@ impl Membership {
     /// Loads `membership.pb` from `dir`.
     ///
     /// Missing file → `Ok(empty)`. Undecodable content (or entries yielding no
-    /// valid group) → the file is quarantined (`membership.pb.corrupt`) and
+    /// valid group) → the file is quarantined (`membership.pb.corrupt-<unix ms>`) and
     /// `Ok(empty)` is returned. Any other I/O error, including a failed
     /// quarantine, is returned so that a later `save` cannot destroy the file.
     pub fn load(dir: &Path) -> io::Result<Self> {
@@ -239,6 +239,11 @@ impl Membership {
             quarantine(&path)?;
         }
         Ok(m)
+    }
+
+    /// True when `dir` holds a membership log file (valid or not).
+    pub fn is_stored(dir: &Path) -> bool {
+        dir.join(FILE_NAME).symlink_metadata().is_ok()
     }
 
     /// Deletes `membership.pb` from `dir` (a missing file is not an error).
@@ -663,7 +668,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("membership.pb"), [0xff; 40]).unwrap();
         assert_eq!(Membership::load(dir.path()).unwrap().group_id(), None);
-        assert!(dir.path().join("membership.pb.corrupt").exists());
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("membership.pb.corrupt-")),
+            "{names:?}"
+        );
     }
 
     #[test]

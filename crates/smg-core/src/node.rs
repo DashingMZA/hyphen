@@ -247,7 +247,14 @@ impl Node {
         } = opts;
         std::fs::create_dir_all(&data_dir)?;
         let identity =
-            Identity::load_or_create(&data_dir, protector.as_ref(), &config.device_name)?;
+            // A group member's identity is never silently replaced: its peers know it
+            // by this key (see `Identity::load_or_create_strict`).
+            Identity::load_or_create_strict(
+                &data_dir,
+                protector.as_ref(),
+                &config.device_name,
+                !Membership::is_stored(&data_dir),
+            )?;
         let me = identity.device_id();
         let membership = Membership::load(&data_dir)?;
         let transport = Arc::new(Transport::bind(&identity, bind)?);

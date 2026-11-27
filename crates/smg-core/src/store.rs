@@ -149,16 +149,31 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Renames `path` to `<name>.corrupt` (replacing any previous quarantined file).
+/// Renames `path` to `<name>.corrupt-<unix ms>` (with a `-<n>` suffix if that name
+/// is taken). Never overwrites an earlier quarantined file.
 pub fn quarantine(path: &Path) -> io::Result<PathBuf> {
-    let mut name = path
+    let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
         .to_os_string();
-    name.push(".corrupt");
-    let target = path.with_file_name(name);
-    std::fs::rename(path, &target)?;
-    Ok(target)
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    for n in 0u32.. {
+        let mut candidate = name.clone();
+        candidate.push(format!(".corrupt-{unix_ms}"));
+        if n > 0 {
+            candidate.push(format!("-{n}"));
+        }
+        let target = path.with_file_name(candidate);
+        // `symlink_metadata` also sees dangling links; `rename` would replace them.
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        std::fs::rename(path, &target)?;
+        return Ok(target);
+    }
+    unreachable!("u32 range of quarantine names exhausted")
 }
 
 #[cfg(test)]
@@ -184,16 +199,23 @@ mod tests {
     }
 
     #[test]
-    fn quarantine_renames_and_overwrites_previous() {
+    fn quarantine_names_do_not_collide() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.key");
-        std::fs::write(&p, b"1").unwrap();
-        let q = quarantine(&p).unwrap();
-        assert_eq!(q, dir.path().join("a.key.corrupt"));
-        assert!(!p.exists());
-        std::fs::write(&p, b"2").unwrap();
-        quarantine(&p).unwrap();
-        assert_eq!(std::fs::read(&q).unwrap(), b"2");
+        let mut seen = Vec::new();
+        for i in 0..3u8 {
+            std::fs::write(&p, [i]).unwrap();
+            let q = quarantine(&p).unwrap();
+            assert!(!p.exists());
+            let name = q.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with("a.key.corrupt-"), "{name}");
+            assert!(!seen.contains(&q), "{name} reused");
+            seen.push(q);
+        }
+        // Nothing was overwritten: every quarantined copy keeps its own content.
+        for (i, q) in seen.iter().enumerate() {
+            assert_eq!(std::fs::read(q).unwrap(), [i as u8]);
+        }
     }
 
     #[test]

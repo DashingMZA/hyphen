@@ -681,3 +681,42 @@ async fn membership_survives_restart() {
         .any(|m| m.info.id == b.device_id() && !m.is_self));
     assert!(members.iter().any(|m| m.info.id == a_id && m.is_self));
 }
+
+/// A protector whose stored secrets can no longer be read (other Windows account,
+/// files copied from another PC).
+struct BrokenProtector;
+
+impl smg_core::store::Protector for BrokenProtector {
+    fn protect(&self, plain: &[u8]) -> std::io::Result<Vec<u8>> {
+        Ok(plain.to_vec())
+    }
+    fn unprotect(&self, _blob: &[u8]) -> std::io::Result<Vec<u8>> {
+        Err(std::io::Error::other("cannot decrypt"))
+    }
+}
+
+#[tokio::test]
+async fn unreadable_identity_of_a_group_member_fails_start() {
+    let (a, _ca, da) = spawn("a").await;
+    a.open_pairing().await.unwrap(); // creates the group: membership.pb exists
+    let a_id = a.device_id();
+    a.shutdown().await;
+    let opts = NodeOptions {
+        data_dir: da.path().to_path_buf(),
+        config: config("a"),
+        bind: localhost(),
+        mdns: false,
+        protector: Arc::new(BrokenProtector),
+        clipboard: FakeClipboard::new(),
+    };
+    match Node::start(opts).await {
+        Err(NodeError::Io(e)) => {
+            assert!(smg_core::identity::is_unreadable_identity(&e), "{e}");
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+        Ok(_) => panic!("started with a replaced identity"),
+    }
+    // The identity was kept: with a working protector the same machine comes back.
+    let (a, _ca) = start_at("a", da.path(), localhost(), config("a")).await;
+    assert_eq!(a.device_id(), a_id);
+}

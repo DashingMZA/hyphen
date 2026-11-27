@@ -96,11 +96,25 @@ impl Identity {
     ///
     /// If the stored identity cannot be used (key unreadable by the protector, wrong
     /// length, malformed or mismatched certificate), both files are quarantined
-    /// (renamed `*.corrupt`) and a new identity is created.
+    /// (renamed `*.corrupt-<unix ms>`) and a new identity is created.
     pub fn load_or_create(
         dir: &Path,
         protector: &dyn Protector,
         device_name: &str,
+    ) -> io::Result<Self> {
+        Self::load_or_create_strict(dir, protector, device_name, true)
+    }
+
+    /// Like [`Identity::load_or_create`], but an unusable stored identity is only
+    /// replaced when `allow_regenerate` is true. Otherwise (this machine belongs to
+    /// a group, whose members know it by this key) the files are left untouched and
+    /// an [`UnreadableIdentity`] error is returned (see [`is_unreadable_identity`]).
+    /// The cause is logged at `warn` (file and kind of problem only).
+    pub fn load_or_create_strict(
+        dir: &Path,
+        protector: &dyn Protector,
+        device_name: &str,
+        allow_regenerate: bool,
     ) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let key_path = dir.join(KEY_FILE);
@@ -108,16 +122,21 @@ impl Identity {
 
         let key_blob = read_optional(&key_path)?;
         let cert_der = read_optional(&cert_path)?;
-        match (&key_blob, &cert_der) {
-            (None, None) => {}
-            (Some(blob), Some(cert)) => {
-                if let Some(identity) = Self::from_stored(blob, cert, protector) {
-                    return Ok(identity);
-                }
-                quarantine_both(&key_path, &cert_path)?;
+        let problem = match (&key_blob, &cert_der) {
+            (None, None) => None,
+            (Some(blob), Some(cert)) => match Self::from_stored(blob, cert, protector) {
+                Ok(identity) => return Ok(identity),
+                Err(problem) => Some(problem),
+            },
+            (Some(_), None) => Some((CERT_FILE, "missing")),
+            (None, Some(_)) => Some((KEY_FILE, "missing")),
+        };
+        if let Some((file, kind)) = problem {
+            tracing::warn!(file, kind, allow_regenerate, "stored identity unusable");
+            if !allow_regenerate {
+                return Err(io::Error::other(UnreadableIdentity));
             }
-            // Only one of the two files exists: inconsistent state.
-            _ => quarantine_both(&key_path, &cert_path)?,
+            quarantine_both(&key_path, &cert_path)?;
         }
 
         let identity = Self::generate(device_name);
@@ -129,15 +148,35 @@ impl Identity {
         Ok(identity)
     }
 
-    fn from_stored(blob: &[u8], cert: &[u8], protector: &dyn Protector) -> Option<Self> {
-        let plain = Zeroizing::new(protector.unprotect(blob).ok()?);
-        let seed: Zeroizing<[u8; 32]> = Zeroizing::new(plain.as_slice().try_into().ok()?);
+    /// Moves the stored identity files of `dir` aside (quarantine); the next
+    /// [`Identity::load_or_create`] creates a new identity.
+    pub fn quarantine_stored(dir: &Path) -> io::Result<()> {
+        quarantine_both(&dir.join(KEY_FILE), &dir.join(CERT_FILE))
+    }
+
+    /// The stored identity, or which file is unusable and why (metadata only).
+    fn from_stored(
+        blob: &[u8],
+        cert: &[u8],
+        protector: &dyn Protector,
+    ) -> Result<Self, (&'static str, &'static str)> {
+        let plain = Zeroizing::new(
+            protector
+                .unprotect(blob)
+                .map_err(|_| (KEY_FILE, "cannot be decrypted"))?,
+        );
+        let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+            plain
+                .as_slice()
+                .try_into()
+                .map_err(|_| (KEY_FILE, "wrong length"))?,
+        );
         let signing = SigningKey::from_bytes(&seed);
-        let cert_id = device_id_from_cert(cert)?;
+        let cert_id = device_id_from_cert(cert).ok_or((CERT_FILE, "malformed"))?;
         if cert_id.0 != signing.verifying_key().to_bytes() {
-            return None;
+            return Err((CERT_FILE, "does not match the key"));
         }
-        Some(Self {
+        Ok(Self {
             signing,
             cert_der: cert.to_vec(),
         })
@@ -164,6 +203,31 @@ impl Identity {
             .expect("PKCS#8 encoding of an Ed25519 key cannot fail");
         Zeroizing::new(doc.as_bytes().to_vec())
     }
+}
+
+/// The stored identity of a group member cannot be used and was not replaced.
+/// Its `Display` is the French message shown to the user.
+#[derive(Debug)]
+pub struct UnreadableIdentity;
+
+impl fmt::Display for UnreadableIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "identité illisible : la clé de cette machine ne peut pas être lue (autre compte \
+             Windows, ou fichiers copiés depuis un autre PC ?). Elle n'a pas été remplacée, car \
+             cette machine appartient à un groupe. Pour repartir de zéro, supprimez \
+             `membership.pb` dans le dossier des données puis relancez smg : une nouvelle \
+             identité sera créée et la machine devra être appairée de nouveau.",
+        )
+    }
+}
+
+impl std::error::Error for UnreadableIdentity {}
+
+/// True when `e` reports an [`UnreadableIdentity`].
+pub fn is_unreadable_identity(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<UnreadableIdentity>())
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -312,6 +376,21 @@ mod tests {
         );
     }
 
+    /// Names of the quarantined copies of `file` in `dir`.
+    fn quarantined(dir: &Path, file: &str) -> usize {
+        let prefix = format!("{file}.corrupt-");
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .count()
+    }
+
     #[test]
     fn unreadable_key_is_quarantined_and_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -322,8 +401,37 @@ mod tests {
             .unwrap()
             .device_id();
         assert_ne!(old, new);
-        assert!(dir.path().join("identity.key.corrupt").exists());
-        assert!(dir.path().join("identity.crt.corrupt").exists());
+        assert_eq!(quarantined(dir.path(), "identity.key"), 1);
+        assert_eq!(quarantined(dir.path(), "identity.crt"), 1);
+    }
+
+    #[test]
+    fn strict_mode_refuses_to_replace_an_unreadable_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Identity::load_or_create(dir.path(), &PlainProtector, "pc-a")
+            .unwrap()
+            .device_id();
+        let key = std::fs::read(dir.path().join("identity.key")).unwrap();
+        let err = Identity::load_or_create_strict(dir.path(), &FailingProtector, "pc-a", false)
+            .unwrap_err();
+        assert!(is_unreadable_identity(&err), "{err}");
+        assert!(err.to_string().contains("identité illisible"), "{err}");
+        // Nothing was renamed or replaced: the identity can still be recovered.
+        assert_eq!(std::fs::read(dir.path().join("identity.key")).unwrap(), key);
+        assert_eq!(quarantined(dir.path(), "identity.key"), 0);
+        let again = Identity::load_or_create_strict(dir.path(), &PlainProtector, "pc-a", false)
+            .unwrap()
+            .device_id();
+        assert_eq!(again, old);
+        // A half-present identity is refused too.
+        std::fs::remove_file(dir.path().join("identity.crt")).unwrap();
+        let err = Identity::load_or_create_strict(dir.path(), &PlainProtector, "pc-a", false)
+            .unwrap_err();
+        assert!(is_unreadable_identity(&err));
+        // A brand-new machine (no files at all) is always created.
+        let fresh = tempfile::tempdir().unwrap();
+        Identity::load_or_create_strict(fresh.path(), &PlainProtector, "pc-a", false).unwrap();
+        assert!(!is_unreadable_identity(&io::Error::other("x")));
     }
 
     #[test]
@@ -339,8 +447,8 @@ mod tests {
             .device_id();
         assert_ne!(old, new);
         assert_ne!(other.device_id(), new);
-        assert!(dir.path().join("identity.key.corrupt").exists());
-        assert!(dir.path().join("identity.crt.corrupt").exists());
+        assert_eq!(quarantined(dir.path(), "identity.key"), 1);
+        assert_eq!(quarantined(dir.path(), "identity.crt"), 1);
     }
 
     #[test]
@@ -349,7 +457,7 @@ mod tests {
         Identity::load_or_create(dir.path(), &PlainProtector, "pc-a").unwrap();
         std::fs::write(dir.path().join("identity.key"), b"short").unwrap();
         Identity::load_or_create(dir.path(), &PlainProtector, "pc-a").unwrap();
-        assert!(dir.path().join("identity.key.corrupt").exists());
+        assert_eq!(quarantined(dir.path(), "identity.key"), 1);
     }
 
     #[cfg(windows)]
@@ -364,7 +472,7 @@ mod tests {
             .unwrap()
             .device_id();
         assert_eq!(a, b);
-        assert!(!dir.path().join("identity.key.corrupt").exists());
+        assert_eq!(quarantined(dir.path(), "identity.key"), 0);
     }
 
     #[test]
