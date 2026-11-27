@@ -3,7 +3,7 @@
 //! names, never any clipboard content.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smg_core::identity::DeviceId;
 use smg_core::node::NodeEvent;
@@ -11,6 +11,7 @@ use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 
 use crate::app_core::AppCore;
+use crate::deskflow;
 use crate::messages::{toast_for, ReceivedLimiter, Toast, ToastBudget, TITLE};
 
 /// Bound on the per-run sets and caches below (the group has 10 machines).
@@ -151,6 +152,50 @@ pub async fn notify(
     match shown {
         Ok(()) => tracing::info!(event = kind(event), "notification shown"),
         Err(e) => tracing::warn!(event = kind(event), error = %e, "cannot show the notification"),
+    }
+}
+
+/// Delay before the one-time Deskflow check: the start-up is not slowed down and the
+/// tray is up when the toast appears.
+pub const DESKFLOW_REMINDER_DELAY: Duration = Duration::from_secs(30);
+
+/// Once per run, [`DESKFLOW_REMINDER_DELAY`] after start: looks (read-only, off the
+/// async threads) for Deskflow and relatives with clipboard sharing on and, if
+/// found and not yet reminded, shows the toast then records it in the configuration
+/// (by the node, never by this task). A failure is logged, never fatal.
+pub async fn deskflow_reminder(app: AppHandle, core: AppCore) {
+    tokio::time::sleep(DESKFLOW_REMINDER_DELAY).await;
+    if core.node().config().await.deskflow_reminder_shown {
+        return;
+    }
+    let found =
+        match tauri::async_runtime::spawn_blocking(|| deskflow::detect(&deskflow::detect_env()))
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "deskflow detection failed");
+                return;
+            }
+        };
+    let Some(tool) = deskflow::reminder_tool(&found, false) else {
+        return;
+    };
+    let shown = app
+        .notification()
+        .builder()
+        .title(TITLE)
+        .body(deskflow::reminder_text(tool))
+        .show();
+    match shown {
+        Ok(()) => {
+            tracing::info!(tool = tool.folder(), "deskflow reminder shown");
+            if let Err(e) = core.node().mark_deskflow_reminder_shown().await {
+                tracing::warn!(error = %e, "deskflow reminder flag not saved");
+            }
+        }
+        // Not recorded: the reminder is tried again at the next start.
+        Err(e) => tracing::warn!(error = %e, "cannot show the deskflow reminder"),
     }
 }
 

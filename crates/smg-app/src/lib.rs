@@ -4,6 +4,7 @@
 
 pub mod app_core;
 pub mod autostart;
+pub mod deskflow;
 pub mod messages;
 pub mod settings;
 pub mod shell;
