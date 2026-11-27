@@ -1,0 +1,203 @@
+//! The commands the settings window invokes: one per `AppCore` method plus
+//! `app_info`. Each returns `Result<T, String>` whose error is a French message.
+
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, State};
+
+use crate::app_core::AppCore;
+use crate::messages::BAD_REQUEST;
+use crate::settings::{
+    JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm, SettingsView,
+};
+use crate::shell::tray;
+
+/// Every registered command (the window's `invoke` names).
+pub const COMMANDS: &[&str] = &[
+    "get_settings",
+    "save_settings",
+    "list_members",
+    "set_sharing",
+    "revoke",
+    "open_pairing",
+    "nearby",
+    "join",
+    "leave_group",
+    "reset_identity",
+    "app_info",
+];
+
+/// Lets the window receive its answer (and show the message) before the process
+/// is replaced.
+const RESTART_DELAY: Duration = Duration::from_millis(1500);
+
+/// Whether the organization's policy locks automatic updates (filled by the
+/// update task; never locked until then).
+fn updates_locked() -> bool {
+    false
+}
+
+/// Arguments the window sent, read here so that a malformed one is a French
+/// message rather than Tauri's own text.
+fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|e| {
+        tracing::warn!(error = %e, "malformed command arguments");
+        BAD_REQUEST.to_string()
+    })
+}
+
+/// Restarts the application shortly (it reopens the settings).
+fn restart_soon(app: &AppHandle, core: &AppCore) {
+    let (app, core) = (app.clone(), core.clone());
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(RESTART_DELAY).await;
+        crate::shell::restart(&app, &core).await;
+    });
+}
+
+#[tauri::command]
+pub async fn get_settings(core: State<'_, AppCore>) -> Result<SettingsView, String> {
+    Ok(core.settings(updates_locked()).await)
+}
+
+#[tauri::command]
+pub async fn save_settings(
+    app: AppHandle,
+    core: State<'_, AppCore>,
+    form: serde_json::Value,
+) -> Result<SaveResult, String> {
+    let mut form: SettingsForm = parse(form)?;
+    if updates_locked() {
+        form.keep_stored_updates(&core.node().config().await);
+    }
+    let result = core.save_settings(form).await;
+    if result.restart {
+        tracing::info!("settings need a restart");
+        restart_soon(&app, &core);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn list_members(core: State<'_, AppCore>) -> Result<Vec<MemberView>, String> {
+    Ok(core.member_views().await)
+}
+
+#[tauri::command]
+pub async fn set_sharing(
+    app: AppHandle,
+    core: State<'_, AppCore>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    core.set_sharing(&id, enabled).await?;
+    tray::refresh(&app, &core).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn revoke(app: AppHandle, core: State<'_, AppCore>, id: String) -> Result<(), String> {
+    core.revoke(&id).await?;
+    tray::refresh(&app, &core).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_pairing(app: AppHandle, core: State<'_, AppCore>) -> Result<PairingView, String> {
+    let view = core.open_pairing().await?;
+    // A group may have just been created.
+    tray::refresh(&app, &core).await;
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn nearby(core: State<'_, AppCore>) -> Result<Vec<NearbyView>, String> {
+    Ok(core.nearby().await)
+}
+
+#[tauri::command]
+pub async fn join(
+    app: AppHandle,
+    core: State<'_, AppCore>,
+    target: serde_json::Value,
+    code: String,
+) -> Result<(), String> {
+    let target: JoinTarget = parse(target)?;
+    core.join(target, &code).await?;
+    tray::refresh(&app, &core).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn leave_group(app: AppHandle, core: State<'_, AppCore>) -> Result<(), String> {
+    core.leave_group().await?;
+    tray::refresh(&app, &core).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reset_identity(app: AppHandle, core: State<'_, AppCore>) -> Result<(), String> {
+    core.reset_identity().await?;
+    tracing::info!("identity reset from the window: restarting");
+    restart_soon(&app, &core);
+    Ok(())
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub version: String,
+    pub update_status: String,
+}
+
+/// The update status text before the update task fills it.
+pub const UPDATE_STATUS_NONE: &str = "Aucune vérification des mises à jour pour l'instant.";
+
+#[tauri::command]
+pub async fn app_info() -> Result<AppInfo, String> {
+    Ok(AppInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        update_status: UPDATE_STATUS_NONE.to_string(),
+    })
+}
+
+/// The handler registered by the shell (the names of [`COMMANDS`]).
+pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        get_settings,
+        save_settings,
+        list_members,
+        set_sharing,
+        revoke,
+        open_pairing,
+        nearby,
+        join,
+        leave_group,
+        reset_identity,
+        app_info,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_arguments_are_a_french_message() {
+        let e = parse::<SettingsForm>(serde_json::json!({ "port": null })).unwrap_err();
+        assert_eq!(e, BAD_REQUEST);
+        let e = parse::<JoinTarget>(serde_json::json!({ "kind": "autre" })).unwrap_err();
+        assert_eq!(e, BAD_REQUEST);
+    }
+
+    #[test]
+    fn app_info_is_camel_case() {
+        let json = serde_json::to_value(AppInfo {
+            version: "1".into(),
+            update_status: "x".into(),
+        })
+        .unwrap();
+        assert!(json.get("updateStatus").is_some());
+    }
+}

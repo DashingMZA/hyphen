@@ -1,6 +1,7 @@
 //! The Tauri shell: process start-up (logs, single instance), the tray icon and the
 //! on-demand settings window. No WebView exists until a page is opened.
 
+pub mod commands;
 pub mod tray;
 pub mod window;
 
@@ -15,13 +16,14 @@ use std::time::Duration;
 use smg_core::clipboard::windows::WindowsClipboard;
 use smg_core::clipboard::Clipboard;
 use smg_core::instance::{InstanceLock, INSTANCE_LOCK_NAME};
-use smg_core::node::{NodeError, NodeEvent};
+use smg_core::node::NodeEvent;
 use smg_core::store::{default_data_dir, DpapiProtector};
 use tauri::{AppHandle, Manager, RunEvent};
 use tokio::sync::broadcast::error::RecvError;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 use crate::app_core::{AppCore, AppOptions};
+use crate::messages::describe_error;
 use window::{open_page, Page};
 
 /// Shown when another instance holds the lock, in this session or in another
@@ -145,25 +147,24 @@ pub fn message_box(text: &str, error: bool) {
 }
 
 fn fail(reason: &str) -> ExitCode {
-    tracing::error!(reason, "start-up failed");
-    message_box(
-        &format!("Share My Glue n'a pas pu démarrer : {reason}"),
-        true,
-    );
-    ExitCode::FAILURE
+    fail_with(&start_failed(reason))
 }
 
-/// Start-up errors in French. (The full GUI wording of node errors lives with the
-/// settings commands.)
-fn describe_start_error(error: &NodeError) -> String {
-    match error {
-        NodeError::Transport(e) => format!(
-            "le port réseau est indisponible (une autre application l'utilise peut-être) ({e})."
-        ),
-        // An unreadable identity is already a complete French message.
-        NodeError::Io(e) => e.to_string(),
-        other => other.to_string(),
-    }
+/// Start-up failure text for a short `reason` (lower case, ends with a period).
+fn start_failed(reason: &str) -> String {
+    format!("Share My Glue n'a pas pu démarrer : {reason}")
+}
+
+/// Start-up failure text for a node error, in the window's words
+/// ([`describe_error`]: complete sentences).
+fn start_failed_node(message: &str) -> String {
+    format!("Share My Glue n'a pas pu démarrer.\n\n{message}")
+}
+
+fn fail_with(text: &str) -> ExitCode {
+    tracing::error!("start-up failed");
+    message_box(text, true);
+    ExitCode::FAILURE
 }
 
 /// Restart with the same data folder: stops the node, starts a new process with
@@ -248,11 +249,12 @@ pub fn run(args: Args) -> ExitCode {
     let app = tauri::Builder::default()
         .manage(args)
         .manage(DataDir(data_dir.clone()))
+        .invoke_handler(commands::handler())
         .setup(move |app| {
             // Setup runs inside the event loop, where Tauri panics on an error:
             // report it and leave the process here instead.
-            if let Err(reason) = setup(app.handle(), data_dir, open_join, start_page) {
-                let _ = fail(&reason);
+            if let Err(text) = setup(app.handle(), data_dir, open_join, start_page) {
+                let _ = fail_with(&text);
                 std::process::exit(1);
             }
             Ok(())
@@ -288,8 +290,9 @@ fn setup(
     open_join: bool,
     start_page: Option<Page>,
 ) -> Result<(), String> {
+    // `Err`: the complete text of the failure message.
     let clipboard = WindowsClipboard::start()
-        .map_err(|e| format!("presse-papiers Windows inaccessible ({e})."))?;
+        .map_err(|e| start_failed(&format!("presse-papiers Windows inaccessible ({e}).")))?;
     let core = tauri::async_runtime::block_on(AppCore::start(AppOptions {
         data_dir,
         mdns: true,
@@ -298,9 +301,10 @@ fn setup(
         bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         port_override: None,
     }))
-    .map_err(|e| describe_start_error(&e))?;
+    .map_err(|e| start_failed_node(&describe_error(&e)))?;
     app.manage(core.clone());
-    tray::build_tray(app, core.clone()).map_err(|e| format!("icône indisponible ({e})."))?;
+    tray::build_tray(app, core.clone())
+        .map_err(|e| start_failed(&format!("icône indisponible ({e}).")))?;
     let in_group = tauri::async_runtime::block_on(core.status()).in_group;
     tauri::async_runtime::spawn(follow_node_events(app.clone(), core));
     let page = start_page.or((open_join && !in_group).then_some(Page::Rejoindre));

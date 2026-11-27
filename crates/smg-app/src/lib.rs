@@ -3,5 +3,7 @@
 //! drives them.
 
 pub mod app_core;
+pub mod messages;
+pub mod settings;
 pub mod shell;
 pub mod tray_model;

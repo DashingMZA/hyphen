@@ -6,23 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// The commands registered by the shell. Task 7 defines them as
-/// `smg_app::shell::commands::COMMANDS`; until that module exists this is the list
-/// from the plan's Task 7 interface. Once it lands, replace this constant with
-/// `use smg_app::shell::commands::COMMANDS;`.
-const COMMANDS: &[&str] = &[
-    "get_settings",
-    "save_settings",
-    "list_members",
-    "set_sharing",
-    "revoke",
-    "open_pairing",
-    "nearby",
-    "join",
-    "leave_group",
-    "reset_identity",
-    "app_info",
-];
+// The commands registered by the shell.
+use smg_app::shell::commands::COMMANDS;
 
 fn ui_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("ui")
