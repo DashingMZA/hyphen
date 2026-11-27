@@ -8,6 +8,7 @@ use zeroize::Zeroize;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
+pub mod html;
 pub mod windows;
 
 /// Identifier of an offer (16 random bytes).
