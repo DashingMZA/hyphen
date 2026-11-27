@@ -469,9 +469,12 @@ impl Membership {
     /// 1. ineffective entries, smallest (oldest) key first: those whose signer is
     ///    not reachable from the founder over the stored `Add`s (step 1 of the
     ///    module doc), `Add`s that are not valid (step 3: signed by a revoked
-    ///    machine that no counted revocation keeps them for), self-revokes, and
-    ///    `Revoke`s of a machine that is neither the founder nor the subject of any
-    ///    stored `Add`. None of them can change who is active;
+    ///    machine that no counted revocation keeps them for) *and* whose removal
+    ///    cannot shrink step 1's closure (their subject signs nothing, or is
+    ///    reached over valid `Add`s alone), self-revokes, and `Revoke`s of a
+    ///    machine that is neither the founder nor the subject of any stored `Add`.
+    ///    Dropping any set of them leaves the closure of step 1, the counted
+    ///    revocations and the valid `Add`s unchanged, hence who is active;
     /// 2. `Add`s, largest key first (the Genesis is always kept);
     /// 3. once no `Add` is left to drop, the `Revoke`s of a known machine (the
     ///    founder or an `Add` subject), smallest key first.
@@ -503,13 +506,22 @@ impl Membership {
         self.recompute();
         let valid_adds: BTreeSet<(DeviceId, DeviceId)> =
             self.derived.valid_adds.iter().copied().collect();
+        // An invalid Add still counts in step 1 (closure over all Adds): dropping
+        // it could take its subject out of `A` and un-count that subject's
+        // revocations. It is safe to drop only if its subject signs nothing, or is
+        // reached from the founder over valid Adds alone (kept by this step).
+        let reachable_by_valid = closure(founder, valid_adds.iter().copied());
+        let signers: BTreeSet<DeviceId> = self.entries.keys().map(|k| k.signer).collect();
         let ineffective = |key: &EntryKey, parsed: &Parsed| {
             !reachable.contains(&key.signer)
                 || match parsed {
                     Parsed::Revoke { subject, .. } => {
                         *subject == key.signer || !known.contains(subject)
                     }
-                    Parsed::Add { subject, .. } => !valid_adds.contains(&(key.signer, *subject)),
+                    Parsed::Add { subject, .. } => {
+                        !valid_adds.contains(&(key.signer, *subject))
+                            && (!signers.contains(subject) || reachable_by_valid.contains(subject))
+                    }
                     Parsed::Genesis { .. } => false,
                 }
         };
@@ -1328,6 +1340,41 @@ mod tests {
             active_set(&m),
             BTreeSet::from([a.device_id(), b.device_id()])
         );
+    }
+
+    #[test]
+    fn dropping_an_invalid_add_never_reactivates_a_revoked_machine() {
+        let (a, r, m, x) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let add_r_m = add_e(&r, &g, 3, &m);
+        let revoke_x = revoke_e(&m, &g, 5, &x, &[]);
+        let mut all = base.entries();
+        all.extend([
+            add_e(&a, &g, 2, &r),
+            add_r_m.clone(), // invalid once r is revoked, but keeps m in A
+            add_e(&a, &g, 4, &x),
+            revoke_x.clone(), // m revokes the compromised x: counts while m is in A
+            revoke_e(&a, &g, 6, &r, &[]),
+        ]);
+        let before = Membership::from_entries(all.clone());
+        assert!(!before.is_active(&x.device_id()) && !before.is_active(&r.device_id()));
+        // An outsider flood pushes the log over the cap.
+        let outsider = Identity::generate("o");
+        for i in 0..(MAX_ENTRIES as u64 + 20) {
+            let mut subject = [0x31; 32];
+            subject[..8].copy_from_slice(&i.to_be_bytes());
+            all.push(revoke_of_raw(&outsider, &g, 100 + i, subject));
+        }
+        let m_log = Membership::from_entries(all);
+        assert_eq!(m_log.entries().len(), MAX_ENTRIES);
+        assert!(m_log.entries().contains(&add_r_m), "r -> m dropped");
+        assert!(
+            m_log.entries().contains(&revoke_x),
+            "m's revoke of x dropped"
+        );
+        assert!(!m_log.is_active(&x.device_id()), "x reactivated");
+        assert_eq!(active_set(&m_log), active_set(&before));
     }
 
     #[test]
