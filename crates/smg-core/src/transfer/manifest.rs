@@ -154,17 +154,24 @@ impl FileManifest {
             return Err(ManifestError::Invalid);
         }
         // Pass 1, per entry, no allocation.
-        let mut total = Some(0u64);
-        for e in &entries {
-            if !path_shape_ok(&e.path) {
-                return Err(ManifestError::Invalid);
-            }
-            if let EntryKind::File { size, .. } = e.kind {
-                total = total.and_then(|t| t.checked_add(size));
-            }
+        if !entries.iter().all(|e| path_shape_ok(&e.path)) {
+            return Err(ManifestError::Invalid);
         }
         if entries.len() > MAX_ENTRIES {
             return Err(ManifestError::TooLarge);
+        }
+        FileManifest::new_checked(entries)
+    }
+
+    /// Pass 2 and the size cap, for entries that already passed pass 1: not
+    /// empty, every path `path_shape_ok`, at most `MAX_ENTRIES`.
+    fn new_checked(entries: Vec<FileEntry>) -> Result<FileManifest, ManifestError> {
+        debug_assert!(!entries.is_empty() && entries.len() <= MAX_ENTRIES);
+        let mut total = Some(0u64);
+        for e in &entries {
+            if let EntryKind::File { size, .. } = e.kind {
+                total = total.and_then(|t| t.checked_add(size));
+            }
         }
         // Pass 2, across entries: parents and case-insensitive duplicates.
         let mut seen: HashMap<Vec<String>, usize> = HashMap::with_capacity(entries.len());
@@ -196,7 +203,8 @@ impl FileManifest {
         if list.entries.is_empty() {
             return Err(ManifestError::Invalid);
         }
-        // Check every entry before copying anything out of the wire list.
+        // Pass 1 (plus the wire kind rules) on the wire list itself, before
+        // anything is copied out of it.
         for w in &list.entries {
             let kind_ok = if w.dir {
                 w.size == 0 && w.blake3.is_empty()
@@ -216,7 +224,7 @@ impl FileManifest {
             .map(entry_from_wire)
             .collect::<Option<Vec<_>>>()
             .ok_or(ManifestError::Invalid)?;
-        FileManifest::new(entries)
+        FileManifest::new_checked(entries)
     }
 
     pub fn to_proto(&self) -> FileList {
@@ -269,7 +277,9 @@ impl FileManifest {
     }
 }
 
-/// The wire entry as a [`FileEntry`]; `None` for a bad hash length.
+/// The wire entry as a [`FileEntry`]; `None` for a bad hash length. That case
+/// is unreachable from `from_proto`, which checks the hash length first; the
+/// `None` is kept defensively instead of a panic.
 fn entry_from_wire(w: &WireEntry) -> Option<FileEntry> {
     let kind = if w.dir {
         EntryKind::Dir
@@ -494,61 +504,97 @@ mod tests {
 
     #[test]
     fn name_rules_property() {
-        // Cheap generative check: random names over a hostile alphabet. A name
-        // is allowed exactly when the independent model says so.
-        let alphabet: Vec<char> = "aZ0.: /\\*?\"<>|\u{1}\u{202E}¹$éNnUuLlCcOoMm1"
-            .chars()
+        // Names are built from parts whose verdict is known by construction,
+        // never by re-parsing the name: a stem (reserved or near miss), a case
+        // form, 0..=2 spaces, a suffix, optionally a letter glued onto the
+        // stem, optionally one forbidden character injected. The expected
+        // verdict follows from those choices alone.
+        let mut reserved: Vec<String> = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+            .iter()
+            .map(|s| s.to_string())
             .collect();
-        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for _ in 0..20_000 {
-            let len = (next() % 8) as usize;
-            let s: String = (0..len)
-                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
-                .collect();
-            assert_eq!(name_allowed(&s), model(&s), "{s:?}");
+        for base in ["COM", "LPT"] {
+            for d in '0'..='9' {
+                reserved.push(format!("{base}{d}"));
+            }
+            for d in ['¹', '²', '³'] {
+                reserved.push(format!("{base}{d}"));
+            }
         }
-
-        fn model(s: &str) -> bool {
-            if s.is_empty() || s == "." || s == ".." {
-                return false;
-            }
-            if s.encode_utf16().count() > 255 {
-                return false;
-            }
-            if s.chars().any(|c| {
-                (c as u32) < 0x20
-                    || "<>:\"/\\|?*".contains(c)
-                    || crate::discovery::is_unsafe_name_char(c)
-            }) {
-                return false;
-            }
-            if s.ends_with('.') || s.ends_with(' ') {
-                return false;
-            }
-            let stem = s.split('.').next().unwrap().trim_end_matches(' ');
-            let up: String = stem
+        let near_miss = [
+            "CONSOLE", "COM10", "COM", "LPT", "CO", "NULL", "AUXX", "PRN2", "COM⁴", "LPT¹0",
+            "CONIN", "CONOUT", "COMA", "CON$", "XCON", "CONOUT$$", "€", "a", "日本",
+        ];
+        // (suffix, the name then ends with '.' or ' ')
+        let suffixes = [
+            ("", false),
+            (".txt", false),
+            (".tar.gz", false),
+            (".", true),
+            ("..", true),
+            (". ", true),
+            (".txt.", true),
+            (".txt ", true),
+            (". x", false),
+        ];
+        let bad_chars = [
+            '\u{0}', '\u{1F}', '<', '>', ':', '"', '/', '\\', '|', '?', '*', '\u{7F}', '\u{85}',
+            '\u{202E}', '\u{2066}', '\u{200B}', '\u{FEFF}',
+        ];
+        let case_forms = |s: &str| -> [String; 3] {
+            let alt: String = s
                 .chars()
-                .map(|c| match c {
-                    '¹' => '1',
-                    '²' => '2',
-                    '³' => '3',
-                    c => c.to_ascii_uppercase(),
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c
+                    }
                 })
                 .collect();
-            let reserved = matches!(
-                up.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            ) || ((up.starts_with("COM") || up.starts_with("LPT"))
-                && up.len() == 4
-                && up.as_bytes()[3].is_ascii_digit());
-            !reserved
+            [s.to_string(), s.to_lowercase(), alt]
+        };
+        let stems = reserved
+            .iter()
+            .map(|s| (s.as_str(), true))
+            .chain(near_miss.iter().map(|s| (*s, false)));
+        let mut checked = 0;
+        let mut pick = 0usize;
+        for (stem, is_reserved) in stems {
+            for cased in case_forms(stem) {
+                for spaces in 0..=2 {
+                    for (suffix, ends_bad) in suffixes {
+                        for glued in [false, true] {
+                            if glued && spaces > 0 {
+                                continue;
+                            }
+                            let name = format!(
+                                "{cased}{}{}{suffix}",
+                                if glued { "Q" } else { "" },
+                                " ".repeat(spaces)
+                            );
+                            let ends_bad = ends_bad || (suffix.is_empty() && spaces > 0);
+                            let expected = !ends_bad && !(is_reserved && !glued);
+                            assert_eq!(name_allowed(&name), expected, "{name:?}");
+                            // The same name with one forbidden character inserted.
+                            pick += 1;
+                            let bad = bad_chars[pick % bad_chars.len()];
+                            let chars: Vec<char> = name.chars().collect();
+                            let at = pick % (chars.len() + 1);
+                            let injected: String = chars[..at]
+                                .iter()
+                                .chain(std::iter::once(&bad))
+                                .chain(&chars[at..])
+                                .collect();
+                            assert!(!name_allowed(&injected), "{injected:?}");
+                            checked += 2;
+                        }
+                    }
+                }
+            }
         }
+        assert!(checked > 5_000, "{checked}");
     }
 
     #[test]
