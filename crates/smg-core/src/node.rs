@@ -455,7 +455,8 @@ impl NodeHandle {
             .unwrap_or_default()
     }
 
-    /// Stops every task, closes the transport and waits (bounded) for the runtime to end.
+    /// Stops every task, closes the transport, clears received text still on the
+    /// clipboard (when expiry is enabled) and waits (bounded) for the runtime to end.
     pub async fn shutdown(self) {
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.request(Cmd::Shutdown)).await;
         let central = self
