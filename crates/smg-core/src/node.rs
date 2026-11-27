@@ -158,8 +158,15 @@ pub enum NodeEvent {
     SelfRevoked,
     Skipped(SkipReason),
     IncompatiblePeer(DeviceId),
-    /// A download of received files or of a large image failed (once per attempt).
+    /// A paste of received files or of a large image failed (`differe`, once per
+    /// attempt).
     TransferFailed(FetchFailure),
+    /// Received files (or a large image, `image`) could not be transferred at
+    /// reception (`immediat`): nothing was written.
+    ReceptionFailed {
+        image: bool,
+        failure: FetchFailure,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1519,7 +1526,7 @@ impl State {
             let offered = self.remote.as_ref().is_some_and(|r| r.offers(kind));
             if offered {
                 if let Err(failure) = self.start_download(kind, IMMEDIATE_DEADLINE) {
-                    self.transfer_failed(failure);
+                    self.reception_failed(kind, failure);
                     self.remote = None;
                     break;
                 }
@@ -1584,6 +1591,15 @@ impl State {
     fn transfer_failed(&self, failure: FetchFailure) {
         tracing::info!(?failure, "transfer failed");
         self.emit(NodeEvent::TransferFailed(failure));
+    }
+
+    /// `immediat`: the download of `kind` at reception failed (nothing written).
+    fn reception_failed(&self, kind: RenderKind, failure: FetchFailure) {
+        tracing::info!(?failure, ?kind, "transfer at reception failed");
+        self.emit(NodeEvent::ReceptionFailed {
+            image: kind == RenderKind::Image,
+            failure,
+        });
     }
 
     /// A paste asks for `kind` of `offer` (differe).
@@ -1652,9 +1668,11 @@ impl State {
             Err(failure) => {
                 // Back to `Idle` (differe: the next paste tries again); immediat
                 // writes nothing.
-                self.transfer_failed(failure);
                 if immediate {
+                    self.reception_failed(kind, failure);
                     self.remote = None;
+                } else {
+                    self.transfer_failed(failure);
                 }
             }
             Ok(_) if immediate => self.finish_immediate(),

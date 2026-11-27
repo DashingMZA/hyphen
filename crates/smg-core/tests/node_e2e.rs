@@ -1984,7 +1984,9 @@ async fn replaced_content_is_not_downloaded_and_raises_no_notice() {
     assert_eq!(cb.current_text().as_deref(), Some("vite"));
     loop {
         match events.try_recv() {
-            Ok(NodeEvent::TransferFailed(f)) => panic!("spurious failure notice: {f:?}"),
+            Ok(ev @ (NodeEvent::TransferFailed(_) | NodeEvent::ReceptionFailed { .. })) => {
+                panic!("spurious failure notice: {ev:?}")
+            }
             Ok(_) => {}
             Err(_) => break,
         }

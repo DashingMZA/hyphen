@@ -90,24 +90,47 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
             "{} utilise une version incompatible de Share My Glue.",
             name(id)
         ),
-        NodeEvent::TransferFailed(failure) => transfer_failed(*failure).to_string(),
+        NodeEvent::TransferFailed(failure) => {
+            format!("Collage impossible : {}", paste_reason(*failure))
+        }
+        NodeEvent::ReceptionFailed { image, failure } => reception_failed(*image, *failure),
     }
 }
 
-/// Why a paste of received files or of a large image failed.
-fn transfer_failed(failure: FetchFailure) -> &'static str {
+/// Why a paste of received files or of a large image failed (`differe`).
+fn paste_reason(failure: FetchFailure) -> &'static str {
+    match failure {
+        FetchFailure::Busy => "la machine source est occupée, réessayez.",
+        other => common_reason(other),
+    }
+}
+
+fn common_reason(failure: FetchFailure) -> &'static str {
     match failure {
         FetchFailure::SourceGone => {
-            "Collage impossible : la machine source n'est plus disponible ou a copié autre chose."
+            "la machine source n'est plus disponible ou a copié autre chose."
         }
-        FetchFailure::Changed => {
-            "Collage impossible : les fichiers ont changé sur la machine source."
-        }
-        FetchFailure::Busy => "Collage impossible : la machine source est occupée, réessayez.",
-        FetchFailure::Timeout => "Collage impossible : le transfert a dépassé le délai.",
-        FetchFailure::NoSpace => "Collage impossible : espace disque insuffisant.",
-        FetchFailure::Corrupt => "Collage impossible : les données reçues sont invalides.",
-        FetchFailure::Io => "Collage impossible : les fichiers reçus n'ont pas pu être écrits.",
+        FetchFailure::Changed => "les fichiers ont changé sur la machine source.",
+        FetchFailure::Busy => "la machine source est occupée.",
+        FetchFailure::Timeout => "le transfert a dépassé le délai.",
+        FetchFailure::NoSpace => "espace disque insuffisant.",
+        FetchFailure::Corrupt => "les données reçues sont invalides.",
+        FetchFailure::Io => "les fichiers reçus n'ont pas pu être écrits.",
+    }
+}
+
+/// Why received files or a received large image were not transferred at reception
+/// (`immediat`: nothing was pasted, nothing to retry by pasting).
+fn reception_failed(image: bool, failure: FetchFailure) -> String {
+    let reason = match (image, failure) {
+        (true, FetchFailure::Changed) => "l'image a changé sur la machine source.",
+        (true, FetchFailure::Io) => "l'image reçue n'a pas pu être enregistrée.",
+        (_, other) => common_reason(other),
+    };
+    if image {
+        format!("Image reçue non transférée : {reason}")
+    } else {
+        format!("Fichiers reçus non transférés : {reason}")
     }
 }
 
@@ -448,6 +471,60 @@ mod tests {
                 describe_event(&NodeEvent::TransferFailed(failure), name),
                 text
             );
+        }
+    }
+
+    #[test]
+    fn reception_failures_use_reception_wording() {
+        let name = |_: &DeviceId| "pc-b".to_string();
+        let files = |failure| {
+            describe_event(
+                &NodeEvent::ReceptionFailed {
+                    image: false,
+                    failure,
+                },
+                name,
+            )
+        };
+        let image = |failure| {
+            describe_event(
+                &NodeEvent::ReceptionFailed {
+                    image: true,
+                    failure,
+                },
+                name,
+            )
+        };
+        assert_eq!(
+            files(FetchFailure::SourceGone),
+            "Fichiers reçus non transférés : la machine source n'est plus disponible ou a \
+             copié autre chose."
+        );
+        assert_eq!(
+            files(FetchFailure::Busy),
+            "Fichiers reçus non transférés : la machine source est occupée."
+        );
+        assert_eq!(
+            image(FetchFailure::Timeout),
+            "Image reçue non transférée : le transfert a dépassé le délai."
+        );
+        assert_eq!(
+            image(FetchFailure::Io),
+            "Image reçue non transférée : l'image reçue n'a pas pu être enregistrée."
+        );
+        for failure in [
+            FetchFailure::SourceGone,
+            FetchFailure::Changed,
+            FetchFailure::Busy,
+            FetchFailure::Timeout,
+            FetchFailure::NoSpace,
+            FetchFailure::Corrupt,
+            FetchFailure::Io,
+        ] {
+            for text in [files(failure), image(failure)] {
+                assert!(!text.contains("Collage"), "{text}");
+                assert!(!text.contains("réessayez"), "{text}");
+            }
         }
     }
 }
