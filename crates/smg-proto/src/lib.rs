@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn plan_2_reader_skips_file_fields_and_keeps_text() {
         use v1::{FileEntry, FileList, ImageRef};
-        // A plan-2 reader knows tags 1..=6 only.
+        // A plan-2 reader knows tags 1..=6 (text, html, rtf, png included) and nothing more.
         #[derive(Clone, PartialEq, prost::Message)]
         struct LegacyOffer {
             #[prost(bytes = "vec", tag = "1")]
@@ -577,6 +577,10 @@ mod tests {
             clock: u64,
             #[prost(string, optional, tag = "3")]
             text: Option<String>,
+            #[prost(message, optional, tag = "4")]
+            html: Option<Html>,
+            #[prost(bytes = "vec", optional, tag = "5")]
+            rtf: Option<Vec<u8>>,
             #[prost(bytes = "vec", optional, tag = "6")]
             png: Option<Vec<u8>>,
         }
@@ -584,6 +588,14 @@ mod tests {
             id: vec![4; 16],
             clock: 11,
             text: Some("t".into()),
+            html: Some(Html {
+                markup: "<i>h</i>".into(),
+                fragment_start: 0,
+                fragment_end: 8,
+                source_url: None,
+            }),
+            rtf: Some(b"{\rtf1 r}".to_vec()),
+            png: Some(Bytes::from_static(b"png")),
             files: Some(FileList {
                 entries: vec![FileEntry {
                     path: vec!["a".into(), "b.txt".into()],
@@ -598,22 +610,28 @@ mod tests {
                 height: 3,
                 blake3: vec![8; 32],
             }),
-            ..Default::default()
         };
         // The new fields survive a wire round-trip.
         let rt = Offer::decode(new.encode_to_vec().as_slice()).unwrap();
         assert_eq!(rt, new);
-        // A plan-2 reader skips them and keeps id, clock and text.
+        // A plan-2 reader skips files and image and keeps tags 1..=6.
         let old = LegacyOffer::decode(new.encode_to_vec().as_slice()).unwrap();
         assert_eq!(
-            (old.id.clone(), old.clock, old.text.as_deref(), old.png),
-            (vec![4; 16], 11, Some("t"), None)
+            (old.id.clone(), old.clock, old.text.as_deref()),
+            (vec![4; 16], 11, Some("t"))
         );
-        let old = LegacyOffer::decode(new.encode_to_vec().as_slice()).unwrap();
-        let back = Offer::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(old.html, new.html);
+        assert_eq!(old.rtf, new.rtf);
+        assert_eq!(old.png.as_deref(), Some(&b"png"[..]));
+        // Re-encoding drops files and image and keeps everything else.
+        let back = Offer::decode(old.clone().encode_to_vec().as_slice()).unwrap();
         assert_eq!(
             (back.id.clone(), back.clock, back.text.as_deref()),
             (vec![4; 16], 11, Some("t"))
+        );
+        assert_eq!(
+            (&back.html, &back.rtf, &back.png),
+            (&new.html, &new.rtf, &new.png)
         );
         assert!(back.files.is_none() && back.image.is_none());
     }
