@@ -314,14 +314,22 @@ fn handle_event(shared: &Shared, me: &DeviceId, event: ServiceEvent) {
 }
 
 /// True for characters that must never appear in a displayed device name:
-/// control characters and the invisible bidirectional / direction-mark format
-/// controls (U+202A–U+202E, U+2066–U+2069, U+200E, U+200F, U+061C), which could
-/// reorder or disguise the text around them.
+/// control characters, the bidirectional and direction-mark format controls
+/// (U+202A–U+202E, U+2066–U+2069, U+200E, U+200F, U+061C), the other invisible
+/// format characters (zero-width space/joiners U+200B–U+200D, word joiner and
+/// invisible operators U+2060–U+2064, deprecated format controls U+206A–U+206F,
+/// BOM U+FEFF) and the line/paragraph separators U+2028/U+2029. They could
+/// reorder, hide or split the text around them.
 pub fn is_unsafe_name_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+            '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{061C}'
+                | '\u{FEFF}'
         )
 }
 
@@ -420,6 +428,26 @@ mod tests {
         assert_eq!(p.name, "eviltxt.exe");
         assert_eq!(clean_name_chars("a\u{200E}b\u{200F}c\u{061C}d"), "abcd");
         assert!(!instance_name("x\u{202D}y", &DeviceId([3; 32])).contains('\u{202D}'));
+    }
+
+    #[test]
+    fn invisible_format_and_separator_chars_are_stripped() {
+        let hidden = [
+            '\u{200B}', '\u{200C}', '\u{200D}', '\u{2028}', '\u{2029}', '\u{2060}', '\u{2061}',
+            '\u{2062}', '\u{2063}', '\u{2064}', '\u{206A}', '\u{206B}', '\u{206C}', '\u{206D}',
+            '\u{206E}', '\u{206F}', '\u{FEFF}',
+        ];
+        for c in hidden {
+            assert!(is_unsafe_name_char(c), "U+{:04X}", c as u32);
+            assert_eq!(
+                clean_name_chars(&format!("p{c}c")),
+                "pc",
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        // Visible text, accents included, is kept.
+        assert_eq!(clean_name_chars("Poste de Zoé-2"), "Poste de Zoé-2");
     }
 
     #[test]
