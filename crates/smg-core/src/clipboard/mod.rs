@@ -28,12 +28,13 @@ pub struct Html {
 }
 
 impl Html {
-    /// Non-empty markup; `fragment.start <= fragment.end <= markup.len()`, both on char
-    /// boundaries; `source_url` (if any) at most `MAX_SOURCE_URL_BYTES` bytes without
-    /// control characters.
+    /// Non-empty markup without NUL; `fragment.start <= fragment.end <= markup.len()`, both
+    /// on char boundaries; `source_url` (if any) at most `MAX_SOURCE_URL_BYTES` bytes
+    /// without control characters, `<` or U+FFFD (they would not survive the CF_HTML header).
     pub fn is_valid(&self) -> bool {
         let f = &self.fragment;
         !self.markup.is_empty()
+            && !self.markup.contains('\0')
             && f.start <= f.end
             && f.end <= self.markup.len()
             && self.markup.is_char_boundary(f.start)
@@ -41,8 +42,16 @@ impl Html {
             && self
                 .source_url
                 .as_ref()
-                .is_none_or(|u| u.len() <= MAX_SOURCE_URL_BYTES && !u.chars().any(char::is_control))
+                .is_none_or(|u| source_url_is_valid(u))
     }
+}
+
+/// At most `MAX_SOURCE_URL_BYTES` bytes, no control character, no `<` and no U+FFFD.
+pub(crate) fn source_url_is_valid(url: &str) -> bool {
+    url.len() <= MAX_SOURCE_URL_BYTES
+        && !url
+            .chars()
+            .any(|c| c.is_control() || c == '<' || c == '\u{fffd}')
 }
 
 impl fmt::Debug for Html {
@@ -341,6 +350,9 @@ mod tests {
         assert!(!h("<b>x</b>", 0..8, Some(&long)).is_valid());
         let max = "u".repeat(MAX_SOURCE_URL_BYTES);
         assert!(h("<b>x</b>", 0..8, Some(&max)).is_valid());
+        assert!(!h("<b>x\0</b>", 0..9, None).is_valid()); // NUL in markup
+        assert!(!h("<b>x</b>", 0..8, Some("a<b")).is_valid());
+        assert!(!h("<b>x</b>", 0..8, Some("a\u{fffd}b")).is_valid());
     }
 
     #[test]

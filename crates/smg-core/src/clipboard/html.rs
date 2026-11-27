@@ -1,12 +1,13 @@
 //! Pure codecs for the Windows "HTML Format" (CF_HTML) and "Rich Text Format" clipboard blocks.
 
-use super::{Html, MAX_SOURCE_URL_BYTES, is_rtf};
+use super::{is_rtf, source_url_is_valid, Html};
 use crate::config::MAX_INLINE_BYTES;
 
 /// Largest "HTML Format" block that is parsed (2 MiB of markup + header room).
 pub const MAX_CF_HTML_BYTES: usize = MAX_INLINE_BYTES + 4096;
-/// Largest "Rich Text Format" block that is read (2 MiB + NUL).
-pub const MAX_RTF_BLOCK_BYTES: usize = MAX_INLINE_BYTES + 1;
+/// Largest "Rich Text Format" block that is read: 2 MiB + NUL, plus room for GlobalSize
+/// rounding. The exact 2 MiB check applies to the result of `parse_rtf_block`.
+pub const MAX_RTF_BLOCK_BYTES: usize = MAX_INLINE_BYTES + 4096;
 
 const START_COMMENT: &str = "<!--StartFragment-->";
 const END_COMMENT: &str = "<!--EndFragment-->";
@@ -32,7 +33,10 @@ pub fn parse_cf_html(block: &[u8]) -> Option<Html> {
     let (mut start_html, mut end_html) = (None, None);
     let (mut start_frag, mut end_frag) = (None, None);
     let mut source_url = None;
-    for line in header.split('\n') {
+    // The header ends at the first '<': a last line without its '\n' is cut (or is text
+    // that belongs to the markup) and is ignored.
+    let complete_lines = header.rsplit_once('\n').map_or("", |(lines, _)| lines);
+    for line in complete_lines.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -47,22 +51,27 @@ pub fn parse_cf_html(block: &[u8]) -> Option<Html> {
         }
     }
 
-    let mut start_html = start_html.unwrap_or(header_len);
-    let mut end_html = end_html.unwrap_or(block.len());
-    if !(header_len <= start_html && start_html < end_html && end_html <= block.len()) {
-        start_html = header_len;
-        end_html = block.len();
-    }
-    let markup = std::str::from_utf8(&block[start_html..end_html]).ok()?;
+    let whole = (header_len, block.len());
+    let declared = (
+        start_html.unwrap_or(header_len),
+        end_html.unwrap_or(block.len()),
+    );
+    let declared_ok =
+        header_len <= declared.0 && declared.0 < declared.1 && declared.1 <= block.len();
+    // Declared range first; if it is inconsistent or not UTF-8 (e.g. EndHTML inside a
+    // character), the whole block after the header. Never lossy: offsets would shift.
+    let (start_html, markup) = declared_ok
+        .then_some(declared)
+        .into_iter()
+        .chain([whole])
+        .find_map(|(s, e)| Some((s, std::str::from_utf8(&block[s..e]).ok()?)))?;
 
     let fragment = offsets_fragment(markup, start_html, start_frag, end_frag)
         .or_else(|| comments_fragment(markup))
         .unwrap_or(0..markup.len());
 
     let source_url = source_url
-        .filter(|u| {
-            !u.is_empty() && u.len() <= MAX_SOURCE_URL_BYTES && !u.chars().any(char::is_control)
-        })
+        .filter(|u| !u.is_empty() && source_url_is_valid(u))
         .map(str::to_owned);
 
     let html = Html {
@@ -82,7 +91,7 @@ fn offsets_fragment(
 ) -> Option<std::ops::Range<usize>> {
     let start = start_frag?.checked_sub(start_html)?;
     let end = end_frag?.checked_sub(start_html)?;
-    (start <= end
+    (start < end
         && end <= markup.len()
         && markup.is_char_boundary(start)
         && markup.is_char_boundary(end))
@@ -96,9 +105,11 @@ fn comments_fragment(markup: &str) -> Option<std::ops::Range<usize>> {
     Some(start..end)
 }
 
-/// Encodes the pivot as a NUL-terminated "HTML Format" block. `html` must be valid.
-pub fn encode_cf_html(html: &Html) -> Vec<u8> {
-    debug_assert!(html.is_valid());
+/// Encodes the pivot as a NUL-terminated "HTML Format" block. `None` if `html` is not valid.
+pub fn encode_cf_html(html: &Html) -> Option<Vec<u8>> {
+    if !html.is_valid() {
+        return None;
+    }
     let url_line = html
         .source_url
         .as_ref()
@@ -137,7 +148,7 @@ pub fn encode_cf_html(html: &Html) -> Vec<u8> {
     let mut out = header(start_html, end_html, start_frag, end_frag).into_bytes();
     out.extend_from_slice(body.as_bytes());
     out.push(0);
-    out
+    Some(out)
 }
 
 /// "Rich Text Format" block -> pivot: cut at the first NUL, `None` unless `is_rtf`.
@@ -278,15 +289,96 @@ mod tests {
         let mut rng = Rng(0x5eed);
         for _ in 0..1000 {
             let h = random_html(&mut rng);
-            let back = parse_cf_html(&encode_cf_html(&h)).unwrap();
+            let ctx = format!("markup={:?} fragment={:?}", h.markup, h.fragment);
+            let back = parse_cf_html(&encode_cf_html(&h).unwrap()).expect(&ctx);
             assert_eq!(
                 &back.markup[back.fragment.clone()],
                 &h.markup[h.fragment.clone()],
-                "{h:?}"
+                "{ctx}"
             );
-            assert_eq!(back.source_url, h.source_url);
-            assert!(back.is_valid());
+            assert_eq!(back.source_url, h.source_url, "{ctx}");
+            assert!(back.is_valid(), "{ctx}");
         }
+    }
+
+    #[test]
+    fn encode_refuses_invalid_html() {
+        let ok = Html {
+            markup: "<p>x</p>".into(),
+            fragment: 0..8,
+            source_url: None,
+        };
+        assert!(encode_cf_html(&ok).is_some());
+        let bad = |markup: &str, fragment: std::ops::Range<usize>, url: Option<&str>| Html {
+            markup: markup.into(),
+            fragment,
+            source_url: url.map(Into::into),
+        };
+        assert_eq!(encode_cf_html(&bad("<p>\0</p>", 0..8, None)), None);
+        assert_eq!(encode_cf_html(&bad("<p>x</p>", 0..99, None)), None);
+        assert_eq!(encode_cf_html(&bad("", 0..0, None)), None);
+        assert_eq!(encode_cf_html(&bad("<p>x</p>", 0..8, Some("a<b"))), None);
+    }
+
+    #[test]
+    fn unsafe_source_urls_are_dropped_on_parse() {
+        // '<' ends the header mid-line: the URL is truncated, so it is dropped.
+        let h = parse_cf_html(b"Version:0.9\r\nSourceURL:https://x/?<p>x</p>").unwrap();
+        assert_eq!(h.source_url, None);
+        assert_eq!(h.markup, "<p>x</p>");
+        // U+FFFD comes from the lossy header decoding of invalid UTF-8.
+        let h = parse_cf_html(b"Version:0.9\r\nSourceURL:a\xffb\r\n<p>x</p>").unwrap();
+        assert_eq!(h.source_url, None);
+        assert_eq!(h.markup, "<p>x</p>");
+    }
+
+    #[test]
+    fn empty_header_fragment_falls_back() {
+        // StartFragment == EndFragment: ignored, comments used.
+        let block = chrome_block();
+        let sf = header_number(&block, "StartFragment:");
+        let h = parse_cf_html(&chrome_block_with(None, Some(sf))).unwrap();
+        assert_eq!(&h.markup[h.fragment.clone()], "<b>héllo</b>");
+        // No comments either: the whole markup.
+        let h = parse_cf_html(
+            b"Version:0.9\r\nStartHTML:-1\r\nStartFragment:0000000040\r\nEndFragment:0000000040\r\n<p>x</p>",
+        )
+        .unwrap();
+        assert_eq!(h.fragment, 0..8);
+    }
+
+    #[test]
+    fn end_html_inside_a_multibyte_char_retries_with_the_whole_block() {
+        // EndHTML cuts the 'é' in two: the declared range is invalid UTF-8, the whole block is not.
+        let prefix_len = "Version:0.9\r\nStartHTML:-1\r\nEndHTML:0000000000\r\n".len();
+        let end_html = prefix_len + 4; // '<p>' + first byte of 'é'
+        let mut block =
+            format!("Version:0.9\r\nStartHTML:-1\r\nEndHTML:{end_html:010}\r\n<p>é</p>")
+                .into_bytes();
+        block.push(0);
+        let h = parse_cf_html(&block).unwrap();
+        assert_eq!(h.markup, "<p>é</p>");
+        assert_eq!(h.fragment, 0..9);
+    }
+
+    #[test]
+    fn text_before_the_first_tag_is_part_of_the_header() {
+        // Pinned behavior: the header ends at the first '<', so text before it is lost, but
+        // the fragment (found through the offsets) survives.
+        let h = Html {
+            markup: "lead<p>body</p>".into(),
+            fragment: 7..11,
+            source_url: Some("https://h/p".into()),
+        };
+        let back = parse_cf_html(&encode_cf_html(&h).unwrap()).unwrap();
+        assert_eq!(&back.markup[back.fragment.clone()], "body");
+        assert_eq!(back.source_url, h.source_url);
+        assert!(!back.markup.contains("lead"));
+    }
+
+    #[test]
+    fn rtf_block_cap_has_rounding_headroom() {
+        assert_eq!(MAX_RTF_BLOCK_BYTES, MAX_INLINE_BYTES + 4096);
     }
 
     fn header_number(block: &[u8], key: &str) -> usize {
@@ -309,7 +401,7 @@ mod tests {
                 let s = h.markup.find(START_COMMENT).unwrap() + START_COMMENT.len();
                 h.fragment = s..h.markup.find(END_COMMENT).unwrap();
             }
-            let block = encode_cf_html(&h);
+            let block = encode_cf_html(&h).unwrap();
             let eh = header_number(&block, "EndHTML:");
             let sf = header_number(&block, "StartFragment:");
             let ef = header_number(&block, "EndFragment:");
