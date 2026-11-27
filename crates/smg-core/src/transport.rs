@@ -63,6 +63,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const SERVER_NAME: &str = "smg";
 /// Completed incoming handshakes waiting for `accept`.
 const ACCEPT_QUEUE: usize = 16;
+/// Bidirectional streams a peer may have open at once (control + fetch streams).
+const MAX_BIDI_STREAMS: u32 = 16;
 
 /// An incoming connection whose handshake has completed.
 pub struct Incoming {
@@ -124,6 +126,10 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
             .try_into()
             .expect("15 s is a valid idle timeout"),
     ));
+    // One control stream each way plus the fetch streams; nothing uses
+    // unidirectional streams.
+    config.max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into());
+    config.max_concurrent_uni_streams(0u32.into());
     Arc::new(config)
 }
 

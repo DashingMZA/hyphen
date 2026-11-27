@@ -1,0 +1,1052 @@
+//! Fetch streams: one QUIC bidirectional stream per download, opened by the
+//! receiver once the user pastes (or at once in immediate mode).
+//!
+//! Wire: the client sends one framed `FetchRequest` and finishes its send side;
+//! the source answers one framed `FetchResponse`, then, with status `Ok`, the
+//! raw bytes (the files in manifest order, or the image) and finishes. Fetch
+//! streams are sent at [`FETCH_PRIORITY`], below the control stream, so a copy
+//! made during a transfer still reaches the peers at once.
+//!
+//! The source decides what a request gets ([`ServeJob`]); this module never
+//! trusts the peer for anything but the bytes it checks (sizes, BLAKE3, PNG
+//! header). Nothing here logs a name, a path or content.
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use smg_proto::v1::{envelope::Body, fetch_request::Item, Envelope, FetchRequest, FetchResponse};
+use smg_proto::{read_frame_max, write_frame, FrameError};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::task::JoinSet;
+
+use super::manifest::FileManifest;
+use super::receive::OfferDir;
+use super::source::{all_unchanged, open_unchanged, LocalFiles};
+use super::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
+use crate::clipboard::image::{dimensions_allowed, png_dimensions};
+use crate::clipboard::OfferId;
+
+/// Time the source waits for the request frame of a new fetch stream.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest request (and response) frame.
+pub const MAX_REQUEST_FRAME: usize = 4096;
+/// Size of the pieces the source reads and writes.
+pub const CHUNK: usize = 256 * 1024;
+/// Fetch streams yield to the control stream (default priority 0).
+pub const FETCH_PRIORITY: i32 = -1;
+/// Error code of a fetch stream reset by the source.
+pub const RESET_CODE: u32 = 0;
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchStatus {
+    Ok = 0,
+    Gone = 1,
+    Changed = 2,
+    Busy = 3,
+    BadRequest = 4,
+    Failed = 5,
+}
+
+impl FetchStatus {
+    /// `None` for a value this version does not know.
+    pub fn from_wire(value: u32) -> Option<FetchStatus> {
+        Some(match value {
+            0 => FetchStatus::Ok,
+            1 => FetchStatus::Gone,
+            2 => FetchStatus::Changed,
+            3 => FetchStatus::Busy,
+            4 => FetchStatus::BadRequest,
+            5 => FetchStatus::Failed,
+            _ => return None,
+        })
+    }
+}
+
+/// What a request asks for, once checked by [`parse_request`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    AllFiles,
+    /// Index into `manifest.files()` (files only, manifest order).
+    File(usize),
+    Image,
+}
+
+/// The offer and item of a request. An offer id that is not 16 bytes, no item,
+/// `all_files: false` or `image: false` -> `BadRequest`. Whether the offer is
+/// the one served and the item exists is the node's decision.
+pub fn parse_request(req: &FetchRequest) -> Result<(OfferId, Wanted), FetchStatus> {
+    let id: [u8; 16] = req
+        .offer_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| FetchStatus::BadRequest)?;
+    let wanted = match req.item {
+        Some(Item::AllFiles(true)) => Wanted::AllFiles,
+        Some(Item::FileIndex(i)) => {
+            Wanted::File(usize::try_from(i).map_err(|_| FetchStatus::BadRequest)?)
+        }
+        Some(Item::Image(true)) => Wanted::Image,
+        Some(Item::AllFiles(false)) | Some(Item::Image(false)) | None => {
+            return Err(FetchStatus::BadRequest)
+        }
+    };
+    Ok((OfferId(id), wanted))
+}
+
+/// What a source streams after `Ok`, decided by the node (never by the peer).
+pub enum ServeJob {
+    AllFiles(Arc<LocalFiles>),
+    /// One file, by index into `sources` (= `manifest.files()`).
+    File(Arc<LocalFiles>, usize),
+    Image(Bytes),
+}
+
+impl fmt::Debug for ServeJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServeJob::AllFiles(files) => f.debug_tuple("AllFiles").field(files).finish(),
+            ServeJob::File(files, i) => f.debug_tuple("File").field(files).field(i).finish(),
+            ServeJob::Image(png) => f.debug_struct("Image").field("len", &png.len()).finish(),
+        }
+    }
+}
+
+/// Server side: first frame of a fetch stream (bounded by MAX_REQUEST_FRAME; the caller
+/// applies REQUEST_TIMEOUT). A frame that is not a `FetchRequest` is an `Io` error
+/// (`InvalidData`): drop the stream.
+pub async fn read_request<R: AsyncRead + Unpin>(recv: &mut R) -> Result<FetchRequest, FrameError> {
+    let env = read_frame_max(recv, MAX_REQUEST_FRAME).await?;
+    match env.body {
+        Some(Body::FetchRequest(req)) => Ok(req),
+        _ => Err(FrameError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a fetch request",
+        ))),
+    }
+}
+
+/// Writes a non-Ok status and finishes. (`Ok` is sent as `Failed`: an `Ok`
+/// always comes with the bytes, from [`serve`].)
+pub async fn refuse<W: AsyncWrite + Unpin>(send: &mut W, status: FetchStatus) -> io::Result<()> {
+    let status = if status == FetchStatus::Ok {
+        FetchStatus::Failed
+    } else {
+        status
+    };
+    write_status(send, status).await?;
+    send.shutdown().await
+}
+
+/// Pre-checks files (`Changed` header if one changed), writes `Ok`, streams the bytes in
+/// CHUNK pieces. A file shorter than recorded while streaming -> Err (caller resets the stream).
+///
+/// Every file is opened again with `open_unchanged` just before it is streamed
+/// (a change since the pre-check -> Err) and at most its recorded size is read.
+/// A `File` index out of range -> `BadRequest`. The file checks run on the
+/// blocking pool. Not time-bounded: see [`serve_stream`].
+pub async fn serve<W: AsyncWrite + Unpin>(send: &mut W, job: ServeJob) -> io::Result<()> {
+    match job {
+        ServeJob::Image(png) => {
+            write_status(send, FetchStatus::Ok).await?;
+            for piece in png.chunks(CHUNK) {
+                send.write_all(piece).await?;
+            }
+            send.shutdown().await
+        }
+        ServeJob::AllFiles(files) => {
+            let range = 0..files.sources.len();
+            serve_files(send, files, range).await
+        }
+        ServeJob::File(files, i) => {
+            if i >= files.sources.len() {
+                return refuse(send, FetchStatus::BadRequest).await;
+            }
+            serve_files(send, files, i..i + 1).await
+        }
+    }
+}
+
+async fn serve_files<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    files: Arc<LocalFiles>,
+    range: Range<usize>,
+) -> io::Result<()> {
+    let unchanged = {
+        let files = files.clone();
+        let range = range.clone();
+        tokio::task::spawn_blocking(move || {
+            if range == (0..files.sources.len()) {
+                all_unchanged(&files)
+            } else {
+                files.sources[range]
+                    .iter()
+                    .all(|s| matches!(open_unchanged(s), Ok(Some(_))))
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    };
+    if !unchanged {
+        return refuse(send, FetchStatus::Changed).await;
+    }
+    write_status(send, FetchStatus::Ok).await?;
+    let mut buf = vec![0u8; CHUNK];
+    for i in range {
+        let src = files.sources[i].clone();
+        let size = src.size;
+        let file = tokio::task::spawn_blocking(move || open_unchanged(&src))
+            .await
+            .map_err(io::Error::other)??
+            .ok_or_else(|| io::Error::other("a source file changed"))?;
+        let mut reader = tokio::fs::File::from_std(file).take(size);
+        let mut left = size;
+        while left > 0 {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "a source file shrank",
+                ));
+            }
+            send.write_all(&buf[..n]).await?;
+            left -= n as u64;
+        }
+    }
+    send.shutdown().await
+}
+
+async fn write_status<W: AsyncWrite + Unpin>(send: &mut W, status: FetchStatus) -> io::Result<()> {
+    let env = Envelope {
+        body: Some(Body::FetchResponse(FetchResponse {
+            status: status as u32,
+        })),
+    };
+    write_frame(send, &env).await.map_err(|e| match e {
+        FrameError::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    })
+}
+
+/// Serves one accepted fetch stream for the node (F10): sets [`FETCH_PRIORITY`],
+/// runs [`serve`] within `deadline` (the node passes `IMMEDIATE_DEADLINE`) and
+/// resets the stream on an error or on expiry (`TimedOut`). Dropping or
+/// aborting the future resets it too, so an aborted serve never looks like a
+/// finished one.
+pub async fn serve_stream(
+    send: quinn::SendStream,
+    job: ServeJob,
+    deadline: Duration,
+) -> io::Result<()> {
+    let mut guard = ResetOnDrop(Some(send));
+    let send = guard.0.as_mut().expect("set above");
+    let _ = send.set_priority(FETCH_PRIORITY);
+    match tokio::time::timeout(deadline, serve(send, job)).await {
+        Ok(Ok(())) => {
+            // Finished: dropping it lets the buffered bytes go out.
+            guard.0.take();
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// Resets the stream when dropped, unless taken out (quinn finishes on drop).
+struct ResetOnDrop(Option<quinn::SendStream>);
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        if let Some(send) = self.0.as_mut() {
+            let _ = send.reset(RESET_CODE.into());
+        }
+    }
+}
+
+/// The serve tasks of one connection (F10). The node aborts them with
+/// [`ServeTasks::abort_all`] when the connection closes and when the peer is
+/// revoked; dropping the set aborts them as well. With [`serve_stream`] inside,
+/// an aborted serve resets its stream.
+#[derive(Debug, Default)]
+pub struct ServeTasks {
+    set: JoinSet<()>,
+}
+
+impl ServeTasks {
+    pub fn new() -> ServeTasks {
+        ServeTasks::default()
+    }
+
+    /// Runs `task` (typically: read the request, ask the node, `serve_stream`).
+    /// Must be called within a Tokio runtime.
+    pub fn spawn<F>(&mut self, task: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.reap();
+        self.set.spawn(task);
+    }
+
+    /// Tasks still running.
+    pub fn len(&mut self) -> usize {
+        self.reap();
+        self.set.len()
+    }
+
+    pub fn is_empty(&mut self) -> bool {
+        self.len() == 0
+    }
+
+    /// Aborts every task (they stop at their next await point).
+    pub fn abort_all(&mut self) {
+        self.set.abort_all();
+    }
+
+    fn reap(&mut self) {
+        while self.set.try_join_next().is_some() {}
+    }
+}
+
+/// Client side over any stream pair: writes the request, reads the status, then the bytes.
+///
+/// The files land in `root/<offer hex>` through [`OfferDir`]; any failure after
+/// it is made removes it (`discard`) before returning. Dropping the future
+/// (a deadline) leaves the removal to `OfferDir`'s drop, in the background.
+pub async fn fetch_files_on<W, R>(
+    send: W,
+    recv: R,
+    offer: OfferId,
+    manifest: &FileManifest,
+    root: &Path,
+) -> Result<Vec<PathBuf>, FetchFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let mut recv = Tracked::new(recv);
+    start(send, &mut recv, offer, Item::AllFiles(true)).await?;
+    let mut dir = {
+        let (manifest, root) = (manifest.clone(), root.to_path_buf());
+        tokio::task::spawn_blocking(move || OfferDir::create(&root, offer, &manifest))
+            .await
+            .map_err(|_| FetchFailure::Io)??
+    };
+    let received = async {
+        for _ in 0..manifest.files().count() {
+            dir.write_next(&mut recv).await.map_err(|e| recv.blame(e))?;
+        }
+        expect_end(&mut recv).await
+    }
+    .await;
+    match received {
+        Ok(()) => dir.finish(),
+        Err(e) => {
+            dir.discard().await;
+            Err(e)
+        }
+    }
+}
+
+/// Client side for an on-demand image: exactly `image.size` bytes, then the end of
+/// the stream, the BLAKE3 hash and the PNG header dimensions of `image`, else `Corrupt`.
+pub async fn fetch_image_on<W, R>(
+    send: W,
+    recv: R,
+    offer: OfferId,
+    image: &ImageRef,
+) -> Result<Bytes, FetchFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let mut recv = Tracked::new(recv);
+    start(send, &mut recv, offer, Item::Image(true)).await?;
+    // `ImageRef` is validated (size <= MAX_TRANSFER_BYTES); the min keeps it so.
+    let len = usize::try_from(image.size.min(MAX_TRANSFER_BYTES)).map_err(|_| FetchFailure::Io)?;
+    if len as u64 != image.size {
+        return Err(FetchFailure::Corrupt);
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|_| FetchFailure::Corrupt)?;
+    expect_end(&mut recv).await?;
+    if blake3::hash(&buf).as_bytes() != &image.hash
+        || png_dimensions(&buf) != Some((image.width, image.height))
+        || !dimensions_allowed(image.width, image.height)
+    {
+        return Err(FetchFailure::Corrupt);
+    }
+    Ok(Bytes::from(buf))
+}
+
+/// QUIC wrapper: open_bi, set_priority(FETCH_PRIORITY), then [`fetch_files_on`].
+pub async fn fetch_files(
+    conn: &quinn::Connection,
+    offer: OfferId,
+    manifest: &FileManifest,
+    root: &Path,
+) -> Result<Vec<PathBuf>, FetchFailure> {
+    let (send, recv) = open(conn).await?;
+    fetch_files_on(send, recv, offer, manifest, root).await
+}
+
+/// QUIC wrapper: open_bi, set_priority(FETCH_PRIORITY), then [`fetch_image_on`].
+pub async fn fetch_image(
+    conn: &quinn::Connection,
+    offer: OfferId,
+    image: &ImageRef,
+) -> Result<Bytes, FetchFailure> {
+    let (send, recv) = open(conn).await?;
+    fetch_image_on(send, recv, offer, image).await
+}
+
+async fn open(
+    conn: &quinn::Connection,
+) -> Result<(quinn::SendStream, quinn::RecvStream), FetchFailure> {
+    let (send, recv) = conn.open_bi().await.map_err(|_| FetchFailure::SourceGone)?;
+    let _ = send.set_priority(FETCH_PRIORITY);
+    Ok((send, recv))
+}
+
+/// Sends the request, finishes the send side, reads the status. Any failure
+/// up to the status -> `SourceGone` (or the status's own failure).
+async fn start<W, R>(
+    mut send: W,
+    recv: &mut Tracked<R>,
+    offer: OfferId,
+    item: Item,
+) -> Result<(), FetchFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let req = Envelope {
+        body: Some(Body::FetchRequest(FetchRequest {
+            offer_id: offer.0.to_vec(),
+            item: Some(item),
+        })),
+    };
+    write_frame(&mut send, &req)
+        .await
+        .map_err(|_| FetchFailure::SourceGone)?;
+    send.shutdown()
+        .await
+        .map_err(|_| FetchFailure::SourceGone)?;
+    drop(send);
+    let env = read_frame_max(recv, MAX_REQUEST_FRAME)
+        .await
+        .map_err(|_| FetchFailure::SourceGone)?;
+    let Some(Body::FetchResponse(resp)) = env.body else {
+        return Err(FetchFailure::SourceGone);
+    };
+    match FetchStatus::from_wire(resp.status) {
+        Some(FetchStatus::Ok) => Ok(()),
+        Some(FetchStatus::Changed) => Err(FetchFailure::Changed),
+        Some(FetchStatus::Busy) => Err(FetchFailure::Busy),
+        _ => Err(FetchFailure::SourceGone),
+    }
+}
+
+/// One more read must be the end of the stream; extra bytes or an error -> `Corrupt`.
+async fn expect_end<R: AsyncRead + Unpin>(recv: &mut R) -> Result<(), FetchFailure> {
+    let mut probe = [0u8; 1];
+    match recv.read(&mut probe).await {
+        Ok(0) => Ok(()),
+        _ => Err(FetchFailure::Corrupt),
+    }
+}
+
+/// Remembers whether the stream itself failed (reset, connection lost), so a
+/// failed `write_next` is told apart: the stream -> `Corrupt`, the disk -> `Io`.
+struct Tracked<R> {
+    inner: R,
+    failed: bool,
+}
+
+impl<R> Tracked<R> {
+    fn new(inner: R) -> Tracked<R> {
+        Tracked {
+            inner,
+            failed: false,
+        }
+    }
+
+    fn blame(&self, e: FetchFailure) -> FetchFailure {
+        if self.failed {
+            FetchFailure::Corrupt
+        } else {
+            e
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Tracked<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Err(_)) = &polled {
+            this.failed = true;
+        }
+        polled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+    use crate::transfer::receive::offer_dir_name;
+    use crate::transfer::source::scan;
+    use crate::transport::{Alpn, Transport};
+    use smg_proto::read_frame;
+    use smg_proto::v1::Hello;
+    use std::fs;
+    use std::time::Instant;
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+    use tokio::sync::oneshot;
+
+    const OFFER: OfferId = OfferId([0x5a; 16]);
+
+    type Side = (WriteHalf<DuplexStream>, ReadHalf<DuplexStream>);
+
+    /// (client send, client recv), (server send, server recv).
+    fn pipe() -> (Side, Side) {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (ar, aw) = tokio::io::split(a);
+        let (br, bw) = tokio::io::split(b);
+        ((aw, ar), (bw, br))
+    }
+
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// A "PNG" of `len` bytes: signature and IHDR, then noise (only the header is checked).
+    fn fake_png(width: u32, height: u32, len: usize) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&noise(len - png.len(), 7));
+        png
+    }
+
+    fn image_ref(png: &[u8], width: u32, height: u32) -> ImageRef {
+        ImageRef {
+            size: png.len() as u64,
+            width,
+            height,
+            hash: *blake3::hash(png).as_bytes(),
+        }
+    }
+
+    /// tmp/d/a = "aaa", tmp/b = 300 KiB of noise; scanned as [d, b].
+    fn served(tmp: &Path) -> Arc<LocalFiles> {
+        let d = tmp.join("d");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("a"), b"aaa").unwrap();
+        fs::write(tmp.join("b"), noise(300 * 1024, 3)).unwrap();
+        Arc::new(scan(&[d, tmp.join("b")]).unwrap())
+    }
+
+    /// Every file's bytes, in manifest order.
+    fn all_bytes(files: &LocalFiles) -> Vec<u8> {
+        files
+            .sources
+            .iter()
+            .flat_map(|s| fs::read(&s.path).unwrap())
+            .collect()
+    }
+
+    async fn status_of<R: AsyncRead + Unpin>(recv: &mut R) -> u32 {
+        match read_frame(recv).await.unwrap().body {
+            Some(Body::FetchResponse(r)) => r.status,
+            _ => panic!("not a response"),
+        }
+    }
+
+    async fn send_request<W: AsyncWrite + Unpin>(send: &mut W, item: Option<Item>) {
+        let env = Envelope {
+            body: Some(Body::FetchRequest(FetchRequest {
+                offer_id: OFFER.0.to_vec(),
+                item,
+            })),
+        };
+        write_frame(send, &env).await.unwrap();
+        send.shutdown().await.unwrap();
+    }
+
+    /// Reads the request, answers `status`, then writes `bytes` and finishes.
+    fn fake_server(
+        (mut ss, mut sr): Side,
+        status: u32,
+        bytes: Vec<u8>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            read_request(&mut sr).await.unwrap();
+            let env = Envelope {
+                body: Some(Body::FetchResponse(FetchResponse { status })),
+            };
+            write_frame(&mut ss, &env).await.unwrap();
+            let _ = ss.write_all(&bytes).await;
+            let _ = ss.shutdown().await;
+        })
+    }
+
+    /// The real server side: read the request, then serve `job`.
+    fn real_server((mut ss, mut sr): Side, job: ServeJob) -> tokio::task::JoinHandle<Wanted> {
+        tokio::spawn(async move {
+            let req = read_request(&mut sr).await.unwrap();
+            let (offer, wanted) = parse_request(&req).unwrap();
+            assert_eq!(offer, OFFER);
+            serve(&mut ss, job).await.unwrap();
+            wanted
+        })
+    }
+
+    #[tokio::test]
+    async fn all_files_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        let root = tmp.path().join("recus");
+        let (client, server) = pipe();
+        let srv = real_server(server, ServeJob::AllFiles(files.clone()));
+        let paths = fetch_files_on(client.0, client.1, OFFER, &files.manifest, &root)
+            .await
+            .unwrap();
+        assert_eq!(srv.await.unwrap(), Wanted::AllFiles);
+        let base = root.join(offer_dir_name(OFFER));
+        assert_eq!(paths, vec![base.join("d"), base.join("b")]);
+        assert_eq!(fs::read(base.join("d").join("a")).unwrap(), b"aaa");
+        assert_eq!(
+            fs::read(base.join("b")).unwrap(),
+            fs::read(tmp.path().join("b")).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn single_file_and_image_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+
+        // A raw client: status Ok, then exactly b's bytes, then the end.
+        let ((mut cs, mut cr), server) = pipe();
+        let srv = real_server(server, ServeJob::File(files.clone(), 1));
+        send_request(&mut cs, Some(Item::FileIndex(1))).await;
+        assert_eq!(status_of(&mut cr).await, FetchStatus::Ok as u32);
+        let mut rest = Vec::new();
+        cr.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, fs::read(tmp.path().join("b")).unwrap());
+        assert_eq!(srv.await.unwrap(), Wanted::File(1));
+
+        let png = fake_png(1200, 900, 3 * 1024 * 1024);
+        let image = image_ref(&png, 1200, 900);
+        let (client, server) = pipe();
+        let srv = real_server(server, ServeJob::Image(Bytes::from(png.clone())));
+        let got = fetch_image_on(client.0, client.1, OFFER, &image)
+            .await
+            .unwrap();
+        assert_eq!(srv.await.unwrap(), Wanted::Image);
+        assert_eq!(got, png);
+    }
+
+    #[tokio::test]
+    async fn changed_file_is_refused_before_streaming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        let root = tmp.path().join("recus");
+        let mut appended = fs::OpenOptions::new()
+            .append(true)
+            .open(tmp.path().join("d").join("a"))
+            .unwrap();
+        std::io::Write::write_all(&mut appended, b"!").unwrap();
+        drop(appended);
+
+        // Status Changed and not one byte after it.
+        let ((mut cs, mut cr), server) = pipe();
+        let srv = real_server(server, ServeJob::AllFiles(files.clone()));
+        send_request(&mut cs, Some(Item::AllFiles(true))).await;
+        assert_eq!(status_of(&mut cr).await, FetchStatus::Changed as u32);
+        let mut rest = Vec::new();
+        cr.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+        srv.await.unwrap();
+
+        let (client, server) = pipe();
+        let srv = real_server(server, ServeJob::AllFiles(files.clone()));
+        let got = fetch_files_on(client.0, client.1, OFFER, &files.manifest, &root).await;
+        srv.await.unwrap();
+        assert_eq!(got, Err(FetchFailure::Changed));
+        assert!(!root.join(offer_dir_name(OFFER)).exists());
+    }
+
+    /// Truncates `victim` on its first write call, then swallows everything.
+    struct Truncating {
+        victim: Option<PathBuf>,
+    }
+
+    impl AsyncWrite for Truncating {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(p) = self.victim.take() {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .unwrap()
+                    .set_len(10)
+                    .unwrap();
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn truncation_during_streaming_fails_and_removes_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        let root = tmp.path().join("recus");
+        let bytes = all_bytes(&files);
+
+        let (client, server) = pipe();
+        let srv = fake_server(server, 0, bytes[..bytes.len() / 2].to_vec());
+        let got = fetch_files_on(client.0, client.1, OFFER, &files.manifest, &root).await;
+        srv.await.unwrap();
+        assert_eq!(got, Err(FetchFailure::Corrupt));
+        assert!(!root.join(offer_dir_name(OFFER)).exists());
+
+        // The second file shrinks after the pre-check, before it is opened.
+        let mut sink = Truncating {
+            victim: Some(tmp.path().join("b")),
+        };
+        assert!(serve(&mut sink, ServeJob::AllFiles(files)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn extra_or_wrong_bytes_are_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        let root = tmp.path().join("recus");
+        let bytes = all_bytes(&files);
+
+        let mut extra = bytes.clone();
+        extra.push(0);
+        let mut flipped = bytes.clone();
+        flipped[10] ^= 1;
+        for wrong in [extra, flipped] {
+            let (client, server) = pipe();
+            let srv = fake_server(server, 0, wrong);
+            let got = fetch_files_on(client.0, client.1, OFFER, &files.manifest, &root).await;
+            srv.await.unwrap();
+            assert_eq!(got, Err(FetchFailure::Corrupt));
+            assert!(!root.join(offer_dir_name(OFFER)).exists());
+        }
+
+        // Right hash, but the header says 64x64 where the offer said 64x65.
+        let png = fake_png(64, 64, 4096);
+        let mut extra = png.clone();
+        extra.push(0);
+        for (bytes, image) in [
+            (png.clone(), image_ref(&png, 64, 65)),
+            (extra, image_ref(&png, 64, 64)),
+        ] {
+            let (client, server) = pipe();
+            let srv = fake_server(server, 0, bytes);
+            let got = fetch_image_on(client.0, client.1, OFFER, &image).await;
+            srv.await.unwrap();
+            assert_eq!(got, Err(FetchFailure::Corrupt));
+        }
+    }
+
+    #[tokio::test]
+    async fn statuses_map_to_failures() {
+        let png = fake_png(8, 8, 100);
+        let image = image_ref(&png, 8, 8);
+        for (status, want) in [
+            (FetchStatus::Gone, FetchFailure::SourceGone),
+            (FetchStatus::Busy, FetchFailure::Busy),
+            (FetchStatus::BadRequest, FetchFailure::SourceGone),
+            (FetchStatus::Failed, FetchFailure::SourceGone),
+            (FetchStatus::Changed, FetchFailure::Changed),
+        ] {
+            let (client, (mut ss, mut sr)) = pipe();
+            let srv = tokio::spawn(async move {
+                read_request(&mut sr).await.unwrap();
+                refuse(&mut ss, status).await.unwrap();
+            });
+            assert_eq!(
+                fetch_image_on(client.0, client.1, OFFER, &image).await,
+                Err(want)
+            );
+            srv.await.unwrap();
+        }
+        // An unknown status.
+        let (client, server) = pipe();
+        let srv = fake_server(server, 99, Vec::new());
+        assert_eq!(
+            fetch_image_on(client.0, client.1, OFFER, &image).await,
+            Err(FetchFailure::SourceGone)
+        );
+        srv.await.unwrap();
+
+        // The server goes away before any status, after or before reading the request.
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        let root = tmp.path().join("recus");
+        let (client, (ss, mut sr)) = pipe();
+        let srv = tokio::spawn(async move {
+            read_request(&mut sr).await.unwrap();
+            drop((ss, sr));
+        });
+        assert_eq!(
+            fetch_files_on(client.0, client.1, OFFER, &files.manifest, &root).await,
+            Err(FetchFailure::SourceGone)
+        );
+        srv.await.unwrap();
+        let (client, server) = pipe();
+        drop(server);
+        assert_eq!(
+            fetch_image_on(client.0, client.1, OFFER, &image).await,
+            Err(FetchFailure::SourceGone)
+        );
+        assert!(!root.join(offer_dir_name(OFFER)).exists());
+    }
+
+    #[tokio::test]
+    async fn bad_items_are_bad_requests() {
+        let req = |offer_id: Vec<u8>, item| FetchRequest { offer_id, item };
+        let id = OFFER.0.to_vec();
+        for item in [None, Some(Item::AllFiles(false)), Some(Item::Image(false))] {
+            assert_eq!(
+                parse_request(&req(id.clone(), item)),
+                Err(FetchStatus::BadRequest)
+            );
+        }
+        assert_eq!(
+            parse_request(&req(vec![1; 15], Some(Item::Image(true)))),
+            Err(FetchStatus::BadRequest)
+        );
+        assert_eq!(
+            parse_request(&req(id.clone(), Some(Item::FileIndex(7)))),
+            Ok((OFFER, Wanted::File(7)))
+        );
+        // A file index past the end is refused by serve itself.
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        let ((mut cs, mut cr), server) = pipe();
+        let srv = real_server(server, ServeJob::File(files, 2));
+        send_request(&mut cs, Some(Item::FileIndex(2))).await;
+        assert_eq!(status_of(&mut cr).await, FetchStatus::BadRequest as u32);
+        srv.await.unwrap();
+        assert_eq!(FetchStatus::from_wire(5), Some(FetchStatus::Failed));
+        assert_eq!(FetchStatus::from_wire(6), None);
+    }
+
+    #[tokio::test]
+    async fn oversized_request_frame_is_refused() {
+        let ((mut cs, _cr), (_ss, mut sr)) = pipe();
+        // Only the length prefix: no payload ever comes.
+        cs.write_all(&5000u32.to_be_bytes()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), read_request(&mut sr))
+            .await
+            .expect("refused before reading the payload");
+        assert!(matches!(got, Err(FrameError::TooLarge(5000))), "{got:?}");
+    }
+
+    /// Fires `tx` on the first read that returns data.
+    struct Tap<R> {
+        inner: R,
+        tx: Option<oneshot::Sender<Instant>>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for Tap<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(Instant::now());
+                }
+            }
+            polled
+        }
+    }
+
+    fn hello() -> Envelope {
+        Envelope {
+            body: Some(Body::Hello(Hello {
+                proto_major: 1,
+                proto_minor: 3,
+                device_name: "pc".into(),
+                clock: 0,
+            })),
+        }
+    }
+
+    async fn transports() -> (Transport, Transport) {
+        let local = "127.0.0.1:0".parse().unwrap();
+        let ta = Transport::bind(&Identity::generate("pc-a"), local).unwrap();
+        let tb = Transport::bind(&Identity::generate("pc-b"), local).unwrap();
+        (ta, tb)
+    }
+
+    #[tokio::test]
+    async fn quic_fetch_streams_are_independent_of_the_control_stream() {
+        let (ta, tb) = transports().await;
+        let addr = tb.local_addr();
+        let png = fake_png(2048, 1024, 8 * 1024 * 1024);
+        let image = image_ref(&png, 2048, 1024);
+        let (go_tx, go_rx) = oneshot::channel::<Instant>();
+
+        // F16: the serving side writes on its control stream while it streams.
+        let server = tokio::spawn(async move {
+            let inc = tb.accept().await.unwrap();
+            let (mut ctl_send, mut ctl_recv) = inc.conn.accept_bi().await.unwrap();
+            read_frame(&mut ctl_recv).await.unwrap();
+            let (fetch_send, mut fetch_recv) = inc.conn.accept_bi().await.unwrap();
+            let req = read_request(&mut fetch_recv).await.unwrap();
+            assert_eq!(parse_request(&req), Ok((OFFER, Wanted::Image)));
+            let serving = tokio::spawn(serve_stream(
+                fetch_send,
+                ServeJob::Image(Bytes::from(png)),
+                Duration::from_secs(60),
+            ));
+            let started = go_rx.await.unwrap();
+            write_frame(&mut ctl_send, &hello()).await.unwrap();
+            serving.await.unwrap().unwrap();
+            (tb, inc.conn, ctl_send, started)
+        });
+
+        let (conn, _) = ta.connect(addr, Alpn::Sync, None).await.unwrap();
+        let (mut ctl_send, mut ctl_recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut ctl_send, &hello()).await.unwrap();
+        let control = tokio::spawn(async move {
+            read_frame(&mut ctl_recv).await.unwrap();
+            (Instant::now(), ctl_recv)
+        });
+        let (send, recv) = conn.open_bi().await.unwrap();
+        send.set_priority(FETCH_PRIORITY).unwrap();
+        let tapped = Tap {
+            inner: recv,
+            tx: Some(go_tx),
+        };
+        let got = fetch_image_on(send, tapped, OFFER, &image).await;
+        let done = Instant::now();
+        assert_eq!(got.as_deref().map(<[u8]>::len), Ok(8 * 1024 * 1024));
+        let (ctl_at, _ctl_recv) = control.await.unwrap();
+        let (_tb, _sconn, _sctl, started) = server.await.unwrap();
+        assert!(ctl_at < done, "the control frame came after the transfer");
+        assert!(
+            ctl_at.duration_since(started) < Duration::from_millis(300),
+            "control frame took {:?}",
+            ctl_at.duration_since(started)
+        );
+        drop(ta);
+    }
+
+    #[tokio::test]
+    async fn serves_are_bounded_and_aborted_with_a_reset() {
+        let (ta, tb) = transports().await;
+        let addr = tb.local_addr();
+        let png = Bytes::from(fake_png(2048, 1024, 8 * 1024 * 1024));
+        let image = image_ref(&png, 2048, 1024);
+        let server_png = png.clone();
+        let server = tokio::spawn(async move {
+            let inc = tb.accept().await.unwrap();
+            // First stream: the deadline expires while the client does not read.
+            let (send, mut recv) = inc.conn.accept_bi().await.unwrap();
+            read_request(&mut recv).await.unwrap();
+            let timed = serve_stream(
+                send,
+                ServeJob::Image(server_png.clone()),
+                Duration::from_millis(200),
+            )
+            .await;
+            assert_eq!(timed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            // Second stream: aborted with the connection's serve tasks.
+            let (send, mut recv) = inc.conn.accept_bi().await.unwrap();
+            read_request(&mut recv).await.unwrap();
+            let mut tasks = ServeTasks::new();
+            tasks.spawn(async move {
+                let _ =
+                    serve_stream(send, ServeJob::Image(server_png), Duration::from_secs(60)).await;
+            });
+            assert_eq!(tasks.len(), 1);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tasks.abort_all();
+            for _ in 0..100 {
+                if tasks.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(tasks.is_empty());
+            (tb, inc.conn)
+        });
+
+        let (conn, _) = ta.connect(addr, Alpn::Sync, None).await.unwrap();
+        for _ in 0..2 {
+            let (send, recv) = conn.open_bi().await.unwrap();
+            let slow = SlowStart {
+                sleep: Box::pin(tokio::time::sleep(Duration::from_millis(600))),
+                inner: recv,
+            };
+            let got = fetch_image_on(send, slow, OFFER, &image).await;
+            // Reset after the status (Corrupt), or before it was read (SourceGone).
+            assert!(
+                matches!(got, Err(FetchFailure::Corrupt | FetchFailure::SourceGone)),
+                "{got:?}"
+            );
+        }
+        let _keep = server.await.unwrap();
+    }
+
+    /// Reads nothing for a while, then passes through.
+    struct SlowStart<R> {
+        sleep: Pin<Box<tokio::time::Sleep>>,
+        inner: R,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for SlowStart<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            std::task::ready!(self.sleep.as_mut().poll(cx));
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+}

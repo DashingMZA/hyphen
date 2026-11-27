@@ -8,6 +8,7 @@ test-util = []
 
 [dependencies]
 blake3 = { version = "1.8.8", features = ["pure"] }
+bytes = "1.12.2"
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "alloc", "zeroize"] }
 getrandom = "0.4.3"
 hmac = { version = "0.13.0", features = ["zeroize"] }

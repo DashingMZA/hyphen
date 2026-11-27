@@ -1,6 +1,7 @@
 //! Files, folders and large images sent on demand over dedicated QUIC
 //! streams: the caps, the validated wire references and the failure kinds.
 
+pub mod fetch;
 pub mod manifest;
 pub mod receive;
 pub mod source;
