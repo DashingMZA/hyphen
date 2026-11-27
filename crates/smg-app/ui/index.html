@@ -2,10 +2,171 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Share My Glue</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
 </head>
 <body>
-<h1>Share My Glue</h1>
-<p>Réglages : page en cours de réalisation.</p>
+<nav class="sections" aria-label="Pages">
+  <a href="#reglages">Réglages</a>
+  <a href="#machines">Machines</a>
+  <a href="#ajouter">Ajouter une machine</a>
+  <a href="#rejoindre">Rejoindre un groupe</a>
+  <a href="#a-propos">À propos</a>
+</nav>
+
+<main>
+<p id="sans-tauri" class="banner erreur" role="alert" hidden>Cette page ne fonctionne que dans la fenêtre de Share My Glue.</p>
+
+<!-- Réglages -->
+<section id="reglages" aria-labelledby="titre-reglages" hidden>
+  <h1 id="titre-reglages" tabindex="-1">Réglages</h1>
+  <p id="reglages-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <form id="reglages-form" novalidate>
+    <div class="champ">
+      <label for="deviceName">Nom de la machine</label>
+      <input id="deviceName" name="deviceName" type="text" maxlength="64" required autocomplete="off" aria-describedby="deviceName-aide err-deviceName">
+      <p id="deviceName-aide" class="aide" hidden>Quittez le groupe pour renommer cette machine.</p>
+      <p id="err-deviceName" class="erreur-champ" hidden></p>
+    </div>
+
+    <div class="champ">
+      <label for="port">Port réseau (UDP)</label>
+      <input id="port" name="port" type="number" min="1" max="65535" step="1" required aria-describedby="err-port">
+      <p id="err-port" class="erreur-champ" hidden></p>
+    </div>
+
+    <div class="champ">
+      <label for="fileCapMib">Taille maximale des fichiers et des grandes images (Mio, 1 à 50)</label>
+      <input id="fileCapMib" name="fileCapMib" type="number" min="1" max="50" step="1" required aria-describedby="plafonds err-fileCapMib">
+      <p id="plafonds" class="aide">Contenu joint : 2 Mio au plus ; fichiers : 10 000 éléments au plus.</p>
+      <p id="err-fileCapMib" class="erreur-champ" hidden></p>
+    </div>
+
+    <div class="champ">
+      <input id="textExpiryEnabled" name="textExpiryEnabled" type="checkbox">
+      <label for="textExpiryEnabled" class="en-ligne">Effacer le texte reçu après un délai</label>
+      <p id="err-textExpiryEnabled" class="erreur-champ" hidden></p>
+    </div>
+    <div class="champ retrait">
+      <label for="textExpirySecs">Délai d'effacement (secondes, 10 à 600)</label>
+      <input id="textExpirySecs" name="textExpirySecs" type="number" min="10" max="600" step="1" required aria-describedby="err-textExpirySecs">
+      <p id="err-textExpirySecs" class="erreur-champ" hidden></p>
+    </div>
+
+    <div class="champ">
+      <label for="excludedApps">Applications exclues (une par ligne, par exemple KeePass.exe)</label>
+      <textarea id="excludedApps" name="excludedApps" rows="4" spellcheck="false" aria-describedby="err-excludedApps"></textarea>
+      <p id="err-excludedApps" class="erreur-champ" hidden></p>
+    </div>
+
+    <fieldset class="champ" aria-describedby="err-fileTransfer">
+      <legend>Collage des fichiers</legend>
+      <div><input id="fileTransfer-differe" name="fileTransfer" type="radio" value="differe"><label for="fileTransfer-differe" class="en-ligne">à la demande (recommandé)</label></div>
+      <div><input id="fileTransfer-immediat" name="fileTransfer" type="radio" value="immediat"><label for="fileTransfer-immediat" class="en-ligne">dès la réception</label></div>
+      <p id="err-fileTransfer" class="erreur-champ" hidden></p>
+    </fieldset>
+
+    <fieldset class="champ">
+      <legend>Options</legend>
+      <div><input id="textOnly" name="textOnly" type="checkbox"><label for="textOnly" class="en-ligne">Texte seul : ne partager ni fichiers, ni images, ni mise en forme</label></div>
+      <p id="err-textOnly" class="erreur-champ" hidden></p>
+      <div><input id="requireDirectPairing" name="requireDirectPairing" type="checkbox"><label for="requireDirectPairing" class="en-ligne">Exiger un appairage direct (une machine introduite par une autre reste sans partage jusqu'à votre accord)</label></div>
+      <p id="err-requireDirectPairing" class="erreur-champ" hidden></p>
+      <div><input id="notifyReceived" name="notifyReceived" type="checkbox"><label for="notifyReceived" class="en-ligne">Prévenir quand un contenu est reçu d'une autre machine</label></div>
+      <p id="err-notifyReceived" class="erreur-champ" hidden></p>
+      <div><input id="autostart" name="autostart" type="checkbox"><label for="autostart" class="en-ligne">Lancer Share My Glue à l'ouverture de session</label></div>
+      <p id="err-autostart" class="erreur-champ" hidden></p>
+      <div><input id="updatesEnabled" name="updatesEnabled" type="checkbox" aria-describedby="updates-verrou"><label for="updatesEnabled" class="en-ligne">Installer les mises à jour automatiquement</label></div>
+      <p id="updates-verrou" class="aide" hidden>Désactivé par la stratégie de l'organisation.</p>
+      <p id="err-updatesEnabled" class="erreur-champ" hidden></p>
+    </fieldset>
+
+    <div class="actions">
+      <button id="reglages-enregistrer" type="submit">Enregistrer</button>
+    </div>
+  </form>
+</section>
+
+<!-- Machines -->
+<section id="machines" aria-labelledby="titre-machines" hidden>
+  <h1 id="titre-machines" tabindex="-1">Machines</h1>
+  <p id="machines-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <table id="machines-table">
+    <thead>
+      <tr><th scope="col">Nom</th><th scope="col">État</th><th scope="col">Partage</th><th scope="col"><span class="visuellement-cache">Actions</span></th></tr>
+    </thead>
+    <tbody id="machines-liste"></tbody>
+  </table>
+  <p id="machines-vide" class="aide" hidden>Aucune autre machine dans le groupe. Utilisez « Ajouter une machine » ou « Rejoindre un groupe ».</p>
+  <details class="avance">
+    <summary>Avancé</summary>
+    <div class="actions">
+      <button id="quitter-groupe" type="button" class="danger">Quitter le groupe</button>
+      <button id="nouvelle-identite" type="button" class="danger">Nouvelle identité</button>
+    </div>
+  </details>
+</section>
+
+<!-- Ajouter une machine -->
+<section id="ajouter" aria-labelledby="titre-ajouter" hidden>
+  <h1 id="titre-ajouter" tabindex="-1">Ajouter une machine</h1>
+  <p id="ajouter-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <div id="ajouter-code-bloc" hidden>
+    <p class="code" id="ajouter-code" aria-label="Code d'appairage"></p>
+    <p id="ajouter-decompte" class="decompte" aria-live="off"></p>
+    <p>Sur l'autre machine : Rejoindre un groupe, puis saisissez ce code.</p>
+  </div>
+  <p id="ajouter-expire" class="expire" hidden>Code expiré</p>
+  <div class="actions">
+    <button id="nouveau-code" type="button" hidden>Nouveau code</button>
+  </div>
+</section>
+
+<!-- Rejoindre un groupe -->
+<section id="rejoindre" aria-labelledby="titre-rejoindre" hidden>
+  <h1 id="titre-rejoindre" tabindex="-1">Rejoindre un groupe</h1>
+  <p id="rejoindre-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <form id="rejoindre-form" novalidate>
+    <fieldset class="champ">
+      <legend>Machine du groupe</legend>
+      <div id="proches-liste"></div>
+      <p id="proches-vide" class="aide">Recherche des machines proches…</p>
+      <div><input id="cible-adresse" name="cible" type="radio" value="adresse"><label for="cible-adresse" class="en-ligne">Adresse (IP ou nom, port facultatif)</label></div>
+      <div class="retrait">
+        <label for="adresse" class="visuellement-cache">Adresse de la machine</label>
+        <input id="adresse" name="adresse" type="text" autocomplete="off" spellcheck="false" placeholder="192.168.1.5 ou pc-bureau:47600">
+      </div>
+    </fieldset>
+    <div class="champ">
+      <label for="code">Code à 6 chiffres affiché sur l'autre machine</label>
+      <input id="code" name="code" type="text" inputmode="numeric" autocomplete="off" maxlength="9" required>
+    </div>
+    <div class="actions">
+      <button id="rejoindre-bouton" type="submit">Rejoindre</button>
+    </div>
+  </form>
+</section>
+
+<!-- À propos -->
+<section id="a-propos" aria-labelledby="titre-a-propos" hidden>
+  <h1 id="titre-a-propos" tabindex="-1">À propos</h1>
+  <p id="a-propos-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <dl class="infos">
+    <dt>Version</dt><dd id="version">…</dd>
+    <dt>Mises à jour</dt><dd id="etat-mise-a-jour">…</dd>
+  </dl>
+  <h2>Deskflow (clavier et souris partagés)</h2>
+  <p>Si vous utilisez Deskflow avec Share My Glue, vérifiez ces trois points :</p>
+  <ul class="liste-controle">
+    <li><strong>TLS activé</strong>, et l'empreinte du certificat comparée sur les deux machines lors du premier appairage ;</li>
+    <li><strong>partage du presse-papiers désactivé</strong> dans Deskflow (Réglages du serveur), sinon les deux outils écrivent le presse-papiers et se renvoient les copies ;</li>
+    <li><strong>réseau local seulement</strong> : n'ouvrez jamais le port de Deskflow hors du réseau local (pare-feu, profil Privé).</li>
+  </ul>
+  <p class="aide">Le serveur Deskflow peut taper au clavier sur les autres machines : protégez-le comme un accès complet. Le guide détaillé est dans la documentation Deskflow de Share My Glue.</p>
+</section>
+</main>
 </body>
 </html>
