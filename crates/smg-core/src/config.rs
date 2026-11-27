@@ -24,6 +24,11 @@ pub struct Config {
     pub text_expiry_secs: u64,
     pub excluded_apps: Vec<String>,
     pub manual_peers: Vec<SocketAddr>,
+    /// Set by [`Config::load`] when `config.toml` exists but could not be read or
+    /// parsed (defaults are then in use). While that file is still there, `save`
+    /// refuses to replace it. Never serialized.
+    #[serde(skip)]
+    pub invalid_on_disk: bool,
     /// Test-only expiry that bypasses the 10..=600 s bound (see `Config::with_text_expiry`).
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
@@ -50,6 +55,7 @@ impl Default for Config {
             .map(String::from)
             .to_vec(),
             manual_peers: Vec::new(),
+            invalid_on_disk: false,
             #[cfg(feature = "test-util")]
             text_expiry_override: None,
         }
@@ -58,22 +64,39 @@ impl Default for Config {
 
 impl Config {
     /// Loads `config.toml` from `dir`. A missing, unreadable or invalid file yields the
-    /// defaults; the file is never modified. Out-of-range expiry is clamped to 10..=600 s.
+    /// defaults; the file is never modified. An existing but unusable file sets
+    /// [`Config::invalid_on_disk`]. Out-of-range expiry is clamped to 10..=600 s.
     pub fn load(dir: &Path) -> Self {
-        let mut config = std::fs::read_to_string(dir.join(CONFIG_FILE))
-            .ok()
-            .and_then(|text| toml::from_str::<Config>(&text).ok())
-            .unwrap_or_default();
+        let mut config = match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(_) => Config {
+                invalid_on_disk: true,
+                ..Config::default()
+            },
+            Ok(text) => toml::from_str::<Config>(&text).unwrap_or_else(|_| Config {
+                invalid_on_disk: true,
+                ..Config::default()
+            }),
+        };
         config.text_expiry_secs = config
             .text_expiry_secs
             .clamp(MIN_EXPIRY_SECS, MAX_EXPIRY_SECS);
         config
     }
 
-    /// Writes `config.toml` into `dir` (created if needed), atomically.
+    /// Writes `config.toml` into `dir` (created if needed), atomically. Refused
+    /// (`InvalidData`) while the file that was invalid at load is still there, so
+    /// the user's file is never replaced by defaults.
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let path = dir.join(CONFIG_FILE);
+        if self.invalid_on_disk && path.symlink_metadata().is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "config.toml was invalid when loaded; not overwritten",
+            ));
+        }
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        write_atomic(&dir.join(CONFIG_FILE), text.as_bytes())
+        write_atomic(&path, text.as_bytes())
     }
 
     /// Test helper: forces the lifetime of received text, ignoring the 10..=600 s
@@ -120,6 +143,32 @@ mod tests {
             std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
             "port = \"abc\""
         );
+    }
+
+    #[test]
+    fn invalid_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "port = \"abc\"").unwrap();
+        let mut c = Config::load(dir.path());
+        assert!(c.invalid_on_disk);
+        c.manual_peers.push("10.0.0.1:47600".parse().unwrap());
+        assert!(c.save(dir.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "port = \"abc\"");
+        // Once the user removed the broken file, saving works again.
+        std::fs::remove_file(&path).unwrap();
+        c.save(dir.path()).unwrap();
+        let reloaded = Config::load(dir.path());
+        assert!(!reloaded.invalid_on_disk);
+        assert_eq!(reloaded.manual_peers, c.manual_peers);
+    }
+
+    #[test]
+    fn valid_or_missing_file_is_not_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Config::load(dir.path()).invalid_on_disk);
+        std::fs::write(dir.path().join("config.toml"), "port = 5000").unwrap();
+        assert!(!Config::load(dir.path()).invalid_on_disk);
     }
 
     #[test]

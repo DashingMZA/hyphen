@@ -28,6 +28,11 @@ const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut 
 
 const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
 
+/// Shown at start-up when `config.toml` exists but cannot be read.
+pub const INVALID_CONFIG: &str = "Attention : config.toml est illisible ou mal formé. Les \
+     réglages par défaut sont utilisés et le fichier ne sera pas modifié (les adresses ajoutées \
+     par `connect` ne seront pas enregistrées). Corrigez-le ou supprimez-le, smg arrêté.";
+
 /// Text shown by `reset-identity` before asking for confirmation.
 pub const RESET_WARNING: &str = "\
 Attention : cette machine va quitter son groupe et recevoir une nouvelle identité.
@@ -163,6 +168,12 @@ mod tests {
             connected,
             is_self,
         }
+    }
+
+    #[test]
+    fn invalid_config_warning_says_the_file_is_kept() {
+        assert!(INVALID_CONFIG.contains("config.toml"));
+        assert!(INVALID_CONFIG.contains("ne sera pas modifié"));
     }
 
     #[test]

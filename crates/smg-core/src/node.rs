@@ -246,6 +246,11 @@ impl Node {
             clipboard,
         } = opts;
         std::fs::create_dir_all(&data_dir)?;
+        if config.invalid_on_disk {
+            tracing::warn!(
+                "config.toml is invalid: defaults in use, the file will not be modified"
+            );
+        }
         let identity =
             // A group member's identity is never silently replaced: its peers know it
             // by this key (see `Identity::load_or_create_strict`).

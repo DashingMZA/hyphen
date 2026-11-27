@@ -23,7 +23,8 @@ use crate::command::{
     is_confirmation, parse_command, resolve_join_target, resolve_revoke, Command,
 };
 use crate::display::{
-    describe_error, describe_event, format_code, format_peers, join_hint, HELP, RESET_WARNING,
+    describe_error, describe_event, format_code, format_peers, join_hint, HELP, INVALID_CONFIG,
+    RESET_WARNING,
 };
 
 /// Presse-papiers partagé entre PC Windows du réseau local (texte seul).
@@ -75,6 +76,9 @@ pub fn run() -> ExitCode {
 async fn main_async(args: Args) -> ExitCode {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let mut config = Config::load(&data_dir);
+    if config.invalid_on_disk {
+        println!("{INVALID_CONFIG}");
+    }
     if let Some(port) = args.port {
         config.port = port;
     }
