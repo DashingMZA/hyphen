@@ -14,7 +14,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use ::windows::Win32::Foundation::HANDLE;
+use ::windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE};
 use ::windows::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
@@ -37,6 +37,10 @@ pub enum FilesRefusal {
 
 /// Which file on which volume (volume serial number and file id): a
 /// different file renamed into place is a different identity.
+///
+/// Best-effort off NTFS and ReFS: on FAT and exFAT the index can be reused
+/// by a new file and times are coarse (2 s for FAT), so a swap there can go
+/// unseen. Integrity then rests on the receiver's BLAKE3 check of every file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     volume: u64,
@@ -118,11 +122,9 @@ pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
     let mut hashes = Vec::with_capacity(walk.files.len());
     let mut total = 0u64;
     for path in walk.files {
-        let (hash, opened) = hash_file(&path, &mut buf)?;
-        total = total
-            .checked_add(opened.size)
-            .filter(|&t| t <= MAX_TRANSFER_BYTES)
-            .ok_or(FilesRefusal::TooLarge)?;
+        // `total <= MAX_TRANSFER_BYTES` always holds here.
+        let (hash, opened) = hash_file(&path, MAX_TRANSFER_BYTES - total, &mut buf)?;
+        total += opened.size;
         hashes.push(hash);
         sources.push(SourceFile {
             path,
@@ -158,7 +160,9 @@ pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
 /// The path is opened without following a link (`FILE_FLAG_OPEN_REPARSE_POINT`);
 /// a link, junction, unknown reparse point, non-file or cloud-only file is
 /// `None` (see [`handle_ok`]). Size, time and identity come from the opened
-/// handle. Serve at most `src.size` bytes from it.
+/// handle. Serve at most `src.size` bytes from it. The identity check is
+/// best-effort off NTFS/ReFS (see [`FileIdentity`]); the receiver's BLAKE3
+/// check is what guarantees integrity.
 pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
     let Some(o) = open_plain(&src.path)? else {
         return Ok(None);
@@ -277,13 +281,22 @@ impl Walk {
 }
 
 /// Hashes the file at `path`; returns its hash and what the opened handle
-/// says of it (size, time, identity). A change during the read is `Unsupported`.
-fn hash_file(path: &Path, buf: &mut [u8]) -> Result<([u8; blake3::OUT_LEN], Opened), FilesRefusal> {
+/// says of it (size, time, identity). A handle size over `budget` (the bytes
+/// left under `MAX_TRANSFER_BYTES`: the file grew since it was listed) is
+/// `TooLarge`, before anything is read. A change during the read is `Unsupported`.
+fn hash_file(
+    path: &Path,
+    budget: u64,
+    buf: &mut [u8],
+) -> Result<([u8; blake3::OUT_LEN], Opened), FilesRefusal> {
     let unsupported = |_| FilesRefusal::Unsupported;
     let opened = open_plain(path)
         .map_err(unsupported)?
         .ok_or(FilesRefusal::Unsupported)?;
     let size = opened.size;
+    if size > budget {
+        return Err(FilesRefusal::TooLarge);
+    }
     let mut hasher = blake3::Hasher::new();
     // One byte more than expected is enough to see that the file grew.
     let mut reader = (&opened.file).take(size.saturating_add(1));
@@ -324,7 +337,7 @@ struct Opened {
 fn open_plain(path: &Path) -> io::Result<Option<Opened>> {
     let file = open_no_follow(path)?;
     let meta = file.metadata()?;
-    let tag: FILE_ATTRIBUTE_TAG_INFO = query(&file, FileAttributeTagInfo)?;
+    let tag = attribute_tag(&file)?;
     if !meta.is_file() || !handle_ok(tag.FileAttributes, tag.ReparseTag) {
         return Ok(None);
     }
@@ -344,8 +357,7 @@ fn dir_handle_ok(path: &Path) -> bool {
         return false;
     };
     matches!(file.metadata(), Ok(m) if m.is_dir())
-        && matches!(query::<FILE_ATTRIBUTE_TAG_INFO>(&file, FileAttributeTagInfo),
-            Ok(t) if handle_ok(t.FileAttributes, t.ReparseTag))
+        && matches!(attribute_tag(&file), Ok(t) if handle_ok(t.FileAttributes, t.ReparseTag))
 }
 
 /// Pure rule for an opened file or folder, from its attributes and reparse
@@ -403,10 +415,16 @@ mod attrs {
 }
 
 /// `GetFileInformationByHandleEx` for a fixed-size information class.
-fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
+///
+/// # Safety
+/// `T` must be the structure Windows writes for `class` (for example
+/// `FILE_ATTRIBUTE_TAG_INFO` for `FileAttributeTagInfo`), with no
+/// variable-length tail. Use the typed wrappers below.
+unsafe fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
     let mut info = T::default();
     // SAFETY: the handle is open for the lifetime of `file`; `info` is a
-    // writable `T`, the structure of `class`, of the size passed.
+    // writable `T` of the size passed, and by the caller's contract the
+    // structure of `class`.
     unsafe {
         GetFileInformationByHandleEx(
             HANDLE(file.as_raw_handle()),
@@ -414,22 +432,59 @@ fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Resul
             (&mut info as *mut T).cast(),
             std::mem::size_of::<T>() as u32,
         )
-    }?;
+    }
+    .map_err(win_error)?;
     Ok(info)
 }
 
-/// Volume serial number and 128-bit file id (`FileIdInfo`); file systems
-/// without it (FAT) fall back to the 64-bit index of `GetFileInformationByHandle`.
+/// Attributes and reparse tag of the opened handle.
+fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+    // SAFETY: `FILE_ATTRIBUTE_TAG_INFO` is the structure of `FileAttributeTagInfo`.
+    unsafe { query(file, FileAttributeTagInfo) }
+}
+
+/// Volume serial number and 128-bit id of the opened handle.
+fn file_id_info(file: &File) -> io::Result<FILE_ID_INFO> {
+    // SAFETY: `FILE_ID_INFO` is the structure of `FileIdInfo`.
+    unsafe { query(file, FileIdInfo) }
+}
+
+/// A `windows` error as an `io::Error` carrying the Win32 code (so that
+/// `kind()` and `raw_os_error()` mean what they do for std errors).
+fn win_error(e: ::windows::core::Error) -> io::Error {
+    let hr = e.code().0 as u32;
+    // HRESULT_FROM_WIN32: 0x8007_xxxx carries the Win32 code in the low word.
+    if hr & 0xFFFF_0000 == 0x8007_0000 {
+        io::Error::from_raw_os_error((hr & 0xFFFF) as i32)
+    } else {
+        io::Error::from(e)
+    }
+}
+
+/// The file system does not support the `FileIdInfo` class.
+fn class_unsupported(code: i32) -> bool {
+    code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32
+}
+
+/// Volume serial number and 128-bit file id (`FileIdInfo`). A file system
+/// that does not support that class (FAT, exFAT: `ERROR_INVALID_PARAMETER`
+/// or `ERROR_NOT_SUPPORTED`) falls back to the 64-bit index of
+/// `GetFileInformationByHandle`; any other error is returned.
 fn identity(file: &File) -> io::Result<FileIdentity> {
-    if let Ok(info) = query::<FILE_ID_INFO>(file, FileIdInfo) {
-        return Ok(FileIdentity {
-            volume: info.VolumeSerialNumber,
-            id: info.FileId.Identifier,
-        });
+    match file_id_info(file) {
+        Ok(info) => {
+            return Ok(FileIdentity {
+                volume: info.VolumeSerialNumber,
+                id: info.FileId.Identifier,
+            })
+        }
+        Err(e) if e.raw_os_error().is_some_and(class_unsupported) => {}
+        Err(e) => return Err(e),
     }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open for the lifetime of `file`; `info` is writable.
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(win_error)?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     let mut id = [0u8; 16];
     id[..8].copy_from_slice(&index.to_le_bytes());
@@ -849,6 +904,50 @@ mod tests {
         assert!(!handle_ok(RP, IO_REPARSE_TAG_HSM));
         assert!(!handle_ok(RP, IO_REPARSE_TAG_APPEXECLINK));
         assert!(!handle_ok(RP, 0x9000_0019));
+    }
+
+    #[test]
+    fn hash_budget_is_checked_on_the_handle_before_reading() {
+        // A file that grew past the cap between the listing and the open.
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("grown.bin");
+        fs::write(&f, [7u8; 10]).unwrap();
+        // An empty buffer reads nothing: had the read come first, the short
+        // count would give `Unsupported`, not `TooLarge`.
+        assert_eq!(
+            hash_file(&f, 9, &mut []).err(),
+            Some(FilesRefusal::TooLarge)
+        );
+        let mut buf = vec![0u8; HASH_BUF];
+        let (hash, opened) = hash_file(&f, 10, &mut buf).unwrap();
+        assert_eq!(&hash, blake3::hash(&[7u8; 10]).as_bytes());
+        assert_eq!(opened.size, 10);
+    }
+
+    #[test]
+    fn identity_fallback_is_narrow() {
+        use ::windows::core::{Error, HRESULT};
+        let not_found = win_error(Error::from(HRESULT::from_win32(2)));
+        assert_eq!(not_found.kind(), io::ErrorKind::NotFound);
+        assert_eq!(not_found.raw_os_error(), Some(2));
+        for code in [87, 50] {
+            let e = win_error(Error::from(HRESULT::from_win32(code)));
+            assert!(e.raw_os_error().is_some_and(class_unsupported));
+        }
+        // Access denied, sharing violation, not found: not a reason to fall back.
+        for code in [5, 32, 2] {
+            let e = win_error(Error::from(HRESULT::from_win32(code)));
+            assert!(!e.raw_os_error().is_some_and(class_unsupported));
+        }
+        // On NTFS the 128-bit id is used and differs between two files.
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let ia = identity(&File::open(&a).unwrap()).unwrap();
+        let ib = identity(&File::open(&b).unwrap()).unwrap();
+        assert_ne!(ia, ib);
+        assert_eq!(ia, identity(&File::open(&a).unwrap()).unwrap());
     }
 
     #[test]
