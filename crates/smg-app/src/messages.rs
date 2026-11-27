@@ -1,13 +1,19 @@
 //! French error texts of the settings window (node errors in the GUI's words: no
-//! command names). Notification texts live with the notifications.
+//! command names) and the texts of the Windows notifications ([`toast_for`]).
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::time::{Duration, Instant};
 
-use smg_core::identity::is_unreadable_identity;
+use smg_core::identity::{is_unreadable_identity, DeviceId};
 use smg_core::membership::MembershipError;
-use smg_core::node::NodeError;
+use smg_core::node::{NodeError, NodeEvent};
 use smg_core::pairing::PairError;
+use smg_core::sync::SkipReason;
+use smg_core::transfer::FetchFailure;
 use smg_core::transport::TransportError;
+
+use crate::settings::display_name;
 
 /// `open_pairing` / `join` refused: a new device name waits for a restart.
 pub const RENAME_PENDING: &str =
@@ -36,6 +42,11 @@ pub const NEARBY_GONE: &str = "Cette machine n'est plus visible sur le réseau :
      nouveau ou saisissez son adresse.";
 /// The window sent arguments that could not be read.
 pub const BAD_REQUEST: &str = "Demande invalide : rouvrez la fenêtre et réessayez.";
+
+/// The per-user Run value could not be reconciled with the setting.
+pub fn autostart_not_changed(error: &io::Error) -> String {
+    format!("Démarrage automatique non modifié : {error}")
+}
 
 const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut pas y revenir avec \
      son identité actuelle. Pour la rajouter, créez une nouvelle identité (page Machines), \
@@ -130,6 +141,198 @@ pub fn describe_error(error: &NodeError) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Notifications (spec §6.7): machine names only, never any clipboard content.
+
+/// Title of every notification.
+pub const TITLE: &str = "Share My Glue";
+
+/// Body of a Windows notification.
+#[derive(Debug, PartialEq)]
+pub struct Toast {
+    pub body: String,
+}
+
+/// A machine name as a notification shows it: cleaned and bounded
+/// ([`display_name`]); « Machine <short id> » when nothing is left.
+fn toast_name(raw: &str, id: &DeviceId) -> String {
+    display_name(raw, &format!("Machine {}", id.short()))
+}
+
+/// Why a paste of received files or of a large image failed (`differe`).
+fn paste_reason(failure: FetchFailure) -> &'static str {
+    match failure {
+        FetchFailure::Busy => "la machine source est occupée, réessayez.",
+        other => common_reason(other),
+    }
+}
+
+fn common_reason(failure: FetchFailure) -> &'static str {
+    match failure {
+        FetchFailure::SourceGone => {
+            "la machine source n'est plus disponible ou a copié autre chose."
+        }
+        FetchFailure::Changed => "les fichiers ont changé sur la machine source.",
+        FetchFailure::Busy => "la machine source est occupée.",
+        FetchFailure::Timeout => "le transfert a dépassé le délai.",
+        FetchFailure::NoSpace => "espace disque insuffisant.",
+        FetchFailure::Corrupt => "les données reçues sont invalides.",
+        FetchFailure::Io => "les fichiers reçus n'ont pas pu être écrits.",
+    }
+}
+
+/// Received files (or a large image) not transferred at reception (`immediat`).
+fn reception_failed(image: bool, failure: FetchFailure) -> String {
+    let reason = match (image, failure) {
+        (true, FetchFailure::Changed) => "l'image a changé sur la machine source.",
+        (true, FetchFailure::Io) => "l'image reçue n'a pas pu être enregistrée.",
+        (_, other) => common_reason(other),
+    };
+    if image {
+        format!("Image reçue non transférée : {reason}")
+    } else {
+        format!("Fichiers reçus non transférés : {reason}")
+    }
+}
+
+/// §6.7 notifications; `None` for events that only update the tray. `me`: this
+/// machine (a member it admitted itself joined « directly »); `name`: a member's
+/// raw name (cleaned here; empty when unknown). `Received` and `IncompatiblePeer`
+/// are further filtered by the shell (setting, rate limit, once per peer).
+pub fn toast_for(
+    event: &NodeEvent,
+    me: &DeviceId,
+    name: impl Fn(&DeviceId) -> String,
+) -> Option<Toast> {
+    let named = |id: &DeviceId| toast_name(&name(id), id);
+    let body = match event {
+        NodeEvent::TransferFailed(failure) => {
+            format!("Collage impossible : {}", paste_reason(*failure))
+        }
+        NodeEvent::ReceptionFailed { image, failure } => reception_failed(*image, *failure),
+        // Neutral (F9): the receiver raises it too, not only for the 2 MiB budget.
+        NodeEvent::Skipped(SkipReason::TooLarge) => {
+            "Contenu non partagé : trop volumineux.".to_string()
+        }
+        NodeEvent::Skipped(SkipReason::ImageTooLarge) => {
+            "Image non partagée : trop volumineuse.".to_string()
+        }
+        NodeEvent::Skipped(SkipReason::FilesTooLarge) => {
+            "Fichiers non partagés : taille maximale dépassée ou plus de 10 000 éléments."
+                .to_string()
+        }
+        NodeEvent::Skipped(SkipReason::FilesUnsupported) => {
+            "Fichiers non partagés : lien, nom ou chemin non pris en charge, ou fichier illisible."
+                .to_string()
+        }
+        NodeEvent::Skipped(SkipReason::TextOnly) => {
+            "Contenu non partagé : le mode texte seul est activé.".to_string()
+        }
+        NodeEvent::Skipped(SkipReason::OverUserCap) => {
+            "Contenu reçu non accepté : taille maximale réglée dépassée.".to_string()
+        }
+        NodeEvent::MemberJoined {
+            member,
+            name: joined,
+            via,
+            sharing_enabled,
+        } => {
+            let who = toast_name(joined, member);
+            let joined = if via == me {
+                format!("{who} a rejoint le groupe.")
+            } else {
+                format!("{who} a rejoint le groupe via {}.", named(via))
+            };
+            if *sharing_enabled {
+                joined
+            } else {
+                format!(
+                    "{joined} Partage désactivé : activez-le dans Machines si vous \
+                     reconnaissez cette machine."
+                )
+            }
+        }
+        NodeEvent::MemberRevoked(id) => format!("{} a été révoquée du groupe.", named(id)),
+        NodeEvent::SelfRevoked => "Cette machine a été révoquée du groupe. Réglages > \
+             Machines > Nouvelle identité pour la rajouter."
+            .to_string(),
+        NodeEvent::IncompatiblePeer(id) => format!(
+            "{} utilise une version incompatible de Share My Glue : mettez-la à jour.",
+            named(id)
+        ),
+        NodeEvent::Received { from } => format!("Contenu reçu de {}.", named(from)),
+        NodeEvent::PeerConnected(_)
+        | NodeEvent::PeerDisconnected(_)
+        | NodeEvent::Skipped(SkipReason::RateLimited(_))
+        | NodeEvent::Skipped(SkipReason::Malformed(_)) => return None,
+    };
+    Some(Toast { body })
+}
+
+/// Least time between two « Contenu reçu de … » toasts for the same machine.
+pub const RECEIVED_MIN_GAP: Duration = Duration::from_secs(10);
+
+/// Rate limit of the `Received` toasts, per machine.
+#[derive(Debug, Default)]
+pub struct ReceivedLimiter {
+    last: HashMap<DeviceId, Instant>,
+}
+
+impl ReceivedLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `true` (and remembered) when the last allowed toast for `from` is at least
+    /// [`RECEIVED_MIN_GAP`] old.
+    pub fn allow(&mut self, from: DeviceId, now: Instant) -> bool {
+        if let Some(last) = self.last.get(&from) {
+            if now.saturating_duration_since(*last) < RECEIVED_MIN_GAP {
+                return false;
+            }
+        }
+        // Bounded by the group size in practice; never grows without limit.
+        if self.last.len() >= 64 {
+            self.last
+                .retain(|_, t| now.saturating_duration_since(*t) < RECEIVED_MIN_GAP);
+        }
+        self.last.insert(from, now);
+        true
+    }
+}
+
+/// At most this many toasts of any kind per [`TOAST_WINDOW`]: a flood of events
+/// (failed pastes, skipped copies…) never spams the screen.
+pub const TOAST_BURST: usize = 5;
+pub const TOAST_WINDOW: Duration = Duration::from_secs(30);
+
+/// Sliding-window budget shared by every toast.
+#[derive(Debug, Default)]
+pub struct ToastBudget {
+    shown: VecDeque<Instant>,
+}
+
+impl ToastBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .shown
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= TOAST_WINDOW)
+        {
+            self.shown.pop_front();
+        }
+        if self.shown.len() >= TOAST_BURST {
+            return false;
+        }
+        self.shown.push_back(now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +361,186 @@ mod tests {
         for e in &all {
             assert!(!describe_error(e).contains('`'), "{e:?}");
         }
+    }
+
+    fn id(n: u8) -> DeviceId {
+        DeviceId([n; 32])
+    }
+
+    fn body(event: NodeEvent) -> Option<String> {
+        let names = |d: &DeviceId| match d {
+            d if *d == id(1) => "Moi".to_string(),
+            d if *d == id(2) => "a\u{202e}b".to_string(),
+            d if *d == id(3) => "Portable".to_string(),
+            _ => String::new(),
+        };
+        toast_for(&event, &id(1), names).map(|t| t.body)
+    }
+
+    #[test]
+    fn notifications_cover_section_6_7() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(TITLE, "Share My Glue");
+        assert_eq!(
+            body(NodeEvent::TransferFailed(FetchFailure::SourceGone)),
+            some(
+                "Collage impossible : la machine source n'est plus disponible ou a copié autre \
+                 chose."
+            )
+        );
+        assert_eq!(
+            body(NodeEvent::TransferFailed(FetchFailure::Busy)),
+            some("Collage impossible : la machine source est occupée, réessayez.")
+        );
+        for f in [
+            FetchFailure::SourceGone,
+            FetchFailure::Changed,
+            FetchFailure::Busy,
+            FetchFailure::Timeout,
+            FetchFailure::NoSpace,
+            FetchFailure::Corrupt,
+            FetchFailure::Io,
+        ] {
+            assert!(body(NodeEvent::TransferFailed(f))
+                .unwrap()
+                .starts_with("Collage impossible : "));
+            assert!(body(NodeEvent::ReceptionFailed {
+                image: true,
+                failure: f
+            })
+            .unwrap()
+            .starts_with("Image reçue non transférée : "));
+            assert!(body(NodeEvent::ReceptionFailed {
+                image: false,
+                failure: f
+            })
+            .unwrap()
+            .starts_with("Fichiers reçus non transférés : "));
+        }
+        // F9: neutral texts (the receiver also raises `TooLarge`).
+        assert_eq!(
+            body(NodeEvent::Skipped(SkipReason::TooLarge)),
+            some("Contenu non partagé : trop volumineux.")
+        );
+        assert_eq!(
+            body(NodeEvent::Skipped(SkipReason::ImageTooLarge)),
+            some("Image non partagée : trop volumineuse.")
+        );
+        assert_eq!(
+            body(NodeEvent::Skipped(SkipReason::FilesTooLarge)),
+            some("Fichiers non partagés : taille maximale dépassée ou plus de 10 000 éléments.")
+        );
+        assert_eq!(
+            body(NodeEvent::Skipped(SkipReason::FilesUnsupported)),
+            some(
+                "Fichiers non partagés : lien, nom ou chemin non pris en charge, ou fichier \
+                 illisible."
+            )
+        );
+        assert_eq!(
+            body(NodeEvent::Skipped(SkipReason::TextOnly)),
+            some("Contenu non partagé : le mode texte seul est activé.")
+        );
+        assert_eq!(
+            body(NodeEvent::Skipped(SkipReason::OverUserCap)),
+            some("Contenu reçu non accepté : taille maximale réglée dépassée.")
+        );
+        let joined = |via, sharing_enabled| NodeEvent::MemberJoined {
+            member: id(4),
+            name: "Bureau\u{200f}".to_string(),
+            via,
+            sharing_enabled,
+        };
+        assert_eq!(
+            body(joined(id(1), true)),
+            some("Bureau a rejoint le groupe.")
+        );
+        assert_eq!(
+            body(joined(id(3), true)),
+            some("Bureau a rejoint le groupe via Portable.")
+        );
+        assert_eq!(
+            body(joined(id(3), false)),
+            some(
+                "Bureau a rejoint le groupe via Portable. Partage désactivé : activez-le dans \
+                 Machines si vous reconnaissez cette machine."
+            )
+        );
+        assert_eq!(
+            body(NodeEvent::MemberRevoked(id(3))),
+            some("Portable a été révoquée du groupe.")
+        );
+        assert_eq!(
+            body(NodeEvent::SelfRevoked),
+            some(
+                "Cette machine a été révoquée du groupe. Réglages > Machines > Nouvelle \
+                 identité pour la rajouter."
+            )
+        );
+        assert_eq!(
+            body(NodeEvent::IncompatiblePeer(id(3))),
+            some("Portable utilise une version incompatible de Share My Glue : mettez-la à jour.")
+        );
+        assert_eq!(
+            body(NodeEvent::Received { from: id(3) }),
+            some("Contenu reçu de Portable.")
+        );
+        // Names are cleaned (bidi override removed); an unknown one falls back to the
+        // short id.
+        assert_eq!(
+            body(NodeEvent::MemberRevoked(id(2))),
+            some("ab a été révoquée du groupe.")
+        );
+        assert_eq!(
+            body(NodeEvent::MemberRevoked(id(9))),
+            Some(format!(
+                "Machine {} a été révoquée du groupe.",
+                id(9).short()
+            ))
+        );
+        // Bounded.
+        let long = NodeEvent::MemberJoined {
+            member: id(4),
+            name: "é".repeat(500),
+            via: id(1),
+            sharing_enabled: true,
+        };
+        assert!(body(long).unwrap().len() < 100);
+        for quiet in [
+            NodeEvent::PeerConnected(id(3)),
+            NodeEvent::PeerDisconnected(id(3)),
+            NodeEvent::Skipped(SkipReason::RateLimited(id(3))),
+            NodeEvent::Skipped(SkipReason::Malformed(id(3))),
+        ] {
+            assert_eq!(body(quiet), None);
+        }
+    }
+
+    #[test]
+    fn received_toasts_are_rate_limited() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut l = ReceivedLimiter::new();
+        assert!(l.allow(id(1), t0));
+        assert!(!l.allow(id(1), t0 + s(9)));
+        assert!(l.allow(id(2), t0 + s(1)));
+        assert!(l.allow(id(1), t0 + RECEIVED_MIN_GAP));
+        let mut l = ReceivedLimiter::new();
+        let allowed = (0..1000u64)
+            .filter(|i| l.allow(id(1), t0 + Duration::from_millis(i * 9)))
+            .count();
+        assert_eq!(allowed, 1);
+    }
+
+    #[test]
+    fn toast_budget_bounds_a_flood() {
+        let t0 = Instant::now();
+        let mut b = ToastBudget::new();
+        let shown = (0..1000u64)
+            .filter(|i| b.allow(t0 + Duration::from_millis(*i)))
+            .count();
+        assert_eq!(shown, TOAST_BURST);
+        assert!(b.allow(t0 + TOAST_WINDOW + Duration::from_millis(1)));
     }
 
     #[test]

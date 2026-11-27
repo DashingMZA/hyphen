@@ -71,7 +71,17 @@ pub async fn save_settings(
     if updates_locked() {
         form.keep_stored_updates(&core.node().config().await);
     }
-    let result = core.save_settings(form).await;
+    let mut result = core.save_settings(form).await;
+    if result.errors.is_empty() {
+        // The saved (or kept) setting decides; a failure joins the banner.
+        let wanted = core.node().config().await.autostart;
+        if let Err(text) = crate::shell::apply_autostart(&app, wanted) {
+            result.message = Some(match result.message.take() {
+                Some(m) => format!("{m} {text}"),
+                None => text,
+            });
+        }
+    }
     if result.restart {
         tracing::info!("settings need a restart");
         restart_soon(&app, &core);

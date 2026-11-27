@@ -3,6 +3,7 @@
 //! drives them.
 
 pub mod app_core;
+pub mod autostart;
 pub mod messages;
 pub mod settings;
 pub mod shell;

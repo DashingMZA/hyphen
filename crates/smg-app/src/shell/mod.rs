@@ -2,6 +2,7 @@
 //! on-demand settings window. No WebView exists until a page is opened.
 
 pub mod commands;
+pub mod notify;
 pub mod tray;
 pub mod window;
 
@@ -23,7 +24,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 use crate::app_core::{AppCore, AppOptions};
-use crate::messages::describe_error;
+use crate::autostart::{reconcile, RunKey};
+use crate::messages::{autostart_not_changed, describe_error};
+use notify::{names_may_change, Names, Notifier};
 use window::{open_page, Page};
 
 /// Shown when another instance holds the lock, in this session or in another
@@ -191,14 +194,42 @@ fn restart_failed_text(error: &io::Error) -> String {
     format!("Share My Glue n'a pas pu redémarrer ({error}). Relancez-le depuis le menu Démarrer.")
 }
 
+/// Whether this process owns the per-user Run value: not a test instance on
+/// another data folder (`--data-dir`), which must never rewrite it.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnsAutostart(pub bool);
+
+/// Reconciles `HKCU\…\Run` with `wanted` (`Config::autostart`) for this exe.
+/// `Err`: the banner text « Démarrage automatique non modifié : … ».
+pub fn apply_autostart(app: &AppHandle, wanted: bool) -> Result<(), String> {
+    if !app.try_state::<OwnsAutostart>().is_some_and(|o| o.0) {
+        tracing::info!("autostart left as is (test instance)");
+        return Ok(());
+    }
+    std::env::current_exe()
+        .and_then(|exe| reconcile(&RunKey::user_run(), wanted, &exe))
+        .map(|()| tracing::info!(wanted, "autostart reconciled"))
+        .map_err(|e| {
+            tracing::warn!(error = %e, wanted, "autostart not changed");
+            autostart_not_changed(&e)
+        })
+}
+
 async fn follow_node_events(app: AppHandle, core: AppCore) {
     let mut events = core.node().events();
+    let mut notifier = Notifier::new();
+    let mut names = Names::default();
+    names.refresh(&core).await;
     tray::refresh(&app, &core).await;
     // A lagged receiver missed events: the status is read afresh anyway. Closed =
     // the node stopped.
     loop {
         match events.recv().await {
             Ok(event) => {
+                if names_may_change(&event) {
+                    names.refresh(&core).await;
+                }
+                notify::notify(&app, &core, &mut notifier, &names, &event).await;
                 tray::refresh(&app, &core).await;
                 // The window shows « {nom} a rejoint le groupe. » even when the
                 // tray itself did not change.
@@ -206,7 +237,11 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
                     tray::notify_window(&app);
                 }
             }
-            Err(RecvError::Lagged(_)) => tray::refresh(&app, &core).await,
+            Err(RecvError::Lagged(missed)) => {
+                tracing::info!(missed, "node events missed (no notification for them)");
+                names.refresh(&core).await;
+                tray::refresh(&app, &core).await;
+            }
             Err(RecvError::Closed) => break,
         }
     }
@@ -245,10 +280,13 @@ pub fn run(args: Args) -> ExitCode {
     };
 
     let open_join = !args.demarrage;
+    let owns_autostart = OwnsAutostart(args.data_dir.is_none());
     let start_page = args.page;
     let app = tauri::Builder::default()
         .manage(args)
         .manage(DataDir(data_dir.clone()))
+        .manage(owns_autostart)
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(commands::handler())
         .setup(move |app| {
             // Setup runs inside the event loop, where Tauri panics on an error:
@@ -303,6 +341,9 @@ fn setup(
     }))
     .map_err(|e| start_failed_node(&describe_error(&e)))?;
     app.manage(core.clone());
+    let autostart = tauri::async_runtime::block_on(core.node().config()).autostart;
+    // Never fatal: a failure is logged.
+    let _ = apply_autostart(app, autostart);
     tray::build_tray(app, core.clone())
         .map_err(|e| start_failed(&format!("icône indisponible ({e}).")))?;
     let in_group = tauri::async_runtime::block_on(core.status()).in_group;
