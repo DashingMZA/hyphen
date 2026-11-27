@@ -30,7 +30,7 @@
 //! Logs carry metadata only (peer ids, sizes, error kinds), never clipboard text,
 //! pairing material or `Debug` of `Pair*` messages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -1815,13 +1815,30 @@ async fn forward_clipboard(
     }
 }
 
-/// Runs clipboard calls one at a time, off the async threads (they block).
+/// Runs clipboard calls one at a time, off the async threads (they block). A write
+/// with a later write already queued is skipped (its content is wiped on drop): the
+/// later one replaces it anyway, and a burst of received offers costs one write.
 async fn clipboard_worker(
     clipboard: Arc<dyn Clipboard>,
     mut ops: mpsc::UnboundedReceiver<ClipOp>,
     tx: mpsc::UnboundedSender<Msg>,
 ) {
-    while let Some(op) = ops.recv().await {
+    let mut queued: VecDeque<ClipOp> = VecDeque::new();
+    loop {
+        let op = match queued.pop_front() {
+            Some(op) => op,
+            None => match ops.recv().await {
+                Some(op) => op,
+                None => break,
+            },
+        };
+        while let Ok(more) = ops.try_recv() {
+            queued.push_back(more);
+        }
+        if matches!(op, ClipOp::Write(..)) && queued.iter().any(|o| matches!(o, ClipOp::Write(..)))
+        {
+            continue;
+        }
         let cb = Arc::clone(&clipboard);
         match op {
             ClipOp::Write(offer, content) => {
@@ -2142,6 +2159,36 @@ mod tests {
         assert!(!big.push(hello_of(60 * 1024)), "byte bound");
         assert!(big.bytes <= MAX_EARLY_BYTES);
         assert_eq!(big.frames.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_queued_write_superseded_by_a_later_one_is_skipped() {
+        use crate::clipboard::fake::FakeClipboard;
+        let fake = FakeClipboard::new();
+        let (ops_tx, ops_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (a, b, c) = (OfferId([1; 16]), OfferId([2; 16]), OfferId([3; 16]));
+        for (offer, text) in [(a, "a"), (b, "b")] {
+            ops_tx
+                .send(ClipOp::Write(offer, ClipboardContent::from_text(text)))
+                .unwrap();
+        }
+        ops_tx.send(ClipOp::ExpireText(b)).unwrap();
+        ops_tx
+            .send(ClipOp::Write(c, ClipboardContent::from_text("c")))
+            .unwrap();
+        drop(ops_tx);
+        clipboard_worker(fake.clone(), ops_rx, tx).await;
+        // Only the last write reached the clipboard (the expiry of b found nothing).
+        assert_eq!(fake.remote_writes(), 1);
+        assert_eq!(fake.current_text().as_deref(), Some("c"));
+        let mut done = vec![];
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::WriteDone { offer, .. } = msg {
+                done.push(offer);
+            }
+        }
+        assert_eq!(done, vec![c]);
     }
 
     #[test]
