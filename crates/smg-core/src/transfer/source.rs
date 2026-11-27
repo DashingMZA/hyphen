@@ -415,6 +415,13 @@ struct Opened {
 /// reparse point, or data not on the disk). Attributes, reparse tag, size,
 /// time and identity all come from the opened handle, so nothing can be
 /// swapped in between.
+///
+/// A kept reparse point (WOF, dedup, cloud file: see [`handle_ok`]) is read
+/// through a second handle opened WITHOUT `FILE_FLAG_OPEN_REPARSE_POINT`
+/// ([`needs_data_handle`]): the no-follow handle bypasses the filter that
+/// rebuilds the data, and would read the raw (possibly sparse, all-zero)
+/// stream at its logical size. That handle must be the same file (identity),
+/// still a plain file with its data on the disk and the same size; else `None`.
 fn open_plain(path: &Path) -> io::Result<Option<Opened>> {
     let file = open_no_follow(path)?;
     let meta = file.metadata()?;
@@ -423,12 +430,40 @@ fn open_plain(path: &Path) -> io::Result<Option<Opened>> {
         return Ok(None);
     }
     let identity = identity(&file)?;
+    let file = if needs_data_handle(tag.FileAttributes) {
+        match open_data(path, identity, meta.len())? {
+            Some(data) => data,
+            None => return Ok(None),
+        }
+    } else {
+        file
+    };
     Ok(Some(Opened {
         size: meta.len(),
         modified: meta.modified()?,
         identity,
         file,
     }))
+}
+
+/// A checked handle whose attributes are these needs a separate data handle:
+/// only a (kept) reparse point. A plain file is read from the checked handle.
+fn needs_data_handle(attributes: u32) -> bool {
+    attributes & attrs::FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Opens `path` normally (the filters apply) and keeps it only if it is the
+/// file `identity` already checked, a plain file of `size` bytes whose data is
+/// on the disk. A swap in between (even to a link, now followed) changes the
+/// identity: `None`.
+fn open_data(path: &Path, identity_checked: FileIdentity, size: u64) -> io::Result<Option<File>> {
+    let data = fs::OpenOptions::new().read(true).open(path)?;
+    let meta = data.metadata()?;
+    let same = meta.is_file()
+        && meta.len() == size
+        && meta.file_attributes() & attrs::NOT_ON_DISK == 0
+        && identity(&data)? == identity_checked;
+    Ok(same.then_some(data))
 }
 
 /// A folder that is a reparse point (seen in its listing): opened without
@@ -614,6 +649,72 @@ mod tests {
 
     fn p(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Compresses `path` with WOF (`compact /c /exe:xpress4k`, no admin needed on
+    /// user files); `false` when that is not possible here.
+    fn wof_compress(path: &Path) -> bool {
+        let done = std::process::Command::new("compact")
+            .arg("/c")
+            .arg("/exe:xpress4k")
+            .arg(path)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        // Whether the no-follow handle sees the WOF tag depends on the filter
+        // (Windows 11 hides it): either way the content must come out right.
+        done
+    }
+
+    #[test]
+    fn only_kept_reparse_points_are_read_through_a_data_handle() {
+        let rp = attrs::FILE_ATTRIBUTE_REPARSE_POINT;
+        assert!(!needs_data_handle(0x20)); // archive: plain file, one handle
+        assert!(needs_data_handle(rp | 0x20));
+        // Every tag `handle_ok` keeps on a reparse point gets the data handle.
+        for tag in [
+            attrs::IO_REPARSE_TAG_WOF,
+            attrs::IO_REPARSE_TAG_DEDUP,
+            attrs::IO_REPARSE_TAG_CLOUD,
+            attrs::IO_REPARSE_TAG_CLOUD | 0x3000,
+        ] {
+            assert!(handle_ok(rp, tag) && needs_data_handle(rp), "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn a_data_handle_of_another_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::write(&a, b"aaaa").unwrap();
+        fs::write(&b, b"bbbb").unwrap();
+        let id_a = identity(&File::open(&a).unwrap()).unwrap();
+        assert!(open_data(&a, id_a, 4).unwrap().is_some());
+        assert!(open_data(&b, id_a, 4).unwrap().is_none(), "another file");
+        assert!(open_data(&a, id_a, 5).unwrap().is_none(), "another size");
+    }
+
+    #[test]
+    fn wof_compressed_files_are_hashed_and_served_as_their_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("packed.txt");
+        let content = b"share my glue, compressed ".repeat(40_000);
+        fs::write(&path, &content).unwrap();
+        assert!(wof_compress(&path), "compact /c /exe failed");
+        let got = scan(std::slice::from_ref(&path)).unwrap();
+        let (_, size, hash) = got.manifest.files().next().unwrap();
+        assert_eq!(size, content.len() as u64);
+        assert_eq!(
+            hash,
+            blake3::hash(&content).as_bytes(),
+            "hashed raw WOF data"
+        );
+        let mut served = Vec::new();
+        open_unchanged(&got.sources[0])
+            .unwrap()
+            .expect("unchanged")
+            .read_to_end(&mut served)
+            .unwrap();
+        assert!(served == content, "served raw WOF data");
     }
 
     #[test]
