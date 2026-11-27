@@ -318,18 +318,25 @@ fn handle_event(shared: &Shared, me: &DeviceId, event: ServiceEvent) {
 /// (U+202A–U+202E, U+2066–U+2069, U+200E, U+200F, U+061C), the other invisible
 /// format characters (zero-width space/joiners U+200B–U+200D, word joiner and
 /// invisible operators U+2060–U+2064, deprecated format controls U+206A–U+206F,
-/// BOM U+FEFF) and the line/paragraph separators U+2028/U+2029. They could
-/// reorder, hide or split the text around them.
+/// BOM U+FEFF, soft hyphen U+00AD, Mongolian vowel separator U+180E,
+/// interlinear annotation controls U+FFF9–U+FFFB, language tag U+E0001 and the
+/// tag characters U+E0020–U+E007F) and the line/paragraph separators
+/// U+2028/U+2029. They could reorder, hide or split the text around them.
 pub fn is_unsafe_name_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{206F}'
-                | '\u{061C}'
                 | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
         )
 }
 
@@ -433,9 +440,32 @@ mod tests {
     #[test]
     fn invisible_format_and_separator_chars_are_stripped() {
         let hidden = [
-            '\u{200B}', '\u{200C}', '\u{200D}', '\u{2028}', '\u{2029}', '\u{2060}', '\u{2061}',
-            '\u{2062}', '\u{2063}', '\u{2064}', '\u{206A}', '\u{206B}', '\u{206C}', '\u{206D}',
-            '\u{206E}', '\u{206F}', '\u{FEFF}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2062}',
+            '\u{2063}',
+            '\u{2064}',
+            '\u{206A}',
+            '\u{206B}',
+            '\u{206C}',
+            '\u{206D}',
+            '\u{206E}',
+            '\u{206F}',
+            '\u{FEFF}',
+            '\u{00AD}',
+            '\u{180E}',
+            '\u{FFF9}',
+            '\u{FFFA}',
+            '\u{FFFB}',
+            '\u{E0001}',
+            '\u{E0020}',
+            '\u{E0041}',
+            '\u{E007F}',
         ];
         for c in hidden {
             assert!(is_unsafe_name_char(c), "U+{:04X}", c as u32);
