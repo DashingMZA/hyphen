@@ -13,8 +13,9 @@ use tauri_plugin_updater::{Error, Update, Updater, UpdaterExt};
 use crate::app_core::AppCore;
 use crate::shell::{message_box, tray};
 use crate::update::{
-    build_source, current_policy, is_https, policy_disables, ready_toast, status_text,
-    UpdatePolicy, UpdateSource, BLOCKED_BY_POLICY, CHECK_DELAY, CHECK_INTERVAL, INSTALL_FAILED,
+    build_source, current_policy, install_gate, is_https, policy_disables, ready_toast,
+    status_text, UpdatePolicy, UpdateSource, CHECK_DELAY, CHECK_INTERVAL, DOWNLOAD_FAILED,
+    INSTALL_FAILED,
 };
 
 /// Bound on each request (manifest, then installer).
@@ -90,18 +91,14 @@ pub fn error_kind(error: &Error) -> &'static str {
     }
 }
 
-/// An update downloaded and verified, waiting for the click.
-struct Ready {
-    update: Update,
-    bytes: Vec<u8>,
-}
-
-/// Managed state: the ready update, if any.
+/// Managed state: the update found and verified, waiting for the click. Only its
+/// descriptor is kept (version, URL, signature), never the installer bytes: the
+/// click downloads and verifies the package again before installing it.
 #[derive(Default)]
-pub struct UpdateState(Mutex<Option<Ready>>);
+pub struct UpdateState(Mutex<Option<Update>>);
 
 impl UpdateState {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Ready>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Update>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -110,11 +107,29 @@ impl UpdateState {
 pub fn ready_version(app: &AppHandle) -> Option<String> {
     let state = app.try_state::<UpdateState>()?;
     let ready = state.lock();
-    ready.as_ref().map(|r| r.update.version.clone())
+    ready.as_ref().map(|u| u.version.clone())
 }
 
-fn take_ready(app: &AppHandle) -> Option<Ready> {
+fn take_ready(app: &AppHandle) -> Option<Update> {
     app.try_state::<UpdateState>()?.lock().take()
+}
+
+/// Forgets the ready update (updates turned off in the settings). `true` if there
+/// was one (the tray then needs a refresh).
+pub fn drop_ready(app: &AppHandle) -> bool {
+    let dropped = take_ready(app).is_some();
+    if dropped {
+        tracing::info!("ready update dropped (updates turned off)");
+    }
+    dropped
+}
+
+/// Downloads the package of `update` and verifies it against the trusted key (the
+/// plugin refuses a package that does not match its signature, or a signature
+/// that does not carry the announced version). Used at each check, the bytes then
+/// dropped, and again at the click, just before installing.
+pub async fn download_verified(update: &Update) -> Result<Vec<u8>, Error> {
+    update.download(|_, _| {}, || {}).await
 }
 
 /// Whether the window must lock the « mises à jour » setting.
@@ -185,45 +200,73 @@ async fn check_round(app: &AppHandle, core: &AppCore, src: &UpdateSource) {
         tracing::warn!(kind, version = %update.version, "update download url is not https");
         return;
     }
-    // The plugin verifies the signature against `src.pubkey` before returning.
-    let bytes = match update.download(|_, _| {}, || {}).await {
-        Ok(bytes) => bytes,
+    // Verified now so that « prête » is only offered for a package that matches the
+    // trusted key; the bytes are not kept.
+    let size = match download_verified(&update).await {
+        Ok(bytes) => bytes.len(),
         Err(e) => {
-            tracing::warn!(
-                kind = error_kind(&e),
-                detail = %error_detail(&e),
-                version = %update.version,
-                "update download refused"
-            );
+            log_refused(&e, &update.version);
             return;
         }
     };
     let version = update.version.clone();
-    tracing::info!(%version, size = bytes.len(), "update downloaded and verified");
+    tracing::info!(%version, size, "update found and verified");
+    // The setting may have been turned off during the download.
+    if !core.node().config().await.updates_enabled {
+        tracing::info!("updates turned off meanwhile: not offered");
+        return;
+    }
     if let Some(state) = app.try_state::<UpdateState>() {
-        *state.lock() = Some(Ready { update, bytes });
+        *state.lock() = Some(update);
     }
     toast(app, &ready_toast(&version));
     tray::refresh(app, core).await;
 }
 
-/// The click on « Installer la mise à jour »: the policy is checked once more, then
-/// the node stops and the installer runs (passive; it restarts the application).
+fn log_refused(e: &Error, version: &str) {
+    tracing::warn!(
+        kind = error_kind(e),
+        detail = %error_detail(e),
+        version,
+        "update download refused"
+    );
+}
+
+/// The click on « Installer la mise à jour »: the policy and the setting are read
+/// once more, the package is downloaded and verified again, then the node stops and
+/// the installer runs (passive; it restarts the application).
 pub async fn install(app: &AppHandle, core: &AppCore) {
-    if policy_disables() {
-        tracing::info!("update install blocked by policy");
-        drop(take_ready(app));
-        toast(app, BLOCKED_BY_POLICY);
+    // Taken: a second click does nothing.
+    let Some(update) = take_ready(app) else {
+        return;
+    };
+    let setting = core.node().config().await.updates_enabled;
+    if let Err(text) = install_gate(current_policy(setting, true)) {
+        tracing::info!(policy = text.is_some(), "update install refused");
+        if let Some(text) = text {
+            toast(app, text);
+        }
         tray::refresh(app, core).await;
         return;
     }
-    // Taken: a second click does nothing.
-    let Some(ready) = take_ready(app) else {
+    tray::refresh(app, core).await;
+    if let Err(kind) = require_https_download(&update) {
+        tracing::warn!(kind, version = %update.version, "update download url is not https");
+        toast(app, DOWNLOAD_FAILED);
         return;
+    }
+    // Before the node stops: a failure leaves the application running.
+    let bytes = match download_verified(&update).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            log_refused(&e, &update.version);
+            toast(app, DOWNLOAD_FAILED);
+            return;
+        }
     };
-    tracing::info!(version = %ready.update.version, "installing the update");
+    tracing::info!(version = %update.version, "installing the update");
     core.shutdown().await;
-    match ready.update.install(&ready.bytes) {
+    match update.install(&bytes) {
         // On Windows the plugin starts the installer, runs `on_before_exit` and ends
         // the process itself: this line is a fallback only.
         Ok(()) => app.exit(0),

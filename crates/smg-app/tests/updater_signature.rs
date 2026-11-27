@@ -7,12 +7,14 @@
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use minisign::KeyPair;
 use serde_json::{json, Value};
-use smg_app::shell::updater::{error_detail, error_kind, require_https_download, updater_for};
+use smg_app::shell::updater::{
+    download_verified, error_detail, error_kind, require_https_download, updater_for,
+};
 use smg_app::update::UpdateSource;
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri_plugin_updater::Error;
@@ -52,6 +54,11 @@ fn sign_with_comment(kp: &KeyPair, data: &[u8], trusted: &str) -> String {
 /// Serves `/smg/latest.json` and `/smg/smg-setup.exe` (one request per
 /// connection) until the process ends.
 fn serve(payload: Vec<u8>, signature: String) -> SocketAddr {
+    serve_shared(Arc::new(Mutex::new(payload)), signature)
+}
+
+/// Same, with a package the test may replace while the server runs.
+fn serve_shared(payload: Arc<Mutex<Vec<u8>>>, signature: String) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let manifest = json!({
@@ -67,7 +74,6 @@ fn serve(payload: Vec<u8>, signature: String) -> SocketAddr {
     })
     .to_string()
     .into_bytes();
-    let (manifest, payload) = (Arc::new(manifest), Arc::new(payload));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -86,10 +92,14 @@ fn serve(payload: Vec<u8>, signature: String) -> SocketAddr {
                 }
             }
             let path = request_line.split_whitespace().nth(1).unwrap_or("");
-            let (status, body, kind): (&str, &[u8], &str) = match path {
-                "/smg/latest.json" => ("200 OK", &manifest, "application/json"),
-                "/smg/smg-setup.exe" => ("200 OK", &payload, "application/octet-stream"),
-                _ => ("404 Not Found", b"", "text/plain"),
+            let (status, body, kind): (&str, Vec<u8>, &str) = match path {
+                "/smg/latest.json" => ("200 OK", manifest.clone(), "application/json"),
+                "/smg/smg-setup.exe" => (
+                    "200 OK",
+                    payload.lock().unwrap().clone(),
+                    "application/octet-stream",
+                ),
+                _ => ("404 Not Found", Vec::new(), "text/plain"),
             };
             let head = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
@@ -97,7 +107,7 @@ fn serve(payload: Vec<u8>, signature: String) -> SocketAddr {
                 body.len()
             );
             let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body);
+            let _ = stream.write_all(&body);
             let _ = stream.flush();
         }
     });
@@ -142,7 +152,26 @@ async fn check_and_download(src: &UpdateSource) -> Result<Vec<u8>, tauri_plugin_
     let updater = updater_for(app.handle(), src).unwrap();
     let update = updater.check().await.unwrap().expect("an update");
     assert_eq!(update.version, VERSION);
-    update.download(|_, _| {}, || {}).await
+    download_verified(&update).await
+}
+
+/// Only the descriptor is kept until the click, which downloads and verifies
+/// again: a package replaced on the server in between is refused then.
+#[tokio::test]
+async fn click_time_download_is_verified_again() {
+    let key = keypair();
+    let payload = Arc::new(Mutex::new(PAYLOAD.to_vec()));
+    let addr = serve_shared(payload.clone(), sign(&key, PAYLOAD));
+    let app = app();
+    let updater = updater_for(app.handle(), &source(addr, &key)).unwrap();
+    let kept = updater.check().await.unwrap().expect("an update");
+    // At the check: verified, the bytes dropped.
+    assert_eq!(download_verified(&kept).await.unwrap(), PAYLOAD);
+    // At the click, the same descriptor: downloaded and verified once more.
+    assert_eq!(download_verified(&kept).await.unwrap(), PAYLOAD);
+    payload.lock().unwrap()[0] ^= 0x01;
+    let e = download_verified(&kept).await.unwrap_err();
+    assert_eq!(error_kind(&e), "signature", "{e}");
 }
 
 #[tokio::test]

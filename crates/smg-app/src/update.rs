@@ -139,22 +139,39 @@ pub fn ready_toast(version: &str) -> String {
     format!("Mise à jour {version} prête.")
 }
 
-/// The « À propos » status line; `ready`: the version downloaded and verified.
+/// The download at the click failed (network, or the package no longer matches its
+/// signature): nothing was installed and the application keeps running.
+pub const DOWNLOAD_FAILED: &str = "La mise à jour n'a pas pu être téléchargée ou vérifiée. \
+     Rien n'a été installé ; nouvel essai lors de la prochaine vérification.";
+
+/// What a click on « Installer la mise à jour » may do under `p` (policy and setting
+/// read at the click). `Err(Some(text))`: refused with a toast; `Err(None)`: refused
+/// silently (the setting was turned off). Either way the offer is dropped.
+pub fn install_gate(p: UpdatePolicy) -> Result<(), Option<&'static str>> {
+    match p {
+        UpdatePolicy::Enabled => Ok(()),
+        UpdatePolicy::DisabledByPolicy => Err(Some(BLOCKED_BY_POLICY)),
+        UpdatePolicy::DisabledBySetting | UpdatePolicy::NotConfigured => Err(None),
+    }
+}
+
+/// The « À propos » status line; `ready`: the version found and verified. The
+/// policy, then the setting, win over a ready update.
 pub fn status_text(p: UpdatePolicy, ready: Option<&str>) -> String {
     match (p, ready) {
         (UpdatePolicy::DisabledByPolicy, _) => "Mises à jour automatiques désactivées par la \
              stratégie de l'organisation (Intune / GPO)."
             .to_string(),
-        (_, Some(v)) => {
+        (UpdatePolicy::DisabledBySetting, _) => {
+            "Mises à jour automatiques désactivées dans les réglages.".to_string()
+        }
+        (UpdatePolicy::NotConfigured, _) => {
+            "Mises à jour automatiques non configurées pour cette version.".to_string()
+        }
+        (UpdatePolicy::Enabled, Some(v)) => {
             format!("Mise à jour {v} prête : menu de l'icône > Installer la mise à jour.")
         }
         (UpdatePolicy::Enabled, None) => "Mises à jour automatiques activées.".to_string(),
-        (UpdatePolicy::DisabledBySetting, None) => {
-            "Mises à jour automatiques désactivées dans les réglages.".to_string()
-        }
-        (UpdatePolicy::NotConfigured, None) => {
-            "Mises à jour automatiques non configurées pour cette version.".to_string()
-        }
     }
 }
 
@@ -242,10 +259,18 @@ mod tests {
             status_text(Enabled, Some("1.2.0")),
             "Mise à jour 1.2.0 prête : menu de l'icône > Installer la mise à jour."
         );
-        // The policy blocks a downloaded update too.
+        // The policy, then the setting, win over a ready update.
         assert_eq!(
             status_text(DisabledByPolicy, Some("1.2.0")),
             status_text(DisabledByPolicy, None)
+        );
+        assert_eq!(
+            status_text(DisabledBySetting, Some("1.2.0")),
+            status_text(DisabledBySetting, None)
+        );
+        assert_eq!(
+            status_text(NotConfigured, Some("1.2.0")),
+            status_text(NotConfigured, None)
         );
     }
 
@@ -314,17 +339,34 @@ mod tests {
 
     #[test]
     fn build_without_env_is_not_configured() {
-        // Test builds never set SMG_UPDATE_ENDPOINT / SMG_UPDATER_PUBKEY.
-        assert_eq!(BUILD_ENDPOINT, None);
-        assert_eq!(BUILD_PUBKEY, None);
+        assert_eq!(POLICY_SUBKEY, r"Software\Policies\ShareMyGlue");
+        assert_eq!(POLICY_VALUE, "DisableUpdates");
+        assert_eq!(CHECK_DELAY, Duration::from_secs(60));
+        assert_eq!(CHECK_INTERVAL, Duration::from_secs(86_400));
+        // Tests compiled in a release shell (SMG_UPDATE_ENDPOINT / SMG_UPDATER_PUBKEY
+        // set) cannot check the unconfigured build: skipped, not failed.
+        if BUILD_ENDPOINT.is_some() || BUILD_PUBKEY.is_some() {
+            eprintln!("skipped: update variables set at compile time");
+            return;
+        }
         assert_eq!(build_source(), None);
         assert_eq!(
             update_policy(true, None, None, build_source().is_some()),
             UpdatePolicy::NotConfigured
         );
-        assert_eq!(POLICY_SUBKEY, r"Software\Policies\ShareMyGlue");
-        assert_eq!(POLICY_VALUE, "DisableUpdates");
-        assert_eq!(CHECK_DELAY, Duration::from_secs(60));
-        assert_eq!(CHECK_INTERVAL, Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn install_is_gated_by_policy_then_setting() {
+        use UpdatePolicy::*;
+        assert_eq!(install_gate(Enabled), Ok(()));
+        assert_eq!(install_gate(DisabledByPolicy), Err(Some(BLOCKED_BY_POLICY)));
+        assert_eq!(install_gate(DisabledBySetting), Err(None));
+        assert_eq!(install_gate(NotConfigured), Err(None));
+        // The setting turned off after the check: the click is refused.
+        assert_eq!(
+            install_gate(update_policy(false, None, None, true)),
+            Err(None)
+        );
     }
 }

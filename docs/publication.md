@@ -13,13 +13,15 @@ Principe des mises à jour :
   (« Mises à jour automatiques non configurées pour cette version. ») ;
 - l'application vérifie `latest.json` 60 s après le démarrage puis toutes les 24 h,
   télécharge l'installeur, **vérifie sa signature** avec la clé publique intégrée, puis
-  propose « Installer la mise à jour x.y.z » dans le menu de l'icône. L'installation
-  n'a lieu qu'après ce clic (l'installeur NSIS tourne en mode `passive` et relance
-  l'application) ;
+  propose « Installer la mise à jour x.y.z » dans le menu de l'icône. L'installeur
+  n'est pas gardé en mémoire : au clic, l'application le télécharge de nouveau, le
+  **vérifie de nouveau**, puis l'installe (l'installeur NSIS tourne en mode `passive`
+  et relance l'application). Rien n'est installé sans ce clic ;
 - la signature doit aussi porter la version annoncée (`requireSignedVersion`) : un
   `latest.json` modifié ne peut pas faire réinstaller une ancienne version signée ;
-- la clé de registre `DisableUpdates` (étape 5) coupe tout, y compris l'installation
-  d'une mise à jour déjà téléchargée.
+- décocher « Installer les mises à jour automatiquement » retire aussi une mise à jour
+  déjà proposée ; la clé de registre `DisableUpdates` (étape 5) coupe tout, y compris
+  l'installation d'une mise à jour déjà proposée.
 
 ## 1. Clé de mise à jour
 
@@ -136,6 +138,11 @@ signature, par exemple :
 ```
 
 ## 4. Compilation de publication (PowerShell)
+
+Lancer `cargo test --workspace` **avant** de définir ces variables (ou dans une autre
+fenêtre) : compilés avec `SMG_UPDATE_ENDPOINT` / `SMG_UPDATER_PUBKEY`, les tests ne
+peuvent plus vérifier qu'une version sans source ne contacte rien, et le test
+`build_without_env_is_not_configured` l'ignore (message « skipped » dans sa sortie).
 
 Depuis la racine du dépôt, sur le PC de publication :
 

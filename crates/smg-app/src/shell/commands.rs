@@ -112,7 +112,12 @@ pub async fn save_settings(
     let mut result = core.save_settings(form).await;
     if result.errors.is_empty() {
         // The saved (or kept) setting decides; a failure joins the banner.
-        let wanted = core.node().config().await.autostart;
+        let saved = core.node().config().await;
+        // Updates turned off: an update found earlier is no longer offered.
+        if !saved.updates_enabled && crate::shell::updater::drop_ready(&app) {
+            tray::refresh(&app, &core).await;
+        }
+        let wanted = saved.autostart;
         if let Err(text) = crate::shell::apply_autostart(&app, wanted) {
             result.message = Some(match result.message.take() {
                 Some(m) => format!("{m} {text}"),
