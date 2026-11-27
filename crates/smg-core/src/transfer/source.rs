@@ -1,13 +1,24 @@
 //! Source side of a file transfer: walks and hashes what the user copied,
 //! never following a link or junction, and checks before serving that a file
-//! has not changed since the copy.
+//! has not changed since the copy. Windows only.
+#![cfg(windows)]
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use ::windows::Win32::Foundation::HANDLE;
+use ::windows::Win32::Storage::FileSystem::{
+    FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+};
 
 use super::manifest::{name_allowed, EntryKind, FileEntry, FileManifest, ManifestError};
 use super::{MAX_DEPTH, MAX_ENTRIES, MAX_REL_PATH_UNITS, MAX_TRANSFER_BYTES};
@@ -24,12 +35,27 @@ pub enum FilesRefusal {
     Unsupported,
 }
 
+/// Which file on which volume (volume serial number and file id): a
+/// different file renamed into place is a different identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    volume: u64,
+    id: [u8; 16],
+}
+
+impl fmt::Debug for FileIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileIdentity(..)")
+    }
+}
+
 /// Source file captured at copy time, aligned with `manifest.files()`.
 #[derive(Clone, PartialEq)]
 pub struct SourceFile {
     pub path: PathBuf,
     pub size: u64,
     pub modified: SystemTime,
+    pub identity: FileIdentity,
 }
 
 impl fmt::Debug for SourceFile {
@@ -60,12 +86,15 @@ impl fmt::Debug for LocalFiles {
 /// Blocking: call it on the blocking pool.
 ///
 /// Links and junctions are refused wherever they are, never followed. Folders
-/// are walked depth-first, entries sorted by name; the walk stops with
-/// `TooLarge` as soon as a cap is passed, before any hashing. Empty folders,
-/// hidden and system files are kept, as Explorer copies them.
+/// are walked depth-first, entries sorted by name. Every entry is counted,
+/// and every file size added, as soon as it is listed, across the whole
+/// walk: it stops with `TooLarge` the moment a cap is passed, before any
+/// hashing. Empty folders, hidden and system files are kept, as Explorer
+/// copies them.
 pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
     let mut walk = Walk::default();
     let mut top_names = HashSet::with_capacity(paths.len());
+    let mut top = Vec::with_capacity(paths.len());
     for path in paths {
         let name = path
             .file_name()
@@ -76,19 +105,30 @@ pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
             return Err(FilesRefusal::Unsupported);
         }
         let meta = fs::symlink_metadata(path).map_err(|_| FilesRefusal::Unsupported)?;
+        walk.admit(&meta)?;
+        top.push((path, meta, name));
+    }
+    for (path, meta, name) in top {
         walk.visit(path.clone(), &meta, &[], 0, name)?;
     }
 
+    // The handle sizes are authoritative: the caps are checked again on them.
     let mut buf = vec![0u8; HASH_BUF];
     let mut sources = Vec::with_capacity(walk.files.len());
     let mut hashes = Vec::with_capacity(walk.files.len());
-    for (path, size) in walk.files {
-        let (hash, modified) = hash_file(&path, size, &mut buf)?;
+    let mut total = 0u64;
+    for path in walk.files {
+        let (hash, opened) = hash_file(&path, &mut buf)?;
+        total = total
+            .checked_add(opened.size)
+            .filter(|&t| t <= MAX_TRANSFER_BYTES)
+            .ok_or(FilesRefusal::TooLarge)?;
         hashes.push(hash);
         sources.push(SourceFile {
             path,
-            size,
-            modified,
+            size: opened.size,
+            modified: opened.modified,
+            identity: opened.identity,
         });
     }
     let entries = walk
@@ -112,23 +152,25 @@ pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
     Ok(LocalFiles { manifest, sources })
 }
 
-/// Opens a source file for serving; `None` if its size or modification time changed.
+/// Opens a source file for serving; `None` if its size, modification time or
+/// identity changed. Blocking: call it on the blocking pool.
 ///
-/// The path is opened without following a link (`FILE_FLAG_OPEN_REPARSE_POINT`)
-/// and a link, junction, unknown reparse point, non-file or cloud-only file is
-/// `None` (see [`handle_ok`]); size and
-/// time come from the opened handle. Serve at most `src.size` bytes from it.
+/// The path is opened without following a link (`FILE_FLAG_OPEN_REPARSE_POINT`);
+/// a link, junction, unknown reparse point, non-file or cloud-only file is
+/// `None` (see [`handle_ok`]). Size, time and identity come from the opened
+/// handle. Serve at most `src.size` bytes from it.
 pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
-    let Some((file, meta)) = open_plain(&src.path)? else {
+    let Some(o) = open_plain(&src.path)? else {
         return Ok(None);
     };
-    if meta.len() != src.size || meta.modified()? != src.modified {
+    if o.size != src.size || o.modified != src.modified || o.identity != src.identity {
         return Ok(None);
     }
-    Ok(Some(file))
+    Ok(Some(o.file))
 }
 
 /// `open_unchanged` for every file, without keeping them open (pre-check before streaming).
+/// Blocking: call it on the blocking pool.
 pub fn all_unchanged(files: &LocalFiles) -> bool {
     files
         .sources
@@ -136,18 +178,41 @@ pub fn all_unchanged(files: &LocalFiles) -> bool {
         .all(|s| matches!(open_unchanged(s), Ok(Some(_))))
 }
 
-/// Entries in manifest order (`Some(i)`: file `i` of `files`) and the files
-/// with the size the walk saw.
+#[cfg(test)]
+thread_local! {
+    /// Directory entries listed by `read_dir` on this thread (tests only).
+    static LISTED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Entries in manifest order (`Some(i)`: file `i` of `files`), the files,
+/// and the walk-wide count of listed entries and sum of listed file sizes.
 #[derive(Default)]
 struct Walk {
     entries: Vec<(Vec<String>, Option<usize>)>,
-    files: Vec<(PathBuf, u64)>,
+    files: Vec<PathBuf>,
+    listed: usize,
     total: u64,
 }
 
 impl Walk {
+    /// Counts one listed entry (and its size for a file) against the caps.
+    fn admit(&mut self, meta: &Metadata) -> Result<(), FilesRefusal> {
+        self.listed += 1;
+        if self.listed > MAX_ENTRIES {
+            return Err(FilesRefusal::TooLarge);
+        }
+        if meta.is_file() {
+            self.total = self
+                .total
+                .checked_add(meta.len())
+                .filter(|&t| t <= MAX_TRANSFER_BYTES)
+                .ok_or(FilesRefusal::TooLarge)?;
+        }
+        Ok(())
+    }
+
     /// Adds `abs` (named `name`, below `parent` whose joined length is
-    /// `parent_units`) and, for a folder, everything below it.
+    /// `parent_units`, already admitted) and, for a folder, everything below it.
     fn visit(
         &mut self,
         abs: PathBuf,
@@ -169,9 +234,6 @@ impl Walk {
         if parent.len() + 1 > MAX_DEPTH || units > MAX_REL_PATH_UNITS {
             return Err(FilesRefusal::Unsupported);
         }
-        if self.entries.len() >= MAX_ENTRIES {
-            return Err(FilesRefusal::TooLarge);
-        }
         let mut path = Vec::with_capacity(parent.len() + 1);
         path.extend_from_slice(parent);
         path.push(name);
@@ -183,17 +245,16 @@ impl Walk {
             self.entries.push((path.clone(), None));
             let mut children = Vec::new();
             for e in fs::read_dir(&abs).map_err(|_| FilesRefusal::Unsupported)? {
+                #[cfg(test)]
+                LISTED.with(|c| c.set(c.get() + 1));
                 let e = e.map_err(|_| FilesRefusal::Unsupported)?;
-                // Bound the memory of a huge folder before sorting it.
-                if self.entries.len() + children.len() >= MAX_ENTRIES {
-                    return Err(FilesRefusal::TooLarge);
-                }
                 let child_name = e
                     .file_name()
                     .into_string()
                     .map_err(|_| FilesRefusal::Unsupported)?;
                 // On Windows this comes from the directory listing: no link is followed.
                 let child_meta = e.metadata().map_err(|_| FilesRefusal::Unsupported)?;
+                self.admit(&child_meta)?;
                 children.push((child_name, child_meta));
             }
             children.sort_by(|a, b| a.0.cmp(&b.0));
@@ -206,14 +267,8 @@ impl Walk {
             if not_on_disk(meta) {
                 return Err(FilesRefusal::Unsupported);
             }
-            let size = meta.len();
-            self.total = self
-                .total
-                .checked_add(size)
-                .filter(|&t| t <= MAX_TRANSFER_BYTES)
-                .ok_or(FilesRefusal::TooLarge)?;
             self.entries.push((path, Some(self.files.len())));
-            self.files.push((abs, size));
+            self.files.push(abs);
             Ok(())
         } else {
             Err(FilesRefusal::Unsupported)
@@ -221,24 +276,17 @@ impl Walk {
     }
 }
 
-/// Hashes the file the walk saw with `size` bytes; returns its hash and
-/// modification time. Any difference, before or during the read, is `Unsupported`.
-fn hash_file(
-    path: &Path,
-    size: u64,
-    buf: &mut [u8],
-) -> Result<([u8; blake3::OUT_LEN], SystemTime), FilesRefusal> {
+/// Hashes the file at `path`; returns its hash and what the opened handle
+/// says of it (size, time, identity). A change during the read is `Unsupported`.
+fn hash_file(path: &Path, buf: &mut [u8]) -> Result<([u8; blake3::OUT_LEN], Opened), FilesRefusal> {
     let unsupported = |_| FilesRefusal::Unsupported;
-    let (file, meta) = open_plain(path)
+    let opened = open_plain(path)
         .map_err(unsupported)?
         .ok_or(FilesRefusal::Unsupported)?;
-    let modified = meta.modified().map_err(unsupported)?;
-    if meta.len() != size {
-        return Err(FilesRefusal::Unsupported);
-    }
+    let size = opened.size;
     let mut hasher = blake3::Hasher::new();
     // One byte more than expected is enough to see that the file grew.
-    let mut reader = (&file).take(size.saturating_add(1));
+    let mut reader = (&opened.file).take(size.saturating_add(1));
     let mut count = 0u64;
     loop {
         let n = match reader.read(buf) {
@@ -250,25 +298,43 @@ fn hash_file(
         hasher.update(&buf[..n]);
         count += n as u64;
     }
-    let after = file.metadata().map_err(unsupported)?;
-    if count != size || after.len() != size || after.modified().map_err(unsupported)? != modified {
+    let after = opened.file.metadata().map_err(unsupported)?;
+    if count != size
+        || after.len() != size
+        || after.modified().map_err(unsupported)? != opened.modified
+    {
         return Err(FilesRefusal::Unsupported);
     }
-    Ok((*hasher.finalize().as_bytes(), modified))
+    Ok((*hasher.finalize().as_bytes(), opened))
+}
+
+/// A file opened by [`open_plain`], with what its handle says of it.
+struct Opened {
+    file: File,
+    size: u64,
+    modified: SystemTime,
+    identity: FileIdentity,
 }
 
 /// Opens `path` for reading without following a link. `None` when the opened
 /// object is not a file or fails [`handle_ok`] (a redirecting or unknown
-/// reparse point, or data not on the disk). Attributes and reparse tag come
-/// from the opened handle, so nothing can be swapped in between.
-fn open_plain(path: &Path) -> io::Result<Option<(File, Metadata)>> {
+/// reparse point, or data not on the disk). Attributes, reparse tag, size,
+/// time and identity all come from the opened handle, so nothing can be
+/// swapped in between.
+fn open_plain(path: &Path) -> io::Result<Option<Opened>> {
     let file = open_no_follow(path)?;
     let meta = file.metadata()?;
-    let (attributes, tag) = handle_attributes(&file)?;
-    if !meta.is_file() || !handle_ok(attributes, tag) {
+    let tag: FILE_ATTRIBUTE_TAG_INFO = query(&file, FileAttributeTagInfo)?;
+    if !meta.is_file() || !handle_ok(tag.FileAttributes, tag.ReparseTag) {
         return Ok(None);
     }
-    Ok(Some((file, meta)))
+    let identity = identity(&file)?;
+    Ok(Some(Opened {
+        size: meta.len(),
+        modified: meta.modified()?,
+        identity,
+        file,
+    }))
 }
 
 /// A folder that is a reparse point (seen in its listing): opened without
@@ -278,7 +344,8 @@ fn dir_handle_ok(path: &Path) -> bool {
         return false;
     };
     matches!(file.metadata(), Ok(m) if m.is_dir())
-        && matches!(handle_attributes(&file), Ok((a, t)) if handle_ok(a, t))
+        && matches!(query::<FILE_ATTRIBUTE_TAG_INFO>(&file, FileAttributeTagInfo),
+            Ok(t) if handle_ok(t.FileAttributes, t.ReparseTag))
 }
 
 /// Pure rule for an opened file or folder, from its attributes and reparse
@@ -290,6 +357,8 @@ fn dir_handle_ok(path: &Path) -> bool {
 ///   redirect): refused, it points elsewhere;
 /// - a cloud files tag (`IO_REPARSE_TAG_CLOUD`, `CLOUD_1..F`): kept, it is a
 ///   OneDrive (or similar) file whose data is on the disk;
+/// - `IO_REPARSE_TAG_WOF` (compressed system files) and
+///   `IO_REPARSE_TAG_DEDUP`: kept, transparent and data-local;
 /// - any other tag: refused, its meaning is unknown.
 fn handle_ok(attributes: u32, tag: u32) -> bool {
     if attributes & attrs::NOT_ON_DISK != 0 {
@@ -302,128 +371,93 @@ fn handle_ok(attributes: u32, tag: u32) -> bool {
         return false;
     }
     tag & attrs::CLOUD_TAG_MASK == attrs::IO_REPARSE_TAG_CLOUD
+        || tag == attrs::IO_REPARSE_TAG_WOF
+        || tag == attrs::IO_REPARSE_TAG_DEDUP
 }
 
-/// Values from WinNT.h / WinBase.h / minwinbase.h.
 mod attrs {
-    pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
-    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
-    pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    use ::windows::Win32::Storage::FileSystem as fs;
+
+    pub const FILE_ATTRIBUTE_OFFLINE: u32 = fs::FILE_ATTRIBUTE_OFFLINE.0;
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = fs::FILE_ATTRIBUTE_REPARSE_POINT.0;
+    pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = fs::FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+    pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 =
+        fs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
     /// Data that would be downloaded (or recalled) before it can be read.
     pub const NOT_ON_DISK: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
         | FILE_ATTRIBUTE_RECALL_ON_OPEN
         | FILE_ATTRIBUTE_OFFLINE;
+    pub const OPEN_FLAGS: u32 =
+        fs::FILE_FLAG_OPEN_REPARSE_POINT.0 | fs::FILE_FLAG_BACKUP_SEMANTICS.0;
+
+    // Reparse tags (WinNT.h). They live in the `Win32_System_SystemServices`
+    // feature of `windows`, a large module not otherwise needed; and
+    // `IsReparseTagNameSurrogate` is a macro, absent from the bindings.
     /// `IsReparseTagNameSurrogate`: the tag redirects to another name.
     pub const NAME_SURROGATE_BIT: u32 = 0x2000_0000;
     /// `IO_REPARSE_TAG_CLOUD`; `CLOUD_1..CLOUD_F` set the nibble `0x0000_F000`.
     pub const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
     pub const CLOUD_TAG_MASK: u32 = 0xFFFF_0FFF;
-    #[cfg(windows)]
-    pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    /// Needed to open a directory (a junction put in place of the file) so
-    /// that it can be inspected and refused rather than fail the open.
-    #[cfg(windows)]
-    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+    pub const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
 }
 
-/// Attributes and reparse tag of the opened handle
-/// (`GetFileInformationByHandleEx(FileAttributeTagInfo)`).
-#[cfg(windows)]
-fn handle_attributes(file: &File) -> io::Result<(u32, u32)> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileAttributeTagInfo {
-        file_attributes: u32,
-        reparse_tag: u32,
-    }
-    /// `FILE_INFO_BY_HANDLE_CLASS::FileAttributeTagInfo`.
-    const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandleEx(
-            file: *mut c_void,
-            class: i32,
-            info: *mut c_void,
-            size: u32,
-        ) -> i32;
-    }
-
-    let mut info = FileAttributeTagInfo::default();
+/// `GetFileInformationByHandleEx` for a fixed-size information class.
+fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
+    let mut info = T::default();
     // SAFETY: the handle is open for the lifetime of `file`; `info` is a
-    // writable FILE_ATTRIBUTE_TAG_INFO of the size passed.
-    let ok = unsafe {
+    // writable `T`, the structure of `class`, of the size passed.
+    unsafe {
         GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FILE_ATTRIBUTE_TAG_INFO_CLASS,
-            (&mut info as *mut FileAttributeTagInfo).cast(),
-            std::mem::size_of::<FileAttributeTagInfo>() as u32,
+            HANDLE(file.as_raw_handle()),
+            class,
+            (&mut info as *mut T).cast(),
+            std::mem::size_of::<T>() as u32,
         )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((info.file_attributes, info.reparse_tag))
+    }?;
+    Ok(info)
 }
 
-#[cfg(not(windows))]
-fn handle_attributes(file: &File) -> io::Result<(u32, u32)> {
-    let link = file.metadata()?.file_type().is_symlink();
-    Ok(if link {
-        (
-            attrs::FILE_ATTRIBUTE_REPARSE_POINT,
-            attrs::NAME_SURROGATE_BIT,
-        )
-    } else {
-        (0, 0)
+/// Volume serial number and 128-bit file id (`FileIdInfo`); file systems
+/// without it (FAT) fall back to the 64-bit index of `GetFileInformationByHandle`.
+fn identity(file: &File) -> io::Result<FileIdentity> {
+    if let Ok(info) = query::<FILE_ID_INFO>(file, FileIdInfo) {
+        return Ok(FileIdentity {
+            volume: info.VolumeSerialNumber,
+            id: info.FileId.Identifier,
+        });
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for the lifetime of `file`; `info` is writable.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&index.to_le_bytes());
+    Ok(FileIdentity {
+        volume: u64::from(info.dwVolumeSerialNumber),
+        id,
     })
 }
 
-#[cfg(windows)]
 fn open_no_follow(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
+    // BACKUP_SEMANTICS opens a directory (a junction put in place of the
+    // file) so that it can be inspected and refused rather than fail the open.
     fs::OpenOptions::new()
         .read(true)
-        .custom_flags(attrs::FILE_FLAG_OPEN_REPARSE_POINT | attrs::FILE_FLAG_BACKUP_SEMANTICS)
+        .custom_flags(attrs::OPEN_FLAGS)
         .open(path)
 }
 
-#[cfg(not(windows))]
-fn open_no_follow(path: &Path) -> io::Result<File> {
-    if fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(io::Error::other("link"));
-    }
-    File::open(path)
-}
-
-#[cfg(windows)]
 fn is_reparse_point(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & attrs::FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-#[cfg(not(windows))]
-fn is_reparse_point(meta: &Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
-
 /// Cloud-only or offline: reading it would download it first (F12).
-#[cfg(windows)]
 fn not_on_disk(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & attrs::NOT_ON_DISK != 0
 }
 
-#[cfg(not(windows))]
-fn not_on_disk(_meta: &Metadata) -> bool {
-    false
-}
-
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::transfer::{MAX_ENTRIES, MAX_TRANSFER_BYTES};
@@ -570,6 +604,57 @@ mod tests {
         assert_eq!(scan(&files), Err(FilesRefusal::TooLarge));
     }
 
+    fn listed_by(paths: &[PathBuf]) -> (Result<LocalFiles, FilesRefusal>, usize) {
+        LISTED.with(|c| c.set(0));
+        let r = scan(paths);
+        (r, LISTED.with(|c| c.get()))
+    }
+
+    #[test]
+    fn caps_are_walk_wide() {
+        // Each level: a folder `a` (listed first, walked first) and 3 000
+        // files. Per-folder caps would list all 12 000; walk-wide ones stop
+        // in the fourth listing, right after entry MAX_ENTRIES + 1.
+        const PER_LEVEL: usize = 3_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("deep");
+        let mut level = root.clone();
+        for _ in 0..4 {
+            fs::create_dir(&level).unwrap();
+            for i in 0..PER_LEVEL - 1 {
+                fs::File::create(level.join(format!("f{i:04}"))).unwrap();
+            }
+            level = level.join("a");
+        }
+        fs::create_dir(&level).unwrap();
+        let (r, listed) = listed_by(std::slice::from_ref(&root));
+        assert_eq!(r, Err(FilesRefusal::TooLarge));
+        // The root is counted before any listing.
+        assert_eq!(listed, MAX_ENTRIES);
+
+        // A big sibling file is seen when its folder is listed, before the
+        // walk descends into the folder listed next to it.
+        let top = tmp.path().join("top");
+        fs::create_dir_all(top.join("a").join("inner")).unwrap();
+        fs::File::create(top.join("a").join("x")).unwrap();
+        fs::File::create(top.join("z.bin"))
+            .unwrap()
+            .set_len(MAX_TRANSFER_BYTES)
+            .unwrap();
+        fs::File::create(top.join("y.bin"))
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        let (r, listed) = listed_by(std::slice::from_ref(&top));
+        assert_eq!(r, Err(FilesRefusal::TooLarge));
+        assert_eq!(listed, 3, "only `top` was listed");
+
+        // The same across dropped paths: all are counted before any is walked.
+        let (r, listed) = listed_by(&[top.join("a"), top.join("z.bin"), top.join("y.bin")]);
+        assert_eq!(r, Err(FilesRefusal::TooLarge));
+        assert_eq!(listed, 0);
+    }
+
     #[test]
     fn bad_names_and_duplicates_are_unsupported() {
         let tmp = tempfile::tempdir().unwrap();
@@ -636,6 +721,23 @@ mod tests {
         assert!(open_unchanged(src).unwrap().is_none());
         assert!(!all_unchanged(&scanned));
 
+        // A different file with the same size and time renamed into place.
+        let (f, scanned) = one_file(tmp.path(), b"abc");
+        let src = &scanned.sources[0];
+        let other = tmp.path().join("other.txt");
+        fs::write(&other, b"xyz").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(src.modified)
+            .unwrap();
+        fs::rename(&other, &f).unwrap();
+        let m = fs::metadata(&f).unwrap();
+        assert_eq!((m.len(), m.modified().unwrap()), (src.size, src.modified));
+        assert!(open_unchanged(src).unwrap().is_none());
+        assert!(!all_unchanged(&scanned));
+
         let (f, scanned) = one_file(tmp.path(), b"abc");
         fs::remove_file(&f).unwrap();
         assert_eq!(
@@ -686,12 +788,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let f = tmp.path().join("cloud.txt");
         fs::write(&f, "c").unwrap();
-        let st = std::process::Command::new("attrib")
-            .arg("+O")
-            .arg(&f)
-            .status()
+        use ::windows::core::HSTRING;
+        use ::windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+        // SAFETY: a valid, NUL-terminated wide path.
+        unsafe { SetFileAttributesW(&HSTRING::from(f.as_os_str()), FILE_ATTRIBUTE_OFFLINE) }
             .unwrap();
-        assert!(st.success());
+        assert!(fs::metadata(&f).unwrap().file_attributes() & attrs::FILE_ATTRIBUTE_OFFLINE != 0);
         assert_eq!(
             scan(std::slice::from_ref(&f)),
             Err(FilesRefusal::Unsupported)
@@ -709,7 +811,8 @@ mod tests {
         const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
         const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
         const IO_REPARSE_TAG_CLOUD_3: u32 = 0x9000_301A;
-        const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+        const IO_REPARSE_TAG_HSM: u32 = 0xC000_0004;
+        const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
         const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
         let recall = attrs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
@@ -738,8 +841,13 @@ mod tests {
             attrs::IO_REPARSE_TAG_CLOUD
         ));
         assert!(!handle_ok(recall, 0));
-        // An unknown, non-surrogate tag.
-        assert!(!handle_ok(RP, IO_REPARSE_TAG_DEDUP));
+        // Transparent, data-local tags: compressed system files, deduplication.
+        assert!(handle_ok(RP, 0x8000_0017));
+        assert!(handle_ok(RP, 0x8000_0013));
+        assert!(!handle_ok(RP | recall, 0x8000_0017));
+        // Unknown, non-surrogate tags.
+        assert!(!handle_ok(RP, IO_REPARSE_TAG_HSM));
+        assert!(!handle_ok(RP, IO_REPARSE_TAG_APPEXECLINK));
         assert!(!handle_ok(RP, 0x9000_0019));
     }
 
