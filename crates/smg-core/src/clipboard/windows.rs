@@ -12,6 +12,11 @@ use std::time::Duration;
 
 /// Registered clipboard format holding the 16 bytes of the offer we wrote.
 pub const ORIGIN_FORMAT: &str = "ShareMyGlue.Origin";
+/// Registered format names of the rich parts (`pub` consts; the rest of the adapter
+/// is private).
+pub const HTML_FORMAT: &str = "HTML Format";
+pub const RTF_FORMAT: &str = "Rich Text Format";
+pub const PNG_FORMAT: &str = "PNG";
 /// Attempts at `OpenClipboard` before giving up on one operation.
 pub const OPEN_RETRIES: u32 = 5;
 /// Delay between two `OpenClipboard` attempts.
@@ -55,31 +60,89 @@ enum Slot {
     Origin,
     History,
     Cloud,
+    Png,
+    Dib,
+    Rtf,
+    Html,
     Text,
+}
+
+impl Slot {
+    /// Text, HTML or RTF: buffers holding them are wiped after use.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn is_text_like(self) -> bool {
+        matches!(self, Slot::Rtf | Slot::Html | Slot::Text)
+    }
+}
+
+/// Encoded blocks for `content`, in write order Png, Dib, Rtf, Html, Text. A PNG that
+/// `png_to_dibv5` rejects contributes neither Png nor Dib; an `Html` that
+/// `encode_cf_html` rejects is skipped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn payloads(content: &super::ClipboardContent) -> Vec<(Slot, Vec<u8>)> {
+    use super::html::{encode_cf_html, encode_rtf_block};
+    use super::image::png_to_dibv5;
+    let mut out = Vec::with_capacity(5);
+    if let Some(png) = &content.png {
+        if let Ok(dib) = png_to_dibv5(png) {
+            if !dib.is_empty() {
+                out.push((Slot::Png, png.clone()));
+                out.push((Slot::Dib, dib));
+            }
+        }
+    }
+    if let Some(rtf) = &content.rtf {
+        out.push((Slot::Rtf, encode_rtf_block(rtf)));
+    }
+    if let Some(block) = content.html.as_ref().and_then(encode_cf_html) {
+        out.push((Slot::Html, block));
+    }
+    if let Some(text) = &content.text {
+        out.push((Slot::Text, encode_unicode_text(text)));
+    }
+    out
+}
+
+/// Payloads whose text-like buffers are wiped when dropped (also when a queued request
+/// is dropped unprocessed).
+#[cfg_attr(not(windows), allow(dead_code))]
+struct WipedPayloads(Vec<(Slot, Vec<u8>)>);
+
+impl WipedPayloads {
+    fn wipe_text_like(&mut self) {
+        use zeroize::Zeroize;
+        for (slot, bytes) in &mut self.0 {
+            if slot.is_text_like() {
+                bytes.zeroize();
+            }
+        }
+    }
+}
+
+impl Drop for WipedPayloads {
+    fn drop(&mut self) {
+        self.wipe_text_like();
+    }
 }
 
 /// Sets every format of a remote write, on an open and emptied clipboard.
 ///
-/// The origin and both privacy markers go first and the text last. If any `put` fails,
-/// `empty` is called before returning the error, so the clipboard is never published
-/// with the text but without its origin tag or its privacy markers.
+/// The origin and both privacy markers go first, then `payloads` in order (text last).
+/// If any `put` fails, `empty` is called before returning the error, so the clipboard
+/// is never published with content but without its origin tag or its privacy markers.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn write_formats(
     offer: &super::OfferId,
-    text: Option<&str>,
+    payloads: &[(Slot, Vec<u8>)],
     put: &mut dyn FnMut(Slot, &[u8]) -> std::io::Result<()>,
     empty: &mut dyn FnMut(),
 ) -> std::io::Result<()> {
-    use zeroize::Zeroize;
     let mut body = || -> std::io::Result<()> {
         put(Slot::Origin, &offer.0)?;
         put(Slot::History, &0u32.to_ne_bytes())?;
         put(Slot::Cloud, &0u32.to_ne_bytes())?;
-        if let Some(text) = text {
-            let mut bytes = encode_unicode_text(text);
-            let result = put(Slot::Text, &bytes);
-            bytes.zeroize();
-            result?;
+        for (slot, bytes) in payloads {
+            put(*slot, bytes)?;
         }
         Ok(())
     };
@@ -88,6 +151,83 @@ fn write_formats(
         empty();
     }
     result
+}
+
+/// What an expiry does to the clipboard.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+enum ExpirePlan {
+    /// Not our offer, or nothing text-like to remove.
+    Nothing,
+    /// Empty the clipboard.
+    Empty,
+    /// Empty it, then put the image back with the same origin and privacy markers.
+    KeepImage,
+}
+
+/// `matches`: `should_clear` said yes; `text_like`: text, HTML or RTF available;
+/// `image`: see `image_kept`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expire_plan(matches: bool, text_like: bool, image: bool) -> ExpirePlan {
+    match (matches && text_like, image) {
+        (false, _) => ExpirePlan::Nothing,
+        (true, false) => ExpirePlan::Empty,
+        (true, true) => ExpirePlan::KeepImage,
+    }
+}
+
+/// The image can be kept on expiry: the origin id parsed (so it can be re-applied) and
+/// the PNG block holds a complete PNG.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn image_kept(origin_parsed: bool, png_block: Option<&[u8]>) -> bool {
+    origin_parsed && png_block.and_then(super::image::trim_png).is_some()
+}
+
+/// Largest "PNG" block that is read: 2 MiB plus room for `GlobalSize` rounding. The
+/// exact 2 MiB check applies to the PNG once trimmed.
+pub const MAX_PNG_BLOCK_BYTES: usize = crate::config::MAX_INLINE_BYTES + 4096;
+
+/// Outcome of reading a local "PNG" block.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+enum PngRead<'a> {
+    /// The PNG, trimmed after IEND.
+    Image(&'a [u8]),
+    /// Too large to be shared inline.
+    Oversized,
+    /// Not a complete PNG (the DIB is tried instead).
+    Invalid,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_png_block(block: &[u8]) -> PngRead<'_> {
+    if block.len() > MAX_PNG_BLOCK_BYTES {
+        return PngRead::Oversized;
+    }
+    match super::image::trim_png(block) {
+        Some(png) if png.len() > crate::config::MAX_INLINE_BYTES => PngRead::Oversized,
+        Some(png) => PngRead::Image(png),
+        None => PngRead::Invalid,
+    }
+}
+
+/// HTML, RTF and images are read only for local content without privacy markers: our
+/// own writes are never re-offered and marked content is dropped by the engine anyway.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_rich(origin_present: bool, markers: &super::Markers) -> bool {
+    !origin_present && !markers.any()
+}
+
+/// A block of `len` bytes is small enough to be copied and parsed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn block_fits(len: usize, cap: usize) -> bool {
+    len <= cap
+}
+
+/// True when a `CF_DIBV5` block of `len` bytes is too large to be copied.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dib_block_oversized(len: usize) -> bool {
+    len > super::image::MAX_DIB_BYTES
 }
 
 /// The origin format holds the 16 bytes of an offer id. `GlobalSize` may report a
@@ -189,7 +329,7 @@ mod imp {
     use ::windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
-    use ::windows::Win32::System::Ole::CF_UNICODETEXT;
+    use ::windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT};
     use ::windows::Win32::System::Threading::{
         GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -203,11 +343,18 @@ mod imp {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
     use super::{
-        decode_unicode_text, dword_marker_set, join_bounded, parse_origin, should_clear,
-        text_block_oversized, write_formats, Slot, CALL_TIMEOUT, DROP_JOIN_TIMEOUT, OPEN_RETRIES,
-        OPEN_RETRY_DELAY, ORIGIN_FORMAT,
+        block_fits, decode_unicode_text, dib_block_oversized, dword_marker_set, expire_plan,
+        image_kept, join_bounded, parse_origin, payloads, read_png_block, read_rich, should_clear,
+        text_block_oversized, write_formats, ExpirePlan, PngRead, Slot, WipedPayloads,
+        CALL_TIMEOUT, DROP_JOIN_TIMEOUT, HTML_FORMAT, OPEN_RETRIES, OPEN_RETRY_DELAY,
+        ORIGIN_FORMAT, PNG_FORMAT, RTF_FORMAT,
     };
-    use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, Markers, OfferId};
+    use crate::clipboard::html::{
+        parse_cf_html, parse_rtf_block, MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES,
+    };
+    use crate::clipboard::{
+        Clipboard, ClipboardContent, ClipboardSnapshot, Html, Markers, OfferId, RawImage,
+    };
 
     /// Posted to the window when a request is waiting in the channel.
     const WM_SMG_REQUEST: u32 = WM_APP + 1;
@@ -215,9 +362,10 @@ mod imp {
     type Sink = Arc<Mutex<Option<UnboundedSender<ClipboardSnapshot>>>>;
 
     enum Request {
+        /// `payloads` is non-empty, encoded by the caller (see `write_remote`).
         Write {
             offer: OfferId,
-            content: ClipboardContent,
+            payloads: WipedPayloads,
             reply: mpsc::Sender<io::Result<u32>>,
         },
         /// `offer: None` clears whatever offer the origin format names.
@@ -234,9 +382,25 @@ mod imp {
         viewer_ignore: u32,
         history: u32,
         cloud: u32,
+        html: u32,
+        rtf: u32,
+        png: u32,
     }
 
     impl Formats {
+        fn of(&self, slot: Slot) -> u32 {
+            match slot {
+                Slot::Origin => self.origin,
+                Slot::History => self.history,
+                Slot::Cloud => self.cloud,
+                Slot::Png => self.png,
+                Slot::Dib => CF_DIBV5.0 as u32,
+                Slot::Rtf => self.rtf,
+                Slot::Html => self.html,
+                Slot::Text => CF_UNICODETEXT.0 as u32,
+            }
+        }
+
         fn register() -> io::Result<Self> {
             let reg = |name: &str| {
                 // SAFETY: plain FFI call with a valid NUL-terminated string.
@@ -253,6 +417,9 @@ mod imp {
                 viewer_ignore: reg("Clipboard Viewer Ignore")?,
                 history: reg("CanIncludeInClipboardHistory")?,
                 cloud: reg("CanUploadToCloudClipboard")?,
+                html: reg(HTML_FORMAT)?,
+                rtf: reg(RTF_FORMAT)?,
+                png: reg(PNG_FORMAT)?,
             })
         }
     }
@@ -382,20 +549,28 @@ mod imp {
             rx
         }
 
+        /// Encodes every format here, on the calling thread, before the request is sent:
+        /// PNG decoding never holds the clipboard open nor counts against `CALL_TIMEOUT`.
+        /// Nothing encodable (`InvalidData`) leaves the clipboard untouched.
         fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32> {
-            // The thread needs an owned copy (wiped on drop); plan 2 replaces it by
-            // the encoded payloads, computed here.
-            let content = content.clone();
+            let payloads = WipedPayloads(payloads(content));
+            if payloads.0.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "nothing to write to the clipboard",
+                ));
+            }
             self.call(|reply| Request::Write {
                 offer,
-                content,
+                payloads,
                 reply,
             })
         }
 
-        /// Empties the clipboard only if it still holds this offer. Emptying is itself a
-        /// clipboard change: watchers then get a snapshot with `text: None` and
-        /// `origin: None`.
+        /// Removes the text-like parts if the clipboard still holds this offer: emptied,
+        /// then (when it has a valid PNG) the image is put back with the same origin and
+        /// privacy markers, in the same clipboard session. Emptying is itself a clipboard
+        /// change: watchers then get a snapshot of what is left.
         fn expire_text_if_origin(&self, offer: OfferId) -> io::Result<bool> {
             self.call(|reply| Request::Clear {
                 offer: Some(offer),
@@ -403,7 +578,8 @@ mod imp {
             })
         }
 
-        /// Empties the clipboard if it carries our origin format, whatever its value.
+        /// Same for content carrying our origin format, whatever its value (a malformed
+        /// tag cannot be re-applied: such content is emptied, image included).
         fn expire_text_if_any_origin(&self) -> io::Result<bool> {
             self.call(|reply| Request::Clear { offer: None, reply })
         }
@@ -676,47 +852,110 @@ mod imp {
         // SAFETY: plain FFI query.
         let seq = unsafe { GetClipboardSequenceNumber() };
         let (text, oversized) = read_text();
+        let markers = Markers {
+            exclude_monitor: available(f.exclude_monitor),
+            viewer_ignore: available(f.viewer_ignore),
+            history_disabled: read_dword_marker(f.history),
+            cloud_disabled: read_dword_marker(f.cloud),
+        };
+        // The origin format alone (even malformed) means our own write.
+        let origin_present = available(f.origin);
+        let rich = read_rich(origin_present, &markers);
+        let (html, rtf) = if rich {
+            (read_html(f.html), read_rtf(f.rtf))
+        } else {
+            (None, None)
+        };
+        let (image, image_oversized) = if rich {
+            read_image(f.png)
+        } else {
+            (None, false)
+        };
         let snapshot = ClipboardSnapshot {
             seq,
             content: ClipboardContent {
                 text,
-                html: None,
-                rtf: None,
+                html,
+                rtf,
                 png: None,
             },
-            markers: Markers {
-                exclude_monitor: available(f.exclude_monitor),
-                viewer_ignore: available(f.viewer_ignore),
-                history_disabled: read_dword_marker(f.history),
-                cloud_disabled: read_dword_marker(f.cloud),
-            },
+            markers,
             origin: read_origin(f.origin),
             owner_exe: owner_exe(),
             oversized,
-            image: None,
-            image_oversized: false,
+            image,
+            image_oversized,
         };
         drop(_guard);
+        let c = &snapshot.content;
         tracing::debug!(
             seq,
-            text_len = snapshot.content.text.as_ref().map_or(0, |t| t.len()),
+            text_len = c.text.as_ref().map_or(0, |t| t.len()),
+            html_len = c.html.as_ref().map_or(0, |h| h.markup.len()),
+            rtf_len = c.rtf.as_ref().map_or(0, |r| r.len()),
+            image = match &snapshot.image {
+                Some(RawImage::Png(_)) => "png",
+                Some(RawImage::Dib(_)) => "dib",
+                None => "none",
+            },
+            image_len = snapshot.image.as_ref().map_or(0, |i| match i {
+                RawImage::Png(b) | RawImage::Dib(b) => b.len(),
+            }),
+            image_oversized,
             remote = snapshot.origin.is_some(),
             "clipboard change"
         );
         let _ = sink.send(snapshot);
     }
 
+    /// "HTML Format" block, if small enough and parsable. The clipboard must be open.
+    fn read_html(fmt: u32) -> Option<Html> {
+        let d = data(fmt)?;
+        block_fits(d.len, MAX_CF_HTML_BYTES)
+            .then(|| parse_cf_html(d.bytes()))
+            .flatten()
+    }
+
+    /// "Rich Text Format" block, if small enough and valid (at most 2 MiB once cut at
+    /// its NUL). The clipboard must be open.
+    fn read_rtf(fmt: u32) -> Option<Vec<u8>> {
+        let d = data(fmt)?;
+        block_fits(d.len, MAX_RTF_BLOCK_BYTES)
+            .then(|| parse_rtf_block(d.bytes()))
+            .flatten()
+    }
+
+    /// The raw local image and whether it is too large: the "PNG" block first, else
+    /// `CF_DIBV5` (synthesized by Windows from `CF_DIB` / `CF_BITMAP`). The clipboard
+    /// must be open.
+    fn read_image(png_fmt: u32) -> (Option<RawImage>, bool) {
+        if let Some(d) = data(png_fmt) {
+            match read_png_block(d.bytes()) {
+                PngRead::Image(png) => return (Some(RawImage::Png(png.to_vec())), false),
+                PngRead::Oversized => return (None, true),
+                PngRead::Invalid => {} // try the DIB
+            }
+        }
+        match data(CF_DIBV5.0 as u32) {
+            Some(d) if dib_block_oversized(d.len) => (None, true),
+            Some(d) => (Some(RawImage::Dib(d.bytes().to_vec())), false),
+            None => (None, false),
+        }
+    }
+
     fn handle_request(state: &ThreadState, req: Request) {
         match req {
             Request::Write {
                 offer,
-                content,
+                payloads,
                 reply,
             } => {
-                let _ = reply.send(write_remote(state, offer, &content));
+                let result = write_remote(state, offer, &payloads.0);
+                drop(payloads); // wipes the text-like buffers before answering
+                let _ = reply.send(result);
             }
             Request::Clear { offer, reply } => {
-                let _ = reply.send(clear_if_origin(state, offer));
+                let _ = reply.send(expire_if_origin(state, offer));
             }
         }
     }
@@ -742,60 +981,95 @@ mod imp {
         Ok(())
     }
 
+    /// Origin and privacy markers, then `payloads`, on the open and emptied clipboard;
+    /// on any failure the clipboard is emptied again before the guard closes it, so
+    /// content is never published untagged or without its markers.
+    fn put_all(f: &Formats, offer: &OfferId, payloads: &[(Slot, Vec<u8>)]) -> io::Result<()> {
+        write_formats(
+            offer,
+            payloads,
+            &mut |slot, bytes| put(f.of(slot), bytes),
+            // SAFETY: clipboard still open by this thread.
+            &mut || unsafe {
+                let _ = EmptyClipboard();
+            },
+        )
+    }
+
+    /// One clipboard session: open, empty, every format, close.
     fn write_remote(
         state: &ThreadState,
         offer: OfferId,
-        content: &ClipboardContent,
+        payloads: &[(Slot, Vec<u8>)],
     ) -> io::Result<u32> {
-        let f = state.formats;
         {
             let _guard = OpenGuard::open(state.hwnd)?;
             // SAFETY: clipboard open by this thread.
             unsafe { EmptyClipboard()? };
-            // Origin and privacy markers first, text last; on any failure the clipboard
-            // is emptied again before the guard closes it, so text is never published
-            // untagged or without its markers.
-            write_formats(
-                &offer,
-                content.text.as_deref(),
-                &mut |slot, bytes| {
-                    let fmt = match slot {
-                        Slot::Origin => f.origin,
-                        Slot::History => f.history,
-                        Slot::Cloud => f.cloud,
-                        Slot::Text => CF_UNICODETEXT.0 as u32,
-                    };
-                    put(fmt, bytes)
-                },
-                // SAFETY: clipboard still open by this thread.
-                &mut || unsafe {
-                    let _ = EmptyClipboard();
-                },
-            )?;
+            put_all(&state.formats, &offer, payloads)?;
         }
         // SAFETY: plain FFI query, right after CloseClipboard.
         let seq = unsafe { GetClipboardSequenceNumber() };
-        tracing::debug!(seq, "remote content written to clipboard");
+        tracing::debug!(
+            seq,
+            formats = payloads.len(),
+            "remote content written to clipboard"
+        );
         Ok(seq)
     }
 
-    /// Empties the clipboard if it holds `offer`, or (with `None`) if it carries the
-    /// origin format at all.
-    fn clear_if_origin(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
+    /// Removes the text-like parts if the clipboard holds `offer` (or, with `None`, any
+    /// origin), in one clipboard session; see `expire_plan`. A failure to put the image
+    /// back leaves the clipboard empty and is returned.
+    fn expire_if_origin(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
+        let f = state.formats;
         let _guard = OpenGuard::open(state.hwnd)?;
-        let fmt = state.formats.origin;
-        let present = available(fmt).then(|| data(fmt).and_then(|d| parse_origin(d.bytes())));
-        if !should_clear(offer, present) {
-            return Ok(false);
+        let parsed = data(f.origin).and_then(|d| parse_origin(d.bytes()));
+        let present = available(f.origin).then_some(parsed);
+        let matches = should_clear(offer, present);
+        let text_like = available(CF_UNICODETEXT.0 as u32) || available(f.html) || available(f.rtf);
+        let png_block = if matches && text_like && parsed.is_some() {
+            data(f.png)
+        } else {
+            None
+        };
+        let png = png_block.as_ref().map(Locked::bytes);
+        let plan = expire_plan(matches, text_like, image_kept(parsed.is_some(), png));
+        match plan {
+            ExpirePlan::Nothing => Ok(false),
+            ExpirePlan::Empty => {
+                // SAFETY: clipboard open by this thread.
+                unsafe { EmptyClipboard()? };
+                Ok(true)
+            }
+            ExpirePlan::KeepImage => {
+                // Copy before emptying: the blocks are freed by EmptyClipboard.
+                let mut keep = Vec::with_capacity(2);
+                if let Some(png) = png.and_then(crate::clipboard::image::trim_png) {
+                    keep.push((Slot::Png, png.to_vec()));
+                }
+                drop(png_block);
+                if let Some(d) = data(CF_DIBV5.0 as u32) {
+                    if !dib_block_oversized(d.len) {
+                        keep.push((Slot::Dib, d.bytes().to_vec()));
+                    }
+                }
+                // SAFETY: clipboard open by this thread.
+                unsafe { EmptyClipboard()? };
+                // KeepImage implies a parsed origin (`image_kept`).
+                if let Some(origin) = parsed {
+                    put_all(&f, &origin, &keep)?;
+                }
+                tracing::debug!(formats = keep.len(), "received text expired, image kept");
+                Ok(true)
+            }
         }
-        // SAFETY: clipboard open by this thread.
-        unsafe { EmptyClipboard()? };
-        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Markers;
     use super::*;
 
     fn le(units: &[u16]) -> Vec<u8> {
@@ -846,15 +1120,85 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
-    /// Runs `write_formats` against a fake clipboard whose `fail_at`-th put (1-based)
-    /// fails. Returns the slots successfully put and whether the clipboard was emptied.
+    fn tiny_png() -> Vec<u8> {
+        use crate::clipboard::image::{encode_png, Rgba};
+        let img = Rgba {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, //
+                0, 0, 255, 255, 10, 20, 30, 255,
+            ],
+        };
+        encode_png(&img, 1 << 20).unwrap()
+    }
+
+    fn full_content() -> ClipboardContent {
+        ClipboardContent {
+            text: Some("t".into()),
+            html: Some(crate::clipboard::Html {
+                markup: "<b>x</b>".into(),
+                fragment: 0..8,
+                source_url: None,
+            }),
+            rtf: Some(b"{\\rtf1 r}".to_vec()),
+            png: Some(tiny_png()),
+        }
+    }
+
+    fn slots(p: &[(Slot, Vec<u8>)]) -> Vec<Slot> {
+        p.iter().map(|(s, _)| *s).collect()
+    }
+
+    use super::super::ClipboardContent;
+
+    #[test]
+    fn payloads_follow_content() {
+        use super::super::html::parse_cf_html;
+        assert_eq!(
+            slots(&payloads(&ClipboardContent::from_text("t"))),
+            [Slot::Text]
+        );
+        assert!(payloads(&ClipboardContent::default()).is_empty());
+
+        let full = payloads(&full_content());
+        assert_eq!(
+            slots(&full),
+            [Slot::Png, Slot::Dib, Slot::Rtf, Slot::Html, Slot::Text]
+        );
+        assert_eq!(full[0].1, tiny_png());
+        let dib = crate::clipboard::image::dib_to_rgba(&full[1].1).unwrap();
+        assert_eq!((dib.width, dib.height), (2, 2));
+        assert_eq!(full[2].1, b"{\\rtf1 r}\0");
+        let html = parse_cf_html(&full[3].1).unwrap();
+        assert_eq!(&html.markup[html.fragment.clone()], "<b>x</b>");
+        assert_eq!(full[4].1, encode_unicode_text("t"));
+
+        let mut junk = ClipboardContent::from_text("t");
+        junk.png = Some(b"junk".to_vec());
+        assert_eq!(slots(&payloads(&junk)), [Slot::Text]);
+
+        // An invalid Html pivot is skipped rather than written malformed.
+        let mut bad_html = ClipboardContent::from_text("t");
+        bad_html.html = Some(crate::clipboard::Html {
+            markup: String::new(),
+            fragment: 0..0,
+            source_url: None,
+        });
+        assert_eq!(slots(&payloads(&bad_html)), [Slot::Text]);
+    }
+
+    /// Runs `write_formats` with the payloads of `full_content()` against a fake
+    /// clipboard whose `fail_at`-th put (1-based) fails. Returns the slots successfully
+    /// put and whether the clipboard was emptied.
     fn fake_write(fail_at: Option<usize>) -> (std::io::Result<()>, Vec<Slot>, bool) {
+        let payloads = payloads(&full_content());
         let mut stored = Vec::new();
         let mut calls = 0;
         let mut emptied = false;
         let result = write_formats(
             &crate::clipboard::OfferId([3; 16]),
-            Some("secret"),
+            &payloads,
             &mut |slot, _| {
                 calls += 1;
                 if Some(calls) == fail_at {
@@ -868,25 +1212,130 @@ mod tests {
         (result, stored, emptied)
     }
 
+    const TAGS: [Slot; 3] = [Slot::Origin, Slot::History, Slot::Cloud];
+
     #[test]
-    fn remote_write_sets_tag_and_markers_before_text() {
+    fn remote_write_sets_tags_before_content_and_text_last() {
         let (result, stored, emptied) = fake_write(None);
         assert!(result.is_ok() && !emptied);
         assert_eq!(
             stored,
-            [Slot::Origin, Slot::History, Slot::Cloud, Slot::Text]
+            [
+                Slot::Origin,
+                Slot::History,
+                Slot::Cloud,
+                Slot::Png,
+                Slot::Dib,
+                Slot::Rtf,
+                Slot::Html,
+                Slot::Text
+            ]
         );
     }
 
     #[test]
     fn failed_remote_write_empties_the_clipboard() {
-        for fail_at in 1..=4 {
+        for fail_at in 1..=8 {
             let (result, stored, emptied) = fake_write(Some(fail_at));
             assert!(result.is_err(), "put #{fail_at}");
             assert!(emptied, "put #{fail_at}: clipboard must be emptied");
-            // Text goes last: it was never put before the failure.
-            assert!(!stored.contains(&Slot::Text), "put #{fail_at}: text put");
             assert_eq!(stored.len(), fail_at - 1);
+            // No content slot before all three tags.
+            if let Some(first_content) = stored.iter().position(|s| !TAGS.contains(s)) {
+                assert!(first_content >= 3, "put #{fail_at}: content before tags");
+                assert_eq!(stored[..3], TAGS);
+            }
+        }
+    }
+
+    #[test]
+    fn expire_plan_table() {
+        use ExpirePlan::*;
+        assert_eq!(expire_plan(false, true, true), Nothing);
+        assert_eq!(expire_plan(true, false, true), Nothing);
+        assert_eq!(expire_plan(true, true, false), Empty);
+        assert_eq!(expire_plan(true, true, true), KeepImage);
+        assert_eq!(expire_plan(false, false, false), Nothing);
+        assert_eq!(expire_plan(true, false, false), Nothing);
+    }
+
+    #[test]
+    fn keep_image_needs_parsed_origin_and_complete_png() {
+        let png = tiny_png();
+        assert!(image_kept(true, Some(&png)));
+        assert!(!image_kept(false, Some(&png)), "malformed origin");
+        assert!(!image_kept(true, None), "no PNG block");
+        assert!(!image_kept(true, Some(&png[..png.len() - 1])), "cut IEND");
+        let mut rounded = png.clone();
+        rounded.extend_from_slice(&[0; 13]);
+        assert!(image_kept(true, Some(&rounded)), "GlobalSize rounding");
+    }
+
+    #[test]
+    fn png_block_is_trimmed_then_checked_against_2_mib() {
+        use crate::config::MAX_INLINE_BYTES;
+        let png = tiny_png();
+        let mut rounded = png.clone();
+        rounded.extend_from_slice(&[0; 7]);
+        assert_eq!(read_png_block(&rounded), PngRead::Image(&png[..]));
+        assert_eq!(read_png_block(b"junk"), PngRead::Invalid);
+        // A whole block past the cap is oversized without being walked.
+        assert_eq!(MAX_PNG_BLOCK_BYTES, MAX_INLINE_BYTES + 4096);
+        let huge = vec![0u8; MAX_PNG_BLOCK_BYTES + 1];
+        assert_eq!(read_png_block(&huge), PngRead::Oversized);
+        // Within the block cap but the PNG itself is larger than 2 MiB.
+        let big = png_with_padding(MAX_INLINE_BYTES + 1);
+        assert_eq!(big.len(), MAX_INLINE_BYTES + 1);
+        assert_eq!(read_png_block(&big), PngRead::Oversized);
+        let max = png_with_padding(MAX_INLINE_BYTES);
+        assert_eq!(read_png_block(&max), PngRead::Image(&max[..]));
+    }
+
+    /// `tiny_png()` with a padding chunk inserted before IEND so that the whole PNG is
+    /// exactly `len` bytes (the CRC is not checked by `trim_png`).
+    fn png_with_padding(len: usize) -> Vec<u8> {
+        let png = tiny_png();
+        let iend = png.len() - 12;
+        let pad = len - png.len() - 12;
+        let mut out = png[..iend].to_vec();
+        out.extend_from_slice(&(pad as u32).to_be_bytes());
+        out.extend_from_slice(b"tEXt");
+        out.resize(out.len() + pad + 4, b'p');
+        out.extend_from_slice(&png[iend..]);
+        out
+    }
+
+    #[test]
+    fn rich_blocks_are_read_only_for_unmarked_local_content() {
+        let none = Markers::default();
+        let marked = Markers {
+            history_disabled: true,
+            ..Default::default()
+        };
+        assert!(read_rich(false, &none));
+        assert!(!read_rich(true, &none), "our own write");
+        assert!(!read_rich(false, &marked), "privacy markers");
+    }
+
+    #[test]
+    fn block_caps_include_global_size_headroom() {
+        use super::super::html::{MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES};
+        assert!(block_fits(MAX_RTF_BLOCK_BYTES, MAX_RTF_BLOCK_BYTES));
+        assert!(!block_fits(MAX_RTF_BLOCK_BYTES + 1, MAX_RTF_BLOCK_BYTES));
+        assert!(block_fits(MAX_CF_HTML_BYTES, MAX_CF_HTML_BYTES));
+        assert!(!dib_block_oversized(super::super::image::MAX_DIB_BYTES));
+        assert!(dib_block_oversized(super::super::image::MAX_DIB_BYTES + 1));
+    }
+
+    #[test]
+    fn wiped_payloads_zero_text_like_buffers_on_drop() {
+        let mut p = WipedPayloads(payloads(&full_content()));
+        p.wipe_text_like();
+        for (slot, bytes) in &p.0 {
+            match slot {
+                Slot::Rtf | Slot::Html | Slot::Text => assert!(bytes.is_empty(), "{slot:?}"),
+                _ => assert!(!bytes.is_empty(), "{slot:?}"),
+            }
         }
     }
 

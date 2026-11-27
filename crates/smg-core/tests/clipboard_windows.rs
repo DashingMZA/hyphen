@@ -5,17 +5,26 @@
 
 use std::time::Duration;
 
-use smg_core::clipboard::windows::{WindowsClipboard, ORIGIN_FORMAT};
-use smg_core::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, Markers, OfferId};
+use smg_core::clipboard::html::{encode_cf_html, encode_rtf_block, parse_cf_html};
+use smg_core::clipboard::image::{decode_png, dib_to_rgba, encode_png, trim_png, Rgba};
+use smg_core::clipboard::windows::{
+    WindowsClipboard, HTML_FORMAT, ORIGIN_FORMAT, PNG_FORMAT, RTF_FORMAT,
+};
+use smg_core::clipboard::{
+    Clipboard, ClipboardContent, ClipboardSnapshot, Html, Markers, OfferId, RawImage,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HWND_MESSAGE, WINDOW_EX_STYLE,
     WINDOW_STYLE, WNDCLASSW,
@@ -48,10 +57,33 @@ unsafe fn global(bytes: &[u8]) -> HANDLE {
     }
 }
 
-/// Writes raw UTF-16 (`units`, a NUL is appended) plus extra registered formats
-/// through Win32 directly, from a separate thread owning its own message window.
-/// After closing, keeps the clipboard open again for `hold` (when non-zero).
-fn set_raw(units: Vec<u16>, extra: Vec<(String, Vec<u8>)>, hold: Duration) {
+/// A clipboard format: a registered name or a standard id (`CF_*`).
+#[derive(Clone, Debug)]
+enum Format {
+    Named(String),
+    Std(u32),
+}
+
+impl Format {
+    fn named(name: &str) -> Self {
+        Format::Named(name.to_string())
+    }
+
+    fn id(&self) -> u32 {
+        match self {
+            Format::Named(name) => {
+                // SAFETY: plain FFI call with a valid string.
+                let fmt = unsafe { RegisterClipboardFormatW(&HSTRING::from(name.as_str())) };
+                assert_ne!(fmt, 0, "RegisterClipboardFormatW({name})");
+                fmt
+            }
+            Format::Std(id) => *id,
+        }
+    }
+}
+
+/// Runs `f` on a separate thread that owns its own message-only window.
+fn on_helper_window<T: Send + 'static>(f: impl FnOnce(HWND) -> T + Send + 'static) -> T {
     std::thread::spawn(move || unsafe {
         let instance = GetModuleHandleW(None).unwrap();
         let class = w!("SmgClipboardTestHelper");
@@ -77,23 +109,40 @@ fn set_raw(units: Vec<u16>, extra: Vec<(String, Vec<u8>)>, hold: Duration) {
             None,
         )
         .unwrap();
-        let mut opened = false;
-        for _ in 0..100 {
-            if OpenClipboard(Some(hwnd)).is_ok() {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let result = f(hwnd);
+        let _ = DestroyWindow(hwnd);
+        result
+    })
+    .join()
+    .unwrap()
+}
+
+/// Opens the clipboard for `hwnd`, retrying for up to 1 s.
+fn open_clipboard(hwnd: HWND) {
+    for _ in 0..100 {
+        // SAFETY: window owned by the calling thread.
+        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+            return;
         }
-        assert!(opened, "test helper could not open the clipboard");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("test helper could not open the clipboard");
+}
+
+/// Writes raw UTF-16 (`units`, a NUL is appended; `None` = no text at all) plus extra
+/// formats through Win32 directly, from a separate thread owning its own message
+/// window. After closing, keeps the clipboard open again for `hold` (when non-zero).
+fn set_raw(units: Option<Vec<u16>>, extra: Vec<(Format, Vec<u8>)>, hold: Duration) {
+    on_helper_window(move |hwnd| unsafe {
+        open_clipboard(hwnd);
         EmptyClipboard().unwrap();
-        let mut bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-        bytes.extend_from_slice(&[0, 0]);
-        SetClipboardData(CF_UNICODETEXT.0 as u32, Some(global(&bytes))).unwrap();
-        for (name, value) in &extra {
-            let fmt = RegisterClipboardFormatW(&HSTRING::from(name.as_str()));
-            assert_ne!(fmt, 0);
-            SetClipboardData(fmt, Some(global(value))).unwrap();
+        if let Some(units) = units {
+            let mut bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            bytes.extend_from_slice(&[0, 0]);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(global(&bytes))).unwrap();
+        }
+        for (format, value) in &extra {
+            SetClipboardData(format.id(), Some(global(value))).unwrap();
         }
         CloseClipboard().unwrap();
         if !hold.is_zero() {
@@ -101,18 +150,88 @@ fn set_raw(units: Vec<u16>, extra: Vec<(String, Vec<u8>)>, hold: Duration) {
             std::thread::sleep(hold);
             CloseClipboard().unwrap();
         }
-        let _ = DestroyWindow(hwnd);
+    });
+}
+
+/// Copies the clipboard block of `format` (`GlobalSize` bytes, possibly rounded up),
+/// `None` when the format is absent.
+fn read_raw(format: Format) -> Option<Vec<u8>> {
+    on_helper_window(move |hwnd| unsafe {
+        let fmt = format.id();
+        open_clipboard(hwnd);
+        let bytes = GetClipboardData(fmt).ok().map(|handle| {
+            let mem = HGLOBAL(handle.0);
+            let len = GlobalSize(mem);
+            let ptr = GlobalLock(mem) as *const u8;
+            assert!(!ptr.is_null(), "GlobalLock");
+            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+            let _ = GlobalUnlock(mem);
+            bytes
+        });
+        CloseClipboard().unwrap();
+        bytes
     })
-    .join()
-    .unwrap();
 }
 
 fn set_text_raw(text: &str, extra_formats: &[(&str, &[u8])]) {
     let extra = extra_formats
         .iter()
-        .map(|(n, v)| (n.to_string(), v.to_vec()))
+        .map(|(n, v)| (Format::named(n), v.to_vec()))
         .collect();
-    set_raw(text.encode_utf16().collect(), extra, Duration::ZERO);
+    set_raw(Some(text.encode_utf16().collect()), extra, Duration::ZERO);
+}
+
+fn seq() -> u32 {
+    // SAFETY: plain FFI query.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// 2x2 RGBA, opaque, all pixels distinct.
+fn tiny_rgba() -> Rgba {
+    Rgba {
+        width: 2,
+        height: 2,
+        pixels: vec![
+            255, 0, 0, 255, 0, 255, 0, 255, //
+            0, 0, 255, 255, 10, 20, 30, 255,
+        ],
+    }
+}
+
+fn tiny_png() -> Vec<u8> {
+    encode_png(&tiny_rgba(), 1 << 20).unwrap()
+}
+
+fn bold_x() -> Html {
+    Html {
+        markup: "<b>x</b>".into(),
+        fragment: 0..8,
+        source_url: None,
+    }
+}
+
+const RTF: &[u8] = b"{\\rtf1\\ansi x}";
+
+fn rich_content() -> ClipboardContent {
+    ClipboardContent {
+        text: Some("x".into()),
+        html: Some(bold_x()),
+        rtf: Some(RTF.to_vec()),
+        png: Some(tiny_png()),
+    }
+}
+
+fn image_content(text: Option<&str>) -> ClipboardContent {
+    ClipboardContent {
+        text: text.map(Into::into),
+        html: None,
+        rtf: None,
+        png: Some(tiny_png()),
+    }
+}
+
+fn dword_zero(format: &str) -> bool {
+    read_raw(Format::named(format)).is_some_and(|b| b.get(..4) == Some(&[0, 0, 0, 0][..]))
 }
 
 /// Does not touch the clipboard content: only starts and stops adapters.
@@ -240,7 +359,7 @@ async fn locked_clipboard_is_retried_then_skipped() {
     let mut rx = cb.watch();
     // Held 50 ms: within the retry budget, the snapshot still arrives.
     set_raw(
-        "held-short".encode_utf16().collect(),
+        Some("held-short".encode_utf16().collect()),
         vec![],
         Duration::from_millis(50),
     );
@@ -255,7 +374,8 @@ async fn locked_clipboard_is_retried_then_skipped() {
     let mut skipped = false;
     for attempt in 0..5 {
         let text: Vec<u16> = format!("held-long-{attempt}").encode_utf16().collect();
-        let holder = std::thread::spawn(move || set_raw(text, vec![], Duration::from_millis(500)));
+        let holder =
+            std::thread::spawn(move || set_raw(Some(text), vec![], Duration::from_millis(500)));
         let seen = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
         holder.join().unwrap();
         if seen.is_err() {
@@ -279,9 +399,13 @@ async fn locked_clipboard_is_retried_then_skipped() {
 async fn embedded_nul_and_lone_surrogate_do_not_panic() {
     let cb = WindowsClipboard::start().unwrap();
     let mut rx = cb.watch();
-    set_raw("ab\0cd".encode_utf16().collect(), vec![], Duration::ZERO);
+    set_raw(
+        Some("ab\0cd".encode_utf16().collect()),
+        vec![],
+        Duration::ZERO,
+    );
     assert_eq!(next(&mut rx).await.content.text.as_deref(), Some("ab"));
-    set_raw(vec![0xD800, 0x0041], vec![], Duration::ZERO);
+    set_raw(Some(vec![0xD800, 0x0041]), vec![], Duration::ZERO);
     assert_eq!(
         next(&mut rx).await.content.text.as_deref(),
         Some("\u{FFFD}A")
@@ -316,11 +440,186 @@ async fn text_above_4_mib_is_reported_oversized_without_decoding() {
     let cb = WindowsClipboard::start().unwrap();
     let mut rx = cb.watch();
     set_raw(
-        vec![u16::from(b'a'); 2 * 1024 * 1024 + 8],
+        Some(vec![u16::from(b'a'); 2 * 1024 * 1024 + 8]),
         vec![],
         Duration::ZERO,
     );
     let s = next(&mut rx).await;
     assert!(s.oversized);
     assert_eq!(s.content.text, None);
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_html_rtf_and_png_are_read() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    set_raw(
+        Some("x".encode_utf16().collect()),
+        vec![
+            (
+                Format::named(HTML_FORMAT),
+                encode_cf_html(&bold_x()).unwrap(),
+            ),
+            (Format::named(RTF_FORMAT), encode_rtf_block(RTF)),
+            (Format::named(PNG_FORMAT), tiny_png()),
+        ],
+        Duration::ZERO,
+    );
+    let s = next(&mut rx).await;
+    assert_eq!(s.content.text.as_deref(), Some("x"));
+    let html = s.content.html.as_ref().expect("html read");
+    assert_eq!(&html.markup[html.fragment.clone()], "<b>x</b>");
+    assert_eq!(s.content.rtf.as_deref(), Some(RTF), "rtf without its NUL");
+    match &s.image {
+        Some(RawImage::Png(p)) => assert_eq!(trim_png(p), Some(&tiny_png()[..])),
+        other => panic!("expected a PNG image, got {other:?}"),
+    }
+    assert!(!s.image_oversized);
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_dib_is_read_when_there_is_no_png() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    // 2x2, 24 bpp, bottom-up, rows padded to 8 bytes.
+    let mut dib = Vec::new();
+    for v in [40u32, 2, 2] {
+        dib.extend_from_slice(&v.to_le_bytes());
+    }
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&24u16.to_le_bytes());
+    dib.resize(40, 0); // BI_RGB, no palette
+    let img = tiny_rgba();
+    let px = &img.pixels;
+    for row in [1usize, 0] {
+        for p in px[row * 8..row * 8 + 8].as_chunks::<4>().0 {
+            dib.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+        dib.extend_from_slice(&[0, 0]);
+    }
+    set_raw(
+        None,
+        vec![(Format::Std(CF_DIB.0 as u32), dib)],
+        Duration::ZERO,
+    );
+    let s = next(&mut rx).await;
+    assert_eq!(s.content.text, None);
+    match &s.image {
+        Some(RawImage::Dib(d)) => {
+            let img = dib_to_rgba(d).unwrap();
+            assert_eq!((img.width, img.height), (2, 2));
+            assert_eq!(img.pixels, tiny_rgba().pixels);
+        }
+        other => panic!("expected a DIB image, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn marked_local_content_skips_rich_formats() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    set_raw(
+        Some("x".encode_utf16().collect()),
+        vec![
+            (
+                Format::named(HTML_FORMAT),
+                encode_cf_html(&bold_x()).unwrap(),
+            ),
+            (Format::named(PNG_FORMAT), tiny_png()),
+            (
+                Format::named("CanIncludeInClipboardHistory"),
+                0u32.to_ne_bytes().to_vec(),
+            ),
+        ],
+        Duration::ZERO,
+    );
+    let s = next(&mut rx).await;
+    assert!(s.markers.history_disabled);
+    assert!(s.content.html.is_none() && s.image.is_none());
+}
+
+#[tokio::test]
+#[ignore]
+async fn remote_rich_write_sets_every_format() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    let o = OfferId([7; 16]);
+    cb.write_remote(o, &rich_content()).unwrap();
+    // Our own write: nothing but the text is read back.
+    let s = next(&mut rx).await;
+    assert_eq!(s.origin, Some(o));
+    assert!(s.content.html.is_none() && s.content.rtf.is_none() && s.image.is_none());
+
+    let text = read_raw(Format::Std(CF_UNICODETEXT.0 as u32)).expect("text");
+    assert!(text.starts_with(&[b'x', 0, 0, 0]));
+    let html = parse_cf_html(&read_raw(Format::named(HTML_FORMAT)).expect("html")).unwrap();
+    assert_eq!(&html.markup[html.fragment.clone()], "<b>x</b>");
+    let rtf = read_raw(Format::named(RTF_FORMAT)).expect("rtf");
+    assert!(rtf.starts_with(&encode_rtf_block(RTF)));
+    let png = read_raw(Format::named(PNG_FORMAT)).expect("png");
+    assert_eq!(trim_png(&png), Some(&tiny_png()[..]));
+    let dib = read_raw(Format::Std(CF_DIBV5.0 as u32)).expect("dibv5");
+    assert_eq!(
+        dib_to_rgba(&dib).unwrap().pixels,
+        decode_png(&tiny_png()).unwrap().pixels
+    );
+    let origin = read_raw(Format::named(ORIGIN_FORMAT)).expect("origin");
+    assert_eq!(origin[..16], o.0);
+    assert!(dword_zero("CanIncludeInClipboardHistory"));
+    assert!(dword_zero("CanUploadToCloudClipboard"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn expiry_keeps_received_image() {
+    let cb = WindowsClipboard::start().unwrap();
+    let o = OfferId([8; 16]);
+    cb.write_remote(o, &image_content(Some("t"))).unwrap();
+    assert!(cb.expire_text_if_origin(o).unwrap());
+    assert_eq!(read_raw(Format::Std(CF_UNICODETEXT.0 as u32)), None);
+    assert_eq!(read_raw(Format::named(HTML_FORMAT)), None);
+    let png = read_raw(Format::named(PNG_FORMAT)).expect("png kept");
+    assert_eq!(trim_png(&png), Some(&tiny_png()[..]));
+    assert!(
+        read_raw(Format::Std(CF_DIBV5.0 as u32)).is_some(),
+        "dibv5 kept"
+    );
+    let origin = read_raw(Format::named(ORIGIN_FORMAT)).expect("origin kept");
+    assert_eq!(origin[..16], o.0);
+    assert!(dword_zero("CanIncludeInClipboardHistory"));
+    assert!(dword_zero("CanUploadToCloudClipboard"));
+    // Nothing text-like is left: a second expiry touches nothing.
+    assert!(!cb.expire_text_if_origin(o).unwrap());
+}
+
+#[tokio::test]
+#[ignore]
+async fn expiry_of_image_only_content_touches_nothing() {
+    let cb = WindowsClipboard::start().unwrap();
+    let o = OfferId([9; 16]);
+    cb.write_remote(o, &image_content(None)).unwrap();
+    let before = seq();
+    assert!(!cb.expire_text_if_origin(o).unwrap());
+    assert!(!cb.expire_text_if_any_origin().unwrap());
+    assert_eq!(seq(), before);
+}
+
+#[tokio::test]
+#[ignore]
+async fn nothing_encodable_is_refused_without_touching_the_clipboard() {
+    let cb = WindowsClipboard::start().unwrap();
+    set_text_raw("mine", &[]);
+    let before = seq();
+    let junk = ClipboardContent {
+        text: None,
+        html: None,
+        rtf: None,
+        png: Some(b"junk".to_vec()),
+    };
+    let err = cb.write_remote(OfferId([1; 16]), &junk).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(seq(), before);
 }
