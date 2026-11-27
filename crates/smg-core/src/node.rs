@@ -49,7 +49,7 @@ use smg_proto::{
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, OfferId};
+use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, OfferId};
 use crate::config::Config;
 use crate::discovery::{DiscoveredPeer, Discovery};
 use crate::identity::{DeviceId, Identity};
@@ -329,7 +329,11 @@ impl Node {
 
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
-        tasks.spawn(forward_clipboard(snapshots, msg_tx.clone()));
+        tasks.spawn(forward_clipboard(
+            snapshots,
+            msg_tx.clone(),
+            clipboard.image_gate(),
+        ));
         tasks.spawn(clipboard_worker(
             Arc::clone(&clipboard),
             clip_rx,
@@ -1778,21 +1782,86 @@ async fn accept_loop(transport: Arc<Transport>, tx: mpsc::UnboundedSender<Msg>) 
     }
 }
 
+/// Releases the adapter's image gate when dropped: held alongside each snapshot that
+/// carries a raw image, so the gate is freed however that image goes (normalized,
+/// cancelled, superseded).
+struct ImagePermit(Option<Arc<ImageGate>>);
+
+impl ImagePermit {
+    fn of(gate: &Option<Arc<ImageGate>>, snapshot: &ClipboardSnapshot) -> Self {
+        Self(gate.clone().filter(|_| snapshot.image.is_some()))
+    }
+}
+
+impl Drop for ImagePermit {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.release();
+        }
+    }
+}
+
 /// Hands local snapshots to the central task, in order. A local image is first
-/// normalized to PNG on the blocking pool, one snapshot at a time: a later copy
-/// waits for it (bounded by the early abort of an image too large). Content with
-/// privacy markers or from our own writes is not normalized (the engine drops it).
+/// normalized to PNG on the blocking pool. Only the newest change matters (last
+/// copy wins): before an image is normalized, snapshots already queued behind it
+/// replace it, and one arriving during its normalization cancels it. A deferred
+/// snapshot (its image was not copied, see `ImageGate`) is dropped: the adapter
+/// reports that change again once the gate is released. Content with privacy markers
+/// or from our own writes is not normalized (the engine drops it).
 async fn forward_clipboard(
     mut snapshots: mpsc::UnboundedReceiver<ClipboardSnapshot>,
     tx: mpsc::UnboundedSender<Msg>,
+    gate: Option<Arc<ImageGate>>,
 ) {
-    while let Some(mut snapshot) = snapshots.recv().await {
+    let mut next = None;
+    loop {
+        let mut snapshot = match next.take() {
+            Some(s) => s,
+            None => match snapshots.recv().await {
+                Some(s) => s,
+                None => break,
+            },
+        };
+        let mut permit = ImagePermit::of(&gate, &snapshot);
+        if snapshot.needs_image_normalization() || snapshot.image_deferred {
+            while let Ok(newer) = snapshots.try_recv() {
+                // Superseded: its raw image is freed, then the gate.
+                drop((snapshot, permit));
+                permit = ImagePermit::of(&gate, &newer);
+                snapshot = newer;
+            }
+        }
+        if snapshot.image_deferred {
+            continue;
+        }
         if snapshot.needs_image_normalization() {
-            let job = tokio::task::spawn_blocking(move || {
-                let result = snapshot.normalize_image();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&cancel);
+            let mut job = tokio::task::spawn_blocking(move || {
+                let result = snapshot.normalize_image_with(&flag);
+                drop(permit); // the raw image is gone
                 (snapshot, result)
             });
-            match job.await {
+            let mut open = true;
+            let done = loop {
+                tokio::select! {
+                    done = &mut job => break Some(done),
+                    newer = snapshots.recv(), if open => match newer {
+                        Some(newer) => {
+                            cancel.store(true, Ordering::Relaxed);
+                            let _ = (&mut job).await; // soon; the image goes with it
+                            next = Some(newer);
+                            break None;
+                        }
+                        // No more changes: this one is still forwarded.
+                        None => open = false,
+                    },
+                }
+            };
+            let Some(done) = done else {
+                continue;
+            };
+            match done {
                 Ok((normalized, result)) => {
                     if let Err(kind) = result {
                         tracing::warn!(?kind, "local image not shared");
@@ -1808,6 +1877,7 @@ async fn forward_clipboard(
         } else {
             // Only drops a raw image that must not be shared (nothing is decoded).
             let _ = snapshot.normalize_image();
+            drop(permit);
         }
         if tx.send(Msg::Clip(snapshot)).is_err() {
             break;
@@ -2159,6 +2229,83 @@ mod tests {
         assert!(!big.push(hello_of(60 * 1024)), "byte bound");
         assert!(big.bytes <= MAX_EARLY_BYTES);
         assert_eq!(big.frames.len(), 4);
+    }
+
+    fn image_snapshot(seq: u32, side: u32, text: &str) -> ClipboardSnapshot {
+        use crate::clipboard::image::{rgba_to_dibv5, Rgba};
+        let img = Rgba {
+            width: side,
+            height: side,
+            pixels: [seq as u8, 2, 3, 255].repeat((side * side) as usize),
+        };
+        ClipboardSnapshot {
+            seq,
+            content: ClipboardContent::from_text(text),
+            image: Some(crate::clipboard::RawImage::Dib(rgba_to_dibv5(&img))),
+            ..Default::default()
+        }
+    }
+
+    fn forwarded(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Vec<ClipboardSnapshot> {
+        let mut out = vec![];
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Clip(s) = msg {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_of_queued_image_snapshots_is_normalized() {
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for seq in 1..=5 {
+            snaps_tx.send(image_snapshot(seq, 8, "t")).unwrap();
+        }
+        drop(snaps_tx);
+        forward_clipboard(snaps_rx, tx, None).await;
+        let out = forwarded(&mut rx);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, 5);
+        assert!(out[0].content.png.is_some() && out[0].image.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_newer_snapshot_cancels_the_image_being_normalized() {
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let fake = crate::clipboard::fake::FakeClipboard::new();
+        let gate = fake.image_gate().unwrap();
+        // The fake holds nothing here; the gate is taken as an adapter would.
+        assert!(gate.acquire_or_defer());
+        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, Some(gate.clone())));
+        // Very compressible: about 1.5 s to normalize unoptimized.
+        snaps_tx.send(image_snapshot(1, 3072, "img")).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = Instant::now();
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 2,
+                content: ClipboardContent::from_text("next"),
+                ..Default::default()
+            })
+            .unwrap();
+        let first = loop {
+            match rx.recv().await {
+                Some(Msg::Clip(s)) => break s,
+                Some(_) => {}
+                None => panic!("forwarder stopped"),
+            }
+        };
+        let lag = sent.elapsed();
+        assert_eq!(first.seq, 2, "the image was not cancelled");
+        assert!(lag < Duration::from_secs(1), "{lag:?}");
+        // The cancelled image released the gate.
+        assert!(gate.acquire_or_defer());
+        drop(snaps_tx);
+        forward.await.unwrap();
+        assert!(forwarded(&mut rx).is_empty());
     }
 
     #[tokio::test]

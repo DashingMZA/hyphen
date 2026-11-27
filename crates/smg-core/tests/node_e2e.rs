@@ -1268,17 +1268,78 @@ async fn text_after_oversized_image_still_flows() {
     pair(&a, &b).await;
     eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
     let mut a_events = a.events();
-    // Incompressible noise: its PNG is over the 2 MiB inline budget.
+    // Incompressible noise: its PNG is over the 2 MiB inline budget. (A copy made
+    // while it is normalized would replace it: the text is copied after the notice.)
     ca.copy(dib_snapshot(100, None, &noise_image(1024, 1024, 5)));
-    ca.copy_text("next");
     expect_event(&mut a_events, Duration::from_secs(5), |e| {
         *e == NodeEvent::Skipped(SkipReason::ImageTooLarge)
     })
     .await;
+    ca.copy_text("next");
     eventually(Duration::from_secs(2), || async {
         cb.current_text().as_deref() == Some("next")
     })
     .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cb.remote_writes(), 1);
+    assert!(cb.current().png.is_none());
+}
+
+/// Opaque single-color image: its PNG is tiny however large it is, so normalizing it
+/// is all CPU (about 1.5 s unoptimized at 3072 x 3072).
+fn flat_image(side: u32, shade: u8) -> Rgba {
+    Rgba {
+        width: side,
+        height: side,
+        pixels: [shade, 20, 30, 255].repeat((side * side) as usize),
+    }
+}
+
+#[tokio::test]
+async fn rapid_image_copies_hold_one_raw_image_and_the_last_one_wins() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    let images: Vec<Rgba> = (0..10).map(|i| flat_image(512, i * 10)).collect();
+    for (i, img) in images.iter().enumerate() {
+        ca.copy(dib_snapshot(100 + i as u32, Some("t"), img));
+    }
+    let last = images.last().unwrap().clone();
+    eventually(Duration::from_secs(5), || async {
+        cb.current()
+            .png
+            .as_deref()
+            .is_some_and(|p| decode_png(p).unwrap() == last)
+    })
+    .await;
+    // The gate let at most the first raw image and the newest one through (the
+    // others were reported deferred, without their image), so at most two were
+    // normalized and at most one was alive at a time.
+    let delivered = ca.images_delivered();
+    assert!(
+        (1..=2).contains(&delivered),
+        "{delivered} raw images delivered"
+    );
+}
+
+#[tokio::test]
+async fn text_copied_during_a_long_image_normalization_flows_at_once() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    ca.copy(dib_snapshot(100, None, &flat_image(3072, 1)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let copied = Instant::now();
+    ca.copy_text("next");
+    eventually(Duration::from_secs(3), || async {
+        cb.current_text().as_deref() == Some("next")
+    })
+    .await;
+    let lag = copied.elapsed();
+    assert!(lag < Duration::from_secs(1), "text took {lag:?}");
+    // The obsolete image was cancelled, never shared.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(cb.remote_writes(), 1);
     assert!(cb.current().png.is_none());

@@ -2,6 +2,8 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use zeroize::Zeroize;
@@ -218,6 +220,67 @@ pub struct ClipboardSnapshot {
     pub image: Option<RawImage>,
     /// An image is present but too large to be shared inline.
     pub image_oversized: bool,
+    /// An image is present but was not copied: another raw image was still alive (see
+    /// [`ImageGate`]). The change is read again once that image is released, so the
+    /// node drops this snapshot.
+    pub image_deferred: bool,
+}
+
+/// Source cap on raw local images, shared by an adapter and the node: at most one raw
+/// image is alive between them (copied, queued or being normalized; up to
+/// `MAX_DIB_BYTES` each). The adapter calls [`acquire_or_defer`](Self::acquire_or_defer)
+/// before copying an image block; the node calls [`release`](Self::release) once that
+/// raw image is gone. A change met while the gate is held is reported with
+/// `image_deferred` and no image, and `reread` runs at the next release so the adapter
+/// reads the clipboard again (its newest content then carries the image).
+pub struct ImageGate {
+    busy: AtomicBool,
+    deferred: AtomicBool,
+    reread: Box<dyn Fn() + Send + Sync>,
+}
+
+impl ImageGate {
+    pub fn new(reread: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            deferred: AtomicBool::new(false),
+            reread: Box::new(reread),
+        }
+    }
+
+    /// True: the caller may copy an image block and holds the gate until
+    /// [`release`](Self::release) (it releases at once if it ends up with no image).
+    /// False: another raw image is alive; the change is deferred and re-read later.
+    pub fn acquire_or_defer(&self) -> bool {
+        loop {
+            if self
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+            self.deferred.store(true, Ordering::SeqCst);
+            if self.busy.load(Ordering::SeqCst) {
+                // The holder sees `deferred` when it releases.
+                return false;
+            }
+            // Released meanwhile. Our flag still set: that release missed it, take it
+            // back and try again. Gone: that release consumed it and re-reads.
+            if !self.deferred.swap(false, Ordering::SeqCst) {
+                return false;
+            }
+        }
+    }
+
+    /// The raw image is gone: frees the gate and, if a change was deferred meanwhile,
+    /// asks the adapter to read the clipboard again.
+    pub fn release(&self) {
+        self.busy.store(false, Ordering::SeqCst);
+        if self.deferred.swap(false, Ordering::SeqCst) {
+            (self.reread)();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +302,12 @@ impl ClipboardSnapshot {
     /// for logging. A panic while normalizing drops only the image (`Invalid`): the
     /// other parts are still shared.
     pub fn normalize_image(&mut self) -> Result<(), image::ImageError> {
+        self.normalize_image_with(&AtomicBool::new(false))
+    }
+
+    /// [`normalize_image`](Self::normalize_image) that stops with `Cancelled` (image
+    /// dropped) soon after `cancel` is set.
+    pub fn normalize_image_with(&mut self, cancel: &AtomicBool) -> Result<(), image::ImageError> {
         let needed = self.needs_image_normalization();
         let Some(raw) = self.image.take() else {
             return Ok(());
@@ -252,7 +321,7 @@ impl ClipboardSnapshot {
             if PANIC_IN_NORMALIZE.with(std::cell::Cell::get) {
                 panic!("normalization panic (test hook)");
             }
-            image::normalize(raw)
+            image::normalize_cancellable(raw, cancel)
         }))
         .unwrap_or_else(|_| {
             tracing::error!("local image normalization panicked; image dropped");
@@ -289,6 +358,11 @@ pub trait Clipboard: Send + Sync + 'static {
     /// Same for content we wrote from any offer (origin tag present, whatever its
     /// value); a malformed tag cannot be re-applied, so such content is emptied.
     fn expire_text_if_any_origin(&self) -> io::Result<bool>;
+    /// The source cap on raw images this adapter honours, if any: the node releases
+    /// it once each raw image it received is gone.
+    fn image_gate(&self) -> Option<Arc<ImageGate>> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -422,6 +496,87 @@ mod tests {
         assert_eq!(result, Err(image::ImageError::Invalid));
         assert!(snap.image.is_none() && snap.content.png.is_none());
         assert_eq!(snap.content.text.as_deref(), Some("t"));
+    }
+
+    fn counting_gate() -> (ImageGate, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let rereads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r = rereads.clone();
+        let gate = ImageGate::new(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+        });
+        (gate, rereads)
+    }
+
+    #[test]
+    fn image_gate_lets_one_image_through_and_rereads_a_deferred_change() {
+        let (gate, rereads) = counting_gate();
+        assert!(gate.acquire_or_defer());
+        // A second image while the first is alive is deferred, not copied.
+        assert!(!gate.acquire_or_defer());
+        assert!(!gate.acquire_or_defer());
+        assert_eq!(rereads.load(Ordering::SeqCst), 0);
+        gate.release();
+        // One re-read for the deferred changes, and the gate is free again.
+        assert_eq!(rereads.load(Ordering::SeqCst), 1);
+        assert!(gate.acquire_or_defer());
+        gate.release();
+        assert_eq!(rereads.load(Ordering::SeqCst), 1, "nothing was deferred");
+        assert!(gate.acquire_or_defer());
+    }
+
+    #[test]
+    fn image_gate_never_loses_a_deferral_under_contention() {
+        // Adapter and node race: every deferred change is followed by a re-read
+        // or by a successful acquire.
+        let (gate, rereads) = counting_gate();
+        let gate = std::sync::Arc::new(gate);
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deferred_total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = {
+            let (gate, acquired, deferred_total) =
+                (gate.clone(), acquired.clone(), deferred_total.clone());
+            std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    if gate.acquire_or_defer() {
+                        acquired.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        deferred_total.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })
+        };
+        let node = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    gate.release();
+                }
+            })
+        };
+        adapter.join().unwrap();
+        node.join().unwrap();
+        gate.release();
+        // A pending deferral is always consumed by the last release.
+        assert!(!gate.deferred.load(Ordering::SeqCst));
+        if deferred_total.load(Ordering::SeqCst) > 0 {
+            assert!(rereads.load(Ordering::SeqCst) > 0);
+        }
+        assert!(acquired.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn cancelled_normalization_drops_the_image() {
+        let mut snap = ClipboardSnapshot {
+            content: ClipboardContent::from_text("t"),
+            image: Some(RawImage::Dib(vec![1, 2, 3])),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            snap.normalize_image_with(&cancel),
+            Err(image::ImageError::Cancelled)
+        );
+        assert!(snap.image.is_none() && snap.content.png.is_none() && !snap.image_oversized);
     }
 
     #[test]

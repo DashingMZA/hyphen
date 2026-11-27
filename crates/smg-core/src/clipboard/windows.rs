@@ -316,8 +316,9 @@ pub use imp::WindowsClipboard;
 
 #[cfg(windows)]
 mod imp {
-    use std::cell::OnceCell;
+    use std::cell::{Cell, OnceCell};
     use std::io;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
@@ -359,11 +360,14 @@ mod imp {
         parse_cf_html, parse_rtf_block, MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES,
     };
     use crate::clipboard::{
-        Clipboard, ClipboardContent, ClipboardSnapshot, Html, Markers, OfferId, RawImage,
+        Clipboard, ClipboardContent, ClipboardSnapshot, Html, ImageGate, Markers, OfferId, RawImage,
     };
 
     /// Posted to the window when a request is waiting in the channel.
     const WM_SMG_REQUEST: u32 = WM_APP + 1;
+    /// Posted by the image gate: a change was reported without its image (deferred),
+    /// read the clipboard again.
+    const WM_SMG_REREAD: u32 = WM_APP + 2;
 
     type Sink = Arc<Mutex<Option<UnboundedSender<ClipboardSnapshot>>>>;
 
@@ -438,6 +442,10 @@ mod imp {
         formats: Formats,
         sink: Sink,
         requests: mpsc::Receiver<Request>,
+        gate: Arc<ImageGate>,
+        /// Sequence number of the last change reported in full (not deferred): a
+        /// re-read finding it again has nothing new to report.
+        last_complete_seq: Cell<Option<u32>>,
     }
 
     thread_local! {
@@ -457,6 +465,7 @@ mod imp {
         sink: Sink,
         requests: Mutex<mpsc::Sender<Request>>,
         thread: Mutex<Option<JoinHandle<()>>>,
+        gate: Arc<ImageGate>,
     }
 
     impl WindowsClipboard {
@@ -466,9 +475,27 @@ mod imp {
             let (req_tx, req_rx) = mpsc::channel();
             let (init_tx, init_rx) = mpsc::channel::<io::Result<(isize, u32)>>();
             let thread_sink = sink.clone();
+            // The window exists only once the thread runs: the re-read hook learns it then.
+            let window = Arc::new(AtomicIsize::new(0));
+            let hook_window = window.clone();
+            let gate = Arc::new(ImageGate::new(move || {
+                let hwnd = hook_window.load(Ordering::SeqCst);
+                if hwnd != 0 {
+                    // SAFETY: posting to our window; fails cleanly once it is destroyed.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd as *mut _)),
+                            WM_SMG_REREAD,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }));
+            let thread_gate = gate.clone();
             let thread = std::thread::Builder::new()
                 .name("smg-clipboard".into())
-                .spawn(move || run_thread(thread_sink, req_rx, init_tx))?;
+                .spawn(move || run_thread(thread_sink, req_rx, init_tx, thread_gate))?;
             let (hwnd, thread_id) = match init_rx.recv() {
                 Ok(Ok(ids)) => ids,
                 Ok(Err(e)) => {
@@ -480,12 +507,14 @@ mod imp {
                     return Err(io::Error::other("clipboard thread exited during start"));
                 }
             };
+            window.store(hwnd, Ordering::SeqCst);
             Ok(Arc::new(Self {
                 hwnd,
                 thread_id,
                 sink,
                 requests: Mutex::new(req_tx),
                 thread: Mutex::new(Some(thread)),
+                gate,
             }))
         }
 
@@ -589,12 +618,19 @@ mod imp {
         fn expire_text_if_any_origin(&self) -> io::Result<bool> {
             self.call(|reply| Request::Clear { offer: None, reply })
         }
+
+        /// Held from the copy of an image block until the node releases that raw
+        /// image: at most one (up to `MAX_DIB_BYTES`) is alive at a time.
+        fn image_gate(&self) -> Option<Arc<ImageGate>> {
+            Some(self.gate.clone())
+        }
     }
 
     fn run_thread(
         sink: Sink,
         requests: mpsc::Receiver<Request>,
         init: mpsc::Sender<io::Result<(isize, u32)>>,
+        gate: Arc<ImageGate>,
     ) {
         let hwnd = match create_window() {
             Ok(hwnd) => hwnd,
@@ -620,6 +656,8 @@ mod imp {
                 formats,
                 sink,
                 requests,
+                gate,
+                last_complete_seq: Cell::new(None),
             });
         });
         // SAFETY: window created on this thread.
@@ -687,6 +725,18 @@ mod imp {
                 STATE.with(|s| {
                     if let Some(state) = s.get() {
                         on_update(state);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_SMG_REREAD => {
+                STATE.with(|s| {
+                    if let Some(state) = s.get() {
+                        // SAFETY: plain FFI query.
+                        let seq = unsafe { GetClipboardSequenceNumber() };
+                        if state.last_complete_seq.get() != Some(seq) {
+                            on_update(state);
+                        }
                     }
                 });
                 LRESULT(0)
@@ -872,8 +922,21 @@ mod imp {
         } else {
             (None, None)
         };
-        let (image, image_oversized) = if rich {
-            read_image(f.png)
+        // Source cap: while the node still holds the previous raw image, no other
+        // block (up to `MAX_DIB_BYTES`) is copied; the change is re-read on release.
+        let mut image_deferred = false;
+        let (image, image_oversized) = if rich && (available(f.png) || available(CF_DIBV5.0 as u32))
+        {
+            if state.gate.acquire_or_defer() {
+                let read = read_image(f.png);
+                if read.0.is_none() {
+                    state.gate.release();
+                }
+                read
+            } else {
+                image_deferred = true;
+                (None, false)
+            }
         } else {
             (None, false)
         };
@@ -891,6 +954,7 @@ mod imp {
             oversized,
             image,
             image_oversized,
+            image_deferred,
         };
         drop(_guard);
         let c = &snapshot.content;
@@ -908,10 +972,20 @@ mod imp {
                 RawImage::Png(b) | RawImage::Dib(b) => b.len(),
             }),
             image_oversized,
+            image_deferred,
             remote = snapshot.origin.is_some(),
             "clipboard change"
         );
-        let _ = sink.send(snapshot);
+        if !image_deferred {
+            state.last_complete_seq.set(Some(seq));
+        }
+        if let Err(unsent) = sink.send(snapshot) {
+            // Nobody will release this image: free the gate here.
+            if unsent.0.image.is_some() {
+                drop(unsent);
+                state.gate.release();
+            }
+        }
     }
 
     /// "HTML Format" block, if small enough and parsable. The clipboard must be open.

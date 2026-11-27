@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::io::{self, Cursor, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use png::{BitDepth, ColorType, Decoder, Encoder, Limits, Transformations};
 use zeroize::{Zeroize, Zeroizing};
@@ -41,6 +42,8 @@ pub enum ImageError {
     TooLarge,
     Unsupported,
     Invalid,
+    /// Stopped because a newer clipboard change made the image obsolete.
+    Cancelled,
 }
 
 /// 8-bit RGBA, straight alpha, rows top to bottom. Pixels are wiped on drop.
@@ -205,17 +208,19 @@ pub fn decode_png(png: &[u8]) -> Result<Rgba, ImageError> {
     })
 }
 
-/// In-memory sink that refuses any write past `max` bytes (and every write after that).
-struct BoundedWriter {
+/// In-memory sink that refuses any write past `max` bytes (and every write after that),
+/// and every write once `cancel` is set.
+struct BoundedWriter<'c> {
     buf: Vec<u8>,
     max: usize,
     /// Bytes offered to the writer up to and including the first refused write.
     seen: usize,
     overflowed: bool,
+    cancel: Option<&'c AtomicBool>,
 }
 
-impl BoundedWriter {
-    fn new(max: usize) -> Self {
+impl<'c> BoundedWriter<'c> {
+    fn new(max: usize, cancel: Option<&'c AtomicBool>) -> Self {
         Self {
             // Sized up front so growth does not leave unwiped copies behind (a larger
             // output can still reallocate once past the inline cap).
@@ -223,14 +228,22 @@ impl BoundedWriter {
             max,
             seen: 0,
             overflowed: false,
+            cancel,
         }
     }
 }
 
-impl Write for BoundedWriter {
+fn is_set(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
+impl Write for BoundedWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.overflowed {
             return Err(io::Error::other("png output limit"));
+        }
+        if is_set(self.cancel) {
+            return Err(io::Error::other("png encoding cancelled"));
         }
         self.seen = self.seen.saturating_add(data.len());
         if self
@@ -251,14 +264,20 @@ impl Write for BoundedWriter {
     }
 }
 
-impl Drop for BoundedWriter {
+impl Drop for BoundedWriter<'_> {
     fn drop(&mut self) {
         self.buf.zeroize();
     }
 }
 
+/// Encodes into `out`; `Cancelled` once its cancel flag is set (checked on every row
+/// and every output write: a very compressible image writes little).
 fn encode_png_into(img: &Rgba, out: &mut BoundedWriter) -> Result<(), ImageError> {
     check_rgba(img)?;
+    let cancel = out.cancel;
+    if is_set(cancel) {
+        return Err(ImageError::Cancelled);
+    }
     let opaque = img.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let result = (|| -> Result<(), png::EncodingError> {
         let mut encoder = Encoder::new(&mut *out, img.width, img.height);
@@ -274,6 +293,9 @@ fn encode_png_into(img: &Rgba, out: &mut BoundedWriter) -> Result<(), ImageError
             let row_len = img.width as usize * 4;
             let mut rgb = Zeroizing::new(Vec::with_capacity(img.width as usize * 3));
             for row in img.pixels.chunks_exact(row_len) {
+                if is_set(cancel) {
+                    return Err(png::EncodingError::from(io::Error::other("cancelled")));
+                }
                 if opaque {
                     rgb.clear();
                     for p in row.as_chunks::<4>().0 {
@@ -291,6 +313,7 @@ fn encode_png_into(img: &Rgba, out: &mut BoundedWriter) -> Result<(), ImageError
     match result {
         Ok(()) => Ok(()),
         Err(_) if out.overflowed => Err(ImageError::TooLarge),
+        Err(_) if is_set(cancel) => Err(ImageError::Cancelled),
         Err(_) => Err(ImageError::Invalid),
     }
 }
@@ -298,13 +321,26 @@ fn encode_png_into(img: &Rgba, out: &mut BoundedWriter) -> Result<(), ImageError
 /// `TooLarge` as soon as the output exceeds `max_len` (the encoder writes into a
 /// bounded writer that fails past the limit). Opaque images are encoded as RGB.
 pub fn encode_png(img: &Rgba, max_len: usize) -> Result<Vec<u8>, ImageError> {
-    let mut out = BoundedWriter::new(max_len);
+    encode_png_cancellable(img, max_len, None)
+}
+
+fn encode_png_cancellable(
+    img: &Rgba,
+    max_len: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, ImageError> {
+    let mut out = BoundedWriter::new(max_len, cancel);
     encode_png_into(img, &mut out)?;
     Ok(std::mem::take(&mut out.buf))
 }
 
 /// CF_DIB or CF_DIBV5 block to RGBA (see the module rules: 24/32 bpp, RGB masks only).
 pub fn dib_to_rgba(dib: &[u8]) -> Result<Rgba, ImageError> {
+    dib_to_rgba_cancellable(dib, None)
+}
+
+/// [`dib_to_rgba`], `Cancelled` once `cancel` is set (checked on every row).
+fn dib_to_rgba_cancellable(dib: &[u8], cancel: Option<&AtomicBool>) -> Result<Rgba, ImageError> {
     use ImageError::{Invalid, TooLarge, Unsupported};
 
     let header = le32(dib, 0).ok_or(Invalid)?;
@@ -379,7 +415,12 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<Rgba, ImageError> {
 
     let row_len = width as usize * 4;
     let mut pixels = vec![0u8; rgba_len(width, height).ok_or(Invalid)?];
+    let mut cancelled = false;
     for (y, out) in pixels.chunks_exact_mut(row_len).enumerate() {
+        if is_set(cancel) {
+            cancelled = true;
+            break;
+        }
         let stored = if top_down { y } else { height as usize - 1 - y };
         let start = offset + stored * stride;
         let src = &dib[start..start + width as usize * bytes_per_pixel];
@@ -394,6 +435,10 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<Rgba, ImageError> {
             o[2] = s[0];
             o[3] = if bytes_per_pixel == 4 { s[3] } else { 255 };
         }
+    }
+    if cancelled {
+        pixels.zeroize();
+        return Err(ImageError::Cancelled);
     }
     // An all-zero alpha channel means opaque whatever the compression (screenshots).
     let opaque = bits == 24
@@ -455,6 +500,19 @@ pub fn rgba_to_dibv5(img: &Rgba) -> Vec<u8> {
 /// PNG passes through trimmed (dimensions checked, not decoded); DIB is converted.
 /// Result <= MAX_INLINE_BYTES, else TooLarge.
 pub fn normalize(raw: RawImage) -> Result<Vec<u8>, ImageError> {
+    normalize_with(raw, None)
+}
+
+/// [`normalize`] that stops with `Cancelled` soon after `cancel` is set (a newer
+/// clipboard change made this image obsolete).
+pub fn normalize_cancellable(raw: RawImage, cancel: &AtomicBool) -> Result<Vec<u8>, ImageError> {
+    normalize_with(raw, Some(cancel))
+}
+
+fn normalize_with(raw: RawImage, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, ImageError> {
+    if is_set(cancel) {
+        return Err(ImageError::Cancelled);
+    }
     // `raw` wipes its bytes when it goes out of scope.
     match &raw {
         RawImage::Png(bytes) => {
@@ -472,8 +530,8 @@ pub fn normalize(raw: RawImage) -> Result<Vec<u8>, ImageError> {
             if bytes.len() > MAX_DIB_BYTES {
                 return Err(ImageError::TooLarge);
             }
-            let img = dib_to_rgba(bytes)?;
-            encode_png(&img, MAX_INLINE_BYTES)
+            let img = dib_to_rgba_cancellable(bytes, cancel)?;
+            encode_png_cancellable(&img, MAX_INLINE_BYTES, cancel)
         }
     }
 }
@@ -897,7 +955,7 @@ mod tests {
     fn encoding_stops_once_output_exceeds_limit() {
         let img = noise(1024, 99);
         let limit = 64 * 1024;
-        let mut out = BoundedWriter::new(limit);
+        let mut out = BoundedWriter::new(limit, None);
         assert_eq!(encode_png_into(&img, &mut out), Err(ImageError::TooLarge));
         // The encoder stopped at the first refused write: at most one IDAT chunk
         // (stream buffer plus chunk framing) was offered past the limit.
@@ -911,6 +969,58 @@ mod tests {
 
         let full = encode_png(&img, usize::MAX).unwrap();
         assert!(full.len() > limit);
+    }
+
+    fn flat(side: u32) -> Rgba {
+        Rgba {
+            width: side,
+            height: side,
+            pixels: [10u8, 20, 30, 255].repeat((side * side) as usize),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_normalization_stops_with_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let set = AtomicBool::new(true);
+        let dib = rgba_to_dibv5(&flat(64));
+        assert_eq!(
+            normalize_cancellable(RawImage::Dib(dib.clone()), &set),
+            Err(ImageError::Cancelled)
+        );
+        // The encoder's bounded writer refuses every write once cancelled.
+        let mut out = BoundedWriter::new(usize::MAX, Some(&set));
+        assert_eq!(
+            encode_png_into(&flat(64), &mut out),
+            Err(ImageError::Cancelled)
+        );
+        assert!(out.buf.is_empty());
+        // Not cancelled: same result as `normalize`.
+        let clear = AtomicBool::new(false);
+        assert_eq!(
+            normalize_cancellable(RawImage::Dib(dib.clone()), &clear),
+            normalize(RawImage::Dib(dib))
+        );
+
+        // Cancelled while it runs (a large, very compressible image: little output,
+        // so the per-row check is what stops it). The lag includes wiping the raw and
+        // decoded buffers, slow unoptimized: the image stays moderate.
+        let big = RawImage::Dib(rgba_to_dibv5(&flat(2048)));
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                flag.store(true, Ordering::SeqCst);
+                std::time::Instant::now()
+            })
+        };
+        let result = normalize_cancellable(big, &flag);
+        let stopped = std::time::Instant::now();
+        let set_at = setter.join().unwrap();
+        assert_eq!(result, Err(ImageError::Cancelled));
+        let lag = stopped.saturating_duration_since(set_at);
+        assert!(lag < std::time::Duration::from_millis(300), "{lag:?}");
     }
 
     #[test]

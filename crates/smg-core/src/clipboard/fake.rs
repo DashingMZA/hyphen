@@ -1,39 +1,59 @@
 //! In-memory clipboard for tests (feature `test-util`).
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use super::{Clipboard, ClipboardContent, ClipboardSnapshot, Markers, OfferId};
+use super::{Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, Markers, OfferId};
 
 struct State {
     seq: u32,
     content: ClipboardContent,
     origin: Option<OfferId>,
     remote_writes: usize,
+    /// The last `copy`, raw image included (what a re-read finds), if it is still
+    /// the clipboard content.
+    last_copy: Option<ClipboardSnapshot>,
+    /// The last local copy was reported with `image_deferred`: a re-read is due.
+    reread_due: bool,
+    images_delivered: usize,
     tx: UnboundedSender<ClipboardSnapshot>,
     rx: Option<UnboundedReceiver<ClipboardSnapshot>>,
 }
 
 /// Fake clipboard. Only one watcher is supported: `watch()` hands out the single
-/// receiver and panics if called a second time.
+/// receiver and panics if called a second time. Raw images honour an [`ImageGate`]
+/// like the Windows adapter: while one is alive, a copy with an image is delivered
+/// deferred (no image) and delivered again with it once the node releases the gate.
 pub struct FakeClipboard {
     state: Mutex<State>,
+    gate: Arc<ImageGate>,
 }
 
 impl FakeClipboard {
     pub fn new() -> Arc<Self> {
         let (tx, rx) = unbounded_channel();
-        Arc::new(Self {
-            state: Mutex::new(State {
-                seq: 0,
-                content: ClipboardContent::default(),
-                origin: None,
-                remote_writes: 0,
-                tx,
-                rx: Some(rx),
-            }),
+        Arc::new_cyclic(|me: &Weak<Self>| {
+            let me = me.clone();
+            Self {
+                state: Mutex::new(State {
+                    seq: 0,
+                    content: ClipboardContent::default(),
+                    origin: None,
+                    remote_writes: 0,
+                    last_copy: None,
+                    reread_due: false,
+                    images_delivered: 0,
+                    tx,
+                    rx: Some(rx),
+                }),
+                gate: Arc::new(ImageGate::new(move || {
+                    if let Some(me) = me.upgrade() {
+                        me.reread();
+                    }
+                })),
+            }
         })
     }
 
@@ -43,6 +63,8 @@ impl FakeClipboard {
         st.seq += 1;
         st.content = ClipboardContent::from_text(text);
         st.origin = None;
+        st.last_copy = None;
+        st.reread_due = false;
         let snapshot = ClipboardSnapshot {
             seq: st.seq,
             content: ClipboardContent::from_text(text),
@@ -52,14 +74,51 @@ impl FakeClipboard {
     }
 
     /// Simulates an arbitrary local copy (markers, owner, ...). The snapshot is delivered
-    /// as given and its `content` becomes the current clipboard state (a raw `image` is
-    /// delivered but not stored).
-    pub fn copy(&self, snapshot: ClipboardSnapshot) {
+    /// as given (but see the image gate) and its `content` becomes the current clipboard
+    /// state; a raw `image` is kept apart, for re-reads.
+    pub fn copy(&self, mut snapshot: ClipboardSnapshot) {
         let mut st = self.state.lock().unwrap();
         st.seq = snapshot.seq;
         st.content = snapshot.content.clone();
         st.origin = snapshot.origin;
+        st.last_copy = Some(snapshot.clone());
+        st.reread_due = false;
+        self.gate_image(&mut st, &mut snapshot);
         let _ = st.tx.send(snapshot);
+    }
+
+    /// Delivers the raw image only through the gate, else marks the snapshot deferred.
+    fn gate_image(&self, st: &mut State, snapshot: &mut ClipboardSnapshot) {
+        if snapshot.image.is_none() {
+            return;
+        }
+        if self.gate.acquire_or_defer() {
+            st.images_delivered += 1;
+        } else {
+            snapshot.image = None;
+            snapshot.image_deferred = true;
+            st.reread_due = true;
+        }
+    }
+
+    /// The node released the gate after a deferral: the current local copy is
+    /// delivered again, with its image if the gate lets it through.
+    fn reread(&self) {
+        let mut st = self.state.lock().unwrap();
+        if !st.reread_due {
+            return; // superseded by a later change, already delivered
+        }
+        st.reread_due = false;
+        let Some(mut snapshot) = st.last_copy.clone() else {
+            return;
+        };
+        self.gate_image(&mut st, &mut snapshot);
+        let _ = st.tx.send(snapshot);
+    }
+
+    /// Number of raw images handed to the watcher so far.
+    pub fn images_delivered(&self) -> usize {
+        self.state.lock().unwrap().images_delivered
     }
 
     /// Delivers `snapshot` to the watcher without touching the clipboard state: a late
@@ -103,6 +162,8 @@ impl Clipboard for FakeClipboard {
         st.seq += 1;
         st.content = content.clone();
         st.origin = Some(offer);
+        st.last_copy = None;
+        st.reread_due = false;
         st.remote_writes += 1;
         let snapshot = ClipboardSnapshot {
             seq: st.seq,
@@ -121,6 +182,10 @@ impl Clipboard for FakeClipboard {
 
     fn expire_text_if_any_origin(&self) -> io::Result<bool> {
         self.expire_text(None)
+    }
+
+    fn image_gate(&self) -> Option<Arc<ImageGate>> {
+        Some(self.gate.clone())
     }
 }
 
@@ -212,6 +277,49 @@ mod tests {
         });
         assert!(rx.try_recv().unwrap().image.is_some());
         assert_eq!(fake.current(), ClipboardContent::from_text("t"));
+    }
+
+    #[test]
+    fn a_second_image_waits_for_the_gate_then_is_read_again() {
+        use crate::clipboard::RawImage;
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        let img = |seq, b| ClipboardSnapshot {
+            seq,
+            content: ClipboardContent::from_text("t"),
+            image: Some(RawImage::Dib(vec![b; 4])),
+            ..Default::default()
+        };
+        fake.copy(img(1, 1));
+        fake.copy(img(2, 2));
+        fake.copy(img(3, 3));
+        let first = rx.try_recv().unwrap();
+        assert!(first.image.is_some() && !first.image_deferred);
+        for seq in [2, 3] {
+            let s = rx.try_recv().unwrap();
+            assert_eq!(s.seq, seq);
+            assert!(s.image.is_none() && s.image_deferred);
+        }
+        assert_eq!(fake.images_delivered(), 1);
+        // The node is done with the first image: the newest copy comes again, with
+        // its image, once.
+        drop(first);
+        fake.image_gate().unwrap().release();
+        let again = rx.try_recv().unwrap();
+        assert_eq!(again.seq, 3);
+        assert_eq!(again.image, Some(RawImage::Dib(vec![3; 4])));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(fake.images_delivered(), 2);
+        // A text copy supersedes a deferred image: no re-read after it.
+        fake.copy(img(4, 4));
+        fake.copy_text("later");
+        fake.image_gate().unwrap().release();
+        let rest: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(rest.iter().map(|s| s.seq).collect::<Vec<_>>(), vec![4, 5]);
+        assert!(
+            rest.iter().all(|s| s.image.is_none()),
+            "superseded image re-read"
+        );
     }
 
     #[test]
