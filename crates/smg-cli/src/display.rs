@@ -104,21 +104,23 @@ pub fn describe_error(error: &NodeError) -> String {
         NodeError::Pair(e) => match e {
             PairError::WrongCode => "Appairage refusé : code incorrect.".to_string(),
             PairError::Expired => {
-                "Appairage refusé : aucun code valide n'est ouvert sur cette machine (il a pu \
-                 expirer) ; demandez un nouveau code avec `add`."
+                "Appairage refusé : l'autre machine n'a aucun code valide ouvert (il a pu \
+                 expirer) ; sur l'autre machine, tapez `add` pour obtenir un nouveau code."
                     .to_string()
             }
             PairError::Revoked => REVOKED.to_string(),
             PairError::GroupFull => GROUP_FULL.to_string(),
             PairError::TooManyAttempts => {
-                "Appairage refusé : trop de tentatives, demandez un nouveau code avec `add`."
+                "Appairage refusé : trop de tentatives ; sur l'autre machine, tapez `add` pour \
+                 obtenir un nouveau code."
                     .to_string()
             }
             PairError::Protocol => "Appairage échoué : réponse inattendue.".to_string(),
             PairError::Io => "Appairage échoué : connexion impossible ou interrompue.".to_string(),
             PairError::Internal => {
                 "Appairage échoué : erreur interne sur la machine hôte (le code était correct). \
-                 Consultez ses journaux, puis demandez un nouveau code avec `add`."
+                 Consultez ses journaux, puis, sur l'autre machine, tapez `add` pour obtenir \
+                 un nouveau code."
                     .to_string()
             }
         },
@@ -127,6 +129,34 @@ pub fn describe_error(error: &NodeError) -> String {
         NodeError::Io(e) if is_unreadable_identity(e) => e.to_string(),
         NodeError::Io(e) => format!("Erreur : {e}"),
     }
+}
+
+/// Answer to `connect <addr>`: the address is always saved, but nothing is dialed
+/// before this machine belongs to a group.
+pub fn connect_message(addr: std::net::SocketAddr, in_group: bool) -> String {
+    if in_group {
+        format!("Adresse {addr} ajoutée, connexion en cours.")
+    } else {
+        format!(
+            "Adresse {addr} enregistrée. Pas encore de groupe : utilisez `join` ou `add` \
+             (la connexion se fera ensuite)."
+        )
+    }
+}
+
+/// `nearby` found nothing; `mdns` tells whether discovery is running at all.
+pub fn nearby_empty_message(mdns: bool) -> &'static str {
+    if mdns {
+        "Aucune machine détectée sur le réseau local."
+    } else {
+        "La découverte automatique est désactivée (option --no-mdns) : `nearby` ne trouve \
+         rien. Utilisez `join <ip:port> <code>` ou `connect <ip:port>`."
+    }
+}
+
+/// Reading the commands from the console failed: the program stops.
+pub fn stdin_error(error: &std::io::Error) -> String {
+    format!("Lecture des commandes impossible ({error}) : arrêt de smg.")
 }
 
 /// Extra advice after a failed `join`: no answer at all usually means the other
@@ -248,6 +278,53 @@ mod tests {
             |_| String::new(),
         );
         assert_eq!(joined, "xy a rejoint le groupe.");
+    }
+
+    #[test]
+    fn connect_without_group_says_to_join_or_add() {
+        let addr = "10.0.0.1:47600".parse().unwrap();
+        let alone = connect_message(addr, false);
+        assert!(
+            alone.contains("Pas encore de groupe : utilisez `join` ou `add`"),
+            "{alone}"
+        );
+        assert!(!alone.contains("connexion en cours"), "{alone}");
+        assert!(connect_message(addr, true).contains("connexion en cours"));
+    }
+
+    #[test]
+    fn nearby_explains_disabled_discovery() {
+        assert!(nearby_empty_message(false).contains("découverte automatique est désactivée"));
+        assert!(nearby_empty_message(false).contains("--no-mdns"));
+        assert_eq!(
+            nearby_empty_message(true),
+            "Aucune machine détectée sur le réseau local."
+        );
+    }
+
+    #[test]
+    fn joiner_errors_never_tell_the_joiner_to_run_add_itself() {
+        for e in [
+            PairError::Expired,
+            PairError::TooManyAttempts,
+            PairError::Internal,
+        ] {
+            let text = describe_error(&NodeError::Pair(e));
+            assert!(text.contains("sur l'autre machine"), "{text}");
+            assert!(
+                !text.contains("demandez un nouveau code avec `add`"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn stdin_error_is_french() {
+        let text = stdin_error(&std::io::Error::other("boom"));
+        assert!(
+            text.starts_with("Lecture des commandes impossible"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -18,24 +18,32 @@ use smg_core::store::{default_data_dir, DpapiProtector};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use zeroize::Zeroize;
 
 use crate::command::{
     is_confirmation, parse_command, resolve_join_target, resolve_revoke, Command,
 };
 use crate::display::{
-    describe_error, describe_event, format_code, format_peers, join_hint, safe_name, HELP,
-    INVALID_CONFIG, RESET_WARNING,
+    connect_message, describe_error, describe_event, format_code, format_peers, join_hint,
+    nearby_empty_message, safe_name, stdin_error, HELP, INVALID_CONFIG, RESET_WARNING,
 };
 
 /// Presse-papiers partagé entre PC Windows du réseau local (texte seul).
 #[derive(Parser, Debug)]
-#[command(name = "smg", version)]
+#[command(
+    name = "smg",
+    version,
+    disable_help_flag = true,
+    disable_version_flag = true,
+    help_template = "{about}\n\nUtilisation : {usage}\n\nOptions :\n{options}",
+    override_usage = "smg [OPTIONS]"
+)]
 struct Args {
     /// Dossier des données (par défaut : %LOCALAPPDATA%\ShareMyGlue)
     #[arg(long, value_name = "DOSSIER")]
     data_dir: Option<PathBuf>,
-    /// Port UDP d'écoute (remplace celui de config.toml ; défaut : 47600)
-    #[arg(long, value_name = "N")]
+    /// Port UDP d'écoute, 1 à 65535 (remplace celui de config.toml ; défaut : 47600)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     port: Option<u16>,
     /// Désactive la découverte automatique (mDNS)
     #[arg(long)]
@@ -43,6 +51,12 @@ struct Args {
     /// Journaux détaillés (niveau debug)
     #[arg(long)]
     verbose: bool,
+    /// Affiche cette aide
+    #[arg(short = 'h', long, action = clap::ArgAction::Help)]
+    help: Option<bool>,
+    /// Affiche la version
+    #[arg(short = 'V', long, action = clap::ArgAction::Version)]
+    version: Option<bool>,
 }
 
 pub fn run() -> ExitCode {
@@ -89,6 +103,7 @@ async fn main_async(args: Args) -> ExitCode {
         config.port = port;
     }
     let bind = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let mdns = !args.no_mdns;
     let device_name = config.device_name.clone();
 
     let clipboard = match WindowsClipboard::start() {
@@ -102,7 +117,7 @@ async fn main_async(args: Args) -> ExitCode {
         data_dir,
         config,
         bind,
-        mdns: !args.no_mdns,
+        mdns,
         protector: Arc::new(DpapiProtector),
         clipboard: Arc::clone(&clipboard) as Arc<dyn Clipboard>,
     })
@@ -123,30 +138,41 @@ async fn main_async(args: Args) -> ExitCode {
     println!("Tapez `help` pour la liste des commandes.");
 
     let printer = tokio::spawn(print_events(node.clone(), node.events()));
-    command_loop(&node).await;
+    let result = command_loop(&node, mdns).await;
 
+    let code = match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{}", stdin_error(&e));
+            ExitCode::FAILURE
+        }
+    };
     println!("Arrêt en cours...");
     printer.abort();
     node.shutdown().await;
     drop(clipboard);
-    ExitCode::SUCCESS
+    code
 }
 
-/// Reads commands until `quit`, end of input or Ctrl+C.
-async fn command_loop(node: &NodeHandle) {
+/// Reads commands until `quit`, end of input or Ctrl+C. A console read error is
+/// returned (the caller reports it and exits with a failure code).
+async fn command_loop(node: &NodeHandle, mdns: bool) -> std::io::Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut ctrl_c = pin!(tokio::signal::ctrl_c());
     let mut session = Session {
         node: node.clone(),
         nearby: Vec::new(),
         confirm_reset: false,
+        mdns,
     };
     loop {
         let line = tokio::select! {
             line = lines.next_line() => line,
-            _ = &mut ctrl_c => return,
+            _ = &mut ctrl_c => return Ok(()),
         };
-        let Ok(Some(line)) = line else { return };
+        let Some(mut line) = line? else {
+            return Ok(());
+        };
         // An empty answer to a confirmation cancels it.
         if line.trim().is_empty() && !session.confirm_reset {
             continue;
@@ -155,8 +181,10 @@ async fn command_loop(node: &NodeHandle) {
             keep = session.handle_line(&line) => keep,
             _ = &mut ctrl_c => false,
         };
+        // The line may hold a pairing code.
+        line.zeroize();
         if !keep_going {
-            return;
+            return Ok(());
         }
     }
 }
@@ -189,6 +217,8 @@ struct Session {
     nearby: Vec<DiscoveredPeer>,
     /// `reset-identity` was typed: the next line is its confirmation.
     confirm_reset: bool,
+    /// mDNS discovery runs (no `--no-mdns`).
+    mdns: bool,
 }
 
 impl Session {
@@ -229,7 +259,7 @@ impl Session {
             Command::Nearby => {
                 self.nearby = self.node.discovered().await;
                 if self.nearby.is_empty() {
-                    println!("Aucune machine détectée sur le réseau local.");
+                    println!("{}", nearby_empty_message(self.mdns));
                 }
                 for (i, peer) in self.nearby.iter().enumerate() {
                     let addr = peer
@@ -244,22 +274,28 @@ impl Session {
                     );
                 }
             }
-            Command::Join { target, code } => match resolve_join_target(&target, &self.nearby) {
-                Ok(addr) => match self.node.join(addr, &code).await {
-                    Ok(()) => println!("Groupe rejoint. Tapez `peers` pour voir les machines."),
-                    Err(e) => {
-                        println!("{}", describe_error(&e));
-                        if let Some(hint) = join_hint(&e) {
-                            println!("{hint}");
+            Command::Join { target, mut code } => {
+                match resolve_join_target(&target, &self.nearby) {
+                    Ok(addr) => match self.node.join(addr, &code).await {
+                        Ok(()) => {
+                            println!("Groupe rejoint. Tapez `peers` pour voir les machines.")
                         }
-                    }
-                },
-                Err(message) => println!("{message}"),
-            },
+                        Err(e) => {
+                            println!("{}", describe_error(&e));
+                            if let Some(hint) = join_hint(&e) {
+                                println!("{hint}");
+                            }
+                        }
+                    },
+                    Err(message) => println!("{message}"),
+                }
+                code.zeroize();
+            }
             Command::Peers => println!("{}", format_peers(&self.node.members().await)),
             Command::Connect(addr) => {
                 self.node.add_manual_peer(addr).await;
-                println!("Adresse {addr} ajoutée, connexion en cours.");
+                let in_group = !self.node.members().await.is_empty();
+                println!("{}", connect_message(addr, in_group));
             }
             Command::Revoke(prefix) => {
                 let members = self.node.members().await;
@@ -297,5 +333,34 @@ impl Session {
             Command::Quit => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn help_is_in_french() {
+        let help = Args::command().render_help().to_string();
+        for french in [
+            "Utilisation : smg",
+            "Options :",
+            "Affiche cette aide",
+            "Affiche la version",
+        ] {
+            assert!(help.contains(french), "{help}");
+        }
+        for english in ["Usage:", "Print help", "Print version"] {
+            assert!(!help.contains(english), "{help}");
+        }
+    }
+
+    #[test]
+    fn port_zero_is_refused() {
+        assert!(Args::try_parse_from(["smg", "--port", "0"]).is_err());
+        let args = Args::try_parse_from(["smg", "--port", "5000"]).unwrap();
+        assert_eq!(args.port, Some(5000));
     }
 }
