@@ -2104,3 +2104,42 @@ async fn an_immediate_write_waits_for_a_local_copy_being_prepared() {
     );
     assert_eq!(cb.on_demand_kind(), None);
 }
+
+#[tokio::test]
+async fn pausing_abandons_an_immediate_download() {
+    let ((_a, ca, _da), (b, cb, db)) = paired(immediat("b")).await;
+    let mut events = b.events();
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("big.bin");
+    std::fs::write(&file, noise_bytes(40 * 1024 * 1024, 29)).unwrap();
+    ca.copy_files(vec![file]);
+    eventually(Duration::from_secs(10), || async {
+        offer_folders(&db) == 1
+    })
+    .await;
+    b.set_paused(true).await;
+    eventually(Duration::from_secs(3), || async { offer_folders(&db) == 0 }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        b.downloads_done().await,
+        0,
+        "the download went on while paused"
+    );
+    assert_eq!(cb.remote_writes(), 0);
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(
+                ev,
+                NodeEvent::TransferFailed(_) | NodeEvent::ReceptionFailed { .. }
+            ),
+            "spurious failure notice: {ev:?}"
+        );
+    }
+    // After resume, a new copy arrives normally.
+    b.set_paused(false).await;
+    ca.copy_text("after");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("after")
+    })
+    .await;
+}

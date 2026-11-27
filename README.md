@@ -92,9 +92,9 @@ Des fichiers ou dossiers copiés dans l'Explorateur sur un PC se collent sur un 
 **Mode de transfert** (`file_transfer` dans `config.toml`) :
 
 - `"differe"` (par défaut) : rien n'est téléchargé à la copie ; Windows demande le contenu au moment où une application colle (rendu différé), et le collage attend le transfert (10 s au plus, sinon il échoue avec un message). Ouvrir Win+V ou faire un clic droit dans un dossier sans coller ne déclenche aucun téléchargement ;
-- `"immediat"` : les fichiers sont téléchargés dès la réception de la copie, puis posés dans le presse-papiers. À choisir si les essais du spike (`docs/superpowers/specs/2026-11-26-spike-results.md`) montrent des rendus sans collage ou un Explorateur figé jusqu'à 4 s pendant le collage.
+- `"immediat"` : les fichiers sont téléchargés dès la réception de la copie, puis posés dans le presse-papiers. À choisir si les essais du spike (`docs/superpowers/specs/2026-11-26-spike-results.md`) montrent des rendus sans collage ou un Explorateur figé jusqu'à 4 s pendant le collage. Rien n'est posé avant la fin du transfert (60 s au plus) ; si le transfert échoue, rien n'est posé et un message « Fichiers reçus non transférés : … » (ou « Image reçue non transférée : … ») le signale. Une copie faite entre-temps (sur ce PC ou sur un autre) l'emporte : le transfert en cours est abandonné, sans message. Le délai d'expiration du texte accompagnant une grande image ne part qu'au moment où texte et image sont posés.
 
-**Où vont les fichiers reçus.** Dans `%LOCALAPPDATA%\ShareMyGlue\recus\<identifiant de la copie>\`. Le collage dans l'Explorateur les copie de là vers le dossier choisi. Ce dossier est vidé quand une nouvelle copie remplace la précédente (sur ce PC ou sur un autre), et au plus tard 24 h après la réception.
+**Où vont les fichiers reçus.** Dans `%LOCALAPPDATA%\ShareMyGlue\recus\<identifiant de la copie>\`. Le collage dans l'Explorateur les copie de là vers le dossier choisi. Ce dossier est vidé quand une nouvelle copie remplace la précédente (sur ce PC ou sur un autre), et au plus tard 24 h après la réception. Exception : si vous copiez sur ce PC des fichiers reçus (pris dans `recus`) pour les renvoyer, le dossier dont ils viennent est conservé tant qu'ils sont proposés aux autres machines. Si cette copie mélange des fichiers de plusieurs dossiers reçus, aucun dossier n'est vidé à ce moment-là ; la purge des dossiers de plus de 24 h s'en charge ensuite.
 
 **Sécurité.** Chaque fichier reçu porte le Mark-of-the-Web (zone Internet, comme un téléchargement) : SmartScreen et le mode protégé d'Office s'appliquent. Les noms dangereux (`..`, chemins absolus, noms réservés comme `CON`, flux alternatifs) sont refusés, jamais réécrits.
 
@@ -115,7 +115,10 @@ Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60
 
 La mise en forme reçue (HTML, RTF) expire avec le texte. Une image reçue n'est pas effacée : ni au bout du délai, ni à l'arrêt de `smg`, ni au lancement suivant ; elle n'est pas non plus placée dans l'historique Windows. C'est vrai aussi d'une grande image transférée à la demande : quand le texte qui l'accompagne expire, l'image reste disponible au collage. Seule exception : à l'arrêt de `smg`, une image ou des fichiers reçus à la demande et pas encore collés sont retirés du presse-papiers, puisqu'ils ne pourraient plus être transférés. Les fichiers reçus n'expirent pas (seule la purge de `recus` les retire).
 
-Une machine encore en version précédente reçoit toujours le texte des copies (sans mise en forme ni image) ; une copie d'image seule ne lui est pas envoyée.
+Une machine encore en version précédente reçoit ce que sa version comprend :
+
+- version sans formats riches (protocole 1.1) : le texte des copies seulement (sans mise en forme ni image) ; une copie d'image seule ne lui est pas envoyée ;
+- version avec formats riches mais sans fichiers (protocole 1.2) : texte, HTML, RTF et images jusqu'à 2 Mio ; elle ne reçoit ni fichiers ni dossiers, ni grandes images (une copie de fichiers ne lui est pas envoyée ; d'une copie texte + grande image, elle ne reçoit que le texte).
 
 ## Tests manuels à faire
 
@@ -170,3 +173,8 @@ Certaines vérifications ne peuvent pas être automatisées (presse-papiers rée
    | Copier un fichier de 50 Mio sur A, le coller sur B en filaire puis en Wi-Fi ; noter le temps de collage | Le fichier est collé ; noter les deux temps |
    | Même transfert de 50 Mio comparé à `quic-echo` entre les deux PC | Débit d'au moins 80 % de celui de `quic-echo` |
    | Copier plus de 50 Mio, ou plus de 10 000 éléments, sur A | Copie refusée avec un message sur A ; rien n'arrive sur B |
+   | Sur A, compresser un fichier avec WOF (`compact /c /exe:xpress4k <fichier>`, sans droits administrateur sur ses propres fichiers), le copier, le coller sur B ; comparer `certutil -hashfile <fichier> SHA256` des deux côtés. Même essai avec un fichier dédupliqué si un volume avec la déduplication est disponible | Mêmes empreintes : le contenu réel est transféré, pas des zéros |
+   | Avec `text_expiry_secs = 10` sur B : copier sur A un texte et une capture 4K ensemble (par exemple depuis Word), attendre 15 s, coller dans Notepad puis dans Paint sur B ; faire l'essai dans les deux modes (en `"immediat"`, sur un réseau lent si possible, pour que le transfert dure plus que l'expiration) | Le texte n'est plus là ; l'image se colle |
+   | Mode `"immediat"` : copier un fichier de 50 Mio sur A, taper `pause` sur B pendant le transfert, puis `resume` | Rien n'est posé sur B pendant la pause ; aucun message d'erreur parasite ; une nouvelle copie après `resume` arrive normalement |
+   | Mode `"immediat"` : copier un fichier de 50 Mio sur A, puis copier du texte sur B pendant le transfert | Le texte copié sur B reste dans son presse-papiers (et arrive sur A) ; les fichiers ne sont pas posés par-dessus |
+   | Sur un compte au nom long (profil `C:\Users\<nom de 20 caractères ou plus>`), copier sur A un dossier dont le chemin relatif le plus long fait 160 caractères, le coller sur B dans un dossier lui-même profond | Le dossier est collé entier depuis `recus` (aucun fichier manquant, pas d'erreur de chemin trop long) |

@@ -1268,6 +1268,11 @@ impl State {
             }
             Cmd::SetPaused(paused, reply) => {
                 self.feed(SyncInput::SetPaused(paused));
+                // Pausing stops sharing: an immediate download in progress is
+                // abandoned (nothing is written while paused), silently.
+                if paused && self.remote.as_ref().is_some_and(|r| r.immediate) {
+                    self.remote = None;
+                }
                 let _ = reply.send(());
             }
             #[cfg(feature = "test-util")]
