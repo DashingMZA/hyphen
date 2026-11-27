@@ -77,12 +77,17 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest presented log accepted from a peer we do not know, checked before reading.
 const MAX_PRESENTATION_BYTES: usize = 1024 * 1024;
-/// Most connections of peers we do not know (yet) at once: awaiting their
-/// presentation or having it verified. Past it, new ones are closed at once with
-/// `CLOSE_NOT_MEMBER` (they retry later).
+/// Most incoming connections of peers we do not know (yet) at once, one per
+/// identity: awaiting their presentation or having it verified. Past it, new ones
+/// are closed at once with `CLOSE_NOT_MEMBER` (they retry later).
 const MAX_PRESENTING: usize = 4;
 /// Frames buffered per connection while its presentation is verified.
 const MAX_EARLY_FRAMES: usize = 8;
+/// Total bytes of those buffered frames, per connection.
+const MAX_EARLY_BYTES: usize = 256 * 1024;
+/// Largest frame accepted from a presenting peer before its `Hello` (its
+/// presentation itself is bounded by `MAX_PRESENTATION_BYTES`).
+const MAX_PRE_HELLO_FRAME_BYTES: usize = 64 * 1024;
 /// How long the final frame may take to reach a peer before a deliberate close;
 /// past it the connection is force-closed whatever the writer is doing.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -591,6 +596,36 @@ struct DialState {
     in_flight: bool,
 }
 
+/// Frames received while a presentation is verified, bounded in count and bytes.
+#[derive(Default)]
+struct EarlyFrames {
+    frames: Vec<Envelope>,
+    bytes: usize,
+}
+
+impl EarlyFrames {
+    /// Buffers `env`; `false` (nothing kept) once a bound would be exceeded.
+    fn push(&mut self, env: Envelope) -> bool {
+        let len = prost::Message::encoded_len(&env);
+        if self.frames.len() >= MAX_EARLY_FRAMES || self.bytes + len > MAX_EARLY_BYTES {
+            return false;
+        }
+        self.bytes += len;
+        self.frames.push(env);
+        true
+    }
+}
+
+/// Largest frame read next on a connection: a presenting peer is held to a small
+/// limit until its `Hello`.
+fn next_frame_limit(presentation: bool, hello_seen: bool) -> usize {
+    if presentation && !hello_seen {
+        MAX_PRE_HELLO_FRAME_BYTES
+    } else {
+        smg_proto::MAX_FRAME_LEN
+    }
+}
+
 struct ConnInfo {
     conn: Connection,
     /// Frames for the writer; bounded so a peer that stops reading is detected.
@@ -674,8 +709,9 @@ struct State {
     /// generation (see [`State::on_presentation`]).
     verifying: HashMap<u64, ConnInfo>,
     /// Frames that arrived on a connection while its presentation was verified,
-    /// replayed once it is accepted (bounded by `MAX_EARLY_FRAMES`).
-    early_frames: HashMap<u64, Vec<Envelope>>,
+    /// replayed once it is accepted (bounded by `MAX_EARLY_FRAMES` and
+    /// `MAX_EARLY_BYTES`).
+    early_frames: HashMap<u64, EarlyFrames>,
     /// Established connections in use, one per peer.
     peers: HashMap<DeviceId, ConnInfo>,
     /// Older established connections the peer dialed as well, kept open until
@@ -1190,7 +1226,7 @@ impl State {
         }
         self.pending.insert(info.gen, info);
         // Frames the peer sent meanwhile (typically its `Hello`), in order.
-        for env in early {
+        for env in early.frames {
             self.on_frame(peer, gen, env);
         }
     }
@@ -1294,9 +1330,14 @@ impl State {
         });
     }
 
-    /// Connections of unknown peers awaiting their presentation or its verdict.
-    fn presenting(&self) -> usize {
-        self.pending.values().filter(|c| !c.authorized).count() + self.verifying.len()
+    /// Incoming connections of unknown peers awaiting their presentation or its
+    /// verdict (our own dials are not counted).
+    fn presenting(&self) -> impl Iterator<Item = &ConnInfo> {
+        self.pending
+            .values()
+            .filter(|c| !c.authorized)
+            .chain(self.verifying.values())
+            .filter(|c| c.dial.is_none())
     }
 
     /// Registers an authenticated connection and starts its I/O task. A member
@@ -1310,12 +1351,16 @@ impl State {
         dial: Option<DialTarget>,
     ) {
         let authorized = self.membership.is_active(&peer);
-        // Incoming connections of unknown peers cost a verification each: bounded.
-        // (Our own dials are bounded by the dial schedule.)
-        if !authorized && dial.is_none() && self.presenting() >= MAX_PRESENTING {
-            tracing::debug!(peer = %peer.short(), "too many unknown peers presenting; refused");
-            conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
-            return;
+        // Incoming connections of unknown peers cost a verification each: bounded,
+        // one per identity so a single stranger cannot take every slot. (Our own
+        // dials are bounded by the dial schedule.)
+        if !authorized && dial.is_none() {
+            let same_peer = self.presenting().any(|c| c.peer == peer);
+            if same_peer || self.presenting().count() >= MAX_PRESENTING {
+                tracing::debug!(peer = %peer.short(), same_peer, "unknown peer presentation refused");
+                conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                return;
+            }
         }
         let gen = self.next_gen;
         self.next_gen += 1;
@@ -1351,12 +1396,12 @@ impl State {
     fn on_frame(&mut self, peer: DeviceId, gen: u64, env: Envelope) {
         if self.verifying.contains_key(&gen) {
             let early = self.early_frames.entry(gen).or_default();
-            if early.len() < MAX_EARLY_FRAMES {
-                early.push(env);
-            } else if let Some(info) = self.verifying.remove(&gen) {
-                tracing::debug!(peer = %peer.short(), "too many frames before acceptance");
+            if !early.push(env) {
                 self.early_frames.remove(&gen);
-                info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                if let Some(info) = self.verifying.remove(&gen) {
+                    tracing::debug!(peer = %peer.short(), "too much sent before acceptance");
+                    info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                }
             }
             return;
         }
@@ -1818,10 +1863,11 @@ async fn read_frames(
                 return 0;
             }
         }
+        let limit = next_frame_limit(presentation, hello_seen);
         frame = if hello_seen {
             read_frame(&mut recv).await
         } else {
-            match tokio::time::timeout_at(hello_deadline, read_frame(&mut recv)).await {
+            match tokio::time::timeout_at(hello_deadline, read_frame_max(&mut recv, limit)).await {
                 Ok(frame) => frame,
                 Err(_) => {
                     tracing::debug!(peer = %peer.short(), "no Hello in time");
@@ -1976,6 +2022,41 @@ async fn join_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hello_of(name_len: usize) -> Envelope {
+        Envelope {
+            body: Some(Body::Hello(Hello {
+                proto_major: 1,
+                proto_minor: 1,
+                device_name: "n".repeat(name_len),
+                clock: 0,
+            })),
+        }
+    }
+
+    #[test]
+    fn early_frames_are_bounded_in_count_and_bytes() {
+        let mut small = EarlyFrames::default();
+        for _ in 0..MAX_EARLY_FRAMES {
+            assert!(small.push(hello_of(1)));
+        }
+        assert!(!small.push(hello_of(1)), "count bound");
+        let mut big = EarlyFrames::default();
+        assert!(big.push(hello_of(60 * 1024)));
+        assert!(big.push(hello_of(60 * 1024)));
+        assert!(big.push(hello_of(60 * 1024)));
+        assert!(big.push(hello_of(60 * 1024)));
+        assert!(!big.push(hello_of(60 * 1024)), "byte bound");
+        assert!(big.bytes <= MAX_EARLY_BYTES);
+        assert_eq!(big.frames.len(), 4);
+    }
+
+    #[test]
+    fn presenting_peers_read_small_frames_until_hello() {
+        assert_eq!(next_frame_limit(true, false), MAX_PRE_HELLO_FRAME_BYTES);
+        assert_eq!(next_frame_limit(true, true), smg_proto::MAX_FRAME_LEN);
+        assert_eq!(next_frame_limit(false, false), smg_proto::MAX_FRAME_LEN);
+    }
 
     #[test]
     fn names_are_sanitized() {

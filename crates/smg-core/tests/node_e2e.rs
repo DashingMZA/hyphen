@@ -273,33 +273,92 @@ async fn stranger_is_rejected_before_any_data() {
     assert_eq!(ca.remote_writes(), 0);
 }
 
+/// Opens an incoming connection to `node` as `identity`, presenting nothing.
+async fn silent_conn(raw: &Transport, node: &NodeHandle) -> quinn::Connection {
+    raw.connect(node.local_addr(), Alpn::Sync, Some(node.device_id()))
+        .await
+        .unwrap()
+        .0
+}
+
+/// Waits (bounded) for `conn` to be closed and returns the close code.
+async fn closed_quickly(conn: &quinn::Connection) -> u32 {
+    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("connection kept open");
+    close_code(err)
+}
+
 #[tokio::test]
 async fn excess_unauthorized_connections_are_closed_at_once() {
     let (a, _ca, _da) = spawn("a").await;
     a.open_pairing().await.unwrap(); // a group: unknown peers may present
-    let stranger = Transport::bind(&Identity::generate("x"), localhost()).unwrap();
-    // Four strangers that never present hold every presentation slot...
+                                     // Four strangers that never present hold every presentation slot...
     let mut silent = Vec::new();
+    let mut raws = Vec::new();
     for _ in 0..4 {
-        let (conn, _) = stranger
-            .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
-            .await
-            .unwrap();
-        silent.push(conn);
+        let raw = Transport::bind(&Identity::generate("x"), localhost()).unwrap();
+        silent.push(silent_conn(&raw, &a).await);
+        raws.push(raw);
     }
     // ...so a fifth is closed right away, not after the 5 s presentation delay.
+    let fifth = Transport::bind(&Identity::generate("y"), localhost()).unwrap();
     let started = Instant::now();
-    let (conn, _) = stranger
-        .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
-        .await
-        .unwrap();
-    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
-        .await
-        .expect("fifth unauthorized connection kept open");
-    assert_eq!(close_code(err), CLOSE_NOT_MEMBER);
+    let conn = silent_conn(&fifth, &a).await;
+    assert_eq!(closed_quickly(&conn).await, CLOSE_NOT_MEMBER);
     assert!(started.elapsed() < Duration::from_secs(3));
     // The four silent ones are still open (until their own delay ends).
     assert!(silent.iter().all(|c| c.close_reason().is_none()));
+}
+
+#[tokio::test]
+async fn one_unknown_identity_holds_one_presentation_slot() {
+    let (a, _ca, _da) = spawn("a").await;
+    a.open_pairing().await.unwrap();
+    let stranger = Transport::bind(&Identity::generate("x"), localhost()).unwrap();
+    let first = silent_conn(&stranger, &a).await;
+    // Every further connection of the same identity is refused at once...
+    for _ in 0..3 {
+        let again = silent_conn(&stranger, &a).await;
+        assert_eq!(closed_quickly(&again).await, CLOSE_NOT_MEMBER);
+    }
+    assert!(first.close_reason().is_none());
+    // ...so another identity still gets a slot.
+    let other = Transport::bind(&Identity::generate("y"), localhost()).unwrap();
+    let conn = silent_conn(&other, &a).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(conn.close_reason().is_none(), "second identity refused");
+}
+
+#[tokio::test]
+async fn presenting_peer_cannot_send_a_large_frame_before_hello() {
+    let (a, _ca, da) = spawn("a").await;
+    a.open_pairing().await.unwrap();
+    // d is in a log signed by a, so its presentation is accepted.
+    let a_identity = Identity::load_or_create(da.path(), &PlainProtector, "a").unwrap();
+    let d = Identity::generate("d");
+    let mut log = Membership::load(da.path()).unwrap();
+    log.add(&a_identity, d.device_id(), "d", 10).unwrap();
+    let raw = Transport::bind(&d, localhost()).unwrap();
+    let conn = silent_conn(&raw, &a).await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    smg_proto::write_frame(&mut send, &sync_env(log.entries()))
+        .await
+        .unwrap();
+    // A Hello padded to 100 KiB: above the pre-Hello frame limit.
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 1,
+            device_name: "d".repeat(100 * 1024),
+            clock: 0,
+        })),
+    };
+    smg_proto::write_frame(&mut send, &hello).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("oversized pre-Hello frame accepted");
+    assert!(!connected_to(&a, d.device_id()).await);
 }
 
 #[tokio::test]
