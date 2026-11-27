@@ -475,14 +475,17 @@ impl Membership {
     ///    machine that is neither the founder nor the subject of any stored `Add`.
     ///    Dropping any set of them leaves the closure of step 1, the counted
     ///    revocations and the valid `Add`s unchanged, hence who is active;
-    /// 2. `Add`s, largest key first (the Genesis is always kept);
+    /// 2. the remaining invalid `Add`s, then the valid ones, each largest key
+    ///    first (the Genesis is always kept): a valid `Add` goes only once no
+    ///    invalid one is left;
     /// 3. once no `Add` is left to drop, the `Revoke`s of a known machine (the
     ///    founder or an `Add` subject), smallest key first.
     ///
     /// Ineffective entries are classified on the log before the cap. As long as
     /// effective entries fit, only step 1 runs and membership is unchanged by the
     /// cap. Steps 2 and 3 only bound a flood of effective entries (only signers
-    /// in the group can make them).
+    /// in the group can make them) and may then change membership: valid `Add`s
+    /// go last among `Add`s because step 1 relies on them for the paths it keeps.
     fn enforce_entry_cap(&mut self) {
         let mut excess = (self.entries.len() + 1).saturating_sub(MAX_ENTRIES);
         if excess == 0 {
@@ -526,18 +529,29 @@ impl Membership {
                 }
         };
         let ineffective_oldest_first = self.entries.iter().filter(|(k, p)| ineffective(k, p));
-        let adds_largest_first = self
+        let is_add = |p: &Parsed| matches!(p, Parsed::Add { .. });
+        let is_valid_add = |k: &EntryKey, p: &Parsed| match p {
+            Parsed::Add { subject, .. } => valid_adds.contains(&(k.signer, *subject)),
+            _ => false,
+        };
+        let invalid_adds_largest_first = self
             .entries
             .iter()
             .rev()
-            .filter(|(k, p)| matches!(p, Parsed::Add { .. }) && !ineffective(k, p));
+            .filter(|(k, p)| is_add(p) && !is_valid_add(k, p) && !ineffective(k, p));
+        let valid_adds_largest_first = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|(k, p)| is_valid_add(k, p) && !ineffective(k, p));
         let revokes_oldest_first = self
             .entries
             .iter()
             .filter(|(k, p)| matches!(p, Parsed::Revoke { .. }) && !ineffective(k, p));
         let mut surplus: Vec<EntryKey> = Vec::with_capacity(excess);
         for (key, _) in ineffective_oldest_first
-            .chain(adds_largest_first)
+            .chain(invalid_adds_largest_first)
+            .chain(valid_adds_largest_first)
             .chain(revokes_oldest_first)
         {
             if excess == 0 {
@@ -1340,6 +1354,72 @@ mod tests {
             active_set(&m),
             BTreeSet::from([a.device_id(), b.device_id()])
         );
+    }
+
+    #[test]
+    fn invalid_add_whose_subject_has_a_valid_path_goes_first() {
+        let (a, r, m, _) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let add_r_m = add_e(&r, &g, 3, &m); // invalid once r is revoked
+        let add_a_m = add_e(&a, &g, 7, &m); // valid path to m
+        let mut all = base.entries();
+        all.extend([
+            add_e(&a, &g, 2, &r),
+            add_r_m.clone(),
+            revoke_e(&a, &g, 4, &r, &[]),
+            add_a_m.clone(),
+            // m signs something, so r -> m is not dropped for "signs nothing".
+            revoke_of_raw(&m, &g, 8, [0x42; 32]),
+        ]);
+        // Exactly one entry over the cap, from an outsider (newer keys).
+        let outsider = Identity::generate("o");
+        let room = MAX_ENTRIES + 1 - all.len();
+        for i in 0..room as u64 {
+            let mut subject = [0x33; 32];
+            subject[..8].copy_from_slice(&i.to_be_bytes());
+            all.push(revoke_of_raw(&outsider, &g, 100 + i, subject));
+        }
+        let before = Membership::from_entries(all.clone());
+        let log = before.entries();
+        assert_eq!(log.len(), MAX_ENTRIES);
+        // The oldest ineffective entry is r -> m: m stays in A through a -> m.
+        assert!(!log.contains(&add_r_m), "r -> m kept");
+        assert!(log.contains(&add_a_m));
+        assert!(before.is_active(&m.device_id()));
+    }
+
+    #[test]
+    fn invalid_adds_go_before_valid_ones_when_effective_entries_overflow() {
+        let (a, r, m, x) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let add_a_m = add_e(&a, &g, 1_000_000_000, &m); // valid, the largest key
+        let revoke_x = revoke_e(&m, &g, 6, &x, &[]);
+        let mut all = base.entries();
+        all.extend([
+            add_e(&a, &g, 2, &r),
+            add_e(&a, &g, 3, &x),
+            add_e(&r, &g, 4, &m),
+            revoke_e(&a, &g, 5, &r, &[]),
+            add_a_m.clone(),
+            revoke_x.clone(),
+        ]);
+        // r (revoked) adds machines that each sign one Add: r -> s is invalid
+        // but not safe to drop (s signs something, no valid path to s), and
+        // s -> z is valid. Nothing here is ineffective but r -> m.
+        let z = Identity::generate("z");
+        for i in 0..520u64 {
+            let s = Identity::generate("s");
+            all.push(add_e(&r, &g, 100 + i, &s));
+            all.push(add_e(&s, &g, 100 + i, &z));
+        }
+        let capped = Membership::from_entries(all);
+        assert_eq!(capped.entries().len(), MAX_ENTRIES);
+        assert!(capped.entries().contains(&add_a_m), "valid a -> m dropped");
+        assert!(capped.entries().contains(&revoke_x));
+        assert!(!capped.is_active(&x.device_id()), "x reactivated");
+        assert!(capped.is_active(&m.device_id()));
     }
 
     #[test]
