@@ -11,6 +11,7 @@ ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "alloc", "zeroize"] }
 getrandom = "0.4.3"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 mdns-sd = "0.22.0"
+png = { version = "0.18.1", default-features = false }
 prost = { workspace = true }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "crypto"] }

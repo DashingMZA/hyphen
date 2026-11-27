@@ -9,6 +9,7 @@ use zeroize::Zeroize;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
 pub mod html;
+pub mod image;
 pub mod windows;
 
 /// Identifier of an offer (16 random bytes).
@@ -59,11 +60,27 @@ pub fn is_rtf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"{\\rtf") && !bytes.contains(&0)
 }
 
-/// Raw local image bytes as read from the clipboard, before normalization.
+/// Raw local image bytes as read from the clipboard, before normalization. Wiped on
+/// drop (the variants cannot be moved out: borrow them).
 #[derive(Clone, PartialEq)]
 pub enum RawImage {
     Png(Vec<u8>),
     Dib(Vec<u8>),
+}
+
+impl RawImage {
+    /// Zeroes and empties the bytes.
+    pub fn wipe(&mut self) {
+        match self {
+            RawImage::Png(b) | RawImage::Dib(b) => b.zeroize(),
+        }
+    }
+}
+
+impl Drop for RawImage {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 impl fmt::Debug for RawImage {
@@ -192,6 +209,32 @@ pub struct ClipboardSnapshot {
     pub image: Option<RawImage>,
     /// An image is present but too large to be shared inline.
     pub image_oversized: bool,
+}
+
+impl ClipboardSnapshot {
+    /// Moves `image` into `content.png` via `normalize`. Content tagged with an origin or
+    /// carrying privacy markers is never normalized (the raw image is just dropped).
+    /// `TooLarge` sets `image_oversized`; other errors drop the image and are returned
+    /// for logging.
+    pub fn normalize_image(&mut self) -> Result<(), image::ImageError> {
+        let Some(raw) = self.image.take() else {
+            return Ok(());
+        };
+        if self.origin.is_some() || self.markers.any() {
+            return Ok(());
+        }
+        match image::normalize(raw) {
+            Ok(png) => {
+                self.content.png = Some(png);
+                Ok(())
+            }
+            Err(image::ImageError::TooLarge) => {
+                self.image_oversized = true;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 pub trait Clipboard: Send + Sync + 'static {
