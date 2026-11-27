@@ -217,7 +217,9 @@ struct BoundedWriter {
 impl BoundedWriter {
     fn new(max: usize) -> Self {
         Self {
-            buf: Vec::new(),
+            // Sized up front so growth does not leave unwiped copies behind (a larger
+            // output can still reallocate once past the inline cap).
+            buf: Vec::with_capacity(max.min(MAX_INLINE_BYTES)),
             max,
             seen: 0,
             overflowed: false,
@@ -393,9 +395,10 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<Rgba, ImageError> {
             o[3] = if bytes_per_pixel == 4 { s[3] } else { 255 };
         }
     }
+    // An all-zero alpha channel means opaque whatever the compression (screenshots).
     let opaque = bits == 24
         || (bitfields && alpha_mask == 0)
-        || (!bitfields && pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+        || pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
     if opaque {
         pixels
             .as_chunks_mut::<4>()
@@ -410,13 +413,15 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<Rgba, ImageError> {
     })
 }
 
-/// Bottom-up 32 bpp `BI_BITFIELDS` DIBV5 (sRGB). `img` must be valid (allowed
-/// dimensions, `pixels.len() == 4 * width * height`); otherwise only the header is
-/// written.
+/// Bottom-up 32 bpp `BI_BITFIELDS` DIBV5 (sRGB). An invalid `img` (dimensions not
+/// allowed, or `pixels.len() != 4 * width * height`) yields an empty `Vec`, never a
+/// malformed DIB; callers treat an empty block as "nothing to write".
 pub fn rgba_to_dibv5(img: &Rgba) -> Vec<u8> {
-    let valid = check_rgba(img).is_ok();
+    if check_rgba(img).is_err() {
+        return Vec::new();
+    }
     let row_len = img.width as usize * 4;
-    let image_len = if valid { img.pixels.len() } else { 0 };
+    let image_len = img.pixels.len();
     let mut d = Vec::with_capacity(DIBV5_HEADER + image_len);
     let put = |d: &mut Vec<u8>, v: u32| d.extend_from_slice(&v.to_le_bytes());
     put(&mut d, DIBV5_HEADER as u32);
@@ -439,11 +444,9 @@ pub fn rgba_to_dibv5(img: &Rgba) -> Vec<u8> {
         put(&mut d, 0); // profile data, profile size, reserved
     }
     debug_assert_eq!(d.len(), DIBV5_HEADER);
-    if valid {
-        for row in img.pixels.chunks_exact(row_len).rev() {
-            for p in row.as_chunks::<4>().0 {
-                d.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
-            }
+    for row in img.pixels.chunks_exact(row_len).rev() {
+        for p in row.as_chunks::<4>().0 {
+            d.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
         }
     }
     d
@@ -519,6 +522,10 @@ mod tests {
                 .0
                 .iter_mut()
                 .for_each(|p| p[3] = 255);
+        }
+        // An all-zero alpha channel reads back from a DIB as opaque: keep one non-zero.
+        if pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            pixels[3] = 1;
         }
         Rgba {
             width,
@@ -729,6 +736,47 @@ mod tests {
         let alpha =
             dib_to_rgba(&dib32(2, 1, 6, &with_alpha, &[1, 2, 3, 0x80, 4, 5, 6, 0])).unwrap();
         assert_eq!(alpha.pixels, vec![3, 2, 1, 0x80, 6, 5, 4, 0]);
+
+        // All-zero alpha is opaque for every compression, including a real alpha mask.
+        let zero_px = [1, 2, 3, 0, 4, 5, 6, 0];
+        let opaque = vec![3, 2, 1, 255, 6, 5, 4, 255];
+        let alpha_fields = dib_to_rgba(&dib32(2, 1, 6, &with_alpha, &zero_px)).unwrap();
+        assert_eq!(alpha_fields.pixels, opaque);
+        let mut v5 = bmi(124, 2, 1, 32, 3);
+        for (i, m) in with_alpha.iter().enumerate() {
+            v5[40 + 4 * i..44 + 4 * i].copy_from_slice(&m.to_le_bytes());
+        }
+        v5.extend_from_slice(&zero_px);
+        assert_eq!(dib_to_rgba(&v5).unwrap().pixels, opaque);
+    }
+
+    #[test]
+    fn invalid_rgba_gives_no_dib() {
+        let short = Rgba {
+            width: 2,
+            height: 2,
+            pixels: vec![0; 15],
+        };
+        assert!(rgba_to_dibv5(&short).is_empty());
+        let zero = Rgba {
+            width: 0,
+            height: 1,
+            pixels: vec![],
+        };
+        assert!(rgba_to_dibv5(&zero).is_empty());
+        let wide = Rgba {
+            width: MAX_IMAGE_DIMENSION + 1,
+            height: 1,
+            pixels: vec![0; 4 * (MAX_IMAGE_DIMENSION as usize + 1)],
+        };
+        assert!(rgba_to_dibv5(&wide).is_empty());
+        let huge = Rgba {
+            width: u32::MAX,
+            height: 1,
+            pixels: vec![],
+        };
+        assert!(rgba_to_dibv5(&huge).is_empty());
+        assert_eq!(encode_png(&short, usize::MAX), Err(ImageError::Invalid));
     }
 
     #[test]
