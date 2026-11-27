@@ -358,12 +358,7 @@ impl Node {
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let engine = SyncEngine::new(SyncConfig {
-            me,
-            text_expiry: config.text_expiry(),
-            excluded_apps: config.excluded_apps.clone(),
-            immediate_transfers: config.file_transfer == FileTransfer::Immediat,
-        });
+        let engine = SyncEngine::new(SyncConfig::from_config(me, &config));
 
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));

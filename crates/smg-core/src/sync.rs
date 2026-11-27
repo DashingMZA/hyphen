@@ -4,7 +4,7 @@
 //! `now` argument. The single side effect is drawing random offer ids (if the OS
 //! generator fails, the local copy is not shared and a warning is logged).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use crate::clipboard::image::{dimensions_allowed, png_dimensions};
 use crate::clipboard::{
     is_rtf, wiped_bytes, ClipboardContent, ClipboardSnapshot, Html, LargePng, OfferId,
 };
-use crate::config::MAX_INLINE_BYTES;
+use crate::config::{Config, FileTransfer, MAX_INLINE_BYTES};
 use crate::identity::DeviceId;
 use crate::transfer::manifest::{FileManifest, ManifestError};
 use crate::transfer::source::{FilesRefusal, LocalFiles};
@@ -42,6 +42,27 @@ pub struct SyncConfig {
     /// downloaded, so its text expiry is armed then (`WriteStarting`), not at
     /// reception: a download longer than the expiry would otherwise lose the offer.
     pub immediate_transfers: bool,
+    /// Share text only: a local copy offers its text alone (nothing else is shared),
+    /// a remote offer is reduced to its text.
+    pub text_only: bool,
+    /// Files and on-demand images above this are refused on both sides (<= MAX_TRANSFER_BYTES).
+    pub max_transfer_bytes: u64,
+    /// Offers from these peers are ignored entirely (no effect, no clock change).
+    pub disabled_peers: HashSet<DeviceId>,
+}
+
+impl SyncConfig {
+    pub fn from_config(me: DeviceId, c: &Config) -> SyncConfig {
+        SyncConfig {
+            me,
+            text_expiry: c.text_expiry(),
+            excluded_apps: c.excluded_apps.clone(),
+            immediate_transfers: c.file_transfer == FileTransfer::Immediat,
+            text_only: c.text_only,
+            max_transfer_bytes: c.file_cap_bytes().min(MAX_TRANSFER_BYTES),
+            disabled_peers: c.disabled_peer_ids(),
+        }
+    }
 }
 
 pub enum SyncInput {
@@ -151,11 +172,18 @@ impl fmt::Debug for RemoteParts {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SkipReason {
     TooLarge,
-    /// A local image was not shared: over `MAX_TRANSFER_BYTES` (smaller ones beyond
-    /// the inline budget are sent on demand).
+    /// A local image was not shared: over the user cap (`max_transfer_bytes`; smaller
+    /// ones beyond the inline budget are sent on demand).
     ImageTooLarge,
-    /// A local file copy was not shared: over `MAX_TRANSFER_BYTES` or `MAX_ENTRIES`.
+    /// A local file copy was not shared: over the user cap (`max_transfer_bytes`) or
+    /// `MAX_ENTRIES`.
     FilesTooLarge,
+    /// A local copy was not shared: text-only mode and nothing but text is shared
+    /// (files, or no text).
+    TextOnly,
+    /// A received file list or image reference is over the user cap
+    /// (`max_transfer_bytes`, below the protocol cap).
+    OverUserCap,
     /// A local file copy was not shared: a link, a name or path that cannot be sent,
     /// or an unreadable file.
     FilesUnsupported,
@@ -307,6 +335,13 @@ impl SyncEngine {
         }
     }
 
+    /// Replaces the settings, keeps clock, current offer, rate windows and serving state.
+    /// Panics in debug if `cfg.me` differs.
+    pub fn reconfigure(&mut self, cfg: SyncConfig) {
+        debug_assert!(cfg.me == self.cfg.me, "reconfigure cannot change identity");
+        self.cfg = cfg;
+    }
+
     /// Current logical clock (sent in our `Hello`).
     pub fn clock(&self) -> u64 {
         self.clock
@@ -410,7 +445,28 @@ impl SyncEngine {
         {
             return vec![];
         }
+        if self.cfg.text_only {
+            if snapshot.files.is_some() || snapshot.file_drop.is_some() {
+                return vec![SyncEffect::Notify(SkipReason::TextOnly)];
+            }
+            if !snapshot.oversized && snapshot.content.text.as_deref().is_none_or(str::is_empty) {
+                return vec![SyncEffect::Notify(SkipReason::TextOnly)];
+            }
+            // Only the text is offered: every other part is wiped now.
+            let content = &mut snapshot.content;
+            drop(ClipboardContent {
+                text: None,
+                html: content.html.take(),
+                rtf: content.rtf.take(),
+                png: content.png.take(),
+            });
+            snapshot.large_png = None;
+            snapshot.image_oversized = false;
+        }
         match snapshot.files.take() {
+            Some(Ok(local)) if local.manifest.total_bytes() > self.cfg.max_transfer_bytes => {
+                return vec![SyncEffect::Notify(SkipReason::FilesTooLarge)];
+            }
             Some(Err(FilesRefusal::TooLarge)) => {
                 return vec![SyncEffect::Notify(SkipReason::FilesTooLarge)];
             }
@@ -462,9 +518,9 @@ impl SyncEngine {
         let (on_demand, over_cap) = if content.png.is_some() {
             (None, false)
         } else if let Some(large) = large {
-            on_demand_image(large)
+            on_demand_image(large, self.cfg.max_transfer_bytes)
         } else if let Some(png) = pushed_out {
-            pushed_out_image(png)
+            pushed_out_image(png, self.cfg.max_transfer_bytes)
         } else {
             (None, false)
         };
@@ -530,11 +586,32 @@ impl SyncEngine {
         now: Instant,
         wall_ms: u64,
     ) -> Vec<SyncEffect> {
+        // Sharing with this peer is switched off: as if the offer never arrived (no
+        // clock change, no rate-window entry, no notification).
+        if self.cfg.disabled_peers.contains(&from) {
+            wipe_content(content_from_offer(&mut offer));
+            return vec![];
+        }
+        if self.cfg.text_only {
+            let reduced = downgrade_offer(&offer);
+            wipe_content(content_from_offer(&mut offer));
+            match reduced {
+                Some(reduced) => offer = reduced,
+                None => {
+                    // Nothing we share: ignored, but it still orders our next copy.
+                    if !clock_too_far(offer.clock, wall_ms) {
+                        self.clock = self.clock.max(offer.clock);
+                    }
+                    return vec![];
+                }
+            }
+        }
         // Text, HTML and RTF are moved out first (no copy), so each refusal path below
         // wipes them. The PNG stays in the wire offer until the offer is accepted: it
         // is checked in place and copied only to be written.
         let mut content = content_from_offer(&mut offer);
-        let (id, parts) = match validate_remote(from, &offer, &content, wall_ms) {
+        let cap = self.cfg.max_transfer_bytes;
+        let (id, parts) = match validate_remote(from, &offer, &content, cap, wall_ms) {
             Ok(valid) => valid,
             Err(reason) => {
                 wipe_content(content);
@@ -693,11 +770,13 @@ pub fn downgrade_offer(offer: &Offer) -> Option<Offer> {
 /// `content` (the PNG is still in `offer` and is checked in place, without a copy).
 /// Returns the id and the validated on-demand parts. An offer with files carries
 /// nothing else, and a PNG excludes an image reference. Every `Malformed` check comes
-/// before the size checks.
+/// before the size checks; on-demand parts over the user `cap` (but within the
+/// protocol cap) are `OverUserCap`.
 fn validate_remote(
     from: DeviceId,
     offer: &Offer,
     content: &ClipboardContent,
+    cap: u64,
     wall_ms: u64,
 ) -> Result<([u8; 16], RemoteParts), SkipReason> {
     let malformed = SkipReason::Malformed(from);
@@ -727,6 +806,11 @@ fn validate_remote(
         Some(Err(_)) => return Err(SkipReason::TooLarge),
         None => None,
     };
+    if files.as_ref().is_some_and(|m| m.total_bytes() > cap)
+        || image.as_ref().is_some_and(|i| i.size > cap)
+    {
+        return Err(SkipReason::OverUserCap);
+    }
     Ok((id, RemoteParts { files, image }))
 }
 
@@ -815,9 +899,9 @@ fn discard_invalid_local_parts(content: &mut ClipboardContent) {
 
 /// A large local image to offer on demand, checked as a peer will check its reference
 /// (an invalid one is dropped: the whole offer would be refused). The flag is true when
-/// it is over `MAX_TRANSFER_BYTES` (the user is told).
-fn on_demand_image(large: LargePng) -> (Option<LargePng>, bool) {
-    if large.image.size > MAX_TRANSFER_BYTES {
+/// it is over `cap` (the user cap, at most `MAX_TRANSFER_BYTES`; the user is told).
+fn on_demand_image(large: LargePng, cap: u64) -> (Option<LargePng>, bool) {
+    if large.image.size > cap.min(MAX_TRANSFER_BYTES) {
         return (None, true);
     }
     let valid = large.png.len() as u64 == large.image.size
@@ -830,8 +914,9 @@ fn on_demand_image(large: LargePng) -> (Option<LargePng>, bool) {
 }
 
 /// An inline PNG pushed out of the budget, offered on demand instead (its hash is
-/// computed here). Over `MAX_TRANSFER_BYTES` it is wiped and the flag is true.
-fn pushed_out_image(mut png: Vec<u8>) -> (Option<LargePng>, bool) {
+/// computed here). Over `cap` (at most `MAX_TRANSFER_BYTES`) it is wiped and the flag
+/// is true.
+fn pushed_out_image(mut png: Vec<u8>, cap: u64) -> (Option<LargePng>, bool) {
     use zeroize::Zeroize;
     let dims = png_dimensions(&png);
     let (Some((width, height)), Ok(size)) = (dims, u64::try_from(png.len())) else {
@@ -839,7 +924,7 @@ fn pushed_out_image(mut png: Vec<u8>) -> (Option<LargePng>, bool) {
         png.zeroize();
         return (None, false);
     };
-    if size > MAX_TRANSFER_BYTES {
+    if size > cap.min(MAX_TRANSFER_BYTES) {
         png.zeroize();
         return (None, true);
     }
@@ -849,10 +934,13 @@ fn pushed_out_image(mut png: Vec<u8>) -> (Option<LargePng>, bool) {
         height,
         hash: *blake3::hash(&png).as_bytes(),
     };
-    on_demand_image(LargePng {
-        png: wiped_bytes(png),
-        image,
-    })
+    on_demand_image(
+        LargePng {
+            png: wiped_bytes(png),
+            image,
+        },
+        cap,
+    )
 }
 
 /// The offer as a peer speaking `minor` may receive it: at `FILE_TRANSFER_MINOR` or
@@ -972,20 +1060,13 @@ mod tests {
     }
 
     fn engine() -> SyncEngine {
-        SyncEngine::new(SyncConfig {
-            me: ME,
-            text_expiry: Some(Duration::from_secs(60)),
-            excluded_apps: vec!["KeePass.exe".to_string()],
-            immediate_transfers: false,
-        })
+        engine_with(|_| {})
     }
 
     fn immediate_engine() -> SyncEngine {
-        SyncEngine::new(SyncConfig {
-            me: ME,
-            text_expiry: Some(Duration::from_secs(60)),
-            excluded_apps: vec![],
-            immediate_transfers: true,
+        engine_with(|c| {
+            c.excluded_apps.clear();
+            c.immediate_transfers = true;
         })
     }
 
@@ -1560,11 +1641,9 @@ mod tests {
 
     #[test]
     fn disabled_expiry_arms_nothing() {
-        let mut e = SyncEngine::new(SyncConfig {
-            me: ME,
-            text_expiry: None,
-            excluded_apps: vec![],
-            immediate_transfers: false,
+        let mut e = engine_with(|c| {
+            c.text_expiry = None;
+            c.excluded_apps.clear();
         });
         let fx = e.handle(
             SyncInput::Remote {
@@ -2922,5 +3001,480 @@ mod tests {
         let mut image_only = remote_rich(7, None, None, None, None);
         image_only.image = Some(wire_image(10, 1));
         assert_eq!(offer_for_minor(&image_only, 2), None);
+    }
+
+    // --- Plan 4 settings ---
+
+    fn config_with(f: impl FnOnce(&mut SyncConfig)) -> SyncConfig {
+        let mut cfg = SyncConfig {
+            me: ME,
+            text_expiry: Some(Duration::from_secs(60)),
+            excluded_apps: vec!["KeePass.exe".to_string()],
+            immediate_transfers: false,
+            text_only: false,
+            max_transfer_bytes: MAX_TRANSFER_BYTES,
+            disabled_peers: HashSet::new(),
+        };
+        f(&mut cfg);
+        cfg
+    }
+
+    fn engine_with(f: impl FnOnce(&mut SyncConfig)) -> SyncEngine {
+        SyncEngine::new(config_with(f))
+    }
+
+    fn text_only_engine() -> SyncEngine {
+        engine_with(|c| c.text_only = true)
+    }
+
+    fn files_of(size: u64) -> LocalFiles {
+        LocalFiles {
+            manifest: FileManifest::new(vec![file_entry(&["a.bin"], size)]).unwrap(),
+            sources: vec![],
+        }
+    }
+
+    #[test]
+    fn text_only_strips_everything_but_text() {
+        let html = Html {
+            markup: "<b>t</b>".into(),
+            fragment: 0..8,
+            source_url: None,
+        };
+        let mut e = text_only_engine();
+        let fx = e.handle(
+            SyncInput::Local(rich(
+                1,
+                Some("t"),
+                Some(html),
+                Some(rtf_of(10)),
+                Some(tiny_png()),
+            )),
+            t0(),
+            WALL,
+        );
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)]
+                if parts(o) == (true, false, false, false)
+                    && o.text.as_deref() == Some("t")
+                    && o.image.is_none() && o.files.is_none()),
+            "{fx:?}"
+        );
+        // A large image with its text: the text alone, nothing served.
+        let fx = e.handle(SyncInput::Local(large(2, 3 * MIB)), t0(), WALL);
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)]
+                if parts(o) == (true, false, false, false) && o.image.is_none()),
+            "{fx:?}"
+        );
+        // An image over the cap is not reported: images are not shared at all.
+        let fx = e.handle(
+            SyncInput::Local(ClipboardSnapshot {
+                image_oversized: true,
+                ..local(3, "x")
+            }),
+            t0(),
+            WALL,
+        );
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+
+        let text_only = vec![SyncEffect::Notify(SkipReason::TextOnly)];
+        assert_eq!(
+            e.handle(
+                SyncInput::Local(files_snapshot(4, Ok(local_files()))),
+                t0(),
+                WALL
+            ),
+            text_only
+        );
+        assert_eq!(
+            e.handle(
+                SyncInput::Local(files_snapshot(5, Err(FilesRefusal::TooLarge))),
+                t0(),
+                WALL
+            ),
+            text_only
+        );
+        let unscanned = ClipboardSnapshot {
+            file_drop: Some(crate::clipboard::FileDrop {
+                paths: vec![],
+                truncated: false,
+            }),
+            ..local(6, "t")
+        };
+        assert_eq!(e.handle(SyncInput::Local(unscanned), t0(), WALL), text_only);
+        assert_eq!(
+            e.handle(
+                SyncInput::Local(rich(7, None, None, None, Some(tiny_png()))),
+                t0(),
+                WALL
+            ),
+            text_only
+        );
+        assert_eq!(
+            e.handle(
+                SyncInput::Local(rich(8, Some(""), Some(html_of(4)), None, None)),
+                t0(),
+                WALL
+            ),
+            text_only
+        );
+        // Filters still win.
+        let marked = ClipboardSnapshot {
+            markers: Markers {
+                exclude_monitor: true,
+                ..Default::default()
+            },
+            ..files_snapshot(9, Ok(local_files()))
+        };
+        assert_eq!(e.handle(SyncInput::Local(marked), t0(), WALL), vec![]);
+        // Oversized text is still reported as such.
+        assert_eq!(
+            e.handle(
+                SyncInput::Local(ClipboardSnapshot {
+                    oversized: true,
+                    ..local(10, "")
+                }),
+                t0(),
+                WALL
+            ),
+            vec![SyncEffect::Notify(SkipReason::TooLarge)]
+        );
+
+        // Serving, then text-only: a refused copy still stops serving.
+        let mut e = engine();
+        let fx = e.handle(
+            SyncInput::Local(files_snapshot(1, Ok(local_files()))),
+            t0(),
+            WALL,
+        );
+        assert!(served(&fx).is_some());
+        e.reconfigure(config_with(|c| c.text_only = true));
+        assert_eq!(
+            e.handle(
+                SyncInput::Local(files_snapshot(2, Ok(local_files()))),
+                t0(),
+                WALL
+            ),
+            vec![
+                SyncEffect::StopServing,
+                SyncEffect::Notify(SkipReason::TextOnly)
+            ]
+        );
+    }
+
+    #[test]
+    fn text_only_reduces_remote_offers() {
+        let mut e = text_only_engine();
+        let fx = remote_from(
+            &mut e,
+            PEER_LO,
+            remote_rich(
+                WALL + 1,
+                Some("t"),
+                Some(wire_html("<b>t</b>", 0, 8)),
+                Some(b"{\\rtf1}"),
+                None,
+            ),
+        );
+        let [SyncEffect::Write { offer, content }, SyncEffect::ArmExpiry { .. }] = &fx[..] else {
+            panic!("expected Write + ArmExpiry: {fx:?}")
+        };
+        assert_eq!(content.text.as_deref(), Some("t"));
+        assert_eq!(
+            (
+                content.html.as_ref(),
+                content.rtf.as_ref(),
+                content.png.as_ref()
+            ),
+            (None, None, None)
+        );
+        let live = *offer;
+        assert_eq!(e.live_remote_offer(), Some(live));
+
+        // Text with an on-demand image: written inline, no download.
+        let mut with_image = remote(WALL + 2, "u");
+        with_image.image = Some(wire_image(3 * MIB as u64, 1));
+        let fx = remote_from(&mut e, PEER_LO, with_image);
+        assert!(
+            matches!(&fx[..], [SyncEffect::Write { content, .. }, SyncEffect::ArmExpiry { .. }]
+                if content.text.as_deref() == Some("u")),
+            "{fx:?}"
+        );
+        let live = e.live_remote_offer();
+
+        // Nothing left: ignored, the current offer is unchanged, the clock still orders.
+        let key = e.current_key();
+        WIPED.with(|w| w.set(None));
+        assert_eq!(
+            remote_from(
+                &mut e,
+                PEER_LO,
+                remote_files(WALL + 3, vec![wire_file(&["a"], 1, 32)])
+            ),
+            vec![]
+        );
+        assert_eq!(
+            remote_from(
+                &mut e,
+                PEER_LO,
+                remote_rich(
+                    WALL + 4,
+                    None,
+                    Some(wire_html("<b>s3</b>", 0, 9)),
+                    None,
+                    None
+                )
+            ),
+            vec![]
+        );
+        assert_eq!(WIPED.with(|w| w.get()), Some(9), "refused HTML is wiped");
+        let mut image_only = remote_rich(WALL + 5, None, None, None, None);
+        image_only.image = Some(wire_image(10, 1));
+        assert_eq!(remote_from(&mut e, PEER_LO, image_only), vec![]);
+        assert_eq!(e.current_key(), key);
+        assert_eq!(e.live_remote_offer(), live);
+        assert_eq!(e.clock(), WALL + 5);
+    }
+
+    #[test]
+    fn disabled_peer_is_ignored_entirely() {
+        let mut e = engine_with(|c| c.disabled_peers = HashSet::from([PEER_LO]));
+        WIPED.with(|w| w.set(None));
+        assert_eq!(
+            remote_from(&mut e, PEER_LO, remote(WALL + 10, "s3cret")),
+            vec![]
+        );
+        assert_eq!(WIPED.with(|w| w.get()), Some(6), "ignored text is wiped");
+        assert_eq!(e.clock(), 0);
+        assert_eq!(e.current_key(), None);
+        assert_eq!(e.live_remote_offer(), None);
+        // A malformed offer from it is not even reported.
+        assert_eq!(remote_from(&mut e, PEER_LO, remote(WALL + 10, "")), vec![]);
+        // The same clock from another peer is accepted.
+        let fx = remote_from(&mut e, PEER_HI, remote(WALL + 10, "s3cret"));
+        assert!(matches!(
+            &fx[..],
+            [SyncEffect::Write { .. }, SyncEffect::ArmExpiry { .. }]
+        ));
+        assert_eq!(e.clock(), WALL + 10);
+        // Never rate limited, never tracked.
+        for i in 0..100 {
+            assert_eq!(
+                remote_from(&mut e, PEER_LO, remote(WALL + 20 + i, "x")),
+                vec![],
+                "offer {i}"
+            );
+        }
+        assert!(!e.peers.contains_key(&PEER_LO));
+        assert_eq!(e.clock(), WALL + 10);
+    }
+
+    #[test]
+    fn user_cap_applies_on_both_sides() {
+        const CAP: u64 = 10 * MIB as u64;
+        let capped = || engine_with(|c| c.max_transfer_bytes = CAP);
+        let local_on = |e: &mut SyncEngine, snap| e.handle(SyncInput::Local(snap), t0(), WALL);
+
+        // Local files.
+        assert_eq!(
+            local_on(&mut capped(), files_snapshot(1, Ok(files_of(CAP + 1)))),
+            vec![SyncEffect::Notify(SkipReason::FilesTooLarge)]
+        );
+        let fx = local_on(&mut capped(), files_snapshot(1, Ok(files_of(CAP))));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Serve(_)] if o.files.is_some()),
+            "{fx:?}"
+        );
+        // Local images: the text still goes out.
+        let fx = local_on(&mut capped(), large(1, CAP as usize + 1));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Notify(SkipReason::ImageTooLarge)]
+                if parts(o) == (true, false, false, false) && o.image.is_none()),
+            "{fx:?}"
+        );
+        let fx = local_on(&mut capped(), large(1, CAP as usize));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Serve(_)] if o.image.is_some()),
+            "{fx:?}"
+        );
+        let fx = local_on(
+            &mut capped(),
+            rich(1, Some("t"), None, None, Some(png_of(CAP as usize + 1))),
+        );
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Notify(SkipReason::ImageTooLarge)]
+                if o.image.is_none()),
+            "{fx:?}"
+        );
+
+        // Remote: refused over the cap, accepted at the cap.
+        let over = vec![SyncEffect::Notify(SkipReason::OverUserCap)];
+        let mut e = capped();
+        assert_eq!(
+            remote_from(
+                &mut e,
+                PEER_LO,
+                remote_files(WALL + 1, vec![wire_file(&["a"], CAP + 1, 32)])
+            ),
+            over
+        );
+        let mut with_image = remote(WALL + 2, "t");
+        with_image.image = Some(wire_image(CAP + 1, 1));
+        WIPED.with(|w| w.set(None));
+        assert_eq!(remote_from(&mut e, PEER_LO, with_image), over);
+        assert_eq!(WIPED.with(|w| w.get()), Some(1), "refused text is wiped");
+        assert_eq!(e.current_key(), None);
+        let fx = remote_from(
+            &mut e,
+            PEER_LO,
+            remote_files(WALL + 3, vec![wire_file(&["a"], CAP, 32)]),
+        );
+        assert!(
+            matches!(&fx[..], [SyncEffect::WriteOnDemand { .. }]),
+            "{fx:?}"
+        );
+        let mut with_image = remote(WALL + 4, "t");
+        with_image.image = Some(wire_image(CAP, 1));
+        let fx = remote_from(&mut e, PEER_LO, with_image);
+        assert!(
+            matches!(
+                &fx[..],
+                [
+                    SyncEffect::WriteOnDemand { .. },
+                    SyncEffect::ArmExpiry { .. }
+                ]
+            ),
+            "{fx:?}"
+        );
+        // Paused: no notification.
+        let mut e = capped();
+        e.handle(SyncInput::SetPaused(true), t0(), WALL);
+        assert_eq!(
+            remote_from(
+                &mut e,
+                PEER_LO,
+                remote_files(WALL + 1, vec![wire_file(&["a"], CAP + 1, 32)])
+            ),
+            vec![]
+        );
+        // Over the protocol cap: unchanged.
+        assert_eq!(
+            remote_from(
+                &mut capped(),
+                PEER_LO,
+                remote_files(
+                    WALL + 1,
+                    vec![
+                        wire_file(&["a"], MAX_TRANSFER_BYTES, 32),
+                        wire_file(&["b"], 1, 32)
+                    ]
+                )
+            ),
+            vec![SyncEffect::Notify(SkipReason::TooLarge)]
+        );
+    }
+
+    #[test]
+    fn reconfigure_keeps_state() {
+        // Small wall time so the logical clock, not the wall clock, orders the copy.
+        let wall = 1;
+        let mut e = engine();
+        let fx = e.handle(
+            SyncInput::Remote {
+                from: PEER_LO,
+                offer: remote(7, "r"),
+            },
+            t0(),
+            wall,
+        );
+        let written = written_offer(&fx);
+        e.handle(
+            SyncInput::WriteDone {
+                offer: written,
+                seq: 1,
+            },
+            t0(),
+            wall,
+        );
+        assert_eq!(e.live_remote_offer(), Some(written));
+        e.reconfigure(config_with(|c| c.text_only = true));
+        assert_eq!(e.live_remote_offer(), Some(written));
+        assert_eq!(e.clock(), 7);
+        assert!(e.peers.contains_key(&PEER_LO), "rate windows kept");
+
+        let html = Html {
+            markup: "<b>t</b>".into(),
+            fragment: 0..8,
+            source_url: None,
+        };
+        let fx = e.handle(
+            SyncInput::Local(rich(2, Some("t"), Some(html), None, None)),
+            t0(),
+            wall,
+        );
+        let [SyncEffect::Broadcast(o)] = &fx[..] else {
+            panic!("expected a Broadcast: {fx:?}")
+        };
+        assert!(o.clock > 7, "clock {}", o.clock);
+        assert_eq!(
+            parts(o),
+            (true, false, false, false),
+            "the new settings apply"
+        );
+        // The echo filter (last write seq) survived too.
+        assert_eq!(
+            e.handle(SyncInput::Local(local(1, "old")), t0(), wall),
+            vec![]
+        );
+
+        // Serving and pause survive a reconfigure.
+        let mut e2 = engine();
+        e2.handle(SyncInput::Local(large(1, 3 * MIB)), t0(), WALL);
+        e2.handle(SyncInput::SetPaused(true), t0(), WALL);
+        e2.reconfigure(config_with(|_| {}));
+        assert_eq!(
+            e2.handle(SyncInput::Local(local(2, "x")), t0(), WALL),
+            vec![],
+            "still paused"
+        );
+        let mut e = engine();
+        e.handle(SyncInput::Local(large(1, 3 * MIB)), t0(), WALL);
+        e.reconfigure(config_with(|_| {}));
+        assert_eq!(
+            e.handle(SyncInput::SetPaused(true), t0(), WALL),
+            vec![SyncEffect::StopServing],
+            "still serving"
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    #[cfg(debug_assertions)]
+    fn reconfigure_refuses_another_identity() {
+        engine().reconfigure(config_with(|c| c.me = PEER_HI));
+    }
+
+    #[test]
+    fn sync_config_from_config() {
+        let mut c = Config {
+            text_only: true,
+            file_cap_mib: 10,
+            excluded_apps: vec!["a.exe".into()],
+            file_transfer: crate::config::FileTransfer::Immediat,
+            ..Config::default()
+        };
+        c.disabled_peers = vec![PEER_LO.to_hex(), "not hex".into()];
+        let s = SyncConfig::from_config(ME, &c);
+        assert_eq!(s.me, ME);
+        assert_eq!(s.text_expiry, c.text_expiry());
+        assert_eq!(s.excluded_apps, vec!["a.exe".to_string()]);
+        assert!(s.immediate_transfers && s.text_only);
+        assert_eq!(s.max_transfer_bytes, 10 * MIB as u64);
+        assert_eq!(s.disabled_peers, HashSet::from([PEER_LO]));
+        let d = SyncConfig::from_config(ME, &Config::default());
+        assert!(!d.immediate_transfers && !d.text_only);
+        assert_eq!(d.max_transfer_bytes, MAX_TRANSFER_BYTES);
+        assert!(d.disabled_peers.is_empty());
     }
 }

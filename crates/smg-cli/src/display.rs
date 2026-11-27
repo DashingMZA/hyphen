@@ -69,11 +69,17 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
             "Contenu ignoré : trop volumineux (2 Mio au maximum).".to_string()
         }
         NodeEvent::Skipped(SkipReason::ImageTooLarge) => {
-            "Image non partagée : trop volumineuse (50 Mio au maximum).".to_string()
+            "Image non partagée : taille maximale réglée dépassée.".to_string()
         }
         NodeEvent::Skipped(SkipReason::FilesTooLarge) => {
-            "Fichiers non partagés : plus de 50 Mio au total ou plus de 10 000 éléments."
+            "Fichiers non partagés : taille maximale réglée dépassée ou plus de 10 000 éléments."
                 .to_string()
+        }
+        NodeEvent::Skipped(SkipReason::TextOnly) => {
+            "Contenu non partagé : le mode texte seul est activé.".to_string()
+        }
+        NodeEvent::Skipped(SkipReason::OverUserCap) => {
+            "Contenu reçu non accepté : taille maximale réglée dépassée.".to_string()
         }
         NodeEvent::Skipped(SkipReason::FilesUnsupported) => {
             "Fichiers non partagés : lien, nom ou chemin non pris en charge, ou fichier illisible."
@@ -422,11 +428,19 @@ mod tests {
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::ImageTooLarge), name),
-            "Image non partagée : trop volumineuse (50 Mio au maximum)."
+            "Image non partagée : taille maximale réglée dépassée."
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::FilesTooLarge), name),
-            "Fichiers non partagés : plus de 50 Mio au total ou plus de 10 000 éléments."
+            "Fichiers non partagés : taille maximale réglée dépassée ou plus de 10 000 éléments."
+        );
+        assert_eq!(
+            describe_event(&NodeEvent::Skipped(SkipReason::TextOnly), name),
+            "Contenu non partagé : le mode texte seul est activé."
+        );
+        assert_eq!(
+            describe_event(&NodeEvent::Skipped(SkipReason::OverUserCap), name),
+            "Contenu reçu non accepté : taille maximale réglée dépassée."
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::FilesUnsupported), name),
