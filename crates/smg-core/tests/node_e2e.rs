@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use quinn::ConnectionError;
 use smg_core::clipboard::fake::FakeClipboard;
-use smg_core::clipboard::image::{decode_png, rgba_to_dibv5, Rgba};
+use smg_core::clipboard::image::{decode_png, encode_png, rgba_to_dibv5, Rgba};
 use smg_core::clipboard::{
     Clipboard, ClipboardContent, ClipboardSnapshot, Html, OfferId, RawImage,
 };
@@ -21,6 +21,7 @@ use smg_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use smg_core::pairing::PairError;
 use smg_core::store::PlainProtector;
 use smg_core::sync::SkipReason;
+use smg_core::transfer::MAX_TRANSFER_BYTES;
 use smg_core::transport::{
     Alpn, Transport, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
 };
@@ -1088,6 +1089,26 @@ fn noise_image(width: u32, height: u32, seed: u32) -> Rgba {
     }
 }
 
+/// A valid 1x1 PNG padded with an ancillary chunk past `MAX_TRANSFER_BYTES` (the
+/// pass-through path checks chunk lengths only, not CRCs).
+fn png_over_transfer_cap() -> Vec<u8> {
+    let tiny = Rgba {
+        width: 1,
+        height: 1,
+        pixels: vec![1, 2, 3, 255],
+    };
+    let png = encode_png(&tiny, usize::MAX).unwrap();
+    let (body, iend) = png.split_at(png.len() - 12);
+    let pad = MAX_TRANSFER_BYTES as usize + 1 - png.len();
+    let mut out = body.to_vec();
+    out.extend_from_slice(&(pad as u32).to_be_bytes());
+    out.extend_from_slice(b"zPAD");
+    out.resize(out.len() + pad, b'x');
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(iend);
+    out
+}
+
 /// A local copy of `text` (if any) with a raw DIB of `img`, as the Windows adapter
 /// would report it before normalization.
 fn dib_snapshot(seq: u32, text: Option<&str>, img: &Rgba) -> ClipboardSnapshot {
@@ -1268,9 +1289,14 @@ async fn text_after_oversized_image_still_flows() {
     pair(&a, &b).await;
     eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
     let mut a_events = a.events();
-    // Incompressible noise: its PNG is over the 2 MiB inline budget. (A copy made
-    // while it is normalized would replace it: the text is copied after the notice.)
-    ca.copy(dib_snapshot(100, None, &noise_image(1024, 1024, 5)));
+    // A PNG over MAX_TRANSFER_BYTES (a PNG over the 2 MiB inline budget but within it is
+    // now sent on demand). (A copy made while it is normalized would replace it: the
+    // text is copied after the notice.)
+    ca.copy(ClipboardSnapshot {
+        seq: 100,
+        image: Some(RawImage::Png(png_over_transfer_cap())),
+        ..Default::default()
+    });
     expect_event(&mut a_events, Duration::from_secs(5), |e| {
         *e == NodeEvent::Skipped(SkipReason::ImageTooLarge)
     })

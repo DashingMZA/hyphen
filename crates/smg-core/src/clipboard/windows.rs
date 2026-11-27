@@ -359,7 +359,8 @@ mod imp {
         parse_cf_html, parse_rtf_block, MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES,
     };
     use crate::clipboard::{
-        Clipboard, ClipboardContent, ClipboardSnapshot, Html, ImageGate, Markers, OfferId, RawImage,
+        Clipboard, ClipboardContent, ClipboardSnapshot, Html, ImageGate, Markers, OfferId,
+        OnDemand, RawImage,
     };
 
     /// Posted to the window when a request is waiting in the channel.
@@ -628,6 +629,27 @@ mod imp {
         /// tag cannot be re-applied: such content is emptied, image included).
         fn expire_text_if_any_origin(&self) -> io::Result<bool> {
             self.call(|reply| Request::Clear { offer: None, reply })
+        }
+
+        /// Not yet supported by this adapter (delayed rendering comes later).
+        fn write_remote_on_demand(
+            &self,
+            _offer: OfferId,
+            _content: &ClipboardContent,
+            _on_demand: OnDemand,
+        ) -> io::Result<u32> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "on-demand clipboard writes are not supported yet",
+            ))
+        }
+
+        /// Not yet supported by this adapter (delayed rendering comes later).
+        fn clear_unrendered(&self) -> io::Result<bool> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "delayed clipboard formats are not supported yet",
+            ))
         }
 
         /// Held from the copy of an image block until the node releases that raw
@@ -982,6 +1004,10 @@ mod imp {
             image,
             image_oversized,
             image_deferred,
+            // CF_HDROP is read in a later step.
+            file_drop: None,
+            files: None,
+            large_png: None,
         };
         drop(_guard);
         let c = &snapshot.content;

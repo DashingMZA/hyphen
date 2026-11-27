@@ -1,16 +1,54 @@
 //! In-memory clipboard for tests (feature `test-util`).
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use super::{Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, Markers, OfferId};
+use super::{
+    wiped_bytes, Clipboard, ClipboardContent, ClipboardSnapshot, FileDrop, ImageGate, Markers,
+    OfferId, OnDemand, Render, RenderKind, Rendered,
+};
+use crate::transfer::FetchFailure;
+
+/// The on-demand parts of the current content (written by `write_remote_on_demand`).
+enum Stored {
+    Files(Vec<PathBuf>),
+    Deferred {
+        files: bool,
+        image: bool,
+        render: Arc<dyn Render>,
+        /// What each declared kind rendered to (a paste renders a kind once).
+        files_done: Option<Rendered>,
+        image_done: Option<Rendered>,
+    },
+}
+
+impl Stored {
+    fn unrendered(&self) -> bool {
+        match self {
+            Stored::Files(_) => false,
+            Stored::Deferred {
+                files,
+                image,
+                files_done,
+                image_done,
+                ..
+            } => (*files && files_done.is_none()) || (*image && image_done.is_none()),
+        }
+    }
+}
 
 struct State {
     seq: u32,
     content: ClipboardContent,
     origin: Option<OfferId>,
+    /// On-demand parts of `content`, for its `origin`.
+    on_demand: Option<Stored>,
+    /// Bumped by every change of the stored on-demand parts: a render that finishes
+    /// after a newer write does not mark that write rendered.
+    on_demand_gen: u64,
     remote_writes: usize,
     /// Every `write_remote` fails with this kind (touching nothing) while set.
     write_error: Option<io::ErrorKind>,
@@ -43,6 +81,8 @@ impl FakeClipboard {
                     seq: 0,
                     content: ClipboardContent::default(),
                     origin: None,
+                    on_demand: None,
+                    on_demand_gen: 0,
                     remote_writes: 0,
                     write_error: None,
                     last_copy: None,
@@ -66,6 +106,7 @@ impl FakeClipboard {
         st.seq += 1;
         st.content = ClipboardContent::from_text(text);
         st.origin = None;
+        set_on_demand(&mut st, None);
         st.last_copy = None;
         st.reread_due = false;
         let snapshot = ClipboardSnapshot {
@@ -84,10 +125,101 @@ impl FakeClipboard {
         st.seq = snapshot.seq;
         st.content = snapshot.content.clone();
         st.origin = snapshot.origin;
+        set_on_demand(&mut st, None);
         st.last_copy = Some(snapshot.clone());
         st.reread_due = false;
         self.gate_image(&mut st, &mut snapshot);
         self.deliver(st, snapshot);
+    }
+
+    /// Simulates the user copying files in Explorer: a local snapshot whose
+    /// `file_drop` lists `paths` (fresh sequence number, no content, no markers).
+    pub fn copy_files(&self, paths: Vec<PathBuf>) {
+        let seq = self.seq() + 1;
+        self.copy(ClipboardSnapshot {
+            seq,
+            file_drop: Some(FileDrop {
+                paths,
+                truncated: false,
+            }),
+            ..Default::default()
+        });
+    }
+
+    /// Simulates a paste of `kind` by another application. A delayed format is
+    /// rendered through its `Render` (called without holding the lock) the first
+    /// time, then the rendered data is returned again; immediate files are returned
+    /// as written; an image is the stored `content.png`. Anything else: `SourceGone`.
+    pub fn paste(&self, kind: RenderKind) -> Result<Rendered, FetchFailure> {
+        let (offer, render, gen) = {
+            let st = self.state.lock().unwrap();
+            match (&st.on_demand, kind, st.origin) {
+                (Some(Stored::Files(paths)), RenderKind::Files, _) => {
+                    return Ok(Rendered::Files(paths.clone()));
+                }
+                (
+                    Some(Stored::Deferred {
+                        files,
+                        image,
+                        render,
+                        files_done,
+                        image_done,
+                    }),
+                    _,
+                    Some(offer),
+                ) if (kind == RenderKind::Files && *files)
+                    || (kind == RenderKind::Image && *image) =>
+                {
+                    let done = match kind {
+                        RenderKind::Files => files_done,
+                        RenderKind::Image => image_done,
+                    };
+                    if let Some(done) = done {
+                        return Ok(done.clone());
+                    }
+                    (offer, Arc::clone(render), st.on_demand_gen)
+                }
+                (_, RenderKind::Image, _) => {
+                    return st
+                        .content
+                        .png
+                        .clone()
+                        .map(|png| Rendered::Png(wiped_bytes(png)))
+                        .ok_or(FetchFailure::SourceGone);
+                }
+                _ => return Err(FetchFailure::SourceGone),
+            }
+        };
+        let rendered = render.render(offer, kind)?;
+        let mut st = self.state.lock().unwrap();
+        if st.on_demand_gen == gen {
+            if let Some(Stored::Deferred {
+                files_done,
+                image_done,
+                ..
+            }) = &mut st.on_demand
+            {
+                match kind {
+                    RenderKind::Files => *files_done = Some(rendered.clone()),
+                    RenderKind::Image => *image_done = Some(rendered.clone()),
+                }
+            }
+        }
+        Ok(rendered)
+    }
+
+    /// `"files"`, `"deferred"` or `None`: the kind of on-demand parts the clipboard holds.
+    pub fn on_demand_kind(&self) -> Option<&'static str> {
+        match self.state.lock().unwrap().on_demand {
+            Some(Stored::Files(_)) => Some("files"),
+            Some(Stored::Deferred { .. }) => Some("deferred"),
+            None => None,
+        }
+    }
+
+    /// Origin tag of the current content.
+    pub fn origin(&self) -> Option<OfferId> {
+        self.state.lock().unwrap().origin
     }
 
     /// Sends `snapshot` to the watcher. Like the Windows adapter, a raw image nobody
@@ -179,25 +311,49 @@ impl Clipboard for FakeClipboard {
     }
 
     fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32> {
+        self.write(offer, content, None)
+    }
+
+    fn write_remote_on_demand(
+        &self,
+        offer: OfferId,
+        content: &ClipboardContent,
+        on_demand: OnDemand,
+    ) -> io::Result<u32> {
+        let stored = match on_demand {
+            OnDemand::Files(paths) => Stored::Files(paths),
+            OnDemand::Deferred {
+                files,
+                image,
+                render,
+            } => Stored::Deferred {
+                files,
+                image,
+                render,
+                files_done: None,
+                image_done: None,
+            },
+        };
+        self.write(offer, content, Some(stored))
+    }
+
+    /// Empties the clipboard when it holds one of our offers with a declared delayed
+    /// kind not rendered yet (an emptying is a change: watchers get an empty snapshot).
+    fn clear_unrendered(&self) -> io::Result<bool> {
         let mut st = self.state.lock().unwrap();
-        if let Some(kind) = st.write_error {
-            return Err(io::Error::new(kind, "fake write failure"));
+        if st.origin.is_none() || !st.on_demand.as_ref().is_some_and(Stored::unrendered) {
+            return Ok(false);
         }
         st.seq += 1;
-        st.content = content.clone();
-        st.origin = Some(offer);
-        st.last_copy = None;
-        st.reread_due = false;
-        st.remote_writes += 1;
+        st.content = ClipboardContent::default();
+        st.origin = None;
+        set_on_demand(&mut st, None);
         let snapshot = ClipboardSnapshot {
             seq: st.seq,
-            content: content.clone(),
-            origin: Some(offer),
             ..Default::default()
         };
-        let seq = st.seq;
         let _ = st.tx.send(snapshot);
-        Ok(seq)
+        Ok(true)
     }
 
     fn expire_text_if_origin(&self, offer: OfferId) -> io::Result<bool> {
@@ -213,25 +369,70 @@ impl Clipboard for FakeClipboard {
     }
 }
 
+/// Replaces the stored on-demand parts (a render running for the old ones no longer
+/// marks anything).
+fn set_on_demand(st: &mut State, on_demand: Option<Stored>) {
+    st.on_demand = on_demand;
+    st.on_demand_gen += 1;
+}
+
 impl FakeClipboard {
+    /// `write_remote` and `write_remote_on_demand`: one remote write, origin-tagged.
+    fn write(
+        &self,
+        offer: OfferId,
+        content: &ClipboardContent,
+        on_demand: Option<Stored>,
+    ) -> io::Result<u32> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(kind) = st.write_error {
+            return Err(io::Error::new(kind, "fake write failure"));
+        }
+        st.seq += 1;
+        st.content = content.clone();
+        st.origin = Some(offer);
+        set_on_demand(&mut st, on_demand);
+        st.last_copy = None;
+        st.reread_due = false;
+        st.remote_writes += 1;
+        let snapshot = ClipboardSnapshot {
+            seq: st.seq,
+            content: content.clone(),
+            origin: Some(offer),
+            ..Default::default()
+        };
+        let seq = st.seq;
+        let _ = st.tx.send(snapshot);
+        Ok(seq)
+    }
+
     /// Check and mutation under one lock. `offer`: `Some` requires that origin, `None`
     /// accepts any.
+    ///
+    /// On-demand parts: immediate files (`OnDemand::Files`, an offer that carries no
+    /// text) are never touched (`false`). With delayed formats, the text-like parts
+    /// expire and the delayed formats stay, rendered or not, with the origin and the
+    /// no-history / no-cloud markers; with no text-like part, nothing is touched. The
+    /// stored on-demand parts are cleared only when the clipboard is emptied.
     fn expire_text(&self, offer: Option<OfferId>) -> io::Result<bool> {
         let mut st = self.state.lock().unwrap();
         let origin_ok = match offer {
             Some(o) => st.origin == Some(o),
             None => st.origin.is_some(),
         };
-        if !origin_ok || !st.content.has_text_like() {
+        if !origin_ok
+            || !st.content.has_text_like()
+            || matches!(st.on_demand, Some(Stored::Files(_)))
+        {
             return Ok(false);
         }
         st.seq += 1;
         // Like Windows, expiring is itself a clipboard change: an image of the offer
-        // stays (same origin, history and cloud sync disabled as for received
-        // content), otherwise the clipboard is emptied.
+        // (inline or delayed) stays (same origin, history and cloud sync disabled as
+        // for received content), otherwise the clipboard is emptied.
         let kept = st.content.image_only();
         let mut markers = Markers::default();
-        if kept.is_empty() {
+        if kept.is_empty() && st.on_demand.is_none() {
             st.content = ClipboardContent::default();
             st.origin = None;
         } else {
@@ -433,5 +634,265 @@ mod tests {
         assert!(!fake.expire_text_if_any_origin().unwrap());
         assert_eq!(fake.current().png.as_deref(), Some(&b"img"[..]));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Counts its calls; returns `Files([path])` or a PNG.
+    struct Counting {
+        calls: std::sync::atomic::AtomicUsize,
+        path: PathBuf,
+    }
+
+    impl Render for Counting {
+        fn render(&self, _offer: OfferId, kind: RenderKind) -> Result<Rendered, FetchFailure> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(match kind {
+                RenderKind::Files => Rendered::Files(vec![self.path.clone()]),
+                RenderKind::Image => Rendered::Png(bytes::Bytes::from_static(b"png")),
+            })
+        }
+    }
+
+    fn counting(path: &str) -> Arc<Counting> {
+        Arc::new(Counting {
+            calls: Default::default(),
+            path: PathBuf::from(path),
+        })
+    }
+
+    fn calls(r: &Counting) -> usize {
+        r.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn deferred_paste_calls_render_once_per_success_and_clear_unrendered() {
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        let p = PathBuf::from(r"C:\recus\a.txt");
+        let render = counting(r"C:\recus\a.txt");
+        let o = OfferId([8; 16]);
+        let seq = fake
+            .write_remote_on_demand(
+                o,
+                &ClipboardContent::default(),
+                OnDemand::Deferred {
+                    files: true,
+                    image: false,
+                    render: render.clone(),
+                },
+            )
+            .unwrap();
+        let snap = rx.try_recv().unwrap();
+        assert_eq!((snap.seq, snap.origin), (seq, Some(o)));
+        assert_eq!(
+            (fake.remote_writes(), fake.on_demand_kind()),
+            (1, Some("deferred"))
+        );
+        assert_eq!(
+            fake.paste(RenderKind::Files),
+            Ok(Rendered::Files(vec![p.clone()]))
+        );
+        assert_eq!(
+            fake.paste(RenderKind::Files),
+            Ok(Rendered::Files(vec![p.clone()]))
+        );
+        assert_eq!(calls(&render), 1);
+        // Not declared, no inline PNG.
+        assert_eq!(fake.paste(RenderKind::Image), Err(FetchFailure::SourceGone));
+        // Every declared kind rendered: nothing to clear.
+        assert!(!fake.clear_unrendered().unwrap());
+        assert_eq!(fake.origin(), Some(o));
+
+        let o2 = OfferId([9; 16]);
+        let render2 = counting(r"C:\recus\b");
+        fake.write_remote_on_demand(
+            o2,
+            &ClipboardContent::default(),
+            OnDemand::Deferred {
+                files: true,
+                image: true,
+                render: render2.clone(),
+            },
+        )
+        .unwrap();
+        assert!(fake.paste(RenderKind::Files).is_ok());
+        while rx.try_recv().is_ok() {}
+        assert!(fake.clear_unrendered().unwrap());
+        assert!(fake.current().is_empty());
+        assert_eq!((fake.origin(), fake.on_demand_kind()), (None, None));
+        let cleared = rx.try_recv().unwrap();
+        assert!(cleared.content.is_empty() && cleared.origin.is_none());
+        assert!(!fake.clear_unrendered().unwrap());
+        assert_eq!(fake.paste(RenderKind::Files), Err(FetchFailure::SourceGone));
+        assert_eq!(calls(&render2), 1);
+    }
+
+    #[test]
+    fn a_failed_render_is_retried_and_a_stale_render_marks_nothing() {
+        struct Failing;
+        impl Render for Failing {
+            fn render(&self, _: OfferId, _: RenderKind) -> Result<Rendered, FetchFailure> {
+                Err(FetchFailure::Timeout)
+            }
+        }
+        let fake = FakeClipboard::new();
+        let o = OfferId([1; 16]);
+        let deferred = |render: Arc<dyn Render>| OnDemand::Deferred {
+            files: false,
+            image: true,
+            render,
+        };
+        fake.write_remote_on_demand(o, &ClipboardContent::default(), deferred(Arc::new(Failing)))
+            .unwrap();
+        assert_eq!(fake.paste(RenderKind::Image), Err(FetchFailure::Timeout));
+        assert!(
+            fake.clear_unrendered().unwrap(),
+            "a failure renders nothing"
+        );
+
+        let render = counting("x");
+        fake.write_remote_on_demand(o, &ClipboardContent::default(), deferred(render.clone()))
+            .unwrap();
+        assert_eq!(
+            fake.paste(RenderKind::Image),
+            Ok(Rendered::Png(bytes::Bytes::from_static(b"png")))
+        );
+        assert!(!fake.clear_unrendered().unwrap());
+        // A plain write replaces the on-demand parts.
+        fake.write_remote(o, &ClipboardContent::from_text("t"))
+            .unwrap();
+        assert_eq!(fake.on_demand_kind(), None);
+        assert!(!fake.clear_unrendered().unwrap());
+        // A local copy too.
+        fake.write_remote_on_demand(o, &ClipboardContent::default(), deferred(render.clone()))
+            .unwrap();
+        fake.copy_text("local");
+        assert_eq!(fake.on_demand_kind(), None);
+        assert_eq!(fake.paste(RenderKind::Image), Err(FetchFailure::SourceGone));
+
+        // A newer write lands while a render runs (the lock is not held): that render
+        // does not mark the newer write rendered.
+        struct Rewrites(Arc<FakeClipboard>, Arc<Counting>);
+        impl Render for Rewrites {
+            fn render(&self, offer: OfferId, kind: RenderKind) -> Result<Rendered, FetchFailure> {
+                let newer = OnDemand::Deferred {
+                    files: false,
+                    image: true,
+                    render: self.1.clone(),
+                };
+                self.0
+                    .write_remote_on_demand(offer, &ClipboardContent::default(), newer)
+                    .unwrap();
+                Ok(match kind {
+                    RenderKind::Files => Rendered::Files(vec![]),
+                    RenderKind::Image => Rendered::Png(bytes::Bytes::from_static(b"old")),
+                })
+            }
+        }
+        let fake = FakeClipboard::new();
+        let rewrites = Arc::new(Rewrites(fake.clone(), counting("x")));
+        fake.write_remote_on_demand(o, &ClipboardContent::default(), deferred(rewrites))
+            .unwrap();
+        assert!(fake.paste(RenderKind::Image).is_ok());
+        assert!(
+            fake.clear_unrendered().unwrap(),
+            "the newer write is unrendered"
+        );
+    }
+
+    #[test]
+    fn immediate_files_are_returned_without_render() {
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        let p = PathBuf::from(r"C:\recus\x\a.txt");
+        let o = OfferId([2; 16]);
+        let seq = fake
+            .write_remote_on_demand(
+                o,
+                &ClipboardContent::default(),
+                OnDemand::Files(vec![p.clone()]),
+            )
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap().origin, Some(o));
+        assert_eq!(fake.on_demand_kind(), Some("files"));
+        assert_eq!(fake.paste(RenderKind::Files), Ok(Rendered::Files(vec![p])));
+        assert_eq!(fake.paste(RenderKind::Image), Err(FetchFailure::SourceGone));
+        assert!(!fake.clear_unrendered().unwrap());
+        // F7: a files-only offer is never expired.
+        assert!(!fake.expire_text_if_origin(o).unwrap());
+        assert!(!fake.expire_text_if_any_origin().unwrap());
+        assert_eq!((fake.seq(), fake.origin()), (seq, Some(o)));
+        assert_eq!(fake.on_demand_kind(), Some("files"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn expiry_keeps_delayed_image_formats_with_origin_and_markers() {
+        // F4 (controller override): the text of an offer with an on-demand image
+        // expires; the delayed image stays, still pasteable.
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        let o = OfferId([3; 16]);
+        let render = counting("x");
+        fake.write_remote_on_demand(
+            o,
+            &ClipboardContent::from_text("caption"),
+            OnDemand::Deferred {
+                files: false,
+                image: true,
+                render: render.clone(),
+            },
+        )
+        .unwrap();
+        while rx.try_recv().is_ok() {}
+        assert!(fake.expire_text_if_origin(o).unwrap());
+        assert!(fake.current().is_empty());
+        assert_eq!(
+            (fake.origin(), fake.on_demand_kind()),
+            (Some(o), Some("deferred"))
+        );
+        let snap = rx.try_recv().unwrap();
+        assert_eq!(snap.origin, Some(o));
+        assert!(snap.markers.history_disabled && snap.markers.cloud_disabled);
+        assert!(snap.content.is_empty());
+        // Nothing text-like left: untouched.
+        assert!(!fake.expire_text_if_any_origin().unwrap());
+        assert!(rx.try_recv().is_err());
+        // The delayed image still renders, then nothing is unrendered.
+        assert!(matches!(
+            fake.paste(RenderKind::Image),
+            Ok(Rendered::Png(_))
+        ));
+        assert_eq!(calls(&render), 1);
+        assert!(!fake.clear_unrendered().unwrap());
+
+        // Expired while still unrendered: clear_unrendered empties it.
+        fake.write_remote_on_demand(
+            o,
+            &ClipboardContent::from_text("caption"),
+            OnDemand::Deferred {
+                files: false,
+                image: true,
+                render,
+            },
+        )
+        .unwrap();
+        assert!(fake.expire_text_if_any_origin().unwrap());
+        assert!(fake.clear_unrendered().unwrap());
+        assert_eq!((fake.origin(), fake.on_demand_kind()), (None, None));
+    }
+
+    #[test]
+    fn copy_files_emits_a_local_file_drop() {
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        fake.copy_text("before");
+        let p = PathBuf::from(r"C:\docs\a.txt");
+        fake.copy_files(vec![p.clone()]);
+        let _ = rx.try_recv().unwrap();
+        let snap = rx.try_recv().unwrap();
+        assert_eq!(snap.seq, 2);
+        assert_eq!(snap.file_drop.unwrap().paths, vec![p]);
+        assert!(snap.origin.is_none() && snap.content.is_empty());
+        assert!(fake.current().is_empty());
     }
 }

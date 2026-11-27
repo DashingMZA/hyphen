@@ -2,11 +2,17 @@
 
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use tokio::sync::mpsc::UnboundedReceiver;
 use zeroize::Zeroize;
+
+use crate::config::MAX_INLINE_BYTES;
+use crate::transfer::source::{scan, FilesRefusal, LocalFiles};
+use crate::transfer::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
@@ -203,6 +209,55 @@ impl Markers {
     }
 }
 
+/// Bytes that are zeroed when the last clone is dropped.
+pub(crate) fn wiped_bytes(bytes: Vec<u8>) -> Bytes {
+    struct Wiped(Vec<u8>);
+    impl AsRef<[u8]> for Wiped {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for Wiped {
+        fn drop(&mut self) {
+            self.0.zeroize();
+        }
+    }
+    Bytes::from_owner(Wiped(bytes))
+}
+
+/// Paths of a CF_HDROP list as read locally. Manual Debug: count and `truncated` only.
+#[derive(Clone, PartialEq, Default)]
+pub struct FileDrop {
+    pub paths: Vec<PathBuf>,
+    /// The list had more than `MAX_ENTRIES` paths (`paths` holds the first ones).
+    pub truncated: bool,
+}
+
+impl fmt::Debug for FileDrop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileDrop")
+            .field("count", &self.paths.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+/// Normalized PNG over the inline budget (at most `MAX_TRANSFER_BYTES`), sent on demand.
+/// Its bytes are wiped when the last clone is dropped. Manual Debug: the `ImageRef`.
+#[derive(Clone, PartialEq)]
+pub struct LargePng {
+    pub png: Bytes,
+    pub image: ImageRef,
+}
+
+impl fmt::Debug for LargePng {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LargePng")
+            .field("image", &self.image)
+            .finish()
+    }
+}
+
 /// One observed clipboard change.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipboardSnapshot {
@@ -224,6 +279,13 @@ pub struct ClipboardSnapshot {
     /// [`ImageGate`]). The change is read again once that image is released, so the
     /// node drops this snapshot.
     pub image_deferred: bool,
+    /// Local CF_HDROP list (set by the adapter, consumed by `prepare`).
+    pub file_drop: Option<FileDrop>,
+    /// The scan of `file_drop` (set by `prepare`).
+    pub files: Option<Result<LocalFiles, FilesRefusal>>,
+    /// Normalized image over `MAX_INLINE_BYTES` (set by `prepare`); `content.png` is
+    /// then `None`.
+    pub large_png: Option<LargePng>,
 }
 
 /// Source cap on raw local images, shared by an adapter and the node: at most one raw
@@ -296,11 +358,57 @@ impl ClipboardSnapshot {
         self.image.is_some() && self.origin.is_none() && !self.markers.any()
     }
 
-    /// Moves `image` into `content.png` via `normalize`. Content tagged with an origin or
-    /// carrying privacy markers is never normalized (the raw image is just dropped).
-    /// `TooLarge` sets `image_oversized`; other errors drop the image and are returned
-    /// for logging. A panic while normalizing drops only the image (`Invalid`): the
-    /// other parts are still shared.
+    /// Local work `prepare` must do on the blocking pool: a raw image to normalize or a
+    /// file list to scan, with no origin tag and no privacy marker. Otherwise `prepare`
+    /// only drops them.
+    pub fn needs_preparation(&self) -> bool {
+        (self.image.is_some() || self.file_drop.is_some())
+            && self.origin.is_none()
+            && !self.markers.any()
+    }
+
+    /// `normalize_image`, then the file scan: `file_drop` -> `files` (`truncated` ->
+    /// `Err(TooLarge)`). Tagged or marked snapshots are neither normalized nor scanned
+    /// (the raw image and the file list are just dropped). Returns the image error, if
+    /// any, for logging. Blocking: the node calls it on the blocking pool.
+    pub fn prepare(&mut self) -> Result<(), image::ImageError> {
+        self.prepare_with(&AtomicBool::new(false))
+    }
+
+    /// [`prepare`](Self::prepare) that stops soon after `cancel` is set: the image
+    /// normalization ends with `Cancelled`, and no scan starts once it is set (a scan
+    /// already running finishes).
+    pub fn prepare_with(&mut self, cancel: &AtomicBool) -> Result<(), image::ImageError> {
+        let result = self.normalize_image_with(cancel);
+        self.scan_files(cancel);
+        result
+    }
+
+    fn scan_files(&mut self, cancel: &AtomicBool) {
+        let shareable = self.origin.is_none() && !self.markers.any();
+        let Some(drop) = self.file_drop.take() else {
+            return;
+        };
+        if !shareable || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let scanned = if drop.truncated {
+            Err(FilesRefusal::TooLarge)
+        } else {
+            std::panic::catch_unwind(|| scan(&drop.paths)).unwrap_or_else(|_| {
+                tracing::error!("local file scan panicked; files not shared");
+                Err(FilesRefusal::Unsupported)
+            })
+        };
+        self.files = Some(scanned);
+    }
+
+    /// Normalizes `image` (bounded by `MAX_TRANSFER_BYTES`): up to `MAX_INLINE_BYTES`
+    /// into `content.png`, larger into `large_png` with its BLAKE3 hash and dimensions,
+    /// beyond `MAX_TRANSFER_BYTES` sets `image_oversized`. Content tagged with an origin
+    /// or carrying privacy markers is never normalized (the raw image is just dropped).
+    /// Other errors drop the image and are returned for logging. A panic while
+    /// normalizing drops only the image (`Invalid`): the other parts are still shared.
     pub fn normalize_image(&mut self) -> Result<(), image::ImageError> {
         self.normalize_image_with(&AtomicBool::new(false))
     }
@@ -321,18 +429,35 @@ impl ClipboardSnapshot {
             if PANIC_IN_NORMALIZE.with(std::cell::Cell::get) {
                 panic!("normalization panic (test hook)");
             }
-            image::normalize_cancellable(raw, cancel)
+            image::normalize_cancellable(raw, MAX_TRANSFER_BYTES as usize, cancel)
         }))
         .unwrap_or_else(|_| {
             tracing::error!("local image normalization panicked; image dropped");
             Err(image::ImageError::Invalid)
         });
         match normalized {
-            Ok(png) => {
+            Ok(png) if png.len() <= MAX_INLINE_BYTES => {
                 // A PNG already there (not expected from the adapter) is wiped first.
                 if let Some(mut old) = self.content.png.replace(png) {
                     old.zeroize();
                 }
+                Ok(())
+            }
+            Ok(mut png) => {
+                let Some((width, height)) = image::png_dimensions(&png) else {
+                    png.zeroize();
+                    return Err(image::ImageError::Invalid);
+                };
+                let image = ImageRef {
+                    size: png.len() as u64,
+                    width,
+                    height,
+                    hash: *blake3::hash(&png).as_bytes(),
+                };
+                self.large_png = Some(LargePng {
+                    png: wiped_bytes(png),
+                    image,
+                });
                 Ok(())
             }
             Err(image::ImageError::TooLarge) => {
@@ -340,6 +465,62 @@ impl ClipboardSnapshot {
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+}
+
+/// Which delayed format a paste asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderKind {
+    Files,
+    Image,
+}
+
+/// Content of a delayed format. Manual Debug: count / length only.
+#[derive(Clone, PartialEq)]
+pub enum Rendered {
+    /// Top-level paths for CF_HDROP.
+    Files(Vec<PathBuf>),
+    /// PNG (also converted to CF_DIBV5 by the adapter).
+    Png(Bytes),
+}
+
+impl fmt::Debug for Rendered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Rendered::Files(p) => f.debug_struct("Files").field("count", &p.len()).finish(),
+            Rendered::Png(b) => f.debug_struct("Png").field("len", &b.len()).finish(),
+        }
+    }
+}
+
+/// Supplies the content of delayed formats. Called on the clipboard thread; blocks at
+/// most `RENDER_TIMEOUT` (the implementation enforces it).
+pub trait Render: Send + Sync + 'static {
+    fn render(&self, offer: OfferId, kind: RenderKind) -> Result<Rendered, FetchFailure>;
+}
+
+/// The on-demand parts of a received offer.
+pub enum OnDemand {
+    /// `immediat`: files already downloaded; top-level paths for CF_HDROP.
+    Files(Vec<PathBuf>),
+    /// `differe`: declare CF_HDROP (`files`) and/or PNG + CF_DIBV5 (`image`) with no data.
+    Deferred {
+        files: bool,
+        image: bool,
+        render: Arc<dyn Render>,
+    },
+}
+
+impl fmt::Debug for OnDemand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OnDemand::Files(p) => f.debug_struct("Files").field("count", &p.len()).finish(),
+            OnDemand::Deferred { files, image, .. } => f
+                .debug_struct("Deferred")
+                .field("files", files)
+                .field("image", image)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -358,6 +539,20 @@ pub trait Clipboard: Send + Sync + 'static {
     /// Same for content we wrote from any offer (origin tag present, whatever its
     /// value); a malformed tag cannot be re-applied, so such content is emptied.
     fn expire_text_if_any_origin(&self) -> io::Result<bool>;
+    /// Like `write_remote` (same tags and markers, one session), plus the on-demand parts;
+    /// `content` may be empty. Also sets `Preferred DropEffect = DROPEFFECT_COPY` with
+    /// CF_HDROP. Expiring such an offer (`expire_text_*`) removes its text-like parts
+    /// only: the on-demand formats stay (rendered or still delayed) with the origin and
+    /// markers; an offer with no text-like part is left untouched (`false`).
+    fn write_remote_on_demand(
+        &self,
+        offer: OfferId,
+        content: &ClipboardContent,
+        on_demand: OnDemand,
+    ) -> io::Result<u32>;
+    /// If the clipboard holds one of our offers with a delayed format still unrendered,
+    /// empties it (never renders). Returns whether it did.
+    fn clear_unrendered(&self) -> io::Result<bool>;
     /// The source cap on raw images this adapter honours, if any: the node releases
     /// it once each raw image it received is gone.
     fn image_gate(&self) -> Option<Arc<ImageGate>> {
@@ -577,6 +772,128 @@ mod tests {
             Err(image::ImageError::Cancelled)
         );
         assert!(snap.image.is_none() && snap.content.png.is_none() && !snap.image_oversized);
+    }
+
+    fn dropped(paths: Vec<PathBuf>, truncated: bool) -> ClipboardSnapshot {
+        ClipboardSnapshot {
+            file_drop: Some(FileDrop { paths, truncated }),
+            ..Default::default()
+        }
+    }
+
+    fn dib_noise(side: u32) -> RawImage {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut pixels = Vec::with_capacity((side * side * 4) as usize);
+        for _ in 0..side * side {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let b = x.to_le_bytes();
+            pixels.extend_from_slice(&[b[0], b[1], b[2], 255]);
+        }
+        RawImage::Dib(image::rgba_to_dibv5(&image::Rgba {
+            width: side,
+            height: side,
+            pixels,
+        }))
+    }
+
+    #[test]
+    fn prepare_scans_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let mut snap = dropped(vec![file.clone()], false);
+        assert!(snap.needs_preparation());
+        assert_eq!(snap.prepare(), Ok(()));
+        assert!(snap.file_drop.is_none());
+        let files = snap.files.clone().unwrap().unwrap();
+        assert_eq!(files.sources.len(), 1);
+        assert_eq!(files.manifest.total_bytes(), 5);
+
+        let mut truncated = dropped(vec![file.clone()], true);
+        assert_eq!(truncated.prepare(), Ok(()));
+        assert_eq!(truncated.files, Some(Err(FilesRefusal::TooLarge)));
+
+        let mut tagged = dropped(vec![file.clone()], false);
+        tagged.origin = Some(OfferId([1; 16]));
+        assert!(!tagged.needs_preparation());
+        assert_eq!(tagged.prepare(), Ok(()));
+        assert!(tagged.file_drop.is_none() && tagged.files.is_none());
+
+        let mut marked = dropped(vec![file.clone()], false);
+        marked.markers.history_disabled = true;
+        assert!(marked.markers.any() && !marked.needs_preparation());
+        assert_eq!(marked.prepare(), Ok(()));
+        assert!(marked.file_drop.is_none() && marked.files.is_none());
+
+        // Cancelled before the scan: nothing scanned.
+        let mut cancelled = dropped(vec![file], false);
+        assert_eq!(cancelled.prepare_with(&AtomicBool::new(true)), Ok(()));
+        assert!(cancelled.file_drop.is_none() && cancelled.files.is_none());
+
+        // Over the inline budget: an on-demand PNG with its hash and dimensions.
+        let mut big = ClipboardSnapshot {
+            image: Some(dib_noise(1500)),
+            ..Default::default()
+        };
+        assert!(big.needs_preparation());
+        assert_eq!(big.prepare(), Ok(()));
+        assert!(big.content.png.is_none() && !big.image_oversized && big.image.is_none());
+        let large = big.large_png.clone().unwrap();
+        assert!(large.png.len() > MAX_INLINE_BYTES);
+        assert_eq!(large.image.size, large.png.len() as u64);
+        assert_eq!(large.image.hash, *blake3::hash(&large.png).as_bytes());
+        assert_eq!((large.image.width, large.image.height), (1500, 1500));
+        assert_eq!(
+            image::png_dimensions(&large.png),
+            Some((1500, 1500)),
+            "a real PNG"
+        );
+
+        let mut small = ClipboardSnapshot {
+            image: Some(dib_noise(1)),
+            ..Default::default()
+        };
+        assert_eq!(small.prepare(), Ok(()));
+        assert!(small.content.png.is_some() && small.large_png.is_none());
+    }
+
+    #[test]
+    fn new_snapshot_fields_never_print_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s3cret-name.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut snap = dropped(vec![file.clone()], false);
+        let before = format!("{snap:?}");
+        snap.prepare().unwrap();
+        snap.file_drop = Some(FileDrop {
+            paths: vec![file],
+            truncated: false,
+        });
+        snap.large_png = Some(LargePng {
+            png: Bytes::from_static(b"\x89PNG"),
+            image: ImageRef {
+                size: 4,
+                width: 1,
+                height: 1,
+                hash: [0xab; 32],
+            },
+        });
+        let after = format!("{snap:?}");
+        assert!(snap.files.as_ref().is_some_and(Result::is_ok));
+        let tmp = dir.path().to_string_lossy().into_owned();
+        for d in [&before, &after] {
+            assert!(!d.contains("s3cret") && !d.contains(&tmp), "{d}");
+            assert!(!d.contains("abab") && !d.contains("171"), "{d}");
+        }
+        let r = format!(
+            "{:?} {:?}",
+            Rendered::Files(vec![dir.path().join("s3cret")]),
+            OnDemand::Files(vec![dir.path().join("s3cret")])
+        );
+        assert!(!r.contains("s3cret"), "{r}");
     }
 
     #[test]

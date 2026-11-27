@@ -1855,10 +1855,11 @@ impl Drop for Snapshots {
     }
 }
 
-/// Hands local snapshots to the central task, in order. A local image is first
-/// normalized to PNG on the blocking pool. Only the newest change matters (last
-/// copy wins): before an image is normalized, snapshots already queued behind it
-/// replace it, and one arriving during its normalization cancels it. A deferred
+/// Hands local snapshots to the central task, in order. A local image or file list is
+/// first prepared on the blocking pool (image normalized to PNG, files scanned and
+/// hashed). Only the newest change matters (last copy wins): before a snapshot is
+/// prepared, snapshots already queued behind it replace it, and one arriving during
+/// its preparation cancels it (a scan already running finishes first). A deferred
 /// snapshot (its image was not copied, see `ImageGate`) is dropped: the adapter
 /// reports that change again once the gate is released. Content with privacy markers
 /// or from our own writes is not normalized (the engine drops it).
@@ -1885,7 +1886,7 @@ async fn forward_clipboard(
                 None => break,
             },
         };
-        if snapshot.needs_image_normalization() || snapshot.image_deferred {
+        if snapshot.needs_preparation() || snapshot.image_deferred {
             while let Ok(newer) = snapshots.rx.try_recv() {
                 // Superseded: its raw image is freed, then the gate.
                 drop((snapshot, permit));
@@ -1896,11 +1897,11 @@ async fn forward_clipboard(
         if snapshot.image_deferred {
             continue;
         }
-        if snapshot.needs_image_normalization() {
+        if snapshot.needs_preparation() {
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&cancel);
             let mut job = tokio::task::spawn_blocking(move || {
-                let result = snapshot.normalize_image_with(&flag);
+                let result = snapshot.prepare_with(&flag);
                 drop(permit); // the raw image is gone
                 (snapshot, result)
             });
@@ -1940,8 +1941,9 @@ async fn forward_clipboard(
                 }
             }
         } else {
-            // Only drops a raw image that must not be shared (nothing is decoded).
-            let _ = snapshot.normalize_image();
+            // Only drops a raw image or a file list that must not be shared (nothing
+            // is decoded nor scanned).
+            let _ = snapshot.prepare();
             drop(permit);
         }
         if tx.send(Msg::Clip(snapshot)).is_err() {

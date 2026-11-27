@@ -498,18 +498,26 @@ pub fn rgba_to_dibv5(img: &Rgba) -> Vec<u8> {
 }
 
 /// PNG passes through trimmed (dimensions checked, not decoded); DIB is converted.
-/// Result <= MAX_INLINE_BYTES, else TooLarge.
-pub fn normalize(raw: RawImage) -> Result<Vec<u8>, ImageError> {
-    normalize_with(raw, None)
+/// Result <= `max_len`, else TooLarge.
+pub fn normalize(raw: RawImage, max_len: usize) -> Result<Vec<u8>, ImageError> {
+    normalize_with(raw, max_len, None)
 }
 
 /// [`normalize`] that stops with `Cancelled` soon after `cancel` is set (a newer
 /// clipboard change made this image obsolete).
-pub fn normalize_cancellable(raw: RawImage, cancel: &AtomicBool) -> Result<Vec<u8>, ImageError> {
-    normalize_with(raw, Some(cancel))
+pub fn normalize_cancellable(
+    raw: RawImage,
+    max_len: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, ImageError> {
+    normalize_with(raw, max_len, Some(cancel))
 }
 
-fn normalize_with(raw: RawImage, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, ImageError> {
+fn normalize_with(
+    raw: RawImage,
+    max_len: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, ImageError> {
     if is_set(cancel) {
         return Err(ImageError::Cancelled);
     }
@@ -521,7 +529,7 @@ fn normalize_with(raw: RawImage, cancel: Option<&AtomicBool>) -> Result<Vec<u8>,
             if w == 0 || h == 0 {
                 return Err(ImageError::Invalid);
             }
-            if !dimensions_allowed(w, h) || png.len() > MAX_INLINE_BYTES {
+            if !dimensions_allowed(w, h) || png.len() > max_len {
                 return Err(ImageError::TooLarge);
             }
             Ok(png.to_vec())
@@ -531,7 +539,7 @@ fn normalize_with(raw: RawImage, cancel: Option<&AtomicBool>) -> Result<Vec<u8>,
                 return Err(ImageError::TooLarge);
             }
             let img = dib_to_rgba_cancellable(bytes, cancel)?;
-            encode_png_cancellable(&img, MAX_INLINE_BYTES, cancel)
+            encode_png_cancellable(&img, max_len, cancel)
         }
     }
 }
@@ -546,6 +554,7 @@ mod tests {
     use super::*;
     use crate::clipboard::{ClipboardContent, ClipboardSnapshot, Markers, OfferId, RawImage};
     use crate::config::MAX_INLINE_BYTES;
+    use crate::transfer::MAX_TRANSFER_BYTES;
 
     // ---- helpers ----
 
@@ -985,7 +994,7 @@ mod tests {
         let set = AtomicBool::new(true);
         let dib = rgba_to_dibv5(&flat(64));
         assert_eq!(
-            normalize_cancellable(RawImage::Dib(dib.clone()), &set),
+            normalize_cancellable(RawImage::Dib(dib.clone()), MAX_INLINE_BYTES, &set),
             Err(ImageError::Cancelled)
         );
         // The encoder's bounded writer refuses every write once cancelled.
@@ -998,8 +1007,8 @@ mod tests {
         // Not cancelled: same result as `normalize`.
         let clear = AtomicBool::new(false);
         assert_eq!(
-            normalize_cancellable(RawImage::Dib(dib.clone()), &clear),
-            normalize(RawImage::Dib(dib))
+            normalize_cancellable(RawImage::Dib(dib.clone()), MAX_INLINE_BYTES, &clear),
+            normalize(RawImage::Dib(dib), MAX_INLINE_BYTES)
         );
 
         // Cancelled while it runs (a large, very compressible image: little output,
@@ -1015,7 +1024,7 @@ mod tests {
                 std::time::Instant::now()
             })
         };
-        let result = normalize_cancellable(big, &flag);
+        let result = normalize_cancellable(big, MAX_INLINE_BYTES, &flag);
         let stopped = std::time::Instant::now();
         let set_at = setter.join().unwrap();
         assert_eq!(result, Err(ImageError::Cancelled));
@@ -1048,25 +1057,57 @@ mod tests {
         let (_, png) = valid_png();
         let mut padded = png.clone();
         padded.extend_from_slice(&[0; 100]);
-        assert_eq!(normalize(RawImage::Png(padded)), Ok(png.clone()));
+        assert_eq!(
+            normalize(RawImage::Png(padded), MAX_INLINE_BYTES),
+            Ok(png.clone())
+        );
 
         let img = random_rgba(&mut xorshift(11), 40);
-        let p = normalize(RawImage::Dib(rgba_to_dibv5(&img))).unwrap();
+        let p = normalize(RawImage::Dib(rgba_to_dibv5(&img)), MAX_INLINE_BYTES).unwrap();
         assert_eq!(decode_png(&p).unwrap(), img);
 
         let big = padded_png(MAX_INLINE_BYTES + 1);
-        assert_eq!(normalize(RawImage::Png(big)), Err(ImageError::TooLarge));
+        assert_eq!(
+            normalize(RawImage::Png(big), MAX_INLINE_BYTES),
+            Err(ImageError::TooLarge)
+        );
         let max = padded_png(MAX_INLINE_BYTES);
-        assert_eq!(normalize(RawImage::Png(max.clone())), Ok(max));
+        assert_eq!(
+            normalize(RawImage::Png(max.clone()), MAX_INLINE_BYTES),
+            Ok(max)
+        );
 
         assert_eq!(
-            normalize(RawImage::Png(b"garbage".to_vec())),
+            normalize(RawImage::Png(b"garbage".to_vec()), MAX_INLINE_BYTES),
             Err(ImageError::Invalid)
         );
         assert_eq!(
-            normalize(RawImage::Png(png_with_ihdr(8_192, 8_192))),
+            normalize(RawImage::Png(png_with_ihdr(8_192, 8_192)), MAX_INLINE_BYTES),
             Err(ImageError::TooLarge)
         );
+    }
+
+    #[test]
+    fn normalize_honours_max_len() {
+        let three_mib = padded_png(3 * 1024 * 1024);
+        assert_eq!(
+            normalize(RawImage::Png(three_mib.clone()), MAX_INLINE_BYTES),
+            Err(ImageError::TooLarge)
+        );
+        assert_eq!(
+            normalize(
+                RawImage::Png(three_mib.clone()),
+                MAX_TRANSFER_BYTES as usize
+            ),
+            Ok(three_mib)
+        );
+        // A DIB whose PNG is over the bound: the bounded encoder stops.
+        let dib = rgba_to_dibv5(&noise(1024, 3));
+        assert_eq!(
+            normalize(RawImage::Dib(dib.clone()), MAX_INLINE_BYTES),
+            Err(ImageError::TooLarge)
+        );
+        assert!(normalize(RawImage::Dib(dib), MAX_TRANSFER_BYTES as usize).is_ok());
     }
 
     #[test]
@@ -1106,7 +1147,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(big.normalize_image(), Ok(()));
-        assert!(big.image_oversized && big.image.is_none() && big.content.png.is_none());
+        // Over the inline budget but within MAX_TRANSFER_BYTES: sent on demand.
+        assert!(!big.image_oversized && big.image.is_none() && big.content.png.is_none());
+        assert!(big.large_png.is_some());
+
+        // Beyond MAX_TRANSFER_BYTES: oversized.
+        let mut huge = ClipboardSnapshot {
+            image: Some(RawImage::Png(padded_png(MAX_TRANSFER_BYTES as usize + 1))),
+            ..Default::default()
+        };
+        assert_eq!(huge.normalize_image(), Ok(()));
+        assert!(huge.image_oversized && huge.content.png.is_none() && huge.large_png.is_none());
 
         let mut broken = ClipboardSnapshot {
             image: Some(RawImage::Dib(vec![1, 2, 3])),
