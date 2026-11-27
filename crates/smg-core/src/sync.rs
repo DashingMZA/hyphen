@@ -368,8 +368,19 @@ fn new_offer_id() -> Result<OfferId, getrandom::Error> {
 /// Drops the text of a refused offer after wiping its bytes.
 fn wipe_text(offer: &mut Offer) {
     if let Some(mut text) = offer.text.take() {
+        #[cfg(test)]
+        let len = text.len();
         zeroize::Zeroize::zeroize(&mut text);
+        #[cfg(test)]
+        WIPED.with(|w| w.set(text.is_empty().then_some(len)));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: length of the last text wiped by [`wipe_text`] (after a
+    /// successful wipe the buffer is empty).
+    static WIPED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -538,6 +549,42 @@ mod tests {
         let mut offer = remote(1, "s3cret");
         wipe_text(&mut offer);
         assert_eq!(offer.text, None);
+    }
+
+    #[test]
+    fn refused_remote_offers_are_wiped_by_the_engine() {
+        let big = "a".repeat(MAX_INLINE_BYTES + 1);
+        let far = WALL + MAX_CLOCK_SKEW_MS + 1;
+        for (offer, paused) in [
+            (remote(1, &big), false),
+            (remote(far, "s3cret"), false),
+            (remote(1, &big), true),
+        ] {
+            let len = offer.text.as_ref().map_or(0, String::len);
+            WIPED.with(|w| w.set(None));
+            let mut e = engine();
+            e.handle(SyncInput::SetPaused(paused), t0(), WALL);
+            e.handle(
+                SyncInput::Remote {
+                    from: PEER_LO,
+                    offer,
+                },
+                t0(),
+                WALL,
+            );
+            assert_eq!(WIPED.with(|w| w.get()), Some(len), "paused: {paused}");
+        }
+        // An accepted offer is moved to the clipboard write, not wiped here.
+        WIPED.with(|w| w.set(None));
+        engine().handle(
+            SyncInput::Remote {
+                from: PEER_LO,
+                offer: remote(1, "yo"),
+            },
+            t0(),
+            WALL,
+        );
+        assert_eq!(WIPED.with(|w| w.get()), None);
     }
 
     #[test]
