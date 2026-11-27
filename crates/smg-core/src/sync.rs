@@ -251,9 +251,11 @@ impl SyncEngine {
         // then ignored (paused, rate limited, stale): our next copy must order after it.
         self.clock = self.clock.max(offer.clock);
         if self.paused {
+            wipe_string(text);
             return vec![];
         }
         if let Some(effects) = self.rate_limit(from, now) {
+            wipe_string(text);
             return effects;
         }
 
@@ -262,6 +264,7 @@ impl SyncEngine {
             .as_ref()
             .is_none_or(|c| (offer.clock, from, id) > (c.clock, c.author, c.id));
         if !newer {
+            wipe_string(text);
             return vec![];
         }
         let offer_id = OfferId(id);
@@ -368,18 +371,24 @@ fn new_offer_id() -> Result<OfferId, getrandom::Error> {
 
 /// Drops the text of a refused offer after wiping its bytes.
 fn wipe_text(offer: &mut Offer) {
-    if let Some(mut text) = offer.text.take() {
-        #[cfg(test)]
-        let len = text.len();
-        zeroize::Zeroize::zeroize(&mut text);
-        #[cfg(test)]
-        WIPED.with(|w| w.set(text.is_empty().then_some(len)));
+    if let Some(text) = offer.text.take() {
+        wipe_string(text);
     }
+}
+
+/// Wipes and drops text of a valid offer that is not written (paused, stale,
+/// rate limited).
+fn wipe_string(mut text: String) {
+    #[cfg(test)]
+    let len = text.len();
+    zeroize::Zeroize::zeroize(&mut text);
+    #[cfg(test)]
+    WIPED.with(|w| w.set(text.is_empty().then_some(len)));
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Test hook: length of the last text wiped by [`wipe_text`] (after a
+    /// Test hook: length of the last text wiped by [`wipe_string`] (after a
     /// successful wipe the buffer is empty).
     static WIPED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -573,6 +582,50 @@ mod tests {
                 WALL,
             );
             assert_eq!(WIPED.with(|w| w.get()), Some(len), "paused: {paused}");
+        }
+        // Valid offers that are dropped (paused, stale, rate limited) are wiped too.
+        let mut paused = engine();
+        paused.handle(SyncInput::SetPaused(true), t0(), WALL);
+        let mut stale = engine();
+        stale.handle(
+            SyncInput::Remote {
+                from: PEER_LO,
+                offer: remote(50, "newer"),
+            },
+            t0(),
+            WALL,
+        );
+        let mut limited = engine();
+        for i in 0..RATE_LIMIT_OFFERS as u64 {
+            limited.handle(
+                SyncInput::Remote {
+                    from: PEER_LO,
+                    offer: remote(100 + i, "ok"),
+                },
+                t0(),
+                WALL,
+            );
+        }
+        for (name, mut e, offer) in [
+            ("paused", paused, remote(1, "dropped1")),
+            ("stale", stale, remote(10, "dropped22")),
+            ("rate limited", limited, remote(1000, "dropped333")),
+        ] {
+            let len = offer.text.as_ref().map_or(0, String::len);
+            WIPED.with(|w| w.set(None));
+            let fx = e.handle(
+                SyncInput::Remote {
+                    from: PEER_LO,
+                    offer,
+                },
+                t0(),
+                WALL,
+            );
+            assert!(
+                !fx.iter().any(|f| matches!(f, SyncEffect::Write { .. })),
+                "{name}: written"
+            );
+            assert_eq!(WIPED.with(|w| w.get()), Some(len), "{name}");
         }
         // An accepted offer is moved to the clipboard write, not wiped here.
         WIPED.with(|w| w.set(None));
