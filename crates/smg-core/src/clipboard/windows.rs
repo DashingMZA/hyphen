@@ -318,7 +318,6 @@ pub use imp::WindowsClipboard;
 mod imp {
     use std::cell::{Cell, OnceCell};
     use std::io;
-    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
@@ -370,6 +369,8 @@ mod imp {
     const WM_SMG_REREAD: u32 = WM_APP + 2;
 
     type Sink = Arc<Mutex<Option<UnboundedSender<ClipboardSnapshot>>>>;
+    /// The window the image gate's re-read hook posts to (0: none).
+    type HookWindow = Arc<Mutex<isize>>;
 
     enum Request {
         /// `payloads` is non-empty, encoded by the caller (see `write_remote`).
@@ -443,6 +444,7 @@ mod imp {
         sink: Sink,
         requests: mpsc::Receiver<Request>,
         gate: Arc<ImageGate>,
+        hook_window: HookWindow,
         /// Sequence number of the last change reported in full (not deferred): a
         /// re-read finding it again has nothing new to report.
         last_complete_seq: Cell<Option<u32>>,
@@ -466,6 +468,8 @@ mod imp {
         requests: Mutex<mpsc::Sender<Request>>,
         thread: Mutex<Option<JoinHandle<()>>>,
         gate: Arc<ImageGate>,
+        #[cfg_attr(not(test), allow(dead_code))]
+        hook_window: HookWindow,
     }
 
     impl WindowsClipboard {
@@ -475,16 +479,20 @@ mod imp {
             let (req_tx, req_rx) = mpsc::channel();
             let (init_tx, init_rx) = mpsc::channel::<io::Result<(isize, u32)>>();
             let thread_sink = sink.clone();
-            // The window exists only once the thread runs: the re-read hook learns it then.
-            let window = Arc::new(AtomicIsize::new(0));
-            let hook_window = window.clone();
+            // Set by the thread once its window listens, reset to 0 in WM_DESTROY. The
+            // hook posts while holding the lock, so it never posts to a destroyed (and
+            // possibly reused) handle.
+            let hook_window: HookWindow = Arc::new(Mutex::new(0));
+            let window = hook_window.clone();
             let gate = Arc::new(ImageGate::new(move || {
-                let hwnd = hook_window.load(Ordering::SeqCst);
-                if hwnd != 0 {
-                    // SAFETY: posting to our window; fails cleanly once it is destroyed.
+                let Ok(hwnd) = window.lock() else {
+                    return;
+                };
+                if *hwnd != 0 {
+                    // SAFETY: posting to our live window (see above).
                     unsafe {
                         let _ = PostMessageW(
-                            Some(HWND(hwnd as *mut _)),
+                            Some(HWND(*hwnd as *mut _)),
                             WM_SMG_REREAD,
                             WPARAM(0),
                             LPARAM(0),
@@ -493,9 +501,12 @@ mod imp {
                 }
             }));
             let thread_gate = gate.clone();
+            let thread_window = hook_window.clone();
             let thread = std::thread::Builder::new()
                 .name("smg-clipboard".into())
-                .spawn(move || run_thread(thread_sink, req_rx, init_tx, thread_gate))?;
+                .spawn(move || {
+                    run_thread(thread_sink, req_rx, init_tx, thread_gate, thread_window)
+                })?;
             let (hwnd, thread_id) = match init_rx.recv() {
                 Ok(Ok(ids)) => ids,
                 Ok(Err(e)) => {
@@ -507,7 +518,6 @@ mod imp {
                     return Err(io::Error::other("clipboard thread exited during start"));
                 }
             };
-            window.store(hwnd, Ordering::SeqCst);
             Ok(Arc::new(Self {
                 hwnd,
                 thread_id,
@@ -515,6 +525,7 @@ mod imp {
                 requests: Mutex::new(req_tx),
                 thread: Mutex::new(Some(thread)),
                 gate,
+                hook_window,
             }))
         }
 
@@ -631,6 +642,7 @@ mod imp {
         requests: mpsc::Receiver<Request>,
         init: mpsc::Sender<io::Result<(isize, u32)>>,
         gate: Arc<ImageGate>,
+        hook_window: HookWindow,
     ) {
         let hwnd = match create_window() {
             Ok(hwnd) => hwnd,
@@ -657,6 +669,7 @@ mod imp {
                 sink,
                 requests,
                 gate,
+                hook_window: hook_window.clone(),
                 last_complete_seq: Cell::new(None),
             });
         });
@@ -670,6 +683,9 @@ mod imp {
         }
         // SAFETY: plain FFI query.
         let thread_id = unsafe { GetCurrentThreadId() };
+        if let Ok(mut w) = hook_window.lock() {
+            *w = hwnd.0 as isize;
+        }
         let _ = init.send(Ok((hwnd.0 as isize, thread_id)));
         let mut msg = MSG::default();
         // SAFETY: standard message loop on the thread that owns the window.
@@ -679,6 +695,10 @@ mod imp {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        // Normally already reset in WM_DESTROY (an error can also end the loop).
+        if let Ok(mut w) = hook_window.lock() {
+            *w = 0;
         }
         tracing::debug!("clipboard thread stopped");
     }
@@ -752,6 +772,15 @@ mod imp {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // From here the handle may die: the re-read hook stops posting to it
+                // (it posts under this lock, so no post can be in progress after it).
+                STATE.with(|s| {
+                    if let Some(state) = s.get() {
+                        if let Ok(mut w) = state.hook_window.lock() {
+                            *w = 0;
+                        }
+                    }
+                });
                 // SAFETY: our own window, on its thread.
                 unsafe {
                     let _ = RemoveClipboardFormatListener(hwnd);
@@ -1160,6 +1189,26 @@ mod imp {
                 tracing::debug!(formats = keep.len(), "received text expired, image kept");
                 Ok(true)
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod hook_tests {
+        use super::*;
+
+        #[test]
+        fn the_reread_hook_forgets_the_window_before_it_is_destroyed() {
+            let cb = WindowsClipboard::start().unwrap();
+            let hook = cb.hook_window.clone();
+            assert_eq!(*hook.lock().unwrap(), cb.hwnd);
+            let gate = cb.image_gate().unwrap();
+            assert!(gate.acquire_or_defer());
+            assert!(!gate.acquire_or_defer()); // deferred: the release re-reads
+            drop(cb);
+            // The window is gone (its handle may be reused): the late release must not
+            // post to it.
+            assert_eq!(*hook.lock().unwrap(), 0);
+            gate.release();
         }
     }
 }
