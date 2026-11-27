@@ -22,11 +22,13 @@
 //! There is no iteration to a fixed point: each step uses only the previous ones.
 //!
 //! Bounds: at most [`MAX_ENTRIES`] entries are stored, Revokes included (the Genesis
-//! is always kept; surplus Adds are dropped first, largest entry key first, then
-//! Revokes, see `enforce_entry_cap`), and at most
+//! is always kept; ineffective entries are dropped first, then Adds, largest entry
+//! key first, then Revokes, see `enforce_entry_cap`), and at most
 //! [`MAX_MEMBERS`] are active: the founder, then the members whose earliest valid
-//! Add has the smallest entry key. Both bounds are order independent (the entry
-//! cap as long as fewer than `MAX_ENTRIES - 1` Revokes are stored).
+//! Add has the smallest entry key. The member bound is order independent. Past
+//! the entry cap, membership is unchanged as long as the effective entries fit;
+//! an entry dropped as ineffective that would become effective later (its signer
+//! added afterwards) comes back only when a peer sends it again.
 //!
 //! A merge into a log without a group keeps nothing unless the batch itself holds
 //! a Genesis: entries received before any Genesis are dropped, not buffered. Peers
@@ -44,8 +46,8 @@ use crate::store::{quarantine, write_atomic};
 
 pub type GroupId = [u8; 16];
 pub const MAX_MEMBERS: usize = 10;
-/// Most entries stored (Genesis and Revokes included); surplus `Add`s are dropped
-/// first, largest key first, then Revokes (see `Membership::enforce_entry_cap`).
+/// Most entries stored (Genesis and Revokes included); surplus ineffective entries
+/// go first, then `Add`s, then Revokes (see `Membership::enforce_entry_cap`).
 pub const MAX_ENTRIES: usize = 1000;
 
 const SIGN_CONTEXT: &[u8] = b"smg-entry/1";
@@ -464,43 +466,56 @@ impl Membership {
 
     /// Keeps at most `MAX_ENTRIES` stored entries (Genesis included), Revokes
     /// counted. Surplus goes in this order:
-    /// 1. `Add`s, largest key first (the Genesis is always kept);
-    /// 2. once no `Add` is left to drop, `Revoke`s whose subject is not the subject
-    ///    of any `Add` stored before the cap (they target no known machine),
-    ///    smallest (oldest) key first;
-    /// 3. as a last resort, the remaining `Revoke`s, smallest key first.
+    /// 1. ineffective entries, smallest (oldest) key first: those whose signer is
+    ///    not reachable from the founder over the stored `Add`s (step 1 of the
+    ///    module doc), self-revokes, and `Revoke`s of a machine that is neither the
+    ///    founder nor the subject of any stored `Add`. None of them can change who
+    ///    is active;
+    /// 2. `Add`s, largest key first (the Genesis is always kept);
+    /// 3. once no `Add` is left to drop, the `Revoke`s of a known machine (the
+    ///    founder or an `Add` subject), smallest key first.
     ///
-    /// Below `MAX_ENTRIES - 1` revokes, only step 1 runs: the number of `Add`s kept
-    /// can only shrink as revokes accumulate, so the result does not depend on the
-    /// merge order. Steps 2 and 3 only bound a revoke flood.
+    /// Ineffective entries are classified on the log before the cap. As long as
+    /// effective entries fit, only step 1 runs and membership is unchanged by the
+    /// cap. Steps 2 and 3 only bound a flood of effective entries (only signers
+    /// in the group can make them).
     fn enforce_entry_cap(&mut self) {
         let mut excess = (self.entries.len() + 1).saturating_sub(MAX_ENTRIES);
         if excess == 0 {
             return;
         }
-        let added: BTreeSet<DeviceId> = self
+        let Some(founder) = self.group.as_ref().map(|g| g.founder) else {
+            return;
+        };
+        let adds = self
             .entries
-            .values()
-            .filter_map(|parsed| match parsed {
-                Parsed::Add { subject, .. } => Some(*subject),
+            .iter()
+            .filter_map(|(key, parsed)| match parsed {
+                Parsed::Add { subject, .. } => Some((key.signer, *subject)),
                 _ => None,
-            })
-            .collect();
+            });
+        let reachable = closure(founder, adds.clone());
+        // Machines a Revoke can matter for: the founder and every Add subject.
+        let known: BTreeSet<DeviceId> = adds.map(|(_, subject)| subject).chain([founder]).collect();
+        let ineffective = |key: &EntryKey, parsed: &Parsed| {
+            !reachable.contains(&key.signer)
+                || matches!(parsed, Parsed::Revoke { subject, .. }
+                    if *subject == key.signer || !known.contains(subject))
+        };
+        let ineffective_oldest_first = self.entries.iter().filter(|(k, p)| ineffective(k, p));
         let adds_largest_first = self
             .entries
             .iter()
             .rev()
-            .filter(|(_, parsed)| matches!(parsed, Parsed::Add { .. }));
-        let unknown_revokes_oldest_first = self.entries.iter().filter(
-            |(_, parsed)| matches!(parsed, Parsed::Revoke { subject, .. } if !added.contains(subject)),
-        );
-        let known_revokes_oldest_first = self.entries.iter().filter(
-            |(_, parsed)| matches!(parsed, Parsed::Revoke { subject, .. } if added.contains(subject)),
-        );
+            .filter(|(k, p)| matches!(p, Parsed::Add { .. }) && !ineffective(k, p));
+        let revokes_oldest_first = self
+            .entries
+            .iter()
+            .filter(|(k, p)| matches!(p, Parsed::Revoke { .. }) && !ineffective(k, p));
         let mut surplus: Vec<EntryKey> = Vec::with_capacity(excess);
-        for (key, _) in adds_largest_first
-            .chain(unknown_revokes_oldest_first)
-            .chain(known_revokes_oldest_first)
+        for (key, _) in ineffective_oldest_first
+            .chain(adds_largest_first)
+            .chain(revokes_oldest_first)
         {
             if excess == 0 {
                 break;
@@ -1261,18 +1276,73 @@ mod tests {
                 "revoke of a known machine dropped"
             );
         }
-        // Both adds went first, then the oldest revokes of unknown machines.
+        // The ineffective revokes (never-added subjects) went first, oldest key
+        // first; both adds are kept, so membership is unchanged by the flood.
         let total = 1 + 3 + flood as usize;
-        let unknown_dropped = total - MAX_ENTRIES - 2;
+        let unknown_dropped = total - MAX_ENTRIES;
         let kept_ms: BTreeSet<u64> = forward
             .entries()
             .iter()
             .map(|e| Entry::decode(e.payload.as_slice()).unwrap().created_ms)
             .collect();
-        assert!(!kept_ms.contains(&2) && !kept_ms.contains(&3));
+        assert!(kept_ms.contains(&2) && kept_ms.contains(&3));
         assert!(!kept_ms.contains(&(10 + unknown_dropped as u64 - 1)));
         assert!(kept_ms.contains(&(10 + unknown_dropped as u64)));
-        assert_eq!(active_set(&forward), BTreeSet::from([a.device_id()]));
+        assert_eq!(
+            active_set(&forward),
+            BTreeSet::from([a.device_id(), c.device_id()])
+        );
+    }
+
+    #[test]
+    fn outsider_entries_go_before_any_effective_entry() {
+        let (a, b, _, x) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let add_b = add_e(&a, &g, 2, &b);
+        let mut all = base.entries();
+        all.push(add_b.clone());
+        // x is in no Add: its entries count for nothing, whatever their keys.
+        for i in 0..(MAX_ENTRIES as u64 + 20) {
+            let mut subject = [0xAB; 32];
+            subject[..8].copy_from_slice(&i.to_be_bytes());
+            let fake = Identity::generate("f");
+            all.push(add_e(&x, &g, 1_000_000 + i, &fake));
+            all.push(revoke_of_raw(&x, &g, 1_000_000 + i, subject));
+        }
+        let m = Membership::from_entries(all);
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        assert!(m.entries().contains(&add_b));
+        assert_eq!(
+            active_set(&m),
+            BTreeSet::from([a.device_id(), b.device_id()])
+        );
+    }
+
+    #[test]
+    fn a_revoked_founder_is_not_resurrected_by_a_flood() {
+        let (a, b, ..) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let add_b = add_e(&a, &g, 2, &b);
+        // b revokes the founder.
+        let revoke_a = revoke_e(&b, &g, 3, &a, &[&b]); // keeps itself
+        let mut all = base.entries();
+        all.extend([add_b.clone(), revoke_a.clone()]);
+        let before = Membership::from_entries(all.clone());
+        assert!(!before.is_active(&a.device_id()) && before.is_active(&b.device_id()));
+        // A flood of revokes of never-added machines, also signed by b (a member).
+        for i in 0..(MAX_ENTRIES as u64 + 50) {
+            let mut subject = [0xCD; 32];
+            subject[..8].copy_from_slice(&i.to_be_bytes());
+            all.push(revoke_of_raw(&b, &g, 10 + i, subject));
+        }
+        let m = Membership::from_entries(all);
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        assert!(m.entries().contains(&add_b), "b's add dropped");
+        assert!(m.entries().contains(&revoke_a), "founder's revoke dropped");
+        assert!(!m.is_active(&a.device_id()), "founder resurrected");
+        assert!(m.is_active(&b.device_id()));
     }
 
     #[test]
