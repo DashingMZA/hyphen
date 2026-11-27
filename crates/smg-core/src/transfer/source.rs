@@ -456,6 +456,13 @@ fn needs_data_handle(attributes: u32) -> bool {
 /// file `identity` already checked, a plain file of `size` bytes whose data is
 /// on the disk. A swap in between (even to a link, now followed) changes the
 /// identity: `None`.
+///
+/// Residual window: the attribute checks (here and in `open_plain`) and the reads
+/// that follow are not atomic. A cloud file dehydrated meanwhile (it turns
+/// `RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN`) may be recalled, i.e. downloaded, by
+/// the read itself, or the read may fail. Either way integrity holds: the bytes
+/// read are hashed at the scan, re-checked (size, time, identity) before serving,
+/// and verified against the BLAKE3 hash by the receiver.
 fn open_data(path: &Path, identity_checked: FileIdentity, size: u64) -> io::Result<Option<File>> {
     let data = fs::OpenOptions::new().read(true).open(path)?;
     let meta = data.metadata()?;

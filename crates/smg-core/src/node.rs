@@ -764,6 +764,8 @@ struct RemoteOffer {
     content: Option<ClipboardContent>,
     files: Slot,
     image: Slot,
+    /// `immediat`: when the ready write started waiting for local copies (M9).
+    held_since: Option<Instant>,
 }
 
 impl RemoteOffer {
@@ -1026,6 +1028,36 @@ struct State {
     delivering: Arc<AtomicUsize>,
     /// Download results received (test helper).
     downloads_done: usize,
+}
+
+/// What a ready immediate write does about local copies still to be judged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    /// Nothing pending: write now.
+    Go,
+    /// Wait for them (look again after `IMMEDIATE_HOLD_RETRY`).
+    Wait,
+    /// Held for `max` already: write anyway.
+    GiveUp,
+}
+
+fn hold_immediate(local_pending: bool, held_for: Duration, max: Duration) -> Hold {
+    match (local_pending, held_for < max) {
+        (false, _) => Hold::Go,
+        (true, true) => Hold::Wait,
+        (true, false) => Hold::GiveUp,
+    }
+}
+
+/// Most replaced offers kept for the pastes waiting on them (each holds a running
+/// download).
+const MAX_DRAINING: usize = MAX_SERVES_PER_PEER;
+
+/// Adds `remote` to `draining`; past `MAX_DRAINING` the oldest one is taken out
+/// and returned (dropping it answers its pastes `SourceGone`).
+fn push_draining(draining: &mut Vec<RemoteOffer>, remote: RemoteOffer) -> Option<RemoteOffer> {
+    draining.push(remote);
+    (draining.len() > MAX_DRAINING).then(|| draining.remove(0))
 }
 
 /// One local snapshot taken from the adapter by the forwarder and not yet handled
@@ -1342,7 +1374,12 @@ impl State {
             return;
         };
         if !remote.immediate && remote.waiting() > 0 {
-            self.draining.push(remote);
+            if let Some(evicted) = push_draining(&mut self.draining, remote) {
+                // Its pastes get `SourceGone` (`RemoteOffer::drop`): say so.
+                drop(evicted);
+                tracing::debug!("oldest drained offer dropped: too many pastes waiting");
+                self.transfer_failed(FetchFailure::SourceGone);
+            }
         }
         // Else dropped here: its downloads stop (nobody waits on them).
     }
@@ -1501,6 +1538,7 @@ impl State {
             content: None,
             files: Slot::Idle,
             image: Slot::Idle,
+            held_since: None,
         }));
         if !immediate {
             let render = Arc::new(NodeRender {
@@ -1691,9 +1729,11 @@ impl State {
     /// The remote offer is then let go (M4): nothing is rendered from it.
     ///
     /// A local snapshot still on its way to the engine (being prepared, or queued:
-    /// see [`Delivery`]) goes first (M9): the write waits for it, looking again every
+    /// see [`Delivery`]), or held by the engine behind an earlier write still in
+    /// flight, goes first (M9): the write waits for it, looking again every
     /// `IMMEDIATE_HOLD_RETRY`, so a copy made before the write landed is judged as
     /// the newer copy it is (it replaces this offer, which is then not written).
+    /// The wait is bounded by `IMMEDIATE_DEADLINE` (then the write goes anyway).
     /// Residual race: a change the adapter has not yet reported at all.
     fn finish_immediate(&mut self) {
         let ready = self
@@ -1709,13 +1749,29 @@ impl State {
             self.remote = None;
             return;
         }
-        if self.delivering.load(Ordering::SeqCst) > 0 {
-            let tx = self.msg_tx.clone();
-            self.tasks.spawn(async move {
-                tokio::time::sleep(IMMEDIATE_HOLD_RETRY).await;
-                let _ = tx.send(Msg::RetryImmediate);
-            });
-            return;
+        // A local copy on its way, or one the engine holds behind an earlier write
+        // (judged when that write is reported), goes first; for at most
+        // `IMMEDIATE_DEADLINE`, then the write goes anyway.
+        let local_pending =
+            self.delivering.load(Ordering::SeqCst) > 0 || self.engine.has_held_local();
+        let held_since = *self
+            .remote
+            .as_mut()
+            .map(|r| r.held_since.get_or_insert_with(Instant::now))
+            .expect("checked above");
+        match hold_immediate(local_pending, held_since.elapsed(), IMMEDIATE_DEADLINE) {
+            Hold::Wait => {
+                let tx = self.msg_tx.clone();
+                self.tasks.spawn(async move {
+                    tokio::time::sleep(IMMEDIATE_HOLD_RETRY).await;
+                    let _ = tx.send(Msg::RetryImmediate);
+                });
+                return;
+            }
+            Hold::GiveUp => {
+                tracing::debug!("immediate write no longer held for a local copy (bound reached)");
+            }
+            Hold::Go => {}
         }
         let Some(mut remote) = self.remote.take() else {
             return;
@@ -4017,6 +4073,66 @@ mod tests {
             status(decide_fetch(true, Some(&image), &all, 0, 0)),
             Some(FetchStatus::Gone)
         );
+    }
+
+    #[test]
+    fn immediate_writes_wait_for_local_copies_but_not_forever() {
+        let max = IMMEDIATE_DEADLINE;
+        assert_eq!(hold_immediate(false, Duration::ZERO, max), Hold::Go);
+        assert_eq!(hold_immediate(false, max * 2, max), Hold::Go);
+        assert_eq!(hold_immediate(true, Duration::ZERO, max), Hold::Wait);
+        assert_eq!(
+            hold_immediate(true, max - Duration::from_millis(1), max),
+            Hold::Wait
+        );
+        assert_eq!(hold_immediate(true, max, max), Hold::GiveUp);
+    }
+
+    /// A drained offer whose files download has one paste waiting on `rx`.
+    fn drained(
+        id: u8,
+    ) -> (
+        RemoteOffer,
+        std::sync::mpsc::Receiver<Result<Rendered, FetchFailure>>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let abort = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let offer = RemoteOffer {
+            offer: OfferId([id; 16]),
+            from: DeviceId([1; 32]),
+            parts: RemoteParts {
+                files: None,
+                image: None,
+            },
+            immediate: false,
+            content: None,
+            files: Slot::Running {
+                waiters: vec![tx],
+                abort,
+            },
+            image: Slot::Idle,
+            held_since: None,
+        };
+        (offer, rx)
+    }
+
+    #[tokio::test]
+    async fn draining_is_capped_and_the_oldest_paste_fails() {
+        let mut draining = Vec::new();
+        let mut waits = Vec::new();
+        for id in 1..=MAX_DRAINING as u8 {
+            let (offer, rx) = drained(id);
+            assert!(push_draining(&mut draining, offer).is_none());
+            waits.push(rx);
+        }
+        let (newest, _rx) = drained(9);
+        let evicted = push_draining(&mut draining, newest).expect("over the cap");
+        assert_eq!(evicted.offer, OfferId([1; 16]), "the oldest goes");
+        assert_eq!(draining.len(), MAX_DRAINING);
+        drop(evicted);
+        assert_eq!(waits[0].try_recv().unwrap(), Err(FetchFailure::SourceGone));
+        // The others still wait.
+        assert!(waits[1].try_recv().is_err());
     }
 
     #[test]

@@ -323,6 +323,13 @@ impl SyncEngine {
 
     /// A received offer whose write timed out and whose text expiry is still due (it
     /// may sit on the clipboard although a local copy replaced it logically).
+    /// A local snapshot waits for an earlier write's report (judged then). A write
+    /// about to be sent should wait for that judgement: the snapshot may be the
+    /// user's newer copy.
+    pub fn has_held_local(&self) -> bool {
+        self.held_local.is_some()
+    }
+
     pub fn unsettled_remote_offer(&self) -> Option<OfferId> {
         self.unsettled
     }
@@ -2767,8 +2774,11 @@ mod tests {
                 outcome_unknown: false,
             };
             assert_eq!(e.handle(other, t0(), WALL), vec![]);
+            // The node can see a snapshot is held (it holds its immediate write).
+            assert!(e.has_held_local());
             // W1 lands with seq 5: the snapshot is judged against it.
             let fx = e.handle(SyncInput::WriteDone { offer: w1, seq: 5 }, t0(), WALL);
+            assert!(!e.has_held_local());
             assert_eq!(
                 matches!(&fx[..], [SyncEffect::Broadcast(b)] if b.text.as_deref() == Some("mine")),
                 shared,
