@@ -131,8 +131,8 @@ impl SyncEngine {
                     .as_ref()
                     .is_some_and(|c| c.live && c.id == offer.0);
                 if still_current {
-                    // The text-like parts are about to be removed: the offer is no
-                    // longer what sits on the clipboard.
+                    // The text-like parts are about to be removed: this offer can no
+                    // longer be expired (an image of the offer may remain).
                     self.forget_current_offer();
                     vec![SyncEffect::Clear { offer }]
                 } else {
@@ -259,8 +259,10 @@ impl SyncEngine {
         now: Instant,
         wall_ms: u64,
     ) -> Vec<SyncEffect> {
-        // Every part is moved out first, so each refusal path below wipes all of them.
-        let content = content_from_offer(&mut offer);
+        // Text, HTML and RTF are moved out first (no copy), so each refusal path below
+        // wipes them. The PNG stays in the wire offer until the offer is accepted: it
+        // is checked in place and copied only to be written.
+        let mut content = content_from_offer(&mut offer);
         let id = match validate_remote(from, &offer, &content, wall_ms) {
             Ok(id) => id,
             Err(reason) => {
@@ -280,7 +282,7 @@ impl SyncEngine {
             return vec![];
         }
         // Only parts unknown to this version (a newer peer): nothing to write.
-        if content.is_empty() {
+        if content.is_empty() && offer.png.is_none() {
             return vec![];
         }
         if let Some(effects) = self.rate_limit(from, now) {
@@ -296,6 +298,11 @@ impl SyncEngine {
             wipe_content(content);
             return vec![];
         }
+        #[cfg(test)]
+        if offer.png.is_some() {
+            PNG_COPIES.with(|c| c.set(c.get() + 1));
+        }
+        content.png = offer.png.take().map(Vec::from);
         let text_like = content.has_text_like();
         let offer_id = OfferId(id);
         self.current = Some(Current {
@@ -391,8 +398,9 @@ pub fn downgrade_offer(offer: &Offer) -> Option<Offer> {
     })
 }
 
-/// Structural checks on a remote offer whose parts were moved into `content`. Every
-/// `Malformed` check comes before the size check.
+/// Structural checks on a remote offer whose text, HTML and RTF were moved into
+/// `content` (the PNG is still in `offer` and is checked in place, without a copy).
+/// Every `Malformed` check comes before the size check.
 fn validate_remote(
     from: DeviceId,
     offer: &Offer,
@@ -405,11 +413,12 @@ fn validate_remote(
         || content.text.as_deref() == Some("")
         || content.html.as_ref().is_some_and(|h| !h.is_valid())
         || content.rtf.as_deref().is_some_and(|r| !is_rtf(r))
-        || content.png.as_deref().is_some_and(|p| !png_ok(p))
+        || offer.png.as_deref().is_some_and(|p| !png_ok(p))
     {
         return Err(malformed);
     }
-    if content.inline_len() > MAX_INLINE_BYTES {
+    let png_len = offer.png.as_ref().map_or(0, |p| p.len());
+    if content.inline_len().saturating_add(png_len) > MAX_INLINE_BYTES {
         return Err(SkipReason::TooLarge);
     }
     Ok(id)
@@ -420,7 +429,9 @@ fn png_ok(png: &[u8]) -> bool {
     png_dimensions(png).is_some_and(|(w, h)| dimensions_allowed(w, h))
 }
 
-/// Moves every known part out of a wire offer (only id and clock remain).
+/// Moves text, HTML and RTF out of a wire offer without copying them. The PNG stays in
+/// the offer (converting `Bytes` to a `Vec` may copy it): the caller moves it in once
+/// the offer is accepted.
 fn content_from_offer(offer: &mut Offer) -> ClipboardContent {
     ClipboardContent {
         text: offer.text.take(),
@@ -430,7 +441,7 @@ fn content_from_offer(offer: &mut Offer) -> ClipboardContent {
             source_url: h.source_url,
         }),
         rtf: offer.rtf.take(),
-        png: offer.png.take().map(Vec::from),
+        png: None,
     }
 }
 
@@ -550,6 +561,12 @@ fn wipe_content(mut content: ClipboardContent) {
     }
     #[cfg(test)]
     WIPED.with(|w| w.set((content.inline_len() == 0).then_some(len)));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: number of remote PNGs converted from the wire buffer.
+    static PNG_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1683,19 +1700,45 @@ mod tests {
     fn oversized_rich_remote_offer_is_too_large() {
         let m = MAX_INLINE_BYTES;
         let t = "t".repeat(m / 2);
+        PNG_COPIES.with(|c| c.set(0));
+        WIPED.with(|w| w.set(None));
         let fx = remote_from(
             &mut engine(),
             PEER_LO,
             remote_rich(1, Some(&t), None, None, Some(png_of(m / 2 + 1))),
         );
         assert_eq!(fx, vec![SyncEffect::Notify(SkipReason::TooLarge)]);
-        // Exactly at the budget it is accepted.
+        // Refused from the wire lengths: the PNG was never copied, only the text wiped.
+        assert_eq!(PNG_COPIES.with(|c| c.get()), 0);
+        assert_eq!(WIPED.with(|w| w.get()), Some(m / 2));
+        // A PNG-only offer over the budget, too.
+        let fx = remote_from(
+            &mut engine(),
+            PEER_LO,
+            remote_rich(1, None, None, None, Some(png_of(m + 1))),
+        );
+        assert_eq!(fx, vec![SyncEffect::Notify(SkipReason::TooLarge)]);
+        assert_eq!(PNG_COPIES.with(|c| c.get()), 0);
+        // Dropped valid offers (stale here) do not copy it either.
+        let mut e = engine();
+        remote_from(&mut e, PEER_LO, remote(50, "newer"));
+        let fx = remote_from(
+            &mut e,
+            PEER_LO,
+            remote_rich(10, None, None, None, Some(tiny_png())),
+        );
+        assert_eq!(fx, vec![]);
+        assert_eq!(PNG_COPIES.with(|c| c.get()), 0);
+        // Exactly at the budget it is accepted, and copied once to be written.
         let fx = remote_from(
             &mut engine(),
             PEER_LO,
             remote_rich(1, Some(&t), None, None, Some(png_of(m / 2))),
         );
-        assert!(matches!(&fx[..], [SyncEffect::Write { .. }, ..]));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Write { content, .. }, ..] if content.png.as_ref().map(Vec::len) == Some(m / 2))
+        );
+        assert_eq!(PNG_COPIES.with(|c| c.get()), 1);
     }
 
     #[test]
