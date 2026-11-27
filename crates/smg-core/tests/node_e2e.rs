@@ -694,9 +694,7 @@ async fn shutdown_clears_live_received_text_only() {
 #[tokio::test]
 async fn start_clears_leftover_received_text_only() {
     let leftover = FakeClipboard::new();
-    let content = smg_core::clipboard::ClipboardContent {
-        text: Some("left by a crash".into()),
-    };
+    let content = smg_core::clipboard::ClipboardContent::from_text("left by a crash");
     leftover
         .write_remote(smg_core::clipboard::OfferId([4; 16]), &content)
         .unwrap();

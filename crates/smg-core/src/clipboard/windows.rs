@@ -3,7 +3,7 @@
 //! One dedicated OS thread owns a message-only window (`HWND_MESSAGE`) registered with
 //! `AddClipboardFormatListener`. Every clipboard read and write happens on that thread:
 //! it will be the clipboard owner for delayed rendering later on. `write_remote` and
-//! `clear_if_origin` send a request over a channel, wake the thread with a posted
+//! `expire_text_if_origin` send a request over a channel, wake the thread with a posted
 //! `WM_APP` message and block until it answers.
 //!
 //! Clipboard text is never logged; temporary UTF-16 buffers are wiped after use.
@@ -16,7 +16,7 @@ pub const ORIGIN_FORMAT: &str = "ShareMyGlue.Origin";
 pub const OPEN_RETRIES: u32 = 5;
 /// Delay between two `OpenClipboard` attempts.
 pub const OPEN_RETRY_DELAY: Duration = Duration::from_millis(20);
-/// Longest wait for the clipboard thread to answer `write_remote` / `clear_if_origin`.
+/// Longest wait for the clipboard thread to answer `write_remote` / `expire_text_if_origin`.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Decodes `CF_UNICODETEXT` bytes: UTF-16LE cut at the first NUL, lossy. Never reads
@@ -396,7 +396,7 @@ mod imp {
         /// Empties the clipboard only if it still holds this offer. Emptying is itself a
         /// clipboard change: watchers then get a snapshot with `text: None` and
         /// `origin: None`.
-        fn clear_if_origin(&self, offer: OfferId) -> io::Result<bool> {
+        fn expire_text_if_origin(&self, offer: OfferId) -> io::Result<bool> {
             self.call(|reply| Request::Clear {
                 offer: Some(offer),
                 reply,
@@ -404,7 +404,7 @@ mod imp {
         }
 
         /// Empties the clipboard if it carries our origin format, whatever its value.
-        fn clear_if_any_origin(&self) -> io::Result<bool> {
+        fn expire_text_if_any_origin(&self) -> io::Result<bool> {
             self.call(|reply| Request::Clear { offer: None, reply })
         }
     }
@@ -678,7 +678,12 @@ mod imp {
         let (text, oversized) = read_text();
         let snapshot = ClipboardSnapshot {
             seq,
-            content: ClipboardContent { text },
+            content: ClipboardContent {
+                text,
+                html: None,
+                rtf: None,
+                png: None,
+            },
             markers: Markers {
                 exclude_monitor: available(f.exclude_monitor),
                 viewer_ignore: available(f.viewer_ignore),
@@ -688,6 +693,8 @@ mod imp {
             origin: read_origin(f.origin),
             owner_exe: owner_exe(),
             oversized,
+            image: None,
+            image_oversized: false,
         };
         drop(_guard);
         tracing::debug!(

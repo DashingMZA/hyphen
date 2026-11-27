@@ -273,7 +273,7 @@ impl SyncEngine {
         });
         let mut effects = vec![SyncEffect::Write {
             offer: offer_id,
-            content: ClipboardContent { text: Some(text) },
+            content: ClipboardContent::from_text(text),
         }];
         if let Some(after) = self.cfg.text_expiry {
             effects.push(SyncEffect::ArmExpiry {
@@ -415,9 +415,7 @@ mod tests {
     fn local(seq: u32, text: &str) -> ClipboardSnapshot {
         ClipboardSnapshot {
             seq,
-            content: ClipboardContent {
-                text: Some(text.to_string()),
-            },
+            content: ClipboardContent::from_text(text),
             ..Default::default()
         }
     }

@@ -9,7 +9,7 @@ use super::{Clipboard, ClipboardContent, ClipboardSnapshot, OfferId};
 
 struct State {
     seq: u32,
-    text: Option<String>,
+    content: ClipboardContent,
     origin: Option<OfferId>,
     remote_writes: usize,
     tx: UnboundedSender<ClipboardSnapshot>,
@@ -28,7 +28,7 @@ impl FakeClipboard {
         Arc::new(Self {
             state: Mutex::new(State {
                 seq: 0,
-                text: None,
+                content: ClipboardContent::default(),
                 origin: None,
                 remote_writes: 0,
                 tx,
@@ -41,30 +41,34 @@ impl FakeClipboard {
     pub fn copy_text(&self, text: &str) {
         let mut st = self.state.lock().unwrap();
         st.seq += 1;
-        st.text = Some(text.to_string());
+        st.content = ClipboardContent::from_text(text);
         st.origin = None;
         let snapshot = ClipboardSnapshot {
             seq: st.seq,
-            content: ClipboardContent {
-                text: Some(text.to_string()),
-            },
+            content: ClipboardContent::from_text(text),
             ..Default::default()
         };
         let _ = st.tx.send(snapshot);
     }
 
     /// Simulates an arbitrary local copy (markers, owner, ...). The snapshot is delivered
-    /// as given and becomes the current clipboard state.
+    /// as given and its `content` becomes the current clipboard state (a raw `image` is
+    /// delivered but not stored).
     pub fn copy(&self, snapshot: ClipboardSnapshot) {
         let mut st = self.state.lock().unwrap();
         st.seq = snapshot.seq;
-        st.text = snapshot.content.text.clone();
+        st.content = snapshot.content.clone();
         st.origin = snapshot.origin;
         let _ = st.tx.send(snapshot);
     }
 
     pub fn current_text(&self) -> Option<String> {
-        self.state.lock().unwrap().text.clone()
+        self.state.lock().unwrap().content.text.clone()
+    }
+
+    /// The whole current content.
+    pub fn current(&self) -> ClipboardContent {
+        self.state.lock().unwrap().content.clone()
     }
 
     /// Number of `write_remote` calls so far.
@@ -86,7 +90,7 @@ impl Clipboard for FakeClipboard {
     fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32> {
         let mut st = self.state.lock().unwrap();
         st.seq += 1;
-        st.text = content.text.clone();
+        st.content = content.clone();
         st.origin = Some(offer);
         st.remote_writes += 1;
         let snapshot = ClipboardSnapshot {
@@ -100,24 +104,32 @@ impl Clipboard for FakeClipboard {
         Ok(seq)
     }
 
-    fn clear_if_origin(&self, offer: OfferId) -> io::Result<bool> {
+    fn expire_text_if_origin(&self, offer: OfferId) -> io::Result<bool> {
         if self.state.lock().unwrap().origin != Some(offer) {
             return Ok(false);
         }
-        self.clear_if_any_origin()
+        self.expire_text_if_any_origin()
     }
 
-    fn clear_if_any_origin(&self) -> io::Result<bool> {
+    fn expire_text_if_any_origin(&self) -> io::Result<bool> {
         let mut st = self.state.lock().unwrap();
-        if st.origin.is_none() {
+        if st.origin.is_none() || !st.content.has_text_like() {
             return Ok(false);
         }
         st.seq += 1;
-        st.text = None;
-        st.origin = None;
-        // Like Windows, clearing the clipboard is itself a clipboard change.
+        // Like Windows, expiring is itself a clipboard change: an image of the offer
+        // stays (same origin), otherwise the clipboard is emptied.
+        let kept = st.content.image_only();
+        if kept.is_empty() {
+            st.content = ClipboardContent::default();
+            st.origin = None;
+        } else {
+            st.content = kept;
+        }
         let snapshot = ClipboardSnapshot {
             seq: st.seq,
+            content: st.content.clone(),
+            origin: st.origin,
             ..Default::default()
         };
         let _ = st.tx.send(snapshot);
@@ -128,6 +140,24 @@ impl Clipboard for FakeClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_and_png(text: &str, png: &[u8]) -> ClipboardContent {
+        ClipboardContent {
+            text: Some(text.into()),
+            html: None,
+            rtf: None,
+            png: Some(png.to_vec()),
+        }
+    }
+
+    fn png_only(png: &[u8]) -> ClipboardContent {
+        ClipboardContent {
+            text: None,
+            html: None,
+            rtf: None,
+            png: Some(png.to_vec()),
+        }
+    }
 
     #[test]
     fn copy_text_emits_a_plain_snapshot() {
@@ -145,44 +175,100 @@ mod tests {
     }
 
     #[test]
-    fn clear_if_any_origin_only_clears_received_content() {
+    fn copy_stores_the_content_but_not_the_raw_image() {
+        use crate::clipboard::RawImage;
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        fake.copy(ClipboardSnapshot {
+            seq: 5,
+            content: ClipboardContent::from_text("t"),
+            image: Some(RawImage::Dib(vec![1, 2, 3])),
+            ..Default::default()
+        });
+        assert!(rx.try_recv().unwrap().image.is_some());
+        assert_eq!(fake.current(), ClipboardContent::from_text("t"));
+    }
+
+    #[test]
+    fn expire_text_if_any_origin_only_expires_received_content() {
         let fake = FakeClipboard::new();
         fake.copy_text("local");
-        assert!(!fake.clear_if_any_origin().unwrap());
+        assert!(!fake.expire_text_if_any_origin().unwrap());
         assert_eq!(fake.current_text().as_deref(), Some("local"));
-        let content = ClipboardContent {
-            text: Some("yo".into()),
-        };
+        let content = ClipboardContent::from_text("yo");
         fake.write_remote(OfferId([9; 16]), &content).unwrap();
-        assert!(fake.clear_if_any_origin().unwrap());
+        assert!(fake.expire_text_if_any_origin().unwrap());
         assert_eq!(fake.current_text(), None);
     }
 
     #[test]
-    fn write_remote_tags_origin_and_clear_respects_it() {
+    fn write_remote_tags_origin_and_expiry_respects_it() {
         let fake = FakeClipboard::new();
         let mut rx = fake.watch();
         let offer = OfferId([3; 16]);
-        let content = ClipboardContent {
-            text: Some("yo".into()),
-        };
+        let content = ClipboardContent::from_text("yo");
         let seq = fake.write_remote(offer, &content).unwrap();
         let snap = rx.try_recv().unwrap();
         assert_eq!((snap.seq, snap.origin), (seq, Some(offer)));
         assert_eq!(fake.remote_writes(), 1);
 
-        assert!(!fake.clear_if_origin(OfferId([4; 16])).unwrap());
+        assert!(!fake.expire_text_if_origin(OfferId([4; 16])).unwrap());
         assert_eq!(fake.current_text().as_deref(), Some("yo"));
         fake.copy_text("local");
-        assert!(!fake.clear_if_origin(offer).unwrap());
+        assert!(!fake.expire_text_if_origin(offer).unwrap());
         assert_eq!(fake.current_text().as_deref(), Some("local"));
 
         fake.write_remote(offer, &content).unwrap();
         while rx.try_recv().is_ok() {}
-        assert!(fake.clear_if_origin(offer).unwrap());
+        assert!(fake.expire_text_if_origin(offer).unwrap());
         assert_eq!(fake.current_text(), None);
         let cleared = rx.try_recv().unwrap();
         assert!(cleared.content.text.is_none() && cleared.origin.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn expire_keeps_the_image_of_the_same_offer() {
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        let o = OfferId([5; 16]);
+        fake.write_remote(o, &text_and_png("secret", b"png"))
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        assert!(fake.expire_text_if_origin(o).unwrap());
+        assert_eq!(fake.current(), png_only(b"png"));
+        let snap = rx.try_recv().unwrap();
+        assert_eq!(snap.origin, Some(o));
+        assert_eq!(snap.content, png_only(b"png"));
+        assert!(rx.try_recv().is_err());
+
+        // Nothing text-like left: a second expiry touches nothing.
+        assert!(!fake.expire_text_if_origin(o).unwrap());
+        assert!(!fake.expire_text_if_any_origin().unwrap());
+        assert_eq!(fake.current(), png_only(b"png"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn expire_of_text_only_content_empties_and_image_only_is_untouched() {
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        let o = OfferId([6; 16]);
+        fake.write_remote(o, &ClipboardContent::from_text("t"))
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        assert!(fake.expire_text_if_origin(o).unwrap());
+        assert_eq!(fake.current(), ClipboardContent::default());
+        let snap = rx.try_recv().unwrap();
+        assert!(snap.origin.is_none() && snap.content.is_empty());
+        assert!(!fake.expire_text_if_any_origin().unwrap());
+
+        let p = OfferId([7; 16]);
+        fake.write_remote(p, &png_only(b"img")).unwrap();
+        while rx.try_recv().is_ok() {}
+        assert!(!fake.expire_text_if_origin(p).unwrap());
+        assert!(!fake.expire_text_if_any_origin().unwrap());
+        assert_eq!(fake.current().png.as_deref(), Some(&b"img"[..]));
         assert!(rx.try_recv().is_err());
     }
 }

@@ -14,16 +14,127 @@ pub mod windows;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct OfferId(pub [u8; 16]);
 
-/// Clipboard content. Never printed by `Debug`; text is wiped on drop.
+/// Longest accepted `Html::source_url`, in bytes.
+pub const MAX_SOURCE_URL_BYTES: usize = 2048;
+
+/// HTML pivot: a UTF-8 document and the byte range of the copied fragment in it.
+#[derive(Clone, PartialEq)]
+pub struct Html {
+    pub markup: String,
+    pub fragment: std::ops::Range<usize>,
+    pub source_url: Option<String>,
+}
+
+impl Html {
+    /// Non-empty markup; `fragment.start <= fragment.end <= markup.len()`, both on char
+    /// boundaries; `source_url` (if any) at most `MAX_SOURCE_URL_BYTES` bytes without
+    /// control characters.
+    pub fn is_valid(&self) -> bool {
+        let f = &self.fragment;
+        !self.markup.is_empty()
+            && f.start <= f.end
+            && f.end <= self.markup.len()
+            && self.markup.is_char_boundary(f.start)
+            && self.markup.is_char_boundary(f.end)
+            && self
+                .source_url
+                .as_ref()
+                .is_none_or(|u| u.len() <= MAX_SOURCE_URL_BYTES && !u.chars().any(char::is_control))
+    }
+}
+
+impl fmt::Debug for Html {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Html")
+            .field("markup_len", &self.markup.len())
+            .field("fragment", &self.fragment)
+            .field("has_source_url", &self.source_url.is_some())
+            .finish()
+    }
+}
+
+/// `{\rtf` prefix and no NUL byte (RTF content as the pivot stores it: no trailing NUL).
+pub fn is_rtf(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"{\\rtf") && !bytes.contains(&0)
+}
+
+/// Raw local image bytes as read from the clipboard, before normalization.
+#[derive(Clone, PartialEq)]
+pub enum RawImage {
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+impl fmt::Debug for RawImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, len) = match self {
+            RawImage::Png(b) => ("Png", b.len()),
+            RawImage::Dib(b) => ("Dib", b.len()),
+        };
+        f.debug_struct("RawImage")
+            .field("kind", &kind)
+            .field("len", &len)
+            .finish()
+    }
+}
+
+/// Clipboard content in pivot form. Never printed by `Debug` (lengths only); every part
+/// is wiped on drop. Struct-update syntax is impossible (`Drop`): use the constructors.
 #[derive(Clone, PartialEq, Default)]
 pub struct ClipboardContent {
     pub text: Option<String>,
+    pub html: Option<Html>,
+    pub rtf: Option<Vec<u8>>,
+    pub png: Option<Vec<u8>>,
+}
+
+impl ClipboardContent {
+    pub fn from_text(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            html: None,
+            rtf: None,
+            png: None,
+        }
+    }
+
+    /// Sum of text, markup, source_url, rtf and png byte lengths.
+    pub fn inline_len(&self) -> usize {
+        self.text.as_ref().map_or(0, |t| t.len())
+            + self.html.as_ref().map_or(0, |h| {
+                h.markup.len() + h.source_url.as_ref().map_or(0, |u| u.len())
+            })
+            + self.rtf.as_ref().map_or(0, |r| r.len())
+            + self.png.as_ref().map_or(0, |p| p.len())
+    }
+
+    /// Text, HTML or RTF present.
+    pub fn has_text_like(&self) -> bool {
+        self.text.is_some() || self.html.is_some() || self.rtf.is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && self.html.is_none() && self.rtf.is_none() && self.png.is_none()
+    }
+
+    /// Only the image part (what survives text expiry).
+    pub fn image_only(&self) -> ClipboardContent {
+        ClipboardContent {
+            text: None,
+            html: None,
+            rtf: None,
+            png: self.png.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for ClipboardContent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClipboardContent")
             .field("text_len", &self.text.as_ref().map_or(0, |t| t.len()))
+            .field("html", &self.html)
+            .field("rtf_len", &self.rtf.as_ref().map_or(0, |r| r.len()))
+            .field("png_len", &self.png.as_ref().map_or(0, |p| p.len()))
             .finish()
     }
 }
@@ -32,6 +143,18 @@ impl Drop for ClipboardContent {
     fn drop(&mut self) {
         if let Some(text) = &mut self.text {
             text.zeroize();
+        }
+        if let Some(html) = &mut self.html {
+            html.markup.zeroize();
+            if let Some(url) = &mut html.source_url {
+                url.zeroize();
+            }
+        }
+        if let Some(rtf) = &mut self.rtf {
+            rtf.zeroize();
+        }
+        if let Some(png) = &mut self.png {
+            png.zeroize();
         }
     }
 }
@@ -63,6 +186,11 @@ pub struct ClipboardSnapshot {
     /// The text is too large to be shared (it was not even decoded; `content.text`
     /// is then `None`). Independent of `markers`.
     pub oversized: bool,
+    /// Local image not yet normalized (set by the Windows adapter, consumed by
+    /// `normalize_image`); always `None` in snapshots of our own writes.
+    pub image: Option<RawImage>,
+    /// An image is present but too large to be shared inline.
+    pub image_oversized: bool,
 }
 
 pub trait Clipboard: Send + Sync + 'static {
@@ -70,26 +198,114 @@ pub trait Clipboard: Send + Sync + 'static {
     fn watch(&self) -> UnboundedReceiver<ClipboardSnapshot>;
     /// Writes received content, tagged with its origin. Returns the sequence number obtained.
     fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32>;
-    /// Clears the clipboard only if it still holds this offer.
-    fn clear_if_origin(&self, offer: OfferId) -> io::Result<bool>;
-    /// Clears the clipboard if it holds content we wrote from any offer (origin tag
-    /// present, whatever its value): received text left over by a previous run.
-    fn clear_if_any_origin(&self) -> io::Result<bool>;
+    /// Removes the text-like parts (text, HTML, RTF) of received content if the clipboard
+    /// still holds this offer. An image of the same offer is kept, re-tagged with the
+    /// same origin and privacy markers; with nothing left, the clipboard is emptied.
+    /// Returns false (and touches nothing) when the offer is not there or has no
+    /// text-like part.
+    fn expire_text_if_origin(&self, offer: OfferId) -> io::Result<bool>;
+    /// Same for content we wrote from any offer (origin tag present, whatever its
+    /// value); a malformed tag cannot be re-applied, so such content is emptied.
+    fn expire_text_if_any_origin(&self) -> io::Result<bool>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn content(
+        text: Option<&str>,
+        html: Option<Html>,
+        rtf: Option<&[u8]>,
+        png: Option<&[u8]>,
+    ) -> ClipboardContent {
+        ClipboardContent {
+            text: text.map(Into::into),
+            html,
+            rtf: rtf.map(<[u8]>::to_vec),
+            png: png.map(<[u8]>::to_vec),
+        }
+    }
+
+    fn some_html() -> Html {
+        Html {
+            markup: "<i>m4rk</i>".into(),
+            fragment: 3..7,
+            source_url: Some("https://intra".into()),
+        }
+    }
+
     #[test]
-    fn content_debug_never_prints_text() {
-        let d = format!(
-            "{:?}",
-            ClipboardContent {
-                text: Some("s3cret".into())
-            }
+    fn content_debug_prints_lengths_only() {
+        let c = ClipboardContent {
+            text: Some("s3cret".into()),
+            html: Some(some_html()),
+            rtf: Some(b"{\\rtf1 r1ch}".to_vec()),
+            png: Some(vec![7; 5]),
+        };
+        let d = format!("{c:?}");
+        for s in ["s3cret", "m4rk", "intra", "r1ch"] {
+            assert!(!d.contains(s));
+        }
+        assert_eq!(c.inline_len(), 6 + 11 + 13 + 12 + 5);
+        let raw = format!("{:?}", RawImage::Dib(vec![9; 3]));
+        assert!(raw.contains("Dib") && raw.contains('3'));
+    }
+
+    #[test]
+    fn text_like_and_image_only() {
+        assert!(!ClipboardContent::default().has_text_like());
+        assert!(!content(None, None, None, Some(b"png")).has_text_like());
+        assert!(content(Some("t"), None, None, None).has_text_like());
+        assert!(content(None, Some(some_html()), None, None).has_text_like());
+        assert!(content(None, None, Some(b"{\\rtf1}"), None).has_text_like());
+
+        let full = content(
+            Some("t"),
+            Some(some_html()),
+            Some(b"{\\rtf1}"),
+            Some(b"png"),
         );
-        assert!(!d.contains("s3cret") && d.contains('6'));
+        assert_eq!(full.image_only(), content(None, None, None, Some(b"png")));
+        assert_eq!(
+            content(Some("t"), None, None, None).image_only(),
+            ClipboardContent::default()
+        );
+
+        assert!(ClipboardContent::default().is_empty());
+        assert!(!ClipboardContent::from_text("t").is_empty());
+        assert!(!content(None, None, None, Some(b"png")).is_empty());
+        assert!(!content(None, None, Some(b"{\\rtf1}"), None).is_empty());
+        assert!(!content(None, Some(some_html()), None, None).is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)] // the reversed fragment is the case under test
+    fn html_validity() {
+        let h = |m: &str, f: std::ops::Range<usize>, u: Option<&str>| Html {
+            markup: m.into(),
+            fragment: f,
+            source_url: u.map(Into::into),
+        };
+        assert!(h("<b>é</b>", 3..5, None).is_valid());
+        assert!(!h("<b>é</b>", 3..4, None).is_valid()); // inside 'é'
+        assert!(!h("<b>x</b>", 5..3, None).is_valid());
+        assert!(!h("<b>x</b>", 0..99, None).is_valid());
+        assert!(!h("", 0..0, None).is_valid());
+        assert!(!h("<b>x</b>", 0..8, Some("a\r\nb")).is_valid());
+        let long = "u".repeat(MAX_SOURCE_URL_BYTES + 1);
+        assert!(!h("<b>x</b>", 0..8, Some(&long)).is_valid());
+        let max = "u".repeat(MAX_SOURCE_URL_BYTES);
+        assert!(h("<b>x</b>", 0..8, Some(&max)).is_valid());
+    }
+
+    #[test]
+    fn rtf_prefix() {
+        assert!(is_rtf(b"{\\rtf1\\ansi x}"));
+        assert!(!is_rtf(b"rtf"));
+        assert!(!is_rtf(b""));
+        assert!(!is_rtf(b"{\\rtf1 a\0b}"));
+        assert!(!is_rtf(b"{\\rtf1 a}\0"));
     }
 
     #[test]

@@ -204,12 +204,7 @@ async fn remote_write_is_tagged_and_excluded_from_history() {
     let cb = WindowsClipboard::start().unwrap();
     let mut rx = cb.watch();
     let seq = cb
-        .write_remote(
-            OfferId([3; 16]),
-            &ClipboardContent {
-                text: Some("from-b".into()),
-            },
-        )
+        .write_remote(OfferId([3; 16]), &ClipboardContent::from_text("from-b"))
         .unwrap();
     let s = next(&mut rx).await;
     assert_eq!((s.seq, s.origin), (seq, Some(OfferId([3; 16]))));
@@ -219,19 +214,14 @@ async fn remote_write_is_tagged_and_excluded_from_history() {
 
 #[tokio::test]
 #[ignore]
-async fn clear_if_origin_respects_newer_content() {
+async fn expire_text_if_origin_respects_newer_content() {
     let cb = WindowsClipboard::start().unwrap();
-    cb.write_remote(
-        OfferId([3; 16]),
-        &ClipboardContent {
-            text: Some("a".into()),
-        },
-    )
-    .unwrap();
-    assert!(!cb.clear_if_origin(OfferId([4; 16])).unwrap());
-    assert!(cb.clear_if_origin(OfferId([3; 16])).unwrap());
+    cb.write_remote(OfferId([3; 16]), &ClipboardContent::from_text("a"))
+        .unwrap();
+    assert!(!cb.expire_text_if_origin(OfferId([4; 16])).unwrap());
+    assert!(cb.expire_text_if_origin(OfferId([3; 16])).unwrap());
     set_text_raw("mine", &[]);
-    assert!(!cb.clear_if_origin(OfferId([3; 16])).unwrap());
+    assert!(!cb.expire_text_if_origin(OfferId([3; 16])).unwrap());
 }
 
 #[tokio::test]
@@ -300,15 +290,15 @@ async fn embedded_nul_and_lone_surrogate_do_not_panic() {
 
 #[tokio::test]
 #[ignore]
-async fn clear_if_any_origin_clears_only_tagged_content() {
+async fn expire_text_if_any_origin_clears_only_tagged_content() {
     let cb = WindowsClipboard::start().unwrap();
     set_text_raw("mine", &[]);
-    assert!(!cb.clear_if_any_origin().unwrap());
+    assert!(!cb.expire_text_if_any_origin().unwrap());
     // Tagged by a previous run, even with a malformed tag.
     set_text_raw("left over", &[(ORIGIN_FORMAT, &[5u8; 16])]);
-    assert!(cb.clear_if_any_origin().unwrap());
+    assert!(cb.expire_text_if_any_origin().unwrap());
     set_text_raw("left over", &[(ORIGIN_FORMAT, &[5u8; 3])]);
-    assert!(cb.clear_if_any_origin().unwrap());
+    assert!(cb.expire_text_if_any_origin().unwrap());
 }
 
 #[tokio::test]

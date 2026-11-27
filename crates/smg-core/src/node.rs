@@ -301,7 +301,7 @@ impl Node {
         if config.text_expiry().is_some() {
             // Received text left by a previous run (crash, kill) never expired: clear it.
             let cb = Arc::clone(&clipboard);
-            match tokio::task::spawn_blocking(move || cb.clear_if_any_origin()).await {
+            match tokio::task::spawn_blocking(move || cb.expire_text_if_any_origin()).await {
                 Ok(Ok(cleared)) => tracing::debug!(cleared, "leftover received text handled"),
                 Ok(Err(e)) => {
                     tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear leftover received text")
@@ -784,7 +784,7 @@ impl State {
             return;
         };
         let cb = Arc::clone(&self.clipboard);
-        let clear = tokio::task::spawn_blocking(move || cb.clear_if_origin(offer));
+        let clear = tokio::task::spawn_blocking(move || cb.expire_text_if_origin(offer));
         match tokio::time::timeout(FINAL_CLEAR_TIMEOUT, clear).await {
             Ok(Ok(Ok(cleared))) => tracing::debug!(cleared, "received text cleared at shutdown"),
             Ok(Ok(Err(e))) => {
@@ -1768,7 +1768,7 @@ async fn clipboard_worker(
                 }
             }
             ClipOp::Clear(offer) => {
-                match tokio::task::spawn_blocking(move || cb.clear_if_origin(offer)).await {
+                match tokio::task::spawn_blocking(move || cb.expire_text_if_origin(offer)).await {
                     Ok(Ok(cleared)) => tracing::debug!(cleared, "expired text handled"),
                     Ok(Err(e)) => {
                         tracing::warn!(kind = ?e.kind(), error = %e, "clipboard clear failed")
