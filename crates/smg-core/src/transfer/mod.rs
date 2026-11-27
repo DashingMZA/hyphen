@@ -2,6 +2,7 @@
 //! streams: the caps, the validated wire references and the failure kinds.
 
 pub mod manifest;
+pub mod receive;
 pub mod source;
 
 use std::fmt;
