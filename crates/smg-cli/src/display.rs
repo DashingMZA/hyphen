@@ -67,6 +67,9 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
         NodeEvent::Skipped(SkipReason::TooLarge) => {
             "Contenu ignoré : trop volumineux (2 Mio au maximum).".to_string()
         }
+        NodeEvent::Skipped(SkipReason::ImageTooLarge) => {
+            "Image non partagée : trop volumineuse (2 Mio au maximum).".to_string()
+        }
         NodeEvent::Skipped(SkipReason::RateLimited(id)) => format!(
             "Contenu de {} ignoré : trop d'envois en peu de temps.",
             name(id)
@@ -366,6 +369,10 @@ mod tests {
         assert!(
             describe_event(&NodeEvent::Skipped(SkipReason::TooLarge), name)
                 .contains("trop volumineux")
+        );
+        assert_eq!(
+            describe_event(&NodeEvent::Skipped(SkipReason::ImageTooLarge), name),
+            "Image non partagée : trop volumineuse (2 Mio au maximum)."
         );
     }
 }

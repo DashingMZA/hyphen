@@ -7,9 +7,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use smg_proto::v1::Offer;
+use prost::bytes::Bytes;
+use smg_proto::v1::{self, Offer};
 
-use crate::clipboard::{ClipboardContent, ClipboardSnapshot, OfferId};
+use crate::clipboard::image::{dimensions_allowed, png_dimensions};
+use crate::clipboard::{is_rtf, ClipboardContent, ClipboardSnapshot, Html, OfferId};
 use crate::config::MAX_INLINE_BYTES;
 use crate::identity::DeviceId;
 
@@ -58,6 +60,9 @@ pub enum SyncEffect {
         offer: OfferId,
         after: Duration,
     },
+    /// Removes the text-like parts of the offer (the node calls
+    /// `Clipboard::expire_text_if_origin`; an image part is kept).
+    // TODO(plan 2, Task 5): rename to `ExpireText` together with node.rs (`feed`).
     Clear {
         offer: OfferId,
     },
@@ -67,6 +72,8 @@ pub enum SyncEffect {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SkipReason {
     TooLarge,
+    /// A local image was not shared: too large for the inline budget.
+    ImageTooLarge,
     RateLimited(DeviceId),
     Malformed(DeviceId),
 }
@@ -124,7 +131,8 @@ impl SyncEngine {
                     .as_ref()
                     .is_some_and(|c| c.live && c.id == offer.0);
                 if still_current {
-                    // The clipboard is about to be emptied: nothing known remains on it.
+                    // The text-like parts are about to be removed: the offer is no
+                    // longer what sits on the clipboard.
                     self.forget_current_offer();
                     vec![SyncEffect::Clear { offer }]
                 } else {
@@ -197,12 +205,22 @@ impl SyncEngine {
         if snapshot.oversized {
             return vec![SyncEffect::Notify(SkipReason::TooLarge)];
         }
-        let len = match snapshot.content.text.as_deref() {
-            None | Some("") => return vec![],
-            Some(text) => text.len(),
-        };
-        if len > MAX_INLINE_BYTES {
+        let content = &mut snapshot.content;
+        if content.text.as_deref() == Some("") {
+            content.text = None;
+        }
+        if content
+            .text
+            .as_ref()
+            .is_some_and(|t| t.len() > MAX_INLINE_BYTES)
+        {
             return vec![SyncEffect::Notify(SkipReason::TooLarge)];
+        }
+        discard_invalid_local_parts(content);
+        let image_dropped = fit_budget(content) || snapshot.image_oversized;
+        let image_notice = image_dropped.then_some(SyncEffect::Notify(SkipReason::ImageTooLarge));
+        if snapshot.content.is_empty() {
+            return image_notice.into_iter().collect();
         }
 
         let id = match new_offer_id() {
@@ -220,13 +238,18 @@ impl SyncEngine {
             id: id.0,
             live: true,
         });
-        vec![SyncEffect::Broadcast(Offer {
+        // Moved out (not copied) so the snapshot's Drop has nothing left to wipe.
+        let (text, html, rtf, png) = offer_parts(&mut snapshot.content);
+        let mut effects = vec![SyncEffect::Broadcast(Offer {
             id: id.0.to_vec(),
             clock: self.clock,
-            // Moved out (not copied) so the snapshot's Drop has nothing left to wipe.
-            text: snapshot.content.text.take(),
-            ..Default::default()
-        })]
+            text,
+            html,
+            rtf,
+            png,
+        })];
+        effects.extend(image_notice);
+        effects
     }
 
     fn on_remote(
@@ -236,10 +259,12 @@ impl SyncEngine {
         now: Instant,
         wall_ms: u64,
     ) -> Vec<SyncEffect> {
-        let (id, text) = match self.validate_remote(from, &mut offer, wall_ms) {
-            Ok(valid) => valid,
+        // Every part is moved out first, so each refusal path below wipes all of them.
+        let content = content_from_offer(&mut offer);
+        let id = match validate_remote(from, &offer, &content, wall_ms) {
+            Ok(id) => id,
             Err(reason) => {
-                wipe_text(&mut offer);
+                wipe_content(content);
                 // Pause produces no effects at all, not even notifications.
                 if self.paused {
                     return vec![];
@@ -251,11 +276,15 @@ impl SyncEngine {
         // then ignored (paused, rate limited, stale): our next copy must order after it.
         self.clock = self.clock.max(offer.clock);
         if self.paused {
-            wipe_string(text);
+            wipe_content(content);
+            return vec![];
+        }
+        // Only parts unknown to this version (a newer peer): nothing to write.
+        if content.is_empty() {
             return vec![];
         }
         if let Some(effects) = self.rate_limit(from, now) {
-            wipe_string(text);
+            wipe_content(content);
             return effects;
         }
 
@@ -264,9 +293,10 @@ impl SyncEngine {
             .as_ref()
             .is_none_or(|c| (offer.clock, from, id) > (c.clock, c.author, c.id));
         if !newer {
-            wipe_string(text);
+            wipe_content(content);
             return vec![];
         }
+        let text_like = content.has_text_like();
         let offer_id = OfferId(id);
         self.current = Some(Current {
             clock: offer.clock,
@@ -276,37 +306,16 @@ impl SyncEngine {
         });
         let mut effects = vec![SyncEffect::Write {
             offer: offer_id,
-            content: ClipboardContent::from_text(text),
+            content,
         }];
-        if let Some(after) = self.cfg.text_expiry {
+        // Expiry only removes text-like parts: an image alone is never expired.
+        if let Some(after) = self.cfg.text_expiry.filter(|_| text_like) {
             effects.push(SyncEffect::ArmExpiry {
                 offer: offer_id,
                 after,
             });
         }
         effects
-    }
-
-    /// Structural checks on a remote offer; on success the text is moved out of it.
-    fn validate_remote(
-        &self,
-        from: DeviceId,
-        offer: &mut Offer,
-        wall_ms: u64,
-    ) -> Result<([u8; 16], String), SkipReason> {
-        let id =
-            <[u8; 16]>::try_from(offer.id.as_slice()).map_err(|_| SkipReason::Malformed(from))?;
-        let len = match offer.text.as_ref().map(String::len) {
-            None | Some(0) => return Err(SkipReason::Malformed(from)),
-            Some(len) => len,
-        };
-        if clock_too_far(offer.clock, wall_ms) {
-            return Err(SkipReason::Malformed(from));
-        }
-        if len > MAX_INLINE_BYTES {
-            return Err(SkipReason::TooLarge);
-        }
-        Ok((id, offer.text.take().unwrap_or_default()))
     }
 
     #[cfg(test)]
@@ -369,27 +378,184 @@ fn new_offer_id() -> Result<OfferId, getrandom::Error> {
     Ok(OfferId(id))
 }
 
-/// Drops the text of a refused offer after wiping its bytes.
-fn wipe_text(offer: &mut Offer) {
-    if let Some(text) = offer.text.take() {
-        wipe_string(text);
+/// Offer for a peer below `RICH_FORMATS_MINOR`: id, clock and text only; `None` when
+/// there is no text. The text is copied (like the broadcast offer, the wire `Offer`
+/// is not wiped on drop).
+pub fn downgrade_offer(offer: &Offer) -> Option<Offer> {
+    let text = offer.text.as_ref().filter(|t| !t.is_empty())?;
+    Some(Offer {
+        id: offer.id.clone(),
+        clock: offer.clock,
+        text: Some(text.clone()),
+        ..Default::default()
+    })
+}
+
+/// Structural checks on a remote offer whose parts were moved into `content`. Every
+/// `Malformed` check comes before the size check.
+fn validate_remote(
+    from: DeviceId,
+    offer: &Offer,
+    content: &ClipboardContent,
+    wall_ms: u64,
+) -> Result<[u8; 16], SkipReason> {
+    let malformed = SkipReason::Malformed(from);
+    let id = <[u8; 16]>::try_from(offer.id.as_slice()).map_err(|_| malformed.clone())?;
+    if clock_too_far(offer.clock, wall_ms)
+        || content.text.as_deref() == Some("")
+        || content.html.as_ref().is_some_and(|h| !h.is_valid())
+        || content.rtf.as_deref().is_some_and(|r| !is_rtf(r))
+        || content.png.as_deref().is_some_and(|p| !png_ok(p))
+    {
+        return Err(malformed);
+    }
+    if content.inline_len() > MAX_INLINE_BYTES {
+        return Err(SkipReason::TooLarge);
+    }
+    Ok(id)
+}
+
+/// Valid signature and IHDR, dimensions within bounds (the pixels are not decoded).
+fn png_ok(png: &[u8]) -> bool {
+    png_dimensions(png).is_some_and(|(w, h)| dimensions_allowed(w, h))
+}
+
+/// Moves every known part out of a wire offer (only id and clock remain).
+fn content_from_offer(offer: &mut Offer) -> ClipboardContent {
+    ClipboardContent {
+        text: offer.text.take(),
+        html: offer.html.take().map(|h| Html {
+            markup: h.markup,
+            fragment: h.fragment_start as usize..h.fragment_end as usize,
+            source_url: h.source_url,
+        }),
+        rtf: offer.rtf.take(),
+        png: offer.png.take().map(Vec::from),
     }
 }
 
-/// Wipes and drops text of a valid offer that is not written (paused, stale,
-/// rate limited).
-fn wipe_string(mut text: String) {
+/// Moves every part of `content` into wire form (nothing is left to wipe in it).
+fn offer_parts(
+    content: &mut ClipboardContent,
+) -> (
+    Option<String>,
+    Option<v1::Html>,
+    Option<Vec<u8>>,
+    Option<Bytes>,
+) {
+    let html = content.html.take().and_then(|h| {
+        match (
+            u32::try_from(h.fragment.start),
+            u32::try_from(h.fragment.end),
+        ) {
+            (Ok(fragment_start), Ok(fragment_end)) => Some(v1::Html {
+                markup: h.markup,
+                fragment_start,
+                fragment_end,
+                source_url: h.source_url,
+            }),
+            // Unreachable within the inline budget; dropped (wiped) rather than truncated.
+            _ => {
+                wipe_content(only_html(h));
+                None
+            }
+        }
+    });
+    (
+        content.text.take(),
+        html,
+        content.rtf.take(),
+        content.png.take().map(Bytes::from),
+    )
+}
+
+fn only_html(html: Html) -> ClipboardContent {
+    ClipboardContent {
+        text: None,
+        html: Some(html),
+        rtf: None,
+        png: None,
+    }
+}
+
+/// Drops local parts a peer would refuse as malformed (the whole offer would be lost).
+fn discard_invalid_local_parts(content: &mut ClipboardContent) {
+    let mut invalid = ClipboardContent::default();
+    if content.html.as_ref().is_some_and(|h| !h.is_valid()) {
+        invalid.html = content.html.take();
+    }
+    if content.rtf.as_deref().is_some_and(|r| !is_rtf(r)) {
+        invalid.rtf = content.rtf.take();
+    }
+    if content.png.as_deref().is_some_and(|p| !png_ok(p)) {
+        invalid.png = content.png.take();
+    }
+    if !invalid.is_empty() {
+        tracing::debug!(?invalid, "invalid local clipboard parts not shared");
+    }
+    // `invalid` is wiped on drop.
+}
+
+/// Keeps the text, then HTML, RTF and PNG while the running total stays within
+/// `MAX_INLINE_BYTES`; a skipped part does not stop the next ones. Skipped parts are
+/// wiped. Returns true when the PNG was skipped.
+fn fit_budget(content: &mut ClipboardContent) -> bool {
+    fn fits(total: &mut usize, len: usize) -> bool {
+        match total.checked_add(len) {
+            Some(t) if t <= MAX_INLINE_BYTES => {
+                *total = t;
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut total = content.text.as_ref().map_or(0, String::len);
+    let mut skipped = ClipboardContent::default();
+    let html_len = content.html.as_ref().map_or(0, |h| {
+        h.markup.len() + h.source_url.as_ref().map_or(0, String::len)
+    });
+    if !fits(&mut total, html_len) {
+        skipped.html = content.html.take();
+    }
+    if !fits(&mut total, content.rtf.as_ref().map_or(0, Vec::len)) {
+        skipped.rtf = content.rtf.take();
+    }
+    if !fits(&mut total, content.png.as_ref().map_or(0, Vec::len)) {
+        skipped.png = content.png.take();
+    }
+    skipped.png.is_some()
+    // `skipped` is wiped on drop.
+}
+
+/// Wipes and drops every part of a remote offer that is not written (refused, paused,
+/// stale, rate limited).
+fn wipe_content(mut content: ClipboardContent) {
+    use zeroize::Zeroize;
     #[cfg(test)]
-    let len = text.len();
-    zeroize::Zeroize::zeroize(&mut text);
+    let len = content.inline_len();
+    if let Some(text) = &mut content.text {
+        text.zeroize();
+    }
+    if let Some(html) = &mut content.html {
+        html.markup.zeroize();
+        if let Some(url) = &mut html.source_url {
+            url.zeroize();
+        }
+    }
+    if let Some(rtf) = &mut content.rtf {
+        rtf.zeroize();
+    }
+    if let Some(png) = &mut content.png {
+        png.zeroize();
+    }
     #[cfg(test)]
-    WIPED.with(|w| w.set(text.is_empty().then_some(len)));
+    WIPED.with(|w| w.set((content.inline_len() == 0).then_some(len)));
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Test hook: length of the last text wiped by [`wipe_string`] (after a
-    /// successful wipe the buffer is empty).
+    /// Test hook: total length of the parts of the last content wiped by
+    /// [`wipe_content`] (after a successful wipe every buffer is empty).
     static WIPED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -556,8 +722,11 @@ mod tests {
     #[test]
     fn rejected_offer_text_is_wiped() {
         let mut offer = remote(1, "s3cret");
-        wipe_text(&mut offer);
+        let content = content_from_offer(&mut offer);
         assert_eq!(offer.text, None);
+        WIPED.with(|w| w.set(None));
+        wipe_content(content);
+        assert_eq!(WIPED.with(|w| w.get()), Some(6));
     }
 
     #[test]
@@ -864,23 +1033,6 @@ mod tests {
                 SyncInput::Remote {
                     from: PEER_LO,
                     offer: bad_id,
-                },
-                t0(),
-                WALL
-            ),
-            vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]
-        );
-        let no_text = Offer {
-            id: vec![1; 16],
-            clock: 1,
-            text: None,
-            ..Default::default()
-        };
-        assert_eq!(
-            engine().handle(
-                SyncInput::Remote {
-                    from: PEER_LO,
-                    offer: no_text,
                 },
                 t0(),
                 WALL
@@ -1229,5 +1381,363 @@ mod tests {
         }
         assert!(finals.iter().all(|k| *k == finals[0]));
         assert_eq!(finals[0], Some((WALL + 5, PEER_LO, [4; 16])));
+    }
+
+    // --- Rich formats ---
+
+    fn rich(
+        seq: u32,
+        text: Option<&str>,
+        html: Option<Html>,
+        rtf: Option<Vec<u8>>,
+        png: Option<Vec<u8>>,
+    ) -> ClipboardSnapshot {
+        ClipboardSnapshot {
+            seq,
+            content: ClipboardContent {
+                text: text.map(Into::into),
+                html,
+                rtf,
+                png,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let img = crate::clipboard::image::Rgba {
+            width: 1,
+            height: 1,
+            pixels: vec![1, 2, 3, 255],
+        };
+        crate::clipboard::image::encode_png(&img, usize::MAX).unwrap()
+    }
+
+    /// Signature + IHDR only (CRC not checked by `png_dimensions`).
+    fn png_with_ihdr(w: u32, h: u32) -> Vec<u8> {
+        let mut p = b"\x89PNG\r\n\x1a\n".to_vec();
+        p.extend_from_slice(&13u32.to_be_bytes());
+        p.extend_from_slice(b"IHDR");
+        p.extend_from_slice(&w.to_be_bytes());
+        p.extend_from_slice(&h.to_be_bytes());
+        p.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        p
+    }
+
+    /// A 1x1 PNG header padded with trailing bytes to `len` bytes.
+    fn png_of(len: usize) -> Vec<u8> {
+        let mut p = png_with_ihdr(1, 1);
+        p.resize(len, 0);
+        p
+    }
+
+    fn html_of(len: usize) -> Html {
+        Html {
+            markup: "h".repeat(len),
+            fragment: 0..len,
+            source_url: None,
+        }
+    }
+
+    fn rtf_of(len: usize) -> Vec<u8> {
+        let mut r = b"{\\rtf".to_vec();
+        r.resize(len, b'r');
+        r
+    }
+
+    fn wire_html(markup: &str, start: u32, end: u32) -> v1::Html {
+        v1::Html {
+            markup: markup.into(),
+            fragment_start: start,
+            fragment_end: end,
+            source_url: None,
+        }
+    }
+
+    fn remote_rich(
+        clock: u64,
+        text: Option<&str>,
+        html: Option<v1::Html>,
+        rtf: Option<&[u8]>,
+        png: Option<Vec<u8>>,
+    ) -> Offer {
+        let mut id = vec![0u8; 16];
+        id[..8].copy_from_slice(&clock.to_be_bytes());
+        id[15] = 0xAA;
+        Offer {
+            id,
+            clock,
+            text: text.map(Into::into),
+            html,
+            rtf: rtf.map(<[u8]>::to_vec),
+            png: png.map(Bytes::from),
+        }
+    }
+
+    fn local_fx(snap: ClipboardSnapshot) -> Vec<SyncEffect> {
+        engine().handle(SyncInput::Local(snap), t0(), WALL)
+    }
+
+    /// (text, html, rtf, png) presence of a broadcast offer.
+    fn parts(o: &Offer) -> (bool, bool, bool, bool) {
+        (
+            o.text.is_some(),
+            o.html.is_some(),
+            o.rtf.is_some(),
+            o.png.is_some(),
+        )
+    }
+
+    #[test]
+    fn rich_local_copy_carries_every_part() {
+        let html = Html {
+            markup: "<b>t</b>".into(),
+            fragment: 0..8,
+            source_url: None,
+        };
+        let png = tiny_png();
+        let fx = local_fx(rich(
+            1,
+            Some("t"),
+            Some(html),
+            Some(b"{\\rtf1 t}".to_vec()),
+            Some(png.clone()),
+        ));
+        let [SyncEffect::Broadcast(o)] = &fx[..] else {
+            panic!("expected a broadcast: {fx:?}")
+        };
+        assert_eq!(o.text.as_deref(), Some("t"));
+        let h = o.html.as_ref().unwrap();
+        assert_eq!(
+            (h.markup.as_str(), h.fragment_start, h.fragment_end),
+            ("<b>t</b>", 0, 8)
+        );
+        assert_eq!(o.rtf.as_deref(), Some(&b"{\\rtf1 t}"[..]));
+        assert_eq!(o.png.as_deref(), Some(&png[..]));
+        assert_eq!((o.clock, o.id.len()), (WALL, 16));
+    }
+
+    #[test]
+    fn image_or_html_alone_is_broadcast() {
+        let fx = local_fx(rich(1, None, None, None, Some(tiny_png())));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)] if parts(o) == (false, false, false, true))
+        );
+        let fx = local_fx(rich(1, None, Some(html_of(4)), None, None));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)] if parts(o) == (false, true, false, false))
+        );
+        assert_eq!(local_fx(rich(1, None, None, None, None)), vec![]);
+        assert_eq!(local_fx(rich(1, Some(""), None, None, None)), vec![]);
+    }
+
+    #[test]
+    fn parts_that_do_not_fit_are_skipped_in_order() {
+        let m = MAX_INLINE_BYTES;
+        let t = "t".repeat(m / 2);
+        // The HTML does not fit, the parts after it still do (total exactly m).
+        let fx = local_fx(rich(
+            1,
+            Some(&t),
+            Some(html_of(m / 2 + 1)),
+            Some(rtf_of(m / 4)),
+            Some(png_of(m / 4)),
+        ));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)] if parts(o) == (true, false, true, true)),
+            "{fx:?}"
+        );
+        // The PNG is the one that does not fit: the user is told.
+        let fx = local_fx(rich(
+            1,
+            Some(&t),
+            Some(html_of(m / 4)),
+            Some(rtf_of(m / 4)),
+            Some(png_of(m / 4 + 1)),
+        ));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Notify(SkipReason::ImageTooLarge)]
+                if parts(o) == (true, true, true, false)),
+            "{fx:?}"
+        );
+        assert_eq!(
+            local_fx(rich(1, None, None, None, Some(png_of(m + 1)))),
+            vec![SyncEffect::Notify(SkipReason::ImageTooLarge)]
+        );
+        let fx = local_fx(ClipboardSnapshot {
+            image_oversized: true,
+            ..local(1, "x")
+        });
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Notify(SkipReason::ImageTooLarge)]
+                if parts(o) == (true, false, false, false)),
+            "{fx:?}"
+        );
+        // An oversized image alone is only a notification.
+        assert_eq!(
+            local_fx(ClipboardSnapshot {
+                seq: 1,
+                image_oversized: true,
+                ..Default::default()
+            }),
+            vec![SyncEffect::Notify(SkipReason::ImageTooLarge)]
+        );
+        // Text over the budget is still refused as a whole.
+        let big = "a".repeat(m + 1);
+        assert_eq!(
+            local_fx(rich(1, Some(&big), None, None, Some(tiny_png()))),
+            vec![SyncEffect::Notify(SkipReason::TooLarge)]
+        );
+    }
+
+    #[test]
+    fn invalid_local_parts_are_not_shared() {
+        let fx = local_fx(rich(
+            1,
+            Some("t"),
+            Some(html_of(0)),
+            Some(b"nope".to_vec()),
+            Some(b"\x89PNG garbage".to_vec()),
+        ));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)] if parts(o) == (true, false, false, false)),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn expiry_is_armed_only_for_text_like_parts() {
+        let mut e = engine();
+        let fx = remote_from(
+            &mut e,
+            PEER_LO,
+            remote_rich(1, Some("t"), None, None, Some(tiny_png())),
+        );
+        let [SyncEffect::Write { offer, content }, SyncEffect::ArmExpiry { .. }] = &fx[..] else {
+            panic!("expected Write + ArmExpiry: {fx:?}")
+        };
+        assert_eq!(content.text.as_deref(), Some("t"));
+        assert_eq!(content.png.as_deref(), Some(&tiny_png()[..]));
+        let offer = *offer;
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
+            vec![SyncEffect::Clear { offer }]
+        );
+
+        let fx = remote_from(
+            &mut engine(),
+            PEER_LO,
+            remote_rich(1, None, Some(wire_html("<i>x</i>", 3, 4)), None, None),
+        );
+        assert!(
+            matches!(&fx[..], [SyncEffect::Write { content, .. }, SyncEffect::ArmExpiry { .. }]
+                if content.html.as_ref().is_some_and(|h| h.fragment == (3..4)))
+        );
+        let fx = remote_from(
+            &mut engine(),
+            PEER_LO,
+            remote_rich(1, None, None, Some(b"{\\rtf1 x}"), None),
+        );
+        assert!(matches!(
+            &fx[..],
+            [SyncEffect::Write { .. }, SyncEffect::ArmExpiry { .. }]
+        ));
+
+        let mut e = engine();
+        let fx = remote_from(
+            &mut e,
+            PEER_LO,
+            remote_rich(1, None, None, None, Some(tiny_png())),
+        );
+        assert!(matches!(&fx[..], [SyncEffect::Write { .. }]), "{fx:?}");
+        assert_eq!(e.live_remote_offer(), Some(written_offer(&fx)));
+    }
+
+    #[test]
+    fn invalid_remote_parts_are_malformed() {
+        for offer in [
+            remote_rich(1, Some(""), None, None, None),
+            remote_rich(1, None, Some(wire_html("<b>x</b>", 5, 2)), None, None),
+            remote_rich(1, None, Some(wire_html("<b>x</b>", 0, 9)), None, None),
+            remote_rich(1, Some("t"), None, Some(b"nope"), None),
+            remote_rich(1, None, None, None, Some(b"\x89PNG garbage".to_vec())),
+            remote_rich(1, None, None, None, Some(png_with_ihdr(16_385, 1))),
+        ] {
+            let fx = remote_from(&mut engine(), PEER_LO, offer);
+            assert_eq!(fx, vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]);
+        }
+        // Every part of a refused offer is wiped.
+        WIPED.with(|w| w.set(None));
+        let offer = remote_rich(
+            1,
+            Some("s3cret"),
+            Some(wire_html("<b>x</b>", 0, 8)),
+            Some(b"nope"),
+            None,
+        );
+        remote_from(&mut engine(), PEER_LO, offer);
+        assert_eq!(WIPED.with(|w| w.get()), Some(6 + 8 + 4));
+    }
+
+    #[test]
+    fn oversized_rich_remote_offer_is_too_large() {
+        let m = MAX_INLINE_BYTES;
+        let t = "t".repeat(m / 2);
+        let fx = remote_from(
+            &mut engine(),
+            PEER_LO,
+            remote_rich(1, Some(&t), None, None, Some(png_of(m / 2 + 1))),
+        );
+        assert_eq!(fx, vec![SyncEffect::Notify(SkipReason::TooLarge)]);
+        // Exactly at the budget it is accepted.
+        let fx = remote_from(
+            &mut engine(),
+            PEER_LO,
+            remote_rich(1, Some(&t), None, None, Some(png_of(m / 2))),
+        );
+        assert!(matches!(&fx[..], [SyncEffect::Write { .. }, ..]));
+    }
+
+    #[test]
+    fn offer_without_known_parts_is_ignored_but_orders_the_clock() {
+        let mut e = engine();
+        let unknown = Offer {
+            id: vec![3; 16],
+            clock: WALL + 5,
+            ..Default::default()
+        };
+        assert_eq!(remote_from(&mut e, PEER_LO, unknown), vec![]);
+        let fx = e.handle(SyncInput::Local(local(1, "x")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.clock == WALL + 6));
+    }
+
+    #[test]
+    fn downgrade_keeps_only_text() {
+        let full = remote_rich(
+            7,
+            Some("t"),
+            Some(wire_html("<b>t</b>", 0, 8)),
+            Some(b"{\\rtf1 t}"),
+            Some(tiny_png()),
+        );
+        assert_eq!(
+            downgrade_offer(&full),
+            Some(Offer {
+                id: full.id.clone(),
+                clock: 7,
+                text: Some("t".into()),
+                html: None,
+                rtf: None,
+                png: None,
+            })
+        );
+        assert_eq!(
+            downgrade_offer(&remote_rich(7, None, None, None, Some(tiny_png()))),
+            None
+        );
+        assert_eq!(
+            downgrade_offer(&remote_rich(7, Some(""), None, None, None)),
+            None
+        );
     }
 }
