@@ -90,8 +90,6 @@ pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 const EVENT_CAPACITY: usize = 64;
-/// How often the dial schedule is re-examined.
-const DIAL_TICK: Duration = Duration::from_millis(200);
 /// Bound on one QUIC connection attempt (an unreachable address would otherwise
 /// wait for the idle timeout).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -419,6 +417,7 @@ impl Node {
             stopping: Arc::new(AtomicBool::new(false)),
             delivering,
             downloads_done: 0,
+            loop_turns: 0,
         };
         let central = tokio::spawn(state.run(msg_rx));
         tracing::info!(id = %me.short(), %local_addr, "node started");
@@ -557,6 +556,13 @@ impl NodeHandle {
         self.request(Cmd::DownloadsDone).await.unwrap_or_default()
     }
 
+    /// Test helper: wakes of the central task so far (one per handled event,
+    /// due dial or finished task), this request included.
+    #[cfg(feature = "test-util")]
+    pub async fn loop_turns(&self) -> u64 {
+        self.request(Cmd::LoopTurns).await.unwrap_or_default()
+    }
+
     /// Stops every task, closes the transport, expires received text still on the
     /// clipboard (when expiry is enabled; a received image stays), empties it if it
     /// holds received on-demand parts never pasted, and waits (bounded) for the
@@ -595,6 +601,8 @@ enum Cmd {
     ServesStarted(oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
     DownloadsDone(oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    LoopTurns(oneshot::Sender<u64>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -1023,6 +1031,8 @@ struct State {
     delivering: Arc<AtomicUsize>,
     /// Download results received (test helper).
     downloads_done: usize,
+    /// Wakes of the central loop (test helper: an idle node must not spin).
+    loop_turns: u64,
 }
 
 /// What a ready immediate write does about local copies still to be judged.
@@ -1076,15 +1086,37 @@ impl Drop for Delivery {
 /// still on their way (see `State::finish_immediate`).
 const IMMEDIATE_HOLD_RETRY: Duration = Duration::from_millis(20);
 
+/// Sleeps until `due`; never returns when there is nothing to dial.
+async fn sleep_until_due(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Waits for the next mDNS change (a lagged receiver counts as one); `false` once
+/// discovery has stopped. Never returns without discovery.
+async fn discovery_changed(found: &mut Option<broadcast::Receiver<DiscoveredPeer>>) -> bool {
+    match found {
+        Some(rx) => !matches!(rx.recv().await, Err(broadcast::error::RecvError::Closed)),
+        None => std::future::pending().await,
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl State {
+    /// The central loop. Nothing wakes it periodically: dials sleep until the next
+    /// one is due, recomputed every turn (every change that can make a dial due —
+    /// a connection closing, a dial ending, a manual peer, a membership change — is
+    /// handled here; mDNS changes arrive through `found`).
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
-        let mut tick = tokio::time::interval(DIAL_TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut found = self.discovery.as_ref().map(Discovery::subscribe);
         loop {
+            self.loop_turns += 1;
+            let due = self.next_dial_due();
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(Msg::Cmd(Cmd::Shutdown(reply))) => {
@@ -1098,7 +1130,13 @@ impl State {
                         return;
                     }
                 },
-                _ = tick.tick() => self.schedule_dials(),
+                () = sleep_until_due(due) => self.schedule_dials(),
+                changed = discovery_changed(&mut found) => {
+                    if !changed {
+                        found = None; // the daemon stopped
+                    }
+                    self.schedule_dials();
+                }
                 Some(res) = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     if let Err(e) = res {
                         if e.is_panic() {
@@ -1313,6 +1351,10 @@ impl State {
             #[cfg(feature = "test-util")]
             Cmd::DownloadsDone(reply) => {
                 let _ = reply.send(self.downloads_done);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::LoopTurns(reply) => {
+                let _ = reply.send(self.loop_turns);
             }
             #[cfg(feature = "test-util")]
             Cmd::ServesStarted(reply) => {
@@ -2508,10 +2550,39 @@ impl State {
     /// Starts the dial attempts that are due: members not connected at their
     /// discovered addresses, and manual addresses not known to be connected.
     fn schedule_dials(&mut self) {
-        if !self.membership.is_active(&self.me) {
-            return;
-        }
         let now = Instant::now();
+        for (target, addrs, expected) in self.dial_candidates() {
+            // A dial started earlier in this pass may now reach the same identity.
+            if !self.target_busy(target) && self.take_due(target, now) {
+                self.spawn_dial(target, addrs, expected);
+            }
+        }
+    }
+
+    /// Earliest instant at which `schedule_dials` has something to do (a backoff
+    /// expiring, a manual or discovered peer due); None when nothing is pending.
+    /// Built on the same candidates as `schedule_dials`, so a due instant in the
+    /// past is always taken there (the loop cannot spin on it).
+    fn next_dial_due(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.dial_candidates()
+            .into_iter()
+            .filter_map(|(target, _, _)| match self.dials.get(&target) {
+                None => Some(now),
+                Some(st) if st.in_flight => None,
+                Some(st) => Some(st.next),
+            })
+            .min()
+    }
+
+    /// The targets `schedule_dials` may dial, with their addresses and expected
+    /// identity: members not connected at their discovered addresses, and manual
+    /// addresses not known to be connected (whether due or not).
+    fn dial_candidates(&self) -> Vec<(DialTarget, Vec<SocketAddr>, Option<DeviceId>)> {
+        let mut out = Vec::new();
+        if !self.membership.is_active(&self.me) {
+            return out;
+        }
         let discovered = self
             .discovery
             .as_ref()
@@ -2522,28 +2593,30 @@ impl State {
             if p.id == self.me
                 || p.addrs.is_empty()
                 || !self.membership.is_active(&p.id)
-                || self.identity_busy(p.id, target)
+                || self.target_busy(target)
             {
                 continue;
             }
-            if self.take_due(target, now) {
-                self.spawn_dial(target, p.addrs, Some(p.id));
-            }
+            out.push((target, p.addrs, Some(p.id)));
         }
-        for addr in self.config.manual_peers.clone() {
+        for &addr in &self.config.manual_peers {
             let target = DialTarget::Manual(addr);
-            if addr == self.local_addr
-                || self
-                    .manual_ids
-                    .get(&addr)
-                    .is_some_and(|id| self.identity_busy(*id, target))
-            {
+            if addr == self.local_addr || self.target_busy(target) {
                 continue;
             }
-            if self.take_due(target, now) {
-                self.spawn_dial(target, vec![addr], None);
-            }
+            out.push((target, vec![addr], None));
         }
+        out
+    }
+
+    /// True when the identity `target` reaches (when known) must not be dialed
+    /// through it now (see `identity_busy`).
+    fn target_busy(&self, target: DialTarget) -> bool {
+        let id = match target {
+            DialTarget::Member(id) => Some(id),
+            DialTarget::Manual(addr) => self.manual_ids.get(&addr).copied(),
+        };
+        id.is_some_and(|id| self.identity_busy(id, target))
     }
 
     /// True when `id` must not be dialed through `target`: it is connected, has

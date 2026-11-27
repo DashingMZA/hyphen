@@ -770,6 +770,81 @@ async fn reconnects_after_peer_restart() {
 }
 
 #[tokio::test]
+async fn idle_nodes_do_not_spin() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (a0, b0) = (a.loop_turns().await, b.loop_turns().await);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    // QUIC keep-alives are handled by quinn's own tasks, not the central loop.
+    let (a1, b1) = (a.loop_turns().await, b.loop_turns().await);
+    assert!(a1 - a0 <= 5, "a woke {} times in 10 s", a1 - a0);
+    assert!(b1 - b0 <= 5, "b woke {} times in 10 s", b1 - b0);
+}
+
+/// Distinct QUIC connection attempts seen by `sock` (the Destination Connection ID
+/// of each long-header packet: retransmitted Initials reuse theirs).
+async fn count_attempts(sock: &tokio::net::UdpSocket, seen: &mut Vec<Vec<u8>>) {
+    let mut buf = [0u8; 2048];
+    let (n, _) = sock.recv_from(&mut buf).await.unwrap();
+    let p = &buf[..n];
+    if n > 6 && p[0] & 0x80 != 0 {
+        let len = usize::from(p[5]);
+        if let Some(dcid) = p.get(6..6 + len) {
+            if !seen.iter().any(|d| d == dcid) {
+                seen.push(dcid.to_vec());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn redial_after_failed_attempts_needs_no_tick() {
+    // F14: b stays away for two failed dials (each one silent, so it times out),
+    // then comes back: a's next dial, due after the backoff, reaches it.
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    pair(&a, &b).await;
+    let b_id = b.device_id();
+    let b_addr = b.local_addr();
+    a.add_manual_peer(b_addr).await;
+    eventually(Duration::from_secs(3), || async {
+        connected_to(&a, b_id).await && a.connection_count(b_id).await == 1
+    })
+    .await;
+    b.shutdown().await;
+    // A silent stand-in on b's port: a's attempts are seen and none is answered.
+    let sock = {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match tokio::net::UdpSocket::bind(b_addr).await {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(Instant::now() < deadline, "cannot bind {b_addr}: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    };
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while seen.len() < 2 {
+            count_attempts(&sock, &mut seen).await;
+        }
+    })
+    .await
+    .expect("two dial attempts expected");
+    // The second attempt times out (5 s); the third is then due 2 s later.
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    drop(sock);
+    // Restarted with no manual peer and no mDNS: b never dials a itself.
+    let (b, _cb) = start_at("b", db.path(), b_addr, config("b")).await;
+    eventually(Duration::from_secs(4), || connected_to(&a, b.device_id())).await;
+}
+
+#[tokio::test]
 async fn received_text_expires_only_on_receiver() {
     let (a, ca, _da) = spawn("a").await;
     let (b, cb, _db) = spawn_with(
