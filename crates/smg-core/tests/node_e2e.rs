@@ -720,3 +720,58 @@ async fn unreadable_identity_of_a_group_member_fails_start() {
     let (a, _ca) = start_at("a", da.path(), localhost(), config("a")).await;
     assert_eq!(a.device_id(), a_id);
 }
+
+#[tokio::test]
+async fn pairing_a_revoked_machine_reports_revoked_then_reset_identity_rejoins() {
+    use smg_core::membership::MembershipError;
+    let [(a, _ca, _da), (_b, _cb, _db), (c, _cc, dc)] = three_connected().await;
+    let mut c_events = c.events();
+    let c_id = c.device_id();
+    a.revoke(c_id).await.unwrap();
+    expect_event(&mut c_events, Duration::from_secs(2), |e| {
+        *e == NodeEvent::SelfRevoked
+    })
+    .await;
+    c.leave_group().await.unwrap();
+    let code = a.open_pairing().await.unwrap();
+    let r = c.join(a.local_addr(), code.as_str()).await;
+    assert!(
+        matches!(r, Err(NodeError::Membership(MembershipError::Revoked))),
+        "{r:?}"
+    );
+    // A new identity is the way back.
+    let new_id = c.reset_identity().await.unwrap();
+    assert_ne!(new_id, c_id);
+    let r = c.join(a.local_addr(), "123456").await;
+    assert!(r.is_err(), "the old identity must not be used any more");
+    c.shutdown().await;
+    let (c, _cc) = start_at("c", dc.path(), localhost(), config("c")).await;
+    assert_eq!(c.device_id(), new_id);
+    pair(&a, &c).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, new_id)).await;
+}
+
+#[tokio::test]
+async fn pairing_into_a_full_group_reports_group_full() {
+    use smg_core::membership::{MembershipError, MAX_MEMBERS};
+    let (a, _ca, da) = spawn("a").await;
+    a.open_pairing().await.unwrap();
+    a.shutdown().await;
+    // Fill the group offline, signed by a.
+    let a_identity = Identity::load_or_create(da.path(), &PlainProtector, "a").unwrap();
+    let mut log = Membership::load(da.path()).unwrap();
+    for i in 1..MAX_MEMBERS {
+        let id = Identity::generate("x").device_id();
+        log.add(&a_identity, id, "x", 10 + i as u64).unwrap();
+    }
+    log.save(da.path()).unwrap();
+    let (a, _ca) = start_at("a", da.path(), localhost(), config("a")).await;
+    let (b, _cb, _db) = spawn("b").await;
+    let code = a.open_pairing().await.unwrap();
+    let r = b.join(a.local_addr(), code.as_str()).await;
+    assert!(
+        matches!(r, Err(NodeError::Membership(MembershipError::GroupFull))),
+        "{r:?}"
+    );
+    assert!(b.members().await.is_empty());
+}

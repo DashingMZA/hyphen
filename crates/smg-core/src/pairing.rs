@@ -8,6 +8,8 @@
 //! 2. M → N: `PairReply { spake }`
 //! 3. N → M: `PairConfirm { confirm = HMAC-SHA256(K, "smg-pair/1 confirm A") }`
 //! 4. M → N: `PairResult { ok, confirm = HMAC-SHA256(K, "smg-pair/1 confirm B"), entries }`
+//!    (a refusal is `ok: false` with a `reason`: wrong code, revoked, group full,
+//!    window closed or expired, too many attempts)
 //!
 //! The member never sends anything keyed with K before it has verified N's
 //! confirmation, so a wrong guess gives an attacker no offline oracle; each wrong
@@ -117,6 +119,10 @@ pub enum PairError {
     Protocol,
     /// Stream closed, I/O error or step timeout.
     Io,
+    /// The member refused: this machine was revoked from the group.
+    Revoked,
+    /// The member refused: the group already has its maximum number of machines.
+    GroupFull,
 }
 
 impl fmt::Display for PairError {
@@ -127,7 +133,40 @@ impl fmt::Display for PairError {
             PairError::TooManyAttempts => "too many pairing attempts",
             PairError::Protocol => "pairing protocol error",
             PairError::Io => "pairing connection error",
+            PairError::Revoked => "this machine was revoked from the group",
+            PairError::GroupFull => "the group is full",
         })
+    }
+}
+
+/// `PairResult.reason` values of a refusal (`ok: false`).
+pub const REASON_GENERIC: u32 = 0;
+pub const REASON_REVOKED: u32 = 1;
+pub const REASON_GROUP_FULL: u32 = 2;
+pub const REASON_WINDOW_CLOSED: u32 = 3;
+pub const REASON_TOO_MANY_ATTEMPTS: u32 = 4;
+
+/// Reason code sent for a refusal caused by `e` (wrong code and anything else: generic).
+pub fn reason_of(e: PairError) -> u32 {
+    match e {
+        PairError::Revoked => REASON_REVOKED,
+        PairError::GroupFull => REASON_GROUP_FULL,
+        PairError::Expired => REASON_WINDOW_CLOSED,
+        PairError::TooManyAttempts => REASON_TOO_MANY_ATTEMPTS,
+        PairError::WrongCode | PairError::Protocol | PairError::Io => REASON_GENERIC,
+    }
+}
+
+/// Joiner-side error for a received refusal reason. The reason is not
+/// authenticated (it only selects the message shown); unknown values read as a
+/// wrong code.
+pub fn error_of_reason(reason: u32) -> PairError {
+    match reason {
+        REASON_REVOKED => PairError::Revoked,
+        REASON_GROUP_FULL => PairError::GroupFull,
+        REASON_WINDOW_CLOSED => PairError::Expired,
+        REASON_TOO_MANY_ATTEMPTS => PairError::TooManyAttempts,
+        _ => PairError::WrongCode,
     }
 }
 
@@ -240,7 +279,7 @@ where
 {
     if let Err(e) = window.check(now) {
         tracing::debug!(peer = %peer.short(), error = %e, "pairing refused: window closed");
-        let _ = send(w, refusal(), step).await;
+        let _ = send(w, refusal(reason_of(e)), step).await;
         return Err(e);
     }
 
@@ -265,7 +304,7 @@ where
             attempts_left = window.attempts_left,
             "pairing: wrong confirmation"
         );
-        let _ = send(w, refusal(), step).await;
+        let _ = send(w, refusal(REASON_GENERIC), step).await;
         return Err(PairError::WrongCode);
     }
     tracing::debug!(peer = %peer.short(), "pairing: joiner confirmed");
@@ -292,6 +331,15 @@ where
         reason: 0,
     };
     send(w, Body::PairResult(result), PAIR_STEP_TIMEOUT).await
+}
+
+/// Member side, when the new machine cannot be added after a successful handshake:
+/// sends `PairResult { ok: false }` with the reason matching `e`.
+pub async fn host_refuse<W>(w: &mut W, e: PairError) -> Result<(), PairError>
+where
+    W: AsyncWrite + Unpin,
+{
+    send(w, refusal(reason_of(e)), PAIR_STEP_TIMEOUT).await
 }
 
 /// New-machine side. Returns the received log once `PairResult.confirm` checks out.
@@ -335,7 +383,9 @@ where
     let reply = match recv(r, step).await? {
         Body::PairReply(p) => p.spake,
         // The member refuses up front when its window is closed.
-        Body::PairResult(PairResult { ok: false, .. }) => return Err(PairError::WrongCode),
+        Body::PairResult(PairResult {
+            ok: false, reason, ..
+        }) => return Err(error_of_reason(reason)),
         _ => return Err(PairError::Protocol),
     };
     let key = session_key(spake.finish(&reply))?;
@@ -348,22 +398,26 @@ where
         Body::PairResult(res) => res,
         _ => return Err(PairError::Protocol),
     };
-    // A refusal, or an acceptance the member cannot prove with K (not the member
-    // we think, or a man in the middle), are both a failed pairing.
-    if !result.ok || !verify_confirm(&key, CONFIRM_B, &result.confirm) {
-        tracing::debug!(host = %host.short(), "pairing: host refused or failed to confirm");
+    // A refusal (with its reason), or an acceptance the member cannot prove with K
+    // (not the member we think, or a man in the middle), are both a failed pairing.
+    if !result.ok {
+        tracing::debug!(host = %host.short(), reason = result.reason, "pairing: host refused");
+        return Err(error_of_reason(result.reason));
+    }
+    if !verify_confirm(&key, CONFIRM_B, &result.confirm) {
+        tracing::debug!(host = %host.short(), "pairing: host failed to confirm");
         return Err(PairError::WrongCode);
     }
     tracing::debug!(host = %host.short(), entries = result.entries.len(), "pairing: done");
     Ok(result.entries)
 }
 
-fn refusal() -> Body {
+fn refusal(reason: u32) -> Body {
     Body::PairResult(PairResult {
         ok: false,
         confirm: Vec::new(),
         entries: Vec::new(),
-        reason: 0,
+        reason,
     })
 }
 
@@ -556,8 +610,47 @@ mod tests {
         // Even the right code is refused now, and the joiner does not hang.
         let (host, join) = attempt(&mut win, now, &right, ID_M).await;
         assert_eq!(host, Err(PairError::TooManyAttempts));
-        assert_eq!(join, Err(PairError::WrongCode));
+        assert_eq!(join, Err(PairError::TooManyAttempts));
         assert_eq!(win.attempts_left(), 0);
+    }
+
+    #[tokio::test]
+    async fn host_refusal_after_confirmation_carries_its_reason() {
+        for (reason, expected) in [
+            (PairError::Revoked, PairError::Revoked),
+            (PairError::GroupFull, PairError::GroupFull),
+            (PairError::Protocol, PairError::WrongCode),
+        ] {
+            let now = Instant::now();
+            let mut win = PairingWindow::open(now);
+            let code = win.code().clone();
+            let ((mut hr, mut hw), (mut jr, mut jw)) = duplex_pair();
+            let host = async {
+                host_handshake(&mut hr, &mut hw, &mut win, now, ID_M, ID_N)
+                    .await
+                    .unwrap();
+                host_refuse(&mut hw, reason).await
+            };
+            let join = join_handshake(&mut jr, &mut jw, &code, ID_N, "pc-n", ID_M);
+            let (sent, res) = tokio::join!(host, join);
+            assert_eq!(sent, Ok(()));
+            assert_eq!(res, Err(expected), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn refusal_reasons_roundtrip() {
+        for e in [
+            PairError::WrongCode,
+            PairError::Revoked,
+            PairError::GroupFull,
+            PairError::Expired,
+            PairError::TooManyAttempts,
+        ] {
+            assert_eq!(error_of_reason(reason_of(e)), e);
+        }
+        assert_eq!(reason_of(PairError::Io), REASON_GENERIC);
+        assert_eq!(error_of_reason(999), PairError::WrongCode);
     }
 
     #[tokio::test]
@@ -578,7 +671,7 @@ mod tests {
         let code = win.code().clone();
         let (host, join) = attempt(&mut win, now + Duration::from_secs(121), &code, ID_M).await;
         assert_eq!(host, Err(PairError::Expired));
-        assert_eq!(join, Err(PairError::WrongCode));
+        assert_eq!(join, Err(PairError::Expired));
         assert_eq!(win.attempts_left(), 3);
     }
 

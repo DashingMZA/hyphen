@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use quinn::{Connection, SendStream};
 use smg_proto::v1::envelope::Body;
-use smg_proto::v1::{Envelope, Hello, MembershipSync, PairResult, SignedEntry};
+use smg_proto::v1::{Envelope, Hello, MembershipSync, SignedEntry};
 use smg_proto::{
     read_frame, read_frame_max, versions_compatible, write_frame, PROTO_MAJOR, PROTO_MINOR,
 };
@@ -331,6 +331,8 @@ impl Node {
             pairing_added: false,
             dials: HashMap::new(),
             manual_ids: HashMap::new(),
+            protector,
+            identity_reset: false,
         };
         let central = tokio::spawn(state.run(msg_rx));
         tracing::info!(id = %me.short(), %local_addr, "node started");
@@ -425,6 +427,16 @@ impl NodeHandle {
             .unwrap_or_else(|| Err(stopped()))
     }
 
+    /// Leaves the group, moves the identity aside (quarantine) and creates a new
+    /// one on disk; returns the new device id. This machine then has to be paired
+    /// again (a revoked identity can never come back). The running node keeps the
+    /// old identity on the network and refuses `open_pairing` / `join`: restart it.
+    pub async fn reset_identity(&self) -> Result<DeviceId, NodeError> {
+        self.request(Cmd::ResetIdentity)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
     pub async fn set_paused(&self, paused: bool) {
         self.request(|reply| Cmd::SetPaused(paused, reply)).await;
     }
@@ -465,6 +477,7 @@ enum Cmd {
     AddManualPeer(SocketAddr, oneshot::Sender<()>),
     Revoke(DeviceId, oneshot::Sender<Result<(), NodeError>>),
     Leave(oneshot::Sender<Result<(), NodeError>>),
+    ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
     SetPaused(bool, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     ConnectionCount(DeviceId, oneshot::Sender<usize>),
@@ -632,6 +645,9 @@ struct State {
     dials: HashMap<DialTarget, DialState>,
     /// Identity last seen answering at each manual address.
     manual_ids: HashMap<SocketAddr, DeviceId>,
+    protector: Arc<dyn Protector>,
+    /// `reset_identity` ran: the stored identity is no longer the one in use.
+    identity_reset: bool,
 }
 
 impl State {
@@ -760,6 +776,9 @@ impl State {
             Cmd::Leave(reply) => {
                 let _ = reply.send(self.leave());
             }
+            Cmd::ResetIdentity(reply) => {
+                let _ = reply.send(self.reset_identity());
+            }
             Cmd::SetPaused(paused, reply) => {
                 self.feed(SyncInput::SetPaused(paused));
                 let _ = reply.send(());
@@ -885,6 +904,7 @@ impl State {
     }
 
     fn open_pairing(&mut self) -> Result<PairingCode, NodeError> {
+        self.check_identity_current()?;
         if self.membership.group_id().is_none() {
             let name = sanitize_name(&self.config.device_name);
             let m = Membership::create_group(&self.identity, &name, now_ms());
@@ -945,6 +965,10 @@ impl State {
         code: PairingCode,
         reply: oneshot::Sender<Result<(), NodeError>>,
     ) {
+        if let Err(e) = self.check_identity_current() {
+            let _ = reply.send(Err(e));
+            return;
+        }
         if self.membership.group_id().is_some() {
             let _ = reply.send(Err(MembershipError::AlreadyInGroup.into()));
             return;
@@ -1005,6 +1029,29 @@ impl State {
         self.membership = Membership::empty();
         self.window = None;
         tracing::info!("left the group");
+        Ok(())
+    }
+
+    fn reset_identity(&mut self) -> Result<DeviceId, NodeError> {
+        self.leave()?;
+        Identity::quarantine_stored(&self.data_dir)?;
+        let fresh = Identity::load_or_create(
+            &self.data_dir,
+            self.protector.as_ref(),
+            &self.config.device_name,
+        )?;
+        self.identity_reset = true;
+        tracing::info!(new = %fresh.device_id().short(), "identity reset; restart required");
+        Ok(fresh.device_id())
+    }
+
+    /// After `reset_identity`, the identity in use is no longer the stored one.
+    fn check_identity_current(&self) -> Result<(), NodeError> {
+        if self.identity_reset {
+            return Err(NodeError::Io(io::Error::other(
+                "identité réinitialisée : relancez smg avant d'appairer cette machine",
+            )));
+        }
         Ok(())
     }
 
@@ -1752,16 +1799,13 @@ async fn host_pairing(
         Ok(Ok(entries)) => pairing::host_finish(&mut send, &req, entries).await,
         Ok(Err(e)) => {
             tracing::warn!(peer = %peer.short(), error = %e, "pairing: cannot add the machine");
-            let refusal = Envelope {
-                body: Some(Body::PairResult(PairResult {
-                    ok: false,
-                    confirm: Vec::new(),
-                    entries: Vec::new(),
-                    reason: 0,
-                })),
+            let reason = match e {
+                NodeError::Membership(MembershipError::Revoked) => PairError::Revoked,
+                NodeError::Membership(MembershipError::GroupFull) => PairError::GroupFull,
+                _ => PairError::Protocol,
             };
-            let _ = write_frame(&mut send, &refusal).await;
-            Err(PairError::Protocol)
+            let _ = pairing::host_refuse(&mut send, reason).await;
+            Err(reason)
         }
         Err(_) => Err(PairError::Io),
     }
@@ -1784,8 +1828,21 @@ async fn join_remote(
         pairing::join_handshake(&mut recv, &mut send, code, me, name, host).await
     }
     .await;
+    // A member showing no valid code closes the connection at once.
+    let window_closed = matches!(
+        conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(ref c))
+            if c.error_code == quinn::VarInt::from_u32(CLOSE_PAIRING_CLOSED)
+    );
     conn.close(0u32.into(), b"");
-    Ok(result?)
+    match result {
+        Ok(entries) => Ok(entries),
+        Err(PairError::Io) if window_closed => Err(PairError::Expired.into()),
+        // The member's refusals that already have a membership meaning.
+        Err(PairError::Revoked) => Err(MembershipError::Revoked.into()),
+        Err(PairError::GroupFull) => Err(MembershipError::GroupFull.into()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]

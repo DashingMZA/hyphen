@@ -19,8 +19,12 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::command::{parse_command, resolve_join_target, resolve_revoke, Command};
-use crate::display::{describe_error, describe_event, format_code, format_peers, HELP};
+use crate::command::{
+    is_confirmation, parse_command, resolve_join_target, resolve_revoke, Command,
+};
+use crate::display::{
+    describe_error, describe_event, format_code, format_peers, HELP, RESET_WARNING,
+};
 
 /// Presse-papiers partagé entre PC Windows du réseau local (texte seul).
 #[derive(Parser, Debug)]
@@ -125,6 +129,7 @@ async fn command_loop(node: &NodeHandle) {
     let mut session = Session {
         node: node.clone(),
         nearby: Vec::new(),
+        confirm_reset: false,
     };
     loop {
         let line = tokio::select! {
@@ -132,7 +137,8 @@ async fn command_loop(node: &NodeHandle) {
             _ = &mut ctrl_c => return,
         };
         let Ok(Some(line)) = line else { return };
-        if line.trim().is_empty() {
+        // An empty answer to a confirmation cancels it.
+        if line.trim().is_empty() && !session.confirm_reset {
             continue;
         }
         let keep_going = tokio::select! {
@@ -171,11 +177,33 @@ struct Session {
     node: NodeHandle,
     /// The list shown by the most recent `nearby`; `join <n>` indexes into it.
     nearby: Vec<DiscoveredPeer>,
+    /// `reset-identity` was typed: the next line is its confirmation.
+    confirm_reset: bool,
 }
 
 impl Session {
     /// Runs one line. Returns `false` to leave the program.
     async fn handle_line(&mut self, line: &str) -> bool {
+        if std::mem::take(&mut self.confirm_reset) {
+            if !is_confirmation(line) {
+                println!("Réinitialisation annulée.");
+                return true;
+            }
+            return match self.node.reset_identity().await {
+                Ok(id) => {
+                    println!(
+                        "Nouvelle identité créée ({}). Relancez smg, puis appairez cette machine \
+                         avec `add` ou `join`.",
+                        id.short()
+                    );
+                    false
+                }
+                Err(e) => {
+                    println!("{}", describe_error(&e));
+                    true
+                }
+            };
+        }
         let command = match parse_command(line) {
             Ok(command) => command,
             Err(message) => {
@@ -233,6 +261,10 @@ impl Session {
                 Ok(()) => println!("Vous avez quitté le groupe."),
                 Err(e) => println!("{}", describe_error(&e)),
             },
+            Command::ResetIdentity => {
+                println!("{RESET_WARNING}");
+                self.confirm_reset = true;
+            }
             Command::Pause => {
                 self.node.set_paused(true).await;
                 println!("Synchronisation en pause.");

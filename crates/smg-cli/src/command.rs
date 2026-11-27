@@ -20,6 +20,8 @@ pub enum Command {
     Connect(SocketAddr),
     Revoke(String),
     Leave,
+    /// Asks for confirmation (see [`is_confirmation`]) before acting.
+    ResetIdentity,
     Pause,
     Resume,
     Help,
@@ -47,6 +49,7 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "nearby" => no_args(Command::Nearby),
         "peers" => no_args(Command::Peers),
         "leave" => no_args(Command::Leave),
+        "reset-identity" => no_args(Command::ResetIdentity),
         "pause" => no_args(Command::Pause),
         "resume" => no_args(Command::Resume),
         "help" => no_args(Command::Help),
@@ -80,6 +83,12 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             "Commande inconnue : `{other}`. Tapez `help` pour la liste des commandes."
         )),
     }
+}
+
+/// The answer that confirms a destructive command: `oui` (case and surrounding
+/// spaces ignored). Anything else cancels.
+pub fn is_confirmation(line: &str) -> bool {
+    line.trim().eq_ignore_ascii_case("oui")
 }
 
 /// Resolves the `<n° ou ip:port>` of `join`: an `ip:port` is used as is; a number
@@ -238,6 +247,17 @@ mod tests {
             parse_command("revoke ab12"),
             Ok(Command::Revoke("ab12".into()))
         );
+    }
+
+    #[test]
+    fn reset_identity_needs_an_explicit_oui() {
+        assert_eq!(parse_command("reset-identity"), Ok(Command::ResetIdentity));
+        assert!(parse_command("reset-identity now").is_err());
+        assert!(is_confirmation("oui"));
+        assert!(is_confirmation("  OUI "));
+        for no in ["", "o", "non", "yes", "oui oui"] {
+            assert!(!is_confirmation(no), "{no:?}");
+        }
     }
 
     #[test]

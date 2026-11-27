@@ -16,9 +16,22 @@ Commandes :
   connect <ip:port>            ajoute une adresse à contacter
   revoke <début d'identifiant> exclut une machine du groupe
   leave                        quitte le groupe
+  reset-identity               nouvelle identité pour cette machine (après une révocation)
   pause / resume               suspend / reprend la synchronisation
   help                         affiche cette aide
   quit                         quitte (Ctrl+C fonctionne aussi)";
+
+const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut pas y revenir avec \
+     son identité actuelle. Pour la rajouter, tapez `reset-identity` (nouvelle identité), \
+     relancez smg, puis appairez-la de nouveau.";
+
+const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
+
+/// Text shown by `reset-identity` before asking for confirmation.
+pub const RESET_WARNING: &str = "\
+Attention : cette machine va quitter son groupe et recevoir une nouvelle identité.
+Les autres machines ne la reconnaîtront plus : il faudra l'appairer de nouveau.
+Tapez `oui` pour confirmer (toute autre réponse annule) :";
 
 /// `123456` -> `123 456`.
 pub fn format_code(code: &str) -> String {
@@ -71,16 +84,18 @@ pub fn describe_error(error: &NodeError) -> String {
             MembershipError::LastPeer => {
                 "Impossible de révoquer la dernière machine du groupe.".to_string()
             }
-            MembershipError::GroupFull => {
-                "Le groupe est complet (10 machines au maximum).".to_string()
-            }
-            MembershipError::Revoked => {
-                "Cette machine a été révoquée de ce groupe et ne peut pas y revenir.".to_string()
-            }
+            MembershipError::GroupFull => GROUP_FULL.to_string(),
+            MembershipError::Revoked => REVOKED.to_string(),
         },
         NodeError::Pair(e) => match e {
             PairError::WrongCode => "Appairage refusé : code incorrect.".to_string(),
-            PairError::Expired => "Appairage refusé : le code a expiré.".to_string(),
+            PairError::Expired => {
+                "Appairage refusé : aucun code valide n'est ouvert sur cette machine (il a pu \
+                 expirer) ; demandez un nouveau code avec `add`."
+                    .to_string()
+            }
+            PairError::Revoked => REVOKED.to_string(),
+            PairError::GroupFull => GROUP_FULL.to_string(),
             PairError::TooManyAttempts => {
                 "Appairage refusé : trop de tentatives, demandez un nouveau code avec `add`."
                     .to_string()
@@ -137,6 +152,20 @@ mod tests {
             connected,
             is_self,
         }
+    }
+
+    #[test]
+    fn pairing_refusals_have_their_own_message() {
+        let revoked = describe_error(&NodeError::Membership(MembershipError::Revoked));
+        assert!(revoked.contains("reset-identity"), "{revoked}");
+        assert_eq!(
+            describe_error(&NodeError::Pair(PairError::Revoked)),
+            revoked
+        );
+        let full = describe_error(&NodeError::Membership(MembershipError::GroupFull));
+        assert!(full.contains("complet"));
+        assert_eq!(describe_error(&NodeError::Pair(PairError::GroupFull)), full);
+        assert!(describe_error(&NodeError::Pair(PairError::Expired)).contains("`add`"));
     }
 
     #[test]

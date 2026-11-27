@@ -56,6 +56,7 @@ Une commande par ligne, à taper dans la fenêtre de `smg` :
 | `connect <ip:port>` | ajoute une adresse à contacter (conservée dans `config.toml`) |
 | `revoke <début d'identifiant>` | exclut une machine du groupe ; l'identifiant est affiché par `peers` (préfixe ambigu refusé) |
 | `leave` | quitte le groupe |
+| `reset-identity` | donne une nouvelle identité à cette machine (demande de taper `oui`) ; voir « Machine révoquée » |
 | `pause` / `resume` | suspend / reprend la synchronisation |
 | `help` | affiche l'aide |
 | `quit` | quitte (Ctrl+C et la fin de l'entrée fonctionnent aussi) |
@@ -66,6 +67,14 @@ Options de lancement : `smg [--data-dir <dossier>] [--port <n>] [--no-mdns] [--v
 - `--port` : port UDP d'écoute, prioritaire sur `config.toml` (47600 par défaut) ;
 - `--no-mdns` : désactive la détection automatique ;
 - `--verbose` : journaux détaillés (niveau `debug`).
+
+## Machine révoquée
+
+Une machine exclue par `revoke` ne peut plus jamais revenir dans le groupe avec la même identité : un nouvel appairage est refusé avec le message « Cette machine a été révoquée de ce groupe… ». Pour la rajouter quand même :
+
+1. sur la machine révoquée, taper `reset-identity`, puis `oui` pour confirmer : elle quitte son groupe, son ancienne identité est mise de côté (fichiers `identity.*.corrupt-…` dans le dossier des données) et une nouvelle est créée ;
+2. relancer `smg` (le programme s'arrête après la réinitialisation) ;
+3. l'appairer de nouveau (`add` sur une machine du groupe, `join` sur celle-ci).
 
 ## Où sont les données
 
