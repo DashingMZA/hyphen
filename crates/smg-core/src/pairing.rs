@@ -15,7 +15,14 @@
 //! confirmation, so a wrong guess gives an attacker no offline oracle; each wrong
 //! confirmation costs one of the window's attempts.
 //!
-//! The `Pair*` protobuf messages derive `Debug` and carry SPAKE bytes: never log them.
+//! The `Pair*` protobuf messages carry SPAKE bytes; their `Debug` (in `smg-proto`)
+//! prints lengths only.
+//!
+//! Secrets we own are zeroized: the code ([`PairingCode`], also its parse buffer),
+//! the SPAKE2 output and session key (`Zeroizing`), HMAC state (`hmac` with its
+//! `zeroize` feature). The `spake2` crate (0.4) does not zeroize its own
+//! `Password` copy nor its private scalar in `Spake2`; both live only for the
+//! duration of one handshake and are dropped with it. This is accepted.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -72,13 +79,19 @@ impl PairingCode {
         Self(digits)
     }
 
-    /// Parses a typed code. Spaces, dashes and other ASCII whitespace are ignored;
-    /// exactly six ASCII digits must remain.
+    /// Parses a typed code: exactly six ASCII digits, optionally grouped by single
+    /// spaces or dashes between digits (`123 456`, `123-456`). Leading and trailing
+    /// spaces are ignored; tabs, line breaks and any other character are refused.
     pub fn parse(s: &str) -> Option<Self> {
-        let mut digits = [0u8; CODE_LEN];
+        let mut digits = Zeroizing::new([0u8; CODE_LEN]);
         let mut len = 0;
-        for c in s.chars() {
-            if c == '-' || c.is_ascii_whitespace() {
+        let mut after_separator = true; // nothing before the first digit
+        for c in s.trim_matches(' ').chars() {
+            if c == ' ' || c == '-' {
+                if after_separator {
+                    return None;
+                }
+                after_separator = true;
                 continue;
             }
             if !c.is_ascii_digit() || len == CODE_LEN {
@@ -86,8 +99,9 @@ impl PairingCode {
             }
             digits[len] = c as u8;
             len += 1;
+            after_separator = false;
         }
-        (len == CODE_LEN).then_some(Self(digits))
+        (len == CODE_LEN && !after_separator).then(|| Self(*digits))
     }
 
     pub fn as_str(&self) -> &str {
@@ -525,6 +539,23 @@ mod tests {
         assert!(PairingCode::parse("1234567").is_none());
         assert!(PairingCode::parse("١٢٣٤٥٦").is_none());
         assert!(PairingCode::parse("").is_none());
+    }
+
+    #[test]
+    fn code_parse_accepts_only_single_space_or_dash_grouping() {
+        for ok in ["123456", "123-456", "123 456", "12 34 56", " 123 456 "] {
+            assert_eq!(
+                PairingCode::parse(ok).map(|c| c.as_str().to_string()),
+                Some("123456".to_string()),
+                "{ok:?}"
+            );
+        }
+        for bad in [
+            "12a456", "123\t456", "123\n456", "123\r456", "123  456", "123--456", "123 -456",
+            "-123456", "123456-", "\t123456",
+        ] {
+            assert!(PairingCode::parse(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

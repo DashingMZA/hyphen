@@ -23,15 +23,23 @@ impl DpapiProtector {
     unsafe fn take_blob(
         blob: windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
         wipe: bool,
-    ) -> Vec<u8> {
+    ) -> io::Result<Vec<u8>> {
         use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        if blob.pbData.is_null() {
+            // `from_raw_parts` on a null pointer is undefined even for length 0.
+            return if blob.cbData == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(io::Error::other("DPAPI returned a null buffer"))
+            };
+        }
         let slice = std::slice::from_raw_parts_mut(blob.pbData, blob.cbData as usize);
         let out = slice.to_vec();
         if wipe {
             zeroize::Zeroize::zeroize(slice);
         }
         LocalFree(Some(HLOCAL(blob.pbData.cast())));
-        out
+        Ok(out)
     }
 }
 
@@ -62,7 +70,7 @@ impl Protector for DpapiProtector {
                 &mut output,
             )
             .map_err(io::Error::other)?;
-            Ok(Self::take_blob(output, false))
+            Self::take_blob(output, false)
         }
     }
 
@@ -89,7 +97,7 @@ impl Protector for DpapiProtector {
                 &mut output,
             )
             .map_err(io::Error::other)?;
-            Ok(Self::take_blob(output, true))
+            Self::take_blob(output, true)
         }
     }
 }
@@ -110,15 +118,27 @@ impl Protector for PlainProtector {
 
 /// `%LOCALAPPDATA%\ShareMyGlue`. Does not create the directory.
 ///
-/// If `LOCALAPPDATA` is not set (not expected on Windows 11), falls back to
-/// `<current dir>\ShareMyGlue`.
-pub fn default_data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    base.join("ShareMyGlue")
+/// Fails (`NotFound`) if `LOCALAPPDATA` is not set or empty (not expected on
+/// Windows 11): there is no silent fallback to the current directory.
+pub fn default_data_dir() -> io::Result<PathBuf> {
+    data_dir_from(std::env::var_os("LOCALAPPDATA"))
 }
+
+fn data_dir_from(local_app_data: Option<OsString>) -> io::Result<PathBuf> {
+    local_app_data
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("ShareMyGlue"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "la variable d'environnement LOCALAPPDATA est absente : indiquez le dossier \
+                 des données avec --data-dir",
+            )
+        })
+}
+
+/// Makes every temporary file name of this process unique.
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Writes `bytes` to a temporary file next to `path`, then renames it over `path`.
 /// Creates the parent directory if needed.
@@ -134,17 +154,24 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         path.file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?,
     );
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tmp_name.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = parent.join(tmp_name);
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        // `create_new`: never truncate a file another writer is still using.
+        let mut f = std::fs::File::create_new(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = &result {
+        tracing::warn!(kind = ?e.kind(), "atomic write failed");
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(kind = ?e.kind(), "cannot remove temporary file"),
+        }
     }
     result
 }
@@ -220,6 +247,42 @@ mod tests {
 
     #[test]
     fn default_data_dir_ends_with_app_name() {
-        assert!(default_data_dir().ends_with("ShareMyGlue"));
+        assert!(default_data_dir().unwrap().ends_with("ShareMyGlue"));
+    }
+
+    #[test]
+    fn missing_local_app_data_is_an_error_not_cwd() {
+        assert_eq!(
+            data_dir_from(None).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(data_dir_from(Some(OsString::new())).is_err());
+        assert_eq!(
+            data_dir_from(Some(OsString::from(r"C:\x"))).unwrap(),
+            PathBuf::from(r"C:\x\ShareMyGlue")
+        );
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_use_distinct_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.bin");
+        std::thread::scope(|s| {
+            for i in 0..8u8 {
+                let p = &p;
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        // Renames may race on Windows (access denied); a temp-file
+                        // collision would make a writer truncate another's file.
+                        let _ = write_atomic(p, &[i; 64]);
+                    }
+                });
+            }
+        });
+        let content = std::fs::read(&p).unwrap();
+        assert_eq!(content.len(), 64);
+        assert!(content.iter().all(|b| *b == content[0]), "torn write");
+        // No temp file left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

@@ -108,7 +108,8 @@ impl Identity {
     /// Like [`Identity::load_or_create`], but an unusable stored identity is only
     /// replaced when `allow_regenerate` is true. Otherwise (this machine belongs to
     /// a group, whose members know it by this key) the files are left untouched and
-    /// an [`UnreadableIdentity`] error is returned (see [`is_unreadable_identity`]).
+    /// an [`UnreadableIdentity`] error is returned (see [`is_unreadable_identity`]);
+    /// this includes both files being absent.
     /// The cause is logged at `warn` (file and kind of problem only).
     pub fn load_or_create_strict(
         dir: &Path,
@@ -123,6 +124,8 @@ impl Identity {
         let key_blob = read_optional(&key_path)?;
         let cert_der = read_optional(&cert_path)?;
         let problem = match (&key_blob, &cert_der) {
+            // A group member whose two files are gone is refused like an unreadable one.
+            (None, None) if !allow_regenerate => Some((KEY_FILE, "missing with its certificate")),
             (None, None) => None,
             (Some(blob), Some(cert)) => match Self::from_stored(blob, cert, protector) {
                 Ok(identity) => return Ok(identity),
@@ -428,10 +431,50 @@ mod tests {
         let err = Identity::load_or_create_strict(dir.path(), &PlainProtector, "pc-a", false)
             .unwrap_err();
         assert!(is_unreadable_identity(&err));
-        // A brand-new machine (no files at all) is always created.
+        // A brand-new machine (no files at all, not a member) is created.
         let fresh = tempfile::tempdir().unwrap();
-        Identity::load_or_create_strict(fresh.path(), &PlainProtector, "pc-a", false).unwrap();
+        Identity::load_or_create_strict(fresh.path(), &PlainProtector, "pc-a", true).unwrap();
         assert!(!is_unreadable_identity(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn strict_mode_refuses_when_both_files_are_gone() {
+        // A group member whose two identity files were deleted must not come back
+        // silently with a new key: its peers know it by the old one.
+        let dir = tempfile::tempdir().unwrap();
+        Identity::load_or_create(dir.path(), &PlainProtector, "pc-a").unwrap();
+        std::fs::remove_file(dir.path().join("identity.key")).unwrap();
+        std::fs::remove_file(dir.path().join("identity.crt")).unwrap();
+        let err = Identity::load_or_create_strict(dir.path(), &PlainProtector, "pc-a", false)
+            .unwrap_err();
+        assert!(is_unreadable_identity(&err), "{err}");
+        assert!(!dir.path().join("identity.key").exists());
+        assert!(!dir.path().join("identity.crt").exists());
+    }
+
+    #[test]
+    fn lone_file_is_quarantined_and_replaced() {
+        for (kept, removed) in [
+            ("identity.key", "identity.crt"),
+            ("identity.crt", "identity.key"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let old = Identity::load_or_create(dir.path(), &PlainProtector, "pc-a")
+                .unwrap()
+                .device_id();
+            std::fs::remove_file(dir.path().join(removed)).unwrap();
+            let new = Identity::load_or_create(dir.path(), &PlainProtector, "pc-a")
+                .unwrap()
+                .device_id();
+            assert_ne!(old, new, "{removed} missing");
+            assert_eq!(quarantined(dir.path(), kept), 1, "{removed} missing");
+            assert_eq!(quarantined(dir.path(), removed), 0, "{removed} missing");
+            // The new pair is complete and stable.
+            let again = Identity::load_or_create(dir.path(), &PlainProtector, "pc-a")
+                .unwrap()
+                .device_id();
+            assert_eq!(again, new);
+        }
     }
 
     #[test]
@@ -454,10 +497,30 @@ mod tests {
     #[test]
     fn wrong_length_seed_is_quarantined_and_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        Identity::load_or_create(dir.path(), &PlainProtector, "pc-a").unwrap();
-        std::fs::write(dir.path().join("identity.key"), b"short").unwrap();
-        Identity::load_or_create(dir.path(), &PlainProtector, "pc-a").unwrap();
-        assert_eq!(quarantined(dir.path(), "identity.key"), 1);
+        let old = Identity::load_or_create(dir.path(), &PlainProtector, "pc-a")
+            .unwrap()
+            .device_id();
+        // 31 and 33 bytes: one off on each side of the 32-byte seed.
+        for len in [31usize, 33] {
+            let mut seed = std::fs::read(dir.path().join("identity.key")).unwrap();
+            seed.resize(len, 0x42);
+            std::fs::write(dir.path().join("identity.key"), &seed).unwrap();
+            let err = Identity::load_or_create_strict(dir.path(), &PlainProtector, "pc-a", false)
+                .unwrap_err();
+            assert!(is_unreadable_identity(&err), "len {len}");
+            let new = Identity::load_or_create(dir.path(), &PlainProtector, "pc-a")
+                .unwrap()
+                .device_id();
+            assert_ne!(new, old, "len {len}");
+            assert_eq!(
+                std::fs::read(dir.path().join("identity.key"))
+                    .unwrap()
+                    .len(),
+                32
+            );
+        }
+        assert_eq!(quarantined(dir.path(), "identity.key"), 2);
+        assert_eq!(quarantined(dir.path(), "identity.crt"), 2);
     }
 
     #[cfg(windows)]

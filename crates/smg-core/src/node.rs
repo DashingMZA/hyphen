@@ -181,10 +181,11 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis().try_into().unwrap_or(u64::MAX))
 }
 
-/// Makes a peer-supplied device name safe to store: no control characters,
+/// Makes a peer-supplied device name safe to store: no control or bidi format
+/// characters (see [`crate::discovery::is_unsafe_name_char`]),
 /// trimmed, at most 64 bytes (cut on a character boundary), never empty.
 fn sanitize_name(raw: &str) -> String {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let cleaned = crate::discovery::clean_name_chars(raw);
     let trimmed = cleaned.trim();
     let mut end = trimmed.len().min(MAX_NAME_BYTES);
     while !trimmed.is_char_boundary(end) {
@@ -1865,6 +1866,10 @@ mod tests {
         let s = sanitize_name(&long);
         assert!(s.len() <= MAX_NAME_BYTES && s.chars().all(|c| c == 'é'));
         assert_eq!(s.len(), 64);
+        // Bidi and other invisible format controls cannot reorder or hide text.
+        let bidi = "a\u{202A}b\u{202B}c\u{202C}d\u{202D}e\u{202E}f\u{2066}g\u{2067}h\u{2068}i\u{2069}j\u{200E}k\u{200F}l\u{061C}m";
+        assert_eq!(sanitize_name(bidi), "abcdefghijklm");
+        assert_eq!(sanitize_name("\u{202E}\u{2066}"), "machine");
     }
 
     /// A connection in the model: (label, initiator).

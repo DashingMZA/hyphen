@@ -722,6 +722,31 @@ async fn unreadable_identity_of_a_group_member_fails_start() {
 }
 
 #[tokio::test]
+async fn deleted_identity_of_a_group_member_fails_start() {
+    let (a, _ca, da) = spawn("a").await;
+    a.open_pairing().await.unwrap(); // creates the group: membership.pb exists
+    a.shutdown().await;
+    std::fs::remove_file(da.path().join("identity.key")).unwrap();
+    std::fs::remove_file(da.path().join("identity.crt")).unwrap();
+    let opts = NodeOptions {
+        data_dir: da.path().to_path_buf(),
+        config: config("a"),
+        bind: localhost(),
+        mdns: false,
+        protector: Arc::new(PlainProtector),
+        clipboard: FakeClipboard::new(),
+    };
+    match Node::start(opts).await {
+        Err(NodeError::Io(e)) => {
+            assert!(smg_core::identity::is_unreadable_identity(&e), "{e}");
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+        Ok(_) => panic!("started with a silently regenerated identity"),
+    }
+    assert!(!da.path().join("identity.key").exists());
+}
+
+#[tokio::test]
 async fn pairing_a_revoked_machine_reports_revoked_then_reset_identity_rejoins() {
     use smg_core::membership::MembershipError;
     let [(a, _ca, _da), (_b, _cb, _db), (c, _cc, dc)] = three_connected().await;

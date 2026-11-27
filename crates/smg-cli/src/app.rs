@@ -23,8 +23,8 @@ use crate::command::{
     is_confirmation, parse_command, resolve_join_target, resolve_revoke, Command,
 };
 use crate::display::{
-    describe_error, describe_event, format_code, format_peers, join_hint, HELP, INVALID_CONFIG,
-    RESET_WARNING,
+    describe_error, describe_event, format_code, format_peers, join_hint, safe_name, HELP,
+    INVALID_CONFIG, RESET_WARNING,
 };
 
 /// Presse-papiers partagé entre PC Windows du réseau local (texte seul).
@@ -74,7 +74,13 @@ pub fn run() -> ExitCode {
 }
 
 async fn main_async(args: Args) -> ExitCode {
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match args.data_dir.map_or_else(default_data_dir, Ok) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Impossible de trouver le dossier des données : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut config = Config::load(&data_dir);
     if config.invalid_on_disk {
         println!("{INVALID_CONFIG}");
@@ -170,7 +176,7 @@ async fn print_events(node: NodeHandle, mut events: broadcast::Receiver<NodeEven
         };
         // Remember names while the member is still listed: a revoked one is not.
         for member in node.members().await {
-            names.insert(member.info.id, member.info.name);
+            names.insert(member.info.id, safe_name(&member.info.name));
         }
         let name = |id: &DeviceId| names.get(id).cloned().unwrap_or_else(|| id.short());
         println!("{}", describe_event(&event, name));
@@ -230,7 +236,12 @@ impl Session {
                         .addrs
                         .first()
                         .map_or_else(|| "adresse inconnue".to_string(), ToString::to_string);
-                    println!("{}. {} ({}) — {addr}", i + 1, peer.name, peer.id.short());
+                    println!(
+                        "{}. {} ({}) — {addr}",
+                        i + 1,
+                        safe_name(&peer.name),
+                        peer.id.short()
+                    );
                 }
             }
             Command::Join { target, code } => match resolve_join_target(&target, &self.nearby) {
@@ -258,7 +269,7 @@ impl Session {
                             let name = members
                                 .iter()
                                 .find(|m| m.info.id == id)
-                                .map_or_else(|| id.short(), |m| m.info.name.clone());
+                                .map_or_else(|| id.short(), |m| safe_name(&m.info.name));
                             println!("{name} a été révoqué du groupe.");
                         }
                         Err(e) => println!("{}", describe_error(&e)),

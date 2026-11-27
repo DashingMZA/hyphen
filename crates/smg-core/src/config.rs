@@ -14,6 +14,17 @@ pub const MAX_INLINE_BYTES: usize = 2 * 1024 * 1024;
 const CONFIG_FILE: &str = "config.toml";
 const MIN_EXPIRY_SECS: u64 = 10;
 const MAX_EXPIRY_SECS: u64 = 600;
+/// Default UDP port.
+pub const DEFAULT_PORT: u16 = 47600;
+
+/// The host name (`COMPUTERNAME`), or `"machine"` if it is unset or blank.
+pub fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "machine".to_string())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,11 +50,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            device_name: std::env::var("COMPUTERNAME")
-                .ok()
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "pc".to_string()),
-            port: 47600,
+            device_name: default_device_name(),
+            port: DEFAULT_PORT,
             text_expiry_enabled: true,
             text_expiry_secs: 60,
             excluded_apps: [
@@ -65,7 +73,8 @@ impl Default for Config {
 impl Config {
     /// Loads `config.toml` from `dir`. A missing, unreadable or invalid file yields the
     /// defaults; the file is never modified. An existing but unusable file sets
-    /// [`Config::invalid_on_disk`]. Out-of-range expiry is clamped to 10..=600 s.
+    /// [`Config::invalid_on_disk`]. Out-of-range expiry is clamped to 10..=600 s; a
+    /// blank `device_name` becomes [`default_device_name`] and port 0 the default port.
     pub fn load(dir: &Path) -> Self {
         let mut config = match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
@@ -81,6 +90,12 @@ impl Config {
         config.text_expiry_secs = config
             .text_expiry_secs
             .clamp(MIN_EXPIRY_SECS, MAX_EXPIRY_SECS);
+        if config.device_name.trim().is_empty() {
+            config.device_name = default_device_name();
+        }
+        if config.port == 0 {
+            config.port = DEFAULT_PORT;
+        }
         config
     }
 
@@ -178,6 +193,26 @@ mod tests {
         assert_eq!(Config::load(dir.path()).text_expiry_secs, 10);
         std::fs::write(dir.path().join("config.toml"), "text_expiry_secs = 9999").unwrap();
         assert_eq!(Config::load(dir.path()).text_expiry_secs, 600);
+    }
+
+    #[test]
+    fn empty_device_name_and_port_zero_are_replaced_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "device_name = \"  \"\nport = 0",
+        )
+        .unwrap();
+        let c = Config::load(dir.path());
+        assert_eq!(c.port, DEFAULT_PORT);
+        assert!(!c.device_name.trim().is_empty());
+        assert_eq!(c.device_name, default_device_name());
+        assert!(!c.invalid_on_disk);
+    }
+
+    #[test]
+    fn default_device_name_is_never_empty() {
+        assert!(!default_device_name().is_empty());
     }
 
     #[test]

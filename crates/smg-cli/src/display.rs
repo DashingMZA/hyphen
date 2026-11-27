@@ -39,6 +39,12 @@ Attention : cette machine va quitter son groupe et recevoir une nouvelle identit
 Les autres machines ne la reconnaîtront plus : il faudra l'appairer de nouveau.
 Tapez `oui` pour confirmer (toute autre réponse annule) :";
 
+/// A device name as shown: without control or bidi format characters (the node
+/// already strips them; this is a second line of defense for the terminal).
+pub fn safe_name(name: &str) -> String {
+    smg_core::discovery::clean_name_chars(name)
+}
+
 /// `123456` -> `123 456`.
 pub fn format_code(code: &str) -> String {
     match code.len() {
@@ -51,7 +57,9 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
     match event {
         NodeEvent::PeerConnected(id) => format!("{} est connecté.", name(id)),
         NodeEvent::PeerDisconnected(id) => format!("{} est déconnecté.", name(id)),
-        NodeEvent::MemberJoined { name: n, .. } => format!("{n} a rejoint le groupe."),
+        NodeEvent::MemberJoined { name: n, .. } => {
+            format!("{} a rejoint le groupe.", safe_name(n))
+        }
         NodeEvent::MemberRevoked(id) => format!("{} a été révoqué du groupe.", name(id)),
         NodeEvent::SelfRevoked => {
             "Cette machine a été révoquée du groupe par un autre membre.".to_string()
@@ -143,7 +151,7 @@ pub fn format_peers(members: &[MemberStatus]) -> String {
         out.push_str(&format!(
             "\n  {}  {}  ({state})",
             m.info.id.short(),
-            m.info.name
+            safe_name(&m.info.name)
         ));
         if m.info.introducer_revoked {
             out.push_str(" — introduit par une machine révoquée");
@@ -210,6 +218,25 @@ mod tests {
         let text = describe_error(&e);
         assert!(text.starts_with("identité illisible"), "{text}");
         assert!(text.contains("membership.pb"), "{text}");
+    }
+
+    #[test]
+    fn displayed_names_never_carry_bidi_controls() {
+        let text = format_peers(&[
+            status(1, "pc-a", false, true, false),
+            status(2, "pc\u{202E}b\u{2066}", true, false, false),
+        ]);
+        assert!(text.contains("pcb  (connecté)"), "{text}");
+        let id = DeviceId([7; 32]);
+        let joined = describe_event(
+            &NodeEvent::MemberJoined {
+                member: id,
+                name: "x\u{200F}y\u{061C}".into(),
+                via: id,
+            },
+            |_| String::new(),
+        );
+        assert_eq!(joined, "xy a rejoint le groupe.");
     }
 
     #[test]

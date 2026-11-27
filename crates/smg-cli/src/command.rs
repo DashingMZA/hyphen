@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use smg_core::discovery::DiscoveredPeer;
 use smg_core::identity::DeviceId;
 use smg_core::node::MemberStatus;
+use smg_core::pairing::PairingCode;
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -55,17 +56,22 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "help" => no_args(Command::Help),
         "quit" => no_args(Command::Quit),
         "join" => {
-            let Some((target, code_tokens)) = args.split_first().filter(|(_, c)| !c.is_empty())
-            else {
-                return Err("Usage : join <n° ou ip:port> <code à 6 chiffres>".to_string());
-            };
-            let code: String = code_tokens.concat().chars().filter(|c| *c != '-').collect();
-            if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("Le code doit comporter exactement 6 chiffres.".to_string());
-            }
+            // The code is the raw rest of the line, so a tab or a double space inside
+            // it is refused instead of being swallowed by the tokenizer.
+            let after_word = line.trim_start()[word.len()..].trim_start();
+            let (target, code_raw) = after_word
+                .split_once(char::is_whitespace)
+                .map(|(t, c)| (t, c.trim()))
+                .filter(|(_, c)| !c.is_empty())
+                .ok_or_else(|| "Usage : join <n° ou ip:port> <code à 6 chiffres>".to_string())?;
+            let code = PairingCode::parse(code_raw).ok_or_else(|| {
+                "Le code doit comporter exactement 6 chiffres (groupés au besoin par un espace \
+                 ou un tiret : 123 456)."
+                    .to_string()
+            })?;
             Ok(Command::Join {
-                target: (*target).to_string(),
-                code,
+                target: target.to_string(),
+                code: code.as_str().to_string(),
             })
         }
         "connect" => match args.as_slice() {
@@ -233,6 +239,13 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_command("join 2 123-456"),
+            Ok(Command::Join {
+                target: "2".into(),
+                code: "123456".into()
+            })
+        );
+        assert_eq!(
             parse_command("join 192.168.1.20:47600 123456"),
             Ok(Command::Join {
                 target: "192.168.1.20:47600".into(),
@@ -264,6 +277,9 @@ mod tests {
     fn rejects_bad_input_with_a_message() {
         assert!(parse_command("join 2").is_err());
         assert!(parse_command("join 2 12345").is_err());
+        assert!(parse_command("join 2 12a456").is_err());
+        assert!(parse_command("join 2 123\t456").is_err());
+        assert!(parse_command("join 2 123  456").is_err());
         assert!(parse_command("connect nope").is_err());
         assert!(parse_command("frobnicate").is_err());
         assert!(parse_command("").is_err());

@@ -278,8 +278,25 @@ fn handle_event(shared: &Shared, me: &DeviceId, event: ServiceEvent) {
     }
 }
 
+/// True for characters that must never appear in a displayed device name:
+/// control characters and the invisible bidirectional / direction-mark format
+/// controls (U+202A–U+202E, U+2066–U+2069, U+200E, U+200F, U+061C), which could
+/// reorder or disguise the text around them.
+pub fn is_unsafe_name_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        )
+}
+
+/// `s` without the characters of [`is_unsafe_name_char`].
+pub fn clean_name_chars(s: &str) -> String {
+    s.chars().filter(|c| !is_unsafe_name_char(*c)).collect()
+}
+
 fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    clean_name_chars(s)
 }
 
 /// Longest prefix of `s` that fits in `max` bytes without splitting a character.
@@ -325,7 +342,8 @@ pub fn txt_properties(id: &DeviceId) -> Vec<(&'static str, String)> {
 
 /// Builds a peer from an instance name and the TXT `id` value. Returns `None`
 /// when the id is missing or malformed. The name is display-only: the
-/// `" (xxxxxxxx)"` suffix is removed and control characters are stripped.
+/// `" (xxxxxxxx)"` suffix is removed and control and bidi format characters are
+/// stripped (see [`is_unsafe_name_char`]).
 pub fn peer_from_txt(
     name: &str,
     id_hex: Option<&str>,
@@ -358,6 +376,16 @@ fn strip_id_suffix(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bidi_controls_are_stripped_from_names() {
+        let hex = DeviceId([3; 32]).to_hex();
+        let p =
+            peer_from_txt("evil\u{202E}txt.exe\u{2066} (03030303)", Some(&hex), vec![]).unwrap();
+        assert_eq!(p.name, "eviltxt.exe");
+        assert_eq!(clean_name_chars("a\u{200E}b\u{200F}c\u{061C}d"), "abcd");
+        assert!(!instance_name("x\u{202D}y", &DeviceId([3; 32])).contains('\u{202D}'));
+    }
 
     #[test]
     fn instance_name_fits_a_dns_label_without_splitting_utf8() {
