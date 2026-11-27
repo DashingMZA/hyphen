@@ -5,6 +5,13 @@
 //! Pose CF_HDROP en rendu différé (SetClipboardData avec un handle nul), puis
 //! journalise chaque demande de rendu avec l'heure et le processus au premier plan.
 //! Ctrl+C ferme proprement la fenêtre (provoque WM_RENDERALLFORMATS / WM_DESTROYCLIPBOARD).
+//!
+//! À savoir :
+//! - Le mode « Édition rapide » de la console est désactivé au démarrage : sinon un
+//!   clic dans la fenêtre suspend les `println!` et donc le rendu (le collage se fige).
+//! - WM_RENDERALLFORMATS ne rend rien : en quittant, l'offre en attente est perdue
+//!   (CF_HDROP disparaît du presse-papiers au lieu d'être rendu).
+//! - OpenClipboard est retenté quelques fois (le presse-papiers peut être occupé).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -39,6 +46,7 @@ fn main() -> windows::core::Result<()> {
         config.file.display()
     );
     CONFIG.set(config).ok();
+    disable_quick_edit();
 
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -71,12 +79,59 @@ fn main() -> windows::core::Result<()> {
         println!("{} offre posée, en attente (Ctrl+C pour quitter)", now());
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        loop {
+            // 0 : WM_QUIT ; -1 : erreur (ne pas boucler dessus indéfiniment).
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                0 => break,
+                -1 => {
+                    println!("{} GetMessageW a échoué : {}", now(), windows::core::Error::from_thread());
+                    break;
+                }
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Désactive l'« Édition rapide » de la console (une sélection à la souris y
+/// bloque toute écriture, donc le rendu). Sans console, ne fait rien.
+fn disable_quick_edit() {
+    use windows::Win32::System::Console::{
+        ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE, GetConsoleMode, GetStdHandle,
+        STD_INPUT_HANDLE, SetConsoleMode,
+    };
+    unsafe {
+        let Ok(input) = GetStdHandle(STD_INPUT_HANDLE) else {
+            return;
+        };
+        let mut mode = Default::default();
+        if GetConsoleMode(input, &mut mode).is_err() {
+            return;
+        }
+        let mode = (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
+        if SetConsoleMode(input, mode).is_err() {
+            println!("impossible de désactiver l'édition rapide de la console");
+        }
+    }
+}
+
+/// OpenClipboard, retenté jusqu'à 10 fois à 50 ms d'intervalle.
+unsafe fn open_clipboard_retry(hwnd: HWND) -> windows::core::Result<()> {
+    let mut last = None;
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match unsafe { OpenClipboard(Some(hwnd)) } {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("au moins une tentative"))
 }
 
 fn parse_args() -> Config {
@@ -100,7 +155,7 @@ fn parse_args() -> Config {
 /// Ouvre le presse-papiers, le vide, annonce CF_HDROP sans données et pose les formats d'exclusion.
 unsafe fn offer_files(hwnd: HWND) -> windows::core::Result<()> {
     unsafe {
-        OpenClipboard(Some(hwnd))?;
+        open_clipboard_retry(hwnd)?;
         EmptyClipboard()?;
         // Rendu différé : handle nul, Windows enverra WM_RENDERFORMAT au moment du collage.
         // Pour un rendu différé, SetClipboardData renvoie un handle nul en cas de succès :
@@ -180,7 +235,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_RENDERALLFORMATS => {
             println!("{} WM_RENDERALLFORMATS", now());
-            // Les données ne sont pas rendues : on laisse le presse-papiers sans CF_HDROP.
+            // Les données ne sont pas rendues : on laisse le presse-papiers sans CF_HDROP
+            // (l'offre en attente est perdue à la fermeture).
             LRESULT(0)
         }
         WM_DESTROYCLIPBOARD => {

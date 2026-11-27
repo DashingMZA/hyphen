@@ -6,6 +6,9 @@
 //!
 //! Le client envoie 50 Mio sur un flux bidirectionnel, le serveur les compte et répond
 //! avec le total reçu, puis le client affiche le débit en Mo/s.
+//!
+//! IPv4 seulement côté serveur : il écoute sur 0.0.0.0 (comme le produit, qui ne
+//! prend pas IPv6 en charge). Un client IPv6 ne le joindra pas.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -46,7 +49,7 @@ async fn server(port: u16) -> Result<()> {
     let config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto)?));
 
     let endpoint = quinn::Endpoint::server(config, SocketAddr::from(([0, 0, 0, 0], port)))?;
-    println!("serveur QUIC en écoute sur UDP 0.0.0.0:{port}");
+    println!("serveur QUIC en écoute sur UDP 0.0.0.0:{port} (IPv4 seulement)");
 
     while let Some(incoming) = endpoint.accept().await {
         tokio::spawn(async move {
