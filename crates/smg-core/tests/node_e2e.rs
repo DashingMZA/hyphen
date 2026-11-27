@@ -450,6 +450,22 @@ async fn small_hello_does_not_lift_the_limit_before_admission() {
 }
 
 #[tokio::test]
+async fn unadmitted_peer_announcing_more_than_max_frame_is_not_a_member() {
+    let (a, _ca, da) = spawn("a").await;
+    a.open_pairing().await.unwrap();
+    let d = Identity::generate("d");
+    // Padded log: still being verified when the oversized prefix arrives.
+    let (_raw, conn, mut send) = present_then(&a, da.path(), &d, vec![], 900).await;
+    send.write_all(&((smg_proto::MAX_FRAME_LEN as u32 + 1).to_be_bytes()))
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("oversized announcement accepted");
+    assert_eq!(close_code(err), CLOSE_NOT_MEMBER);
+}
+
+#[tokio::test]
 async fn stranger_presenting_foreign_log_is_rejected() {
     let (a, _ca, _da) = spawn("a").await;
     let (b, _cb, _db) = spawn("b").await;

@@ -89,7 +89,17 @@ pub async fn read_frame_max<R: AsyncRead + Unpin>(
     r: &mut R,
     max: usize,
 ) -> Result<v1::Envelope, FrameError> {
-    let max = max.min(MAX_FRAME_LEN);
+    read_frame_with(r, |_| max).await
+}
+
+/// Reads one frame whose size limit is decided once its length prefix has
+/// arrived: `limit(announced_len)` is called then (and only then), and its result
+/// is clamped to [`MAX_FRAME_LEN`]. A caller whose limit can change while it waits
+/// for the next frame thus applies the limit in force when the frame starts.
+pub async fn read_frame_with<R: AsyncRead + Unpin>(
+    r: &mut R,
+    limit: impl FnOnce(usize) -> usize,
+) -> Result<v1::Envelope, FrameError> {
     let mut len_buf = [0u8; 4];
     let mut got = 0;
     while got < len_buf.len() {
@@ -105,7 +115,7 @@ pub async fn read_frame_max<R: AsyncRead + Unpin>(
         got += n;
     }
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > max {
+    if len > limit(len).min(MAX_FRAME_LEN) {
         return Err(FrameError::TooLarge(len));
     }
     // `take` + `read_to_end` grows the buffer as data actually arrives, so a peer
@@ -450,6 +460,43 @@ mod tests {
     fn minor_version_is_2() {
         assert_eq!((PROTO_MAJOR, PROTO_MINOR, RICH_FORMATS_MINOR), (1, 2, 2));
     }
+    #[tokio::test]
+    async fn read_frame_with_decides_the_limit_after_the_prefix() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // The limit is asked for once the prefix is known, with the announced length.
+        let limit = Arc::new(AtomicUsize::new(16));
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let shared = Arc::clone(&limit);
+        let reader = tokio::spawn(async move {
+            read_frame_with(&mut b, |announced| {
+                assert_eq!(announced, hello().encoded_len());
+                shared.load(Ordering::SeqCst)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        limit.store(1024, Ordering::SeqCst); // raised after the read started
+        write_frame(&mut a, &hello()).await.unwrap();
+        assert_eq!(reader.await.unwrap().unwrap(), hello());
+        // Below the announced length: refused before the payload.
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        write_frame(&mut a, &hello()).await.unwrap();
+        assert!(matches!(
+            read_frame_with(&mut b, |_| 4).await,
+            Err(FrameError::TooLarge(_))
+        ));
+        // Always clamped to MAX_FRAME_LEN.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&((MAX_FRAME_LEN as u32 + 1).to_be_bytes()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame_with(&mut b, |_| usize::MAX).await,
+            Err(FrameError::TooLarge(n)) if n == MAX_FRAME_LEN + 1
+        ));
+    }
+
     #[test]
     fn version_rule() {
         assert!(versions_compatible(1, 1));

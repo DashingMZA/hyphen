@@ -1866,8 +1866,12 @@ async fn read_frames(
                     return 0;
                 }
             }
-            // Only the pre-admission limit is below MAX_FRAME_LEN.
-            Err(FrameError::TooLarge(len)) if presentation && len <= smg_proto::MAX_FRAME_LEN => {
+            // A presenting peer not admitted yet is refused whatever it announced;
+            // within MAX_FRAME_LEN, TooLarge can only come from the small limit.
+            Err(FrameError::TooLarge(len))
+                if presentation
+                    && (!admitted.load(Ordering::SeqCst) || len <= smg_proto::MAX_FRAME_LEN) =>
+            {
                 tracing::debug!(peer = %peer.short(), len, "frame too large before admission");
                 return refused;
             }
@@ -1899,32 +1903,10 @@ async fn read_frame_admitted<R: tokio::io::AsyncRead + Unpin>(
     presentation: bool,
     admitted: &AtomicBool,
 ) -> Result<Envelope, FrameError> {
-    use prost::Message;
-    use tokio::io::AsyncReadExt;
-    let mut len_buf = [0u8; 4];
-    let mut got = 0;
-    while got < len_buf.len() {
-        let n = r.read(&mut len_buf[got..]).await?;
-        if n == 0 {
-            return Err(if got == 0 {
-                FrameError::Closed
-            } else {
-                FrameError::Io(io::ErrorKind::UnexpectedEof.into())
-            });
-        }
-        got += n;
-    }
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > next_frame_limit(presentation, admitted.load(Ordering::SeqCst)) {
-        return Err(FrameError::TooLarge(len));
-    }
-    // As in `smg_proto::read_frame_max`: no allocation ahead of the data.
-    let mut payload = Vec::new();
-    let read = r.take(len as u64).read_to_end(&mut payload).await?;
-    if read < len {
-        return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
-    }
-    Ok(Envelope::decode(payload.as_slice())?)
+    smg_proto::read_frame_with(r, |_| {
+        next_frame_limit(presentation, admitted.load(Ordering::SeqCst))
+    })
+    .await
 }
 
 /// Our sending stream, opened on first use.
