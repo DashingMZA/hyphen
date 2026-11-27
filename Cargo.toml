@@ -19,3 +19,7 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# File transfers hash up to 50 MiB per offer; keep debug builds usable.
+[profile.dev.package.blake3]
+opt-level = 3

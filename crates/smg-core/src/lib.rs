@@ -12,4 +12,5 @@ pub mod pairing;
 pub mod store;
 pub mod sync;
 pub(crate) mod tls;
+pub mod transfer;
 pub mod transport;
