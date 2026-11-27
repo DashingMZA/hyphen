@@ -87,7 +87,20 @@ impl FakeClipboard {
         st.last_copy = Some(snapshot.clone());
         st.reread_due = false;
         self.gate_image(&mut st, &mut snapshot);
-        let _ = st.tx.send(snapshot);
+        self.deliver(st, snapshot);
+    }
+
+    /// Sends `snapshot` to the watcher. Like the Windows adapter, a raw image nobody
+    /// can receive (watcher gone) frees the gate, outside the state lock (a release
+    /// may re-read).
+    fn deliver(&self, st: std::sync::MutexGuard<'_, State>, snapshot: ClipboardSnapshot) {
+        if let Err(unsent) = st.tx.send(snapshot) {
+            drop(st);
+            if unsent.0.image.is_some() {
+                drop(unsent);
+                self.gate.release();
+            }
+        }
     }
 
     /// Delivers the raw image only through the gate, else marks the snapshot deferred.
@@ -116,7 +129,7 @@ impl FakeClipboard {
             return;
         };
         self.gate_image(&mut st, &mut snapshot);
-        let _ = st.tx.send(snapshot);
+        self.deliver(st, snapshot);
     }
 
     /// Number of raw images handed to the watcher so far.

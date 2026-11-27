@@ -1806,6 +1806,25 @@ impl Drop for ImagePermit {
     }
 }
 
+/// The forwarder's snapshot receiver. However the forwarder ends (channel closed,
+/// central task gone, task aborted at shutdown), it is closed and drained when
+/// dropped, releasing the gate once per raw image still queued: the adapter would
+/// otherwise never copy an image again.
+struct Snapshots {
+    rx: mpsc::UnboundedReceiver<ClipboardSnapshot>,
+    gate: Option<Arc<ImageGate>>,
+}
+
+impl Drop for Snapshots {
+    fn drop(&mut self) {
+        self.rx.close();
+        while let Ok(snapshot) = self.rx.try_recv() {
+            let permit = ImagePermit::of(&self.gate, &snapshot);
+            drop((snapshot, permit)); // the raw image first, then the gate
+        }
+    }
+}
+
 /// Hands local snapshots to the central task, in order. A local image is first
 /// normalized to PNG on the blocking pool. Only the newest change matters (last
 /// copy wins): before an image is normalized, snapshots already queued behind it
@@ -1814,22 +1833,26 @@ impl Drop for ImagePermit {
 /// reports that change again once the gate is released. Content with privacy markers
 /// or from our own writes is not normalized (the engine drops it).
 async fn forward_clipboard(
-    mut snapshots: mpsc::UnboundedReceiver<ClipboardSnapshot>,
+    rx: mpsc::UnboundedReceiver<ClipboardSnapshot>,
     tx: mpsc::UnboundedSender<Msg>,
     gate: Option<Arc<ImageGate>>,
 ) {
+    let mut snapshots = Snapshots {
+        rx,
+        gate: gate.clone(),
+    };
     let mut next = None;
     loop {
         let mut snapshot = match next.take() {
             Some(s) => s,
-            None => match snapshots.recv().await {
+            None => match snapshots.rx.recv().await {
                 Some(s) => s,
                 None => break,
             },
         };
         let mut permit = ImagePermit::of(&gate, &snapshot);
         if snapshot.needs_image_normalization() || snapshot.image_deferred {
-            while let Ok(newer) = snapshots.try_recv() {
+            while let Ok(newer) = snapshots.rx.try_recv() {
                 // Superseded: its raw image is freed, then the gate.
                 drop((snapshot, permit));
                 permit = ImagePermit::of(&gate, &newer);
@@ -1851,7 +1874,7 @@ async fn forward_clipboard(
             let done = loop {
                 tokio::select! {
                     done = &mut job => break Some(done),
-                    newer = snapshots.recv(), if open => match newer {
+                    newer = snapshots.rx.recv(), if open => match newer {
                         Some(newer) => {
                             cancel.store(true, Ordering::Relaxed);
                             let _ = (&mut job).await; // soon; the image goes with it
@@ -2316,6 +2339,27 @@ mod tests {
         drop(snaps_tx);
         forward.await.unwrap();
         assert!(forwarded(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn images_still_queued_when_the_forwarder_stops_release_the_gate() {
+        use crate::clipboard::fake::FakeClipboard;
+        let fake = FakeClipboard::new();
+        let gate = fake.image_gate().unwrap();
+        let snaps = fake.watch();
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx); // the central task is gone: the first send fails
+        fake.copy_text("t");
+        fake.copy(image_snapshot(5, 8, "img")); // takes the gate, stays queued
+        forward_clipboard(snaps, tx, Some(gate.clone())).await;
+        assert!(gate.acquire_or_defer(), "gate left held by a queued image");
+        gate.release();
+        // A copy after the forwarder is gone frees the gate too.
+        fake.copy(image_snapshot(6, 8, "img"));
+        assert!(
+            gate.acquire_or_defer(),
+            "gate held by an undeliverable image"
+        );
     }
 
     #[tokio::test]
