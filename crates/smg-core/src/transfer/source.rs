@@ -115,7 +115,8 @@ pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
 /// Opens a source file for serving; `None` if its size or modification time changed.
 ///
 /// The path is opened without following a link (`FILE_FLAG_OPEN_REPARSE_POINT`)
-/// and a reparse point, a non-file or a cloud-only file is `None`; size and
+/// and a link, junction, unknown reparse point, non-file or cloud-only file is
+/// `None` (see [`handle_ok`]); size and
 /// time come from the opened handle. Serve at most `src.size` bytes from it.
 pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
     let Some((file, meta)) = open_plain(&src.path)? else {
@@ -176,6 +177,9 @@ impl Walk {
         path.push(name);
 
         if ft.is_dir() {
+            if not_on_disk(meta) || (is_reparse_point(meta) && !dir_handle_ok(&abs)) {
+                return Err(FilesRefusal::Unsupported);
+            }
             self.entries.push((path.clone(), None));
             let mut children = Vec::new();
             for e in fs::read_dir(&abs).map_err(|_| FilesRefusal::Unsupported)? {
@@ -254,27 +258,129 @@ fn hash_file(
 }
 
 /// Opens `path` for reading without following a link. `None` when the opened
-/// object is a reparse point (link, junction or other), not a file, or a
-/// file whose data is not on the disk.
+/// object is not a file or fails [`handle_ok`] (a redirecting or unknown
+/// reparse point, or data not on the disk). Attributes and reparse tag come
+/// from the opened handle, so nothing can be swapped in between.
 fn open_plain(path: &Path) -> io::Result<Option<(File, Metadata)>> {
     let file = open_no_follow(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || is_reparse_point(&meta) || not_on_disk(&meta) {
+    let (attributes, tag) = handle_attributes(&file)?;
+    if !meta.is_file() || !handle_ok(attributes, tag) {
         return Ok(None);
     }
     Ok(Some((file, meta)))
 }
 
-#[cfg(windows)]
+/// A folder that is a reparse point (seen in its listing): opened without
+/// following it, and kept only if [`handle_ok`] (e.g. a OneDrive folder).
+fn dir_handle_ok(path: &Path) -> bool {
+    let Ok(file) = open_no_follow(path) else {
+        return false;
+    };
+    matches!(file.metadata(), Ok(m) if m.is_dir())
+        && matches!(handle_attributes(&file), Ok((a, t)) if handle_ok(a, t))
+}
+
+/// Pure rule for an opened file or folder, from its attributes and reparse
+/// tag (the tag counts only with `FILE_ATTRIBUTE_REPARSE_POINT`):
+/// - data not on the disk (`RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN`,
+///   `OFFLINE`): refused, reading it would download it first (F12);
+/// - not a reparse point: kept;
+/// - a name-surrogate tag (symbolic link, junction / mount point, any other
+///   redirect): refused, it points elsewhere;
+/// - a cloud files tag (`IO_REPARSE_TAG_CLOUD`, `CLOUD_1..F`): kept, it is a
+///   OneDrive (or similar) file whose data is on the disk;
+/// - any other tag: refused, its meaning is unknown.
+fn handle_ok(attributes: u32, tag: u32) -> bool {
+    if attributes & attrs::NOT_ON_DISK != 0 {
+        return false;
+    }
+    if attributes & attrs::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return true;
+    }
+    if tag & attrs::NAME_SURROGATE_BIT != 0 {
+        return false;
+    }
+    tag & attrs::CLOUD_TAG_MASK == attrs::IO_REPARSE_TAG_CLOUD
+}
+
+/// Values from WinNT.h / WinBase.h / minwinbase.h.
 mod attrs {
-    // Values from WinNT.h / WinBase.h.
     pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
     pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    /// Data that would be downloaded (or recalled) before it can be read.
+    pub const NOT_ON_DISK: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_OFFLINE;
+    /// `IsReparseTagNameSurrogate`: the tag redirects to another name.
+    pub const NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+    /// `IO_REPARSE_TAG_CLOUD`; `CLOUD_1..CLOUD_F` set the nibble `0x0000_F000`.
+    pub const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+    pub const CLOUD_TAG_MASK: u32 = 0xFFFF_0FFF;
+    #[cfg(windows)]
     pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     /// Needed to open a directory (a junction put in place of the file) so
     /// that it can be inspected and refused rather than fail the open.
+    #[cfg(windows)]
     pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+}
+
+/// Attributes and reparse tag of the opened handle
+/// (`GetFileInformationByHandleEx(FileAttributeTagInfo)`).
+#[cfg(windows)]
+fn handle_attributes(file: &File) -> io::Result<(u32, u32)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileAttributeTagInfo {
+        file_attributes: u32,
+        reparse_tag: u32,
+    }
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileAttributeTagInfo`.
+    const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let mut info = FileAttributeTagInfo::default();
+    // SAFETY: the handle is open for the lifetime of `file`; `info` is a
+    // writable FILE_ATTRIBUTE_TAG_INFO of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ATTRIBUTE_TAG_INFO_CLASS,
+            (&mut info as *mut FileAttributeTagInfo).cast(),
+            std::mem::size_of::<FileAttributeTagInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.file_attributes, info.reparse_tag))
+}
+
+#[cfg(not(windows))]
+fn handle_attributes(file: &File) -> io::Result<(u32, u32)> {
+    let link = file.metadata()?.file_type().is_symlink();
+    Ok(if link {
+        (
+            attrs::FILE_ATTRIBUTE_REPARSE_POINT,
+            attrs::NAME_SURROGATE_BIT,
+        )
+    } else {
+        (0, 0)
+    })
 }
 
 #[cfg(windows)]
@@ -309,9 +415,7 @@ fn is_reparse_point(meta: &Metadata) -> bool {
 #[cfg(windows)]
 fn not_on_disk(meta: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
-    meta.file_attributes()
-        & (attrs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | attrs::FILE_ATTRIBUTE_OFFLINE)
-        != 0
+    meta.file_attributes() & attrs::NOT_ON_DISK != 0
 }
 
 #[cfg(not(windows))]
@@ -597,6 +701,46 @@ mod tests {
         fs::create_dir(&d).unwrap();
         fs::rename(&f, d.join("cloud.txt")).unwrap();
         assert_eq!(scan(&[d]), Err(FilesRefusal::Unsupported));
+    }
+
+    #[test]
+    fn reparse_tags_are_classified() {
+        const RP: u32 = attrs::FILE_ATTRIBUTE_REPARSE_POINT;
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const IO_REPARSE_TAG_CLOUD_3: u32 = 0x9000_301A;
+        const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
+        let recall = attrs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+        assert!(handle_ok(FILE_ATTRIBUTE_ARCHIVE, 0));
+        // The tag means nothing without the reparse attribute.
+        assert!(handle_ok(0, IO_REPARSE_TAG_SYMLINK));
+        assert!(!handle_ok(RP, IO_REPARSE_TAG_SYMLINK));
+        assert!(!handle_ok(RP, IO_REPARSE_TAG_MOUNT_POINT));
+        // Any other name surrogate, even with a cloud-looking low part.
+        assert!(!handle_ok(RP, 0x2000_001A | 0x9000_0000));
+        // OneDrive files present on the disk are shared ...
+        assert!(handle_ok(RP, attrs::IO_REPARSE_TAG_CLOUD));
+        assert!(handle_ok(
+            RP | FILE_ATTRIBUTE_ARCHIVE,
+            IO_REPARSE_TAG_CLOUD_3
+        ));
+        assert!(handle_ok(RP, 0x9000_F01A));
+        // ... cloud-only ones are not (F12), nor offline ones, nor unlisted folders.
+        assert!(!handle_ok(RP | recall, attrs::IO_REPARSE_TAG_CLOUD));
+        assert!(!handle_ok(
+            RP | attrs::FILE_ATTRIBUTE_OFFLINE,
+            IO_REPARSE_TAG_CLOUD_3
+        ));
+        assert!(!handle_ok(
+            RP | attrs::FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            attrs::IO_REPARSE_TAG_CLOUD
+        ));
+        assert!(!handle_ok(recall, 0));
+        // An unknown, non-surrogate tag.
+        assert!(!handle_ok(RP, IO_REPARSE_TAG_DEDUP));
+        assert!(!handle_ok(RP, 0x9000_0019));
     }
 
     #[test]
