@@ -23,7 +23,7 @@ use crate::command::{
     is_confirmation, parse_command, resolve_join_target, resolve_revoke, Command,
 };
 use crate::display::{
-    describe_error, describe_event, format_code, format_peers, HELP, RESET_WARNING,
+    describe_error, describe_event, format_code, format_peers, join_hint, HELP, RESET_WARNING,
 };
 
 /// Presse-papiers partagé entre PC Windows du réseau local (texte seul).
@@ -232,7 +232,12 @@ impl Session {
             Command::Join { target, code } => match resolve_join_target(&target, &self.nearby) {
                 Ok(addr) => match self.node.join(addr, &code).await {
                     Ok(()) => println!("Groupe rejoint. Tapez `peers` pour voir les machines."),
-                    Err(e) => println!("{}", describe_error(&e)),
+                    Err(e) => {
+                        println!("{}", describe_error(&e));
+                        if let Some(hint) = join_hint(&e) {
+                            println!("{hint}");
+                        }
+                    }
                 },
                 Err(message) => println!("{message}"),
             },

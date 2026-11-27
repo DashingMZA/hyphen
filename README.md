@@ -34,14 +34,17 @@ Lancer `smg.exe` dans un terminal sur chaque PC, avec les mêmes droits qu'un ut
    netsh advfirewall firewall add rule name="ShareMyGlue" dir=in action=allow program="<chemin>\smg.exe" profile=private,domain remoteip=localsubnet
    ```
 
-2. **PC A** : lancer `smg`, puis taper `add`. Le programme affiche un code, par exemple `Code : 123 456 (valable 2 minutes)`.
-3. **PC B** : lancer `smg`, taper `nearby` pour lister les machines détectées, puis `join 1 123456` (1 = numéro de PC A dans la liste, suivi du code ; le code peut aussi s'écrire `123 456` ou `123-456`).
-4. Sur A s'affiche « *nom-de-B* a rejoint le groupe ». `peers` montre l'autre machine connectée des deux côtés.
-5. Copier du texte sur un PC, le coller sur l'autre.
+2. **Vérifier que le réseau est en profil Privé (sur chaque PC).** Paramètres > Réseau et Internet > Wi-Fi (ou Ethernet) > réseau connecté > Type de profil réseau : **Privé**. La règle de pare-feu ci-dessus ne s'applique qu'aux profils Privé et Domaine : sur un réseau en profil Public, Windows bloque les connexions entrantes et les machines ne se trouvent pas (`join` échoue alors faute de réponse). Ne choisir Privé que sur un réseau de confiance (maison, bureau), jamais sur un Wi-Fi public.
+3. **PC A** : lancer `smg`, puis taper `add`. Le programme affiche un code, par exemple `Code : 123 456 (valable 2 minutes)`.
+4. **PC B** : lancer `smg`, taper `nearby` pour lister les machines détectées, puis `join 1 123456` (1 = numéro de PC A dans la liste, suivi du code ; le code peut aussi s'écrire `123 456` ou `123-456`).
+5. Sur A s'affiche « *nom-de-B* a rejoint le groupe ». `peers` montre l'autre machine connectée des deux côtés.
+6. Copier du texte sur un PC, le coller sur l'autre.
 
 Si la détection automatique ne fonctionne pas (réseau qui filtre le multicast, par exemple), utiliser l'adresse directement : `join 192.168.1.20:47600 123456`.
 
 Aux lancements suivants, les machines se reconnectent seules : l'appairage n'est à faire qu'une fois. Le code est valable 2 minutes et n'accepte que 3 essais.
+
+Si `join` échoue parce que l'autre machine ne répond pas, `smg` le rappelle : vérifier la règle de pare-feu (étape 1) et le profil Privé (étape 2) sur les deux PC.
 
 ## Commandes
 
@@ -84,7 +87,7 @@ Tout est stocké en local dans `%LOCALAPPDATA%\ShareMyGlue` (jamais dans le prof
 
 ## Expiration du texte reçu
 
-Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60 secondes** (si le presse-papiers n'a pas changé entre-temps), et il n'est pas placé dans l'historique Windows (Win+V). La durée se règle dans `config.toml` (`text_expiry_secs`, entre 10 et 600) et l'expiration se désactive avec `text_expiry_enabled = false`.
+Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60 secondes** (si le presse-papiers n'a pas changé entre-temps), et il n'est pas placé dans l'historique Windows (Win+V). Il est aussi effacé quand `smg` s'arrête, et au lancement suivant s'il était resté dans le presse-papiers (arrêt brutal, plantage). La durée se règle dans `config.toml` (`text_expiry_secs`, entre 10 et 600) et l'expiration se désactive avec `text_expiry_enabled = false`.
 
 ## Tests manuels à faire
 
@@ -111,4 +114,6 @@ Certaines vérifications ne peuvent pas être automatisées (presse-papiers rée
    | `pause` sur B, copier sur A | Rien n'arrive sur B ; `resume` rétablit |
    | Débrancher le réseau de B 30 s, rebrancher | La connexion revient seule en moins de 60 s |
    | Fermer `smg` sur B, relancer | Reconnexion sans nouvel appairage |
+   | Copier sur A, puis fermer `smg` sur B avant 60 s | Le texte reçu disparaît du presse-papiers de B |
+   | B éteint, C rejoint le groupe via A, A éteint, B relancé, `connect <B>` sur C | B et C se connectent ; une copie sur C arrive sur B |
    | `join` avec un mauvais code, trois fois | Refus ; le quatrième essai, même avec le bon code, est refusé |

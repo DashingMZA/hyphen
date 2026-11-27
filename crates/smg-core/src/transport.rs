@@ -76,6 +76,8 @@ pub enum TransportError {
     /// The peer presented a valid certificate, but not the expected device id.
     UnexpectedPeer,
     NoPeerCertificate,
+    /// No answer within the connection timeout (unreachable address, firewall).
+    TimedOut,
 }
 
 impl fmt::Display for TransportError {
@@ -85,6 +87,7 @@ impl fmt::Display for TransportError {
             TransportError::Connect(e) => write!(f, "connection failed: {e}"),
             TransportError::UnexpectedPeer => f.write_str("unexpected peer identity"),
             TransportError::NoPeerCertificate => f.write_str("peer presented no certificate"),
+            TransportError::TimedOut => f.write_str("connection timed out"),
         }
     }
 }

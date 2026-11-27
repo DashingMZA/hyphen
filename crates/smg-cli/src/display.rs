@@ -4,6 +4,7 @@ use smg_core::identity::{is_unreadable_identity, DeviceId};
 use smg_core::node::{MemberStatus, NodeError, NodeEvent};
 use smg_core::pairing::PairError;
 use smg_core::sync::SkipReason;
+use smg_core::transport::TransportError;
 
 use smg_core::membership::MembershipError;
 
@@ -110,6 +111,16 @@ pub fn describe_error(error: &NodeError) -> String {
     }
 }
 
+/// Extra advice after a failed `join`: no answer at all usually means the other
+/// PC's firewall drops the traffic.
+pub fn join_hint(error: &NodeError) -> Option<&'static str> {
+    matches!(error, NodeError::Transport(TransportError::TimedOut)).then_some(
+        "Aucune réponse de l'autre machine. Vérifiez sur les deux PC que la règle de pare-feu \
+         « ShareMyGlue » est créée (voir le README) et que le réseau est en profil Privé \
+         (Paramètres > Réseau et Internet > Wi-Fi ou Ethernet > Type de profil réseau : Privé).",
+    )
+}
+
 /// One line per member, ourselves first as listed by the node.
 pub fn format_peers(members: &[MemberStatus]) -> String {
     if members.iter().all(|m| m.is_self) {
@@ -152,6 +163,18 @@ mod tests {
             connected,
             is_self,
         }
+    }
+
+    #[test]
+    fn join_timeout_hints_at_firewall_and_private_profile() {
+        use smg_core::transport::TransportError;
+        let hint = join_hint(&NodeError::Transport(TransportError::TimedOut)).unwrap();
+        assert!(
+            hint.contains("pare-feu") && hint.contains("Privé"),
+            "{hint}"
+        );
+        assert!(join_hint(&NodeError::Pair(PairError::WrongCode)).is_none());
+        assert!(join_hint(&NodeError::Transport(TransportError::UnexpectedPeer)).is_none());
     }
 
     #[test]

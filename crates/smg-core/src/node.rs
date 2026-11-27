@@ -1492,7 +1492,7 @@ impl State {
                         return;
                     }
                     Ok(Err(e)) => last = e,
-                    Err(_) => last = TransportError::Connect("timed out".into()),
+                    Err(_) => last = TransportError::TimedOut,
                 }
             }
             let _ = tx.send(Msg::Dialed {
@@ -1822,7 +1822,7 @@ async fn join_remote(
     let (conn, host) =
         tokio::time::timeout(CONNECT_TIMEOUT, transport.connect(addr, Alpn::Pair, None))
             .await
-            .map_err(|_| TransportError::Connect("timed out".into()))??;
+            .map_err(|_| TransportError::TimedOut)??;
     let result = async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(|_| PairError::Io)?;
         pairing::join_handshake(&mut recv, &mut send, code, me, name, host).await
