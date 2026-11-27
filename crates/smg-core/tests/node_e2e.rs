@@ -10,13 +10,17 @@ use std::time::{Duration, Instant};
 
 use quinn::ConnectionError;
 use smg_core::clipboard::fake::FakeClipboard;
-use smg_core::clipboard::Clipboard;
+use smg_core::clipboard::image::{decode_png, rgba_to_dibv5, Rgba};
+use smg_core::clipboard::{
+    Clipboard, ClipboardContent, ClipboardSnapshot, Html, OfferId, RawImage,
+};
 use smg_core::config::Config;
 use smg_core::identity::{DeviceId, Identity};
 use smg_core::membership::Membership;
 use smg_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use smg_core::pairing::PairError;
 use smg_core::store::PlainProtector;
+use smg_core::sync::SkipReason;
 use smg_core::transport::{
     Alpn, Transport, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
 };
@@ -1032,4 +1036,215 @@ async fn pairing_into_a_full_group_reports_group_full() {
         "{r:?}"
     );
     assert!(b.members().await.is_empty());
+}
+
+// --- Rich formats (plan 2) ---
+
+/// Deterministic opaque RGBA image (xorshift noise, alpha 255).
+fn noise_image(width: u32, height: u32, seed: u32) -> Rgba {
+    let mut x = seed.max(1);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..width * height {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let [r, g, b, _] = x.to_le_bytes();
+        pixels.extend_from_slice(&[r, g, b, 255]);
+    }
+    Rgba {
+        width,
+        height,
+        pixels,
+    }
+}
+
+/// A local copy of `text` (if any) with a raw DIB of `img`, as the Windows adapter
+/// would report it before normalization.
+fn dib_snapshot(seq: u32, text: Option<&str>, img: &Rgba) -> ClipboardSnapshot {
+    ClipboardSnapshot {
+        seq,
+        content: ClipboardContent {
+            text: text.map(Into::into),
+            html: None,
+            rtf: None,
+            png: None,
+        },
+        image: Some(RawImage::Dib(rgba_to_dibv5(img))),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn rich_copy_arrives_with_every_part() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    let img = noise_image(4, 4, 7);
+    let html = Html {
+        markup: "<html><body><b>t</b></body></html>".into(),
+        fragment: 12..20,
+        source_url: Some("https://example.test/page".into()),
+    };
+    let rtf = b"{\\rtf1 {\\b t}}".to_vec();
+    let mut snap = dib_snapshot(100, Some("t"), &img);
+    snap.content.html = Some(html.clone());
+    snap.content.rtf = Some(rtf.clone());
+    ca.copy(snap);
+    eventually(Duration::from_secs(2), || async { cb.remote_writes() == 1 }).await;
+    let got = cb.current();
+    assert_eq!(got.text.as_deref(), Some("t"));
+    assert_eq!(got.html, Some(html));
+    assert_eq!(got.rtf, Some(rtf));
+    let png = got.png.as_deref().expect("no image received");
+    assert!(decode_png(png).unwrap() == img, "image differs");
+}
+
+#[tokio::test]
+async fn received_image_survives_text_expiry_and_shutdown() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn_with(
+        "b",
+        config("b").with_text_expiry(Duration::from_millis(200)),
+    )
+    .await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+
+    // Text and image: the text expires on b, the image stays.
+    ca.copy(dib_snapshot(100, Some("t"), &noise_image(4, 4, 1)));
+    eventually(Duration::from_secs(1), || async {
+        let c = cb.current();
+        c.text.is_none() && c.html.is_none() && c.png.is_some()
+    })
+    .await;
+
+    // An image alone: never expired, not erased at shutdown.
+    let img = noise_image(3, 5, 2);
+    ca.copy(dib_snapshot(101, None, &img));
+    let same = |c: &ClipboardContent| {
+        c.text.is_none()
+            && c.png
+                .as_deref()
+                .is_some_and(|p| decode_png(p).unwrap() == img)
+    };
+    eventually(Duration::from_secs(2), || async { same(&cb.current()) }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(same(&cb.current()), "received image expired");
+    b.shutdown().await;
+    assert!(same(&cb.current()), "received image erased at shutdown");
+
+    // A received image left by a previous run stays when a node starts.
+    let leftover = FakeClipboard::new();
+    let png_only = ClipboardContent {
+        text: None,
+        html: None,
+        rtf: None,
+        png: cb.current().png.clone(),
+    };
+    leftover.write_remote(OfferId([4; 16]), &png_only).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (node, cl) =
+        start_with_clipboard("c", dir.path(), localhost(), config("c"), leftover).await;
+    assert_eq!(cl.current(), png_only);
+    node.shutdown().await;
+    assert_eq!(cl.current(), png_only);
+}
+
+#[tokio::test]
+async fn legacy_peer_gets_text_only_offers() {
+    let (a, ca, _da) = spawn("a").await;
+    let (c, _cc, dc) = spawn("c").await;
+    pair(&a, &c).await;
+    let c_id = c.device_id();
+    eventually(Duration::from_secs(3), || connected_to(&a, c_id)).await;
+    c.shutdown().await;
+    eventually(Duration::from_secs(3), || async {
+        !connected_to(&a, c_id).await
+    })
+    .await;
+    // c comes back as a raw member client speaking protocol 1.1 (no rich formats).
+    let identity = Identity::load_or_create(dc.path(), &PlainProtector, "c").unwrap();
+    let raw = Transport::bind(&identity, localhost()).unwrap();
+    let (conn, _) = raw
+        .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 1,
+            device_name: "c".into(),
+            clock: 0,
+        })),
+    };
+    smg_proto::write_frame(&mut send, &hello).await.unwrap();
+    // Every offer a sends on the stream it opens, in order.
+    let (offers_tx, mut offers) = tokio::sync::mpsc::unbounded_channel();
+    let reader_conn = conn.clone();
+    let reader = tokio::spawn(async move {
+        let (_send, mut recv) = reader_conn.accept_bi().await.unwrap();
+        while let Ok(env) = smg_proto::read_frame(&mut recv).await {
+            if let Some(Body::Offer(offer)) = env.body {
+                let _ = offers_tx.send(offer);
+            }
+        }
+    });
+    eventually(Duration::from_secs(3), || connected_to(&a, c_id)).await;
+
+    // Text, HTML, RTF and an image: only the text reaches the legacy peer.
+    let mut rich = dib_snapshot(100, Some("t"), &noise_image(4, 4, 3));
+    rich.content.html = Some(Html {
+        markup: "<b>t</b>".into(),
+        fragment: 0..8,
+        source_url: None,
+    });
+    rich.content.rtf = Some(b"{\\rtf1 t}".to_vec());
+    ca.copy(rich);
+    let offer = tokio::time::timeout(Duration::from_secs(2), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    assert_eq!(offer.text.as_deref(), Some("t"));
+    assert!(offer.html.is_none() && offer.rtf.is_none() && offer.png.is_none());
+
+    ca.copy(dib_snapshot(101, None, &noise_image(4, 4, 4)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), offers.recv())
+            .await
+            .is_err(),
+        "an image-only offer reached the legacy peer"
+    );
+    ca.copy_text("after");
+    let offer = tokio::time::timeout(Duration::from_secs(2), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    assert_eq!(offer.text.as_deref(), Some("after"));
+    assert!(offer.png.is_none());
+    reader.abort();
+}
+
+#[tokio::test]
+async fn text_after_oversized_image_still_flows() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    let mut a_events = a.events();
+    // Incompressible noise: its PNG is over the 2 MiB inline budget.
+    ca.copy(dib_snapshot(100, None, &noise_image(1024, 1024, 5)));
+    ca.copy_text("next");
+    expect_event(&mut a_events, Duration::from_secs(5), |e| {
+        *e == NodeEvent::Skipped(SkipReason::ImageTooLarge)
+    })
+    .await;
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("next")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cb.remote_writes(), 1);
+    assert!(cb.current().png.is_none());
 }

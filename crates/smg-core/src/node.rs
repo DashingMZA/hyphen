@@ -41,9 +41,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use quinn::{Connection, SendStream};
 use smg_proto::v1::envelope::Body;
-use smg_proto::v1::{Envelope, Hello, MembershipSync, SignedEntry};
+use smg_proto::v1::{Envelope, Hello, MembershipSync, Offer, SignedEntry};
 use smg_proto::{
     read_frame_max, versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR,
+    RICH_FORMATS_MINOR,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -55,7 +56,7 @@ use crate::identity::{DeviceId, Identity};
 use crate::membership::{MemberInfo, Membership, MembershipError, MergeOutcome};
 use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
 use crate::store::Protector;
-use crate::sync::{SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput};
+use crate::sync::{downgrade_offer, SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput};
 use crate::transport::{
     Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE, CLOSE_INCOMPATIBLE,
     CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SLOW,
@@ -103,7 +104,7 @@ const MIN_PAIRING_DEADLINE: Duration = Duration::from_secs(5);
 /// How long the host waits for the joiner to close a finished pairing connection.
 const PAIRING_LINGER: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-/// Bound on clearing received text from the clipboard at shutdown.
+/// Bound on expiring received text on the clipboard at shutdown.
 const FINAL_CLEAR_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NAME_BYTES: usize = 64;
 
@@ -301,14 +302,15 @@ impl Node {
         };
 
         if config.text_expiry().is_some() {
-            // Received text left by a previous run (crash, kill) never expired: clear it.
+            // Received text left by a previous run (crash, kill) never expired: expire
+            // it now (its HTML and RTF go with it; a received image stays).
             let cb = Arc::clone(&clipboard);
             match tokio::task::spawn_blocking(move || cb.expire_text_if_any_origin()).await {
-                Ok(Ok(cleared)) => tracing::debug!(cleared, "leftover received text handled"),
+                Ok(Ok(expired)) => tracing::debug!(expired, "leftover received text handled"),
                 Ok(Err(e)) => {
-                    tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear leftover received text")
+                    tracing::warn!(kind = ?e.kind(), error = %e, "cannot expire leftover received text")
                 }
-                Err(e) => tracing::warn!(error = %e, "clipboard clear task failed"),
+                Err(e) => tracing::warn!(error = %e, "clipboard expiry task failed"),
             }
         }
         let watcher = Arc::clone(&clipboard);
@@ -489,8 +491,9 @@ impl NodeHandle {
             .unwrap_or_default()
     }
 
-    /// Stops every task, closes the transport, clears received text still on the
-    /// clipboard (when expiry is enabled) and waits (bounded) for the runtime to end.
+    /// Stops every task, closes the transport, expires received text still on the
+    /// clipboard (when expiry is enabled; a received image stays) and waits (bounded)
+    /// for the runtime to end.
     pub async fn shutdown(self) {
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.request(Cmd::Shutdown)).await;
         let central = self
@@ -581,7 +584,8 @@ struct CloseReq {
 
 enum ClipOp {
     Write(OfferId, ClipboardContent),
-    Clear(OfferId),
+    /// Removes the text-like parts of a received offer (an image stays).
+    ExpireText(OfferId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -645,6 +649,9 @@ struct ConnInfo {
     /// Shared with the reader: set once the peer is accepted, which lifts the
     /// small pre-admission frame limit.
     admitted: Arc<AtomicBool>,
+    /// Minor protocol version from the peer's `Hello` (0 until it arrives). Below
+    /// `RICH_FORMATS_MINOR` the peer only gets text offers.
+    proto_minor: u32,
 }
 
 impl ConnInfo {
@@ -774,14 +781,15 @@ impl State {
         let _ = tokio::time::timeout(FLUSH_TIMEOUT, self.transport.wait_idle()).await;
         self.discovery = None;
         self.tasks.shutdown().await;
-        self.clear_received_text().await;
+        self.expire_received_text().await;
         tracing::info!(id = %self.me.short(), "node stopped");
     }
 
     /// Received text still on the clipboard would never expire once we are gone:
-    /// clear it now (bounded; a clipboard write still running finishes first, the
-    /// clipboard calls being serialized).
-    async fn clear_received_text(&mut self) {
+    /// expire it now, with its HTML and RTF; a received image stays (bounded; a
+    /// clipboard write still running finishes first, the clipboard calls being
+    /// serialized). A timeout leaves the outcome unknown.
+    async fn expire_received_text(&mut self) {
         if self.config.text_expiry().is_none() {
             return;
         }
@@ -791,12 +799,12 @@ impl State {
         let cb = Arc::clone(&self.clipboard);
         let clear = tokio::task::spawn_blocking(move || cb.expire_text_if_origin(offer));
         match tokio::time::timeout(FINAL_CLEAR_TIMEOUT, clear).await {
-            Ok(Ok(Ok(cleared))) => tracing::debug!(cleared, "received text cleared at shutdown"),
+            Ok(Ok(Ok(expired))) => tracing::debug!(expired, "received text expired at shutdown"),
             Ok(Ok(Err(e))) => {
-                tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear received text at shutdown")
+                tracing::warn!(kind = ?e.kind(), error = %e, "cannot expire received text at shutdown")
             }
-            Ok(Err(e)) => tracing::warn!(error = %e, "clipboard clear task failed"),
-            Err(_) => tracing::warn!("clearing received text at shutdown timed out"),
+            Ok(Err(e)) => tracing::warn!(error = %e, "clipboard expiry task failed"),
+            Err(_) => tracing::warn!("expiring received text at shutdown timed out"),
         }
     }
 
@@ -891,12 +899,7 @@ impl State {
         let effects = self.engine.handle(input, Instant::now(), now_ms());
         for effect in effects {
             match effect {
-                SyncEffect::Broadcast(offer) => {
-                    let env = Envelope {
-                        body: Some(Body::Offer(offer)),
-                    };
-                    self.broadcast(&env, None);
-                }
+                SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
                 SyncEffect::Write { offer, content } => {
                     let _ = self.clip_tx.send(ClipOp::Write(offer, content));
                 }
@@ -908,7 +911,7 @@ impl State {
                     });
                 }
                 SyncEffect::ExpireText { offer } => {
-                    let _ = self.clip_tx.send(ClipOp::Clear(offer));
+                    let _ = self.clip_tx.send(ClipOp::ExpireText(offer));
                 }
                 SyncEffect::Notify(reason) => self.emit(NodeEvent::Skipped(reason)),
             }
@@ -953,10 +956,40 @@ impl State {
     }
 
     fn broadcast(&mut self, env: &Envelope, except: Option<DeviceId>) {
+        self.send_to_peers(except, |_| Some(env.clone()));
+    }
+
+    /// Sends a local offer: in full to peers at `RICH_FORMATS_MINOR` or above, its
+    /// text only to older ones (nothing when it has no text).
+    fn broadcast_offer(&mut self, offer: Offer) {
+        let legacy = downgrade_offer(&offer).map(|o| Envelope {
+            body: Some(Body::Offer(o)),
+        });
+        let full = Envelope {
+            body: Some(Body::Offer(offer)),
+        };
+        self.send_to_peers(None, |conn| {
+            if conn.proto_minor >= RICH_FORMATS_MINOR {
+                Some(full.clone())
+            } else {
+                legacy.clone()
+            }
+        });
+    }
+
+    /// Queues `make(conn)` (when `Some`) on every established peer but `except`; a
+    /// peer whose queue is full is closed as too slow.
+    fn send_to_peers(
+        &mut self,
+        except: Option<DeviceId>,
+        make: impl Fn(&ConnInfo) -> Option<Envelope>,
+    ) {
         let slow: Vec<DeviceId> = self
             .peers
             .iter()
-            .filter(|(id, conn)| Some(**id) != except && !conn.queue(env.clone()))
+            .filter(|(id, conn)| {
+                Some(**id) != except && make(conn).is_some_and(|env| !conn.queue(env))
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in slow {
@@ -1397,6 +1430,7 @@ impl State {
                 dial,
                 authorized,
                 admitted,
+                proto_minor: 0,
             },
         );
     }
@@ -1432,11 +1466,12 @@ impl State {
                 self.on_membership(peer, sync.entries);
                 return;
             }
-            let Some(info) = self.pending.remove(&gen) else {
+            let Some(mut info) = self.pending.remove(&gen) else {
                 return;
             };
             match env.body {
                 Some(Body::Hello(hello)) if versions_compatible(PROTO_MAJOR, hello.proto_major) => {
+                    info.proto_minor = hello.proto_minor;
                     self.feed(SyncInput::ObserveClock(hello.clock));
                     self.establish(info);
                 }
@@ -1743,11 +1778,37 @@ async fn accept_loop(transport: Arc<Transport>, tx: mpsc::UnboundedSender<Msg>) 
     }
 }
 
+/// Hands local snapshots to the central task, in order. A local image is first
+/// normalized to PNG on the blocking pool, one snapshot at a time: a later copy
+/// waits for it (bounded by the early abort of an image too large). Content with
+/// privacy markers or from our own writes is not normalized (the engine drops it).
 async fn forward_clipboard(
     mut snapshots: mpsc::UnboundedReceiver<ClipboardSnapshot>,
     tx: mpsc::UnboundedSender<Msg>,
 ) {
-    while let Some(snapshot) = snapshots.recv().await {
+    while let Some(mut snapshot) = snapshots.recv().await {
+        if snapshot.image.is_some() && snapshot.origin.is_none() && !snapshot.markers.any() {
+            let job = tokio::task::spawn_blocking(move || {
+                let result = snapshot.normalize_image();
+                (snapshot, result)
+            });
+            match job.await {
+                Ok((normalized, result)) => {
+                    if let Err(kind) = result {
+                        tracing::warn!(?kind, "local image not shared");
+                    }
+                    snapshot = normalized;
+                }
+                Err(e) => {
+                    // The snapshot went with the task: this copy is not shared.
+                    tracing::warn!(error = %e, "image normalization task failed");
+                    continue;
+                }
+            }
+        } else {
+            // Only drops a raw image that must not be shared (nothing is decoded).
+            let _ = snapshot.normalize_image();
+        }
         if tx.send(Msg::Clip(snapshot)).is_err() {
             break;
         }
@@ -1775,13 +1836,14 @@ async fn clipboard_worker(
                     Err(e) => tracing::warn!(error = %e, "clipboard write task failed"),
                 }
             }
-            ClipOp::Clear(offer) => {
+            ClipOp::ExpireText(offer) => {
                 match tokio::task::spawn_blocking(move || cb.expire_text_if_origin(offer)).await {
-                    Ok(Ok(cleared)) => tracing::debug!(cleared, "expired text handled"),
+                    Ok(Ok(expired)) => tracing::debug!(expired, "expired text handled"),
+                    // TimedOut means "outcome unknown": nothing more to do.
                     Ok(Err(e)) => {
-                        tracing::warn!(kind = ?e.kind(), error = %e, "clipboard clear failed")
+                        tracing::warn!(kind = ?e.kind(), error = %e, "clipboard text expiry failed")
                     }
-                    Err(e) => tracing::warn!(error = %e, "clipboard clear task failed"),
+                    Err(e) => tracing::warn!(error = %e, "clipboard text expiry task failed"),
                 }
             }
         }

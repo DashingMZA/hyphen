@@ -6,7 +6,7 @@ Share My Glue partage le presse-papiers entre plusieurs PC Windows d'un même r�
 
 Cette première version est volontairement réduite :
 
-- **texte seul** : pas d'images, de HTML, de RTF ni de fichiers ;
+- **texte, HTML, RTF et images jusqu'à 2 Mio** (pas de fichiers) ; une image plus grande n'est pas partagée (un message le signale) ;
 - **Windows 11 uniquement** ;
 - **réseau local uniquement** (pas de passage par Internet) ;
 - **10 machines au maximum** par groupe ;
@@ -89,6 +89,10 @@ Tout est stocké en local dans `%LOCALAPPDATA%\ShareMyGlue` (jamais dans le prof
 
 Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60 secondes** (si le presse-papiers n'a pas changé entre-temps), et il n'est pas placé dans l'historique Windows (Win+V). Il est aussi effacé quand `smg` s'arrête, et au lancement suivant s'il était resté dans le presse-papiers (arrêt brutal, plantage). La durée se règle dans `config.toml` (`text_expiry_secs`, entre 10 et 600) et l'expiration se désactive avec `text_expiry_enabled = false`.
 
+La mise en forme reçue (HTML, RTF) expire avec le texte. Une image reçue n'est pas effacée : ni au bout du délai, ni à l'arrêt de `smg`, ni au lancement suivant ; elle n'est pas non plus placée dans l'historique Windows.
+
+Une machine encore en version précédente reçoit toujours le texte des copies (sans mise en forme ni image) ; une copie d'image seule ne lui est pas envoyée.
+
 ## Tests manuels à faire
 
 Certaines vérifications ne peuvent pas être automatisées (presse-papiers réel, plusieurs PC).
@@ -109,6 +113,11 @@ Certaines vérifications ne peuvent pas être automatisées (presse-papiers rée
    | Copier du texte dans Notepad sur A, coller sur B | Le texte est collé, accents compris |
    | Même essai de B vers A | Idem |
    | Attendre 60 s sur la machine réceptrice | Son presse-papiers est vide ; celui de la source est intact |
+   | Capture d'écran (outil Capture d'écran) sur A, coller dans Paint sur B | L'image est collée |
+   | Copier des cellules Excel sur A, coller dans Word sur B | Le tableau est collé avec sa mise en forme |
+   | Copier une image dans Edge (clic droit > Copier l'image) sur A, coller dans Paint sur B | L'image est collée |
+   | Sur A, copier du texte (Notepad) puis une image ; sur B, attendre 60 s après chaque réception | Le texte reçu disparaît, l'image reçue reste |
+   | Une machine encore en version précédente dans le groupe, copier du texte mis en forme sur A | Elle reçoit le texte (sans mise en forme) |
    | Copier un mot de passe depuis KeePass sur A | Rien n'arrive sur B |
    | Ouvrir Win+V sur la machine réceptrice | Le texte reçu n'est pas dans l'historique |
    | `pause` sur B, copier sur A | Rien n'arrive sur B ; `resume` rétablit |
