@@ -206,7 +206,7 @@ async fn remote_write_is_tagged_and_excluded_from_history() {
     let seq = cb
         .write_remote(
             OfferId([3; 16]),
-            ClipboardContent {
+            &ClipboardContent {
                 text: Some("from-b".into()),
             },
         )
@@ -223,7 +223,7 @@ async fn clear_if_origin_respects_newer_content() {
     let cb = WindowsClipboard::start().unwrap();
     cb.write_remote(
         OfferId([3; 16]),
-        ClipboardContent {
+        &ClipboardContent {
             text: Some("a".into()),
         },
     )

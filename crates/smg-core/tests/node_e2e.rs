@@ -638,7 +638,7 @@ async fn start_clears_leftover_received_text_only() {
         text: Some("left by a crash".into()),
     };
     leftover
-        .write_remote(smg_core::clipboard::OfferId([4; 16]), content)
+        .write_remote(smg_core::clipboard::OfferId([4; 16]), &content)
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (node, cb) =

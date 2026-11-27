@@ -382,7 +382,10 @@ mod imp {
             rx
         }
 
-        fn write_remote(&self, offer: OfferId, content: ClipboardContent) -> io::Result<u32> {
+        fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32> {
+            // The thread needs an owned copy (wiped on drop); plan 2 replaces it by
+            // the encoded payloads, computed here.
+            let content = content.clone();
             self.call(|reply| Request::Write {
                 offer,
                 content,

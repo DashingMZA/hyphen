@@ -69,8 +69,7 @@ pub trait Clipboard: Send + Sync + 'static {
     /// Call once. Yields one snapshot per clipboard change.
     fn watch(&self) -> UnboundedReceiver<ClipboardSnapshot>;
     /// Writes received content, tagged with its origin. Returns the sequence number obtained.
-    /// Takes the content by value so the adapter can move it, not copy it.
-    fn write_remote(&self, offer: OfferId, content: ClipboardContent) -> io::Result<u32>;
+    fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32>;
     /// Clears the clipboard only if it still holds this offer.
     fn clear_if_origin(&self, offer: OfferId) -> io::Result<bool>;
     /// Clears the clipboard if it holds content we wrote from any offer (origin tag
