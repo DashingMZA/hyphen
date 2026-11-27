@@ -541,6 +541,10 @@ enum Msg {
         offer: OfferId,
         seq: u32,
     },
+    /// The write failed or its outcome is unknown (timed out, task failed).
+    WriteFailed {
+        offer: OfferId,
+    },
     Expired(OfferId),
     Dialed {
         target: DialTarget,
@@ -823,6 +827,7 @@ impl State {
             Msg::Incoming(inc) => self.on_incoming(inc),
             Msg::Clip(snapshot) => self.feed(SyncInput::Local(snapshot)),
             Msg::WriteDone { offer, seq } => self.feed(SyncInput::WriteDone { offer, seq }),
+            Msg::WriteFailed { offer } => self.feed(SyncInput::WriteFailed { offer }),
             Msg::Expired(offer) => self.feed(SyncInput::ExpiryDue(offer)),
             Msg::Dialed { target, result } => self.on_dialed(target, result),
             Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
@@ -1916,11 +1921,16 @@ async fn clipboard_worker(
                     Ok(Ok(seq)) => {
                         let _ = tx.send(Msg::WriteDone { offer, seq });
                     }
-                    // TimedOut means "outcome unknown": nothing more to do.
+                    // TimedOut means "outcome unknown"; either way the engine stops
+                    // holding local snapshots for this write.
                     Ok(Err(e)) => {
-                        tracing::warn!(kind = ?e.kind(), error = %e, "clipboard write failed")
+                        tracing::warn!(kind = ?e.kind(), error = %e, "clipboard write failed");
+                        let _ = tx.send(Msg::WriteFailed { offer });
                     }
-                    Err(e) => tracing::warn!(error = %e, "clipboard write task failed"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "clipboard write task failed");
+                        let _ = tx.send(Msg::WriteFailed { offer });
+                    }
                 }
             }
             ClipOp::ExpireText(offer) => {
@@ -2306,6 +2316,27 @@ mod tests {
         drop(snaps_tx);
         forward.await.unwrap();
         assert!(forwarded(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_timed_out_write_is_reported() {
+        use crate::clipboard::fake::FakeClipboard;
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::Other] {
+            let fake = FakeClipboard::new();
+            fake.fail_writes(Some(kind));
+            let (ops_tx, ops_rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let offer = OfferId([7; 16]);
+            ops_tx
+                .send(ClipOp::Write(offer, ClipboardContent::from_text("x")))
+                .unwrap();
+            drop(ops_tx);
+            clipboard_worker(fake.clone(), ops_rx, tx).await;
+            assert!(
+                matches!(rx.try_recv(), Ok(Msg::WriteFailed { offer: o }) if o == offer),
+                "{kind:?}"
+            );
+        }
     }
 
     #[tokio::test]

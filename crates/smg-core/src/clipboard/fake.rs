@@ -12,6 +12,8 @@ struct State {
     content: ClipboardContent,
     origin: Option<OfferId>,
     remote_writes: usize,
+    /// Every `write_remote` fails with this kind (touching nothing) while set.
+    write_error: Option<io::ErrorKind>,
     /// The last `copy`, raw image included (what a re-read finds), if it is still
     /// the clipboard content.
     last_copy: Option<ClipboardSnapshot>,
@@ -42,6 +44,7 @@ impl FakeClipboard {
                     content: ClipboardContent::default(),
                     origin: None,
                     remote_writes: 0,
+                    write_error: None,
                     last_copy: None,
                     reread_due: false,
                     images_delivered: 0,
@@ -142,6 +145,11 @@ impl FakeClipboard {
     }
 
     /// Number of `write_remote` calls so far.
+    /// Makes every later `write_remote` fail with `kind` (`None`: writes succeed).
+    pub fn fail_writes(&self, kind: Option<io::ErrorKind>) {
+        self.state.lock().unwrap().write_error = kind;
+    }
+
     pub fn remote_writes(&self) -> usize {
         self.state.lock().unwrap().remote_writes
     }
@@ -159,6 +167,9 @@ impl Clipboard for FakeClipboard {
 
     fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32> {
         let mut st = self.state.lock().unwrap();
+        if let Some(kind) = st.write_error {
+            return Err(io::Error::new(kind, "fake write failure"));
+        }
         st.seq += 1;
         st.content = content.clone();
         st.origin = Some(offer);

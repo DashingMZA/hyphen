@@ -42,6 +42,10 @@ pub enum SyncInput {
         offer: OfferId,
         seq: u32,
     },
+    /// The clipboard write of `offer` failed or its outcome is unknown (timed out).
+    WriteFailed {
+        offer: OfferId,
+    },
     ExpiryDue(OfferId),
     SetPaused(bool),
     /// A peer's logical clock (from its `Hello`): our next copy must order after it.
@@ -99,6 +103,11 @@ pub struct SyncEngine {
     clock: u64,
     current: Option<Current>,
     last_write_seq: Option<u32>,
+    /// The last `Write` effect not yet reported done or failed.
+    pending_write: Option<OfferId>,
+    /// Newest local snapshot handled while `pending_write` was set: judged once that
+    /// write is reported (last change wins, older ones are dropped and wiped).
+    held_local: Option<ClipboardSnapshot>,
     peers: HashMap<DeviceId, PeerWindow>,
 }
 
@@ -110,6 +119,8 @@ impl SyncEngine {
             clock: 0,
             current: None,
             last_write_seq: None,
+            pending_write: None,
+            held_local: None,
             peers: HashMap::new(),
         }
     }
@@ -120,10 +131,11 @@ impl SyncEngine {
         match input {
             SyncInput::Local(snapshot) => self.on_local(snapshot, wall_ms),
             SyncInput::Remote { from, offer } => self.on_remote(from, offer, now, wall_ms),
-            SyncInput::WriteDone { seq, .. } => {
+            SyncInput::WriteDone { offer, seq } => {
                 self.last_write_seq = Some(seq);
-                vec![]
+                self.write_settled(offer, wall_ms)
             }
+            SyncInput::WriteFailed { offer } => self.write_settled(offer, wall_ms),
             SyncInput::ExpiryDue(offer) => {
                 let still_current = self
                     .current
@@ -173,6 +185,22 @@ impl SyncEngine {
         }
     }
 
+    /// The write of `offer` was reported (done or failed). If it is the last write
+    /// emitted, the snapshot held meanwhile is judged now: after a `WriteDone` one
+    /// older than that write is stale and dropped; after a failure it is a local copy.
+    /// Reports of earlier writes (possibly skipped by the clipboard worker, which then
+    /// reports only the last one) release nothing.
+    fn write_settled(&mut self, offer: OfferId, wall_ms: u64) -> Vec<SyncEffect> {
+        if self.pending_write != Some(offer) {
+            return vec![];
+        }
+        self.pending_write = None;
+        match self.held_local.take() {
+            Some(snapshot) => self.on_local(snapshot, wall_ms),
+            None => vec![],
+        }
+    }
+
     fn is_excluded(&self, exe: &str) -> bool {
         self.cfg
             .excluded_apps
@@ -185,10 +213,14 @@ impl SyncEngine {
         // A snapshot older than our last write (Windows sequence numbers only grow
         // within a session) was read before it and handled late (e.g. after a long
         // image normalization): stale, it must not cancel the live offer's expiry.
-        // A snapshot handled while a write is still in flight (before `WriteDone`)
-        // cannot be told from a real copy made meanwhile: the engine does not know
-        // that write's sequence number yet, so it is processed as a local copy.
         if snapshot.origin.is_some() || self.last_write_seq.is_some_and(|w| snapshot.seq <= w) {
+            return vec![];
+        }
+        // While a write is in flight its sequence number is unknown: stale or not
+        // cannot be told yet. The newest such snapshot waits for the write's report
+        // (see `write_settled`).
+        if self.pending_write.is_some() {
+            self.held_local = Some(snapshot);
             return vec![];
         }
         // From here on the user changed the clipboard: a pending expiry must not clear it.
@@ -316,6 +348,7 @@ impl SyncEngine {
             id,
             live: true,
         });
+        self.pending_write = Some(offer_id);
         let mut effects = vec![SyncEffect::Write {
             offer: offer_id,
             content,
@@ -892,6 +925,100 @@ mod tests {
     }
 
     #[test]
+    fn local_snapshot_during_an_inflight_write_is_held_then_judged() {
+        // Stale: read before the write, handled before its WriteDone.
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        assert_eq!(
+            e.handle(SyncInput::Local(local(10, "old")), t0(), WALL),
+            vec![]
+        );
+        assert_eq!(e.live_remote_offer(), Some(offer));
+        assert_eq!(
+            e.handle(SyncInput::WriteDone { offer, seq: 11 }, t0(), WALL),
+            vec![]
+        );
+        assert_eq!(e.live_remote_offer(), Some(offer));
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer }]
+        );
+
+        // Newer than the write: replayed once it is done; the newest held one wins.
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        e.handle(SyncInput::Local(local(12, "a")), t0(), WALL);
+        e.handle(SyncInput::Local(local(13, "b")), t0(), WALL);
+        let fx = e.handle(SyncInput::WriteDone { offer, seq: 11 }, t0(), WALL);
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.text.as_deref() == Some("b")),
+            "{fx:?}"
+        );
+        assert_eq!(e.live_remote_offer(), None);
+    }
+
+    #[test]
+    fn held_local_snapshot_is_replayed_when_the_write_fails() {
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        assert_eq!(
+            e.handle(SyncInput::Local(local(10, "mine")), t0(), WALL),
+            vec![]
+        );
+        let fx = e.handle(SyncInput::WriteFailed { offer }, t0(), WALL);
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.text.as_deref() == Some("mine")),
+            "{fx:?}"
+        );
+        assert_eq!(e.live_remote_offer(), None);
+        // Nothing pending any more: the next local copy is handled at once.
+        assert!(matches!(
+            &e.handle(SyncInput::Local(local(11, "x")), t0(), WALL)[..],
+            [SyncEffect::Broadcast(_)]
+        ));
+    }
+
+    #[test]
+    fn only_the_last_write_releases_a_held_snapshot() {
+        // Two writes in flight (the first may be skipped by the clipboard worker):
+        // the first one's report does not release the held snapshot.
+        let mut e = engine();
+        let first = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        let last = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
+        e.handle(SyncInput::Local(local(20, "mine")), t0(), WALL);
+        assert_eq!(
+            e.handle(
+                SyncInput::WriteDone {
+                    offer: first,
+                    seq: 5
+                },
+                t0(),
+                WALL
+            ),
+            vec![]
+        );
+        let fx = e.handle(
+            SyncInput::WriteDone {
+                offer: last,
+                seq: 6,
+            },
+            t0(),
+            WALL,
+        );
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+        // A failure report for an older write releases nothing either.
+        let mut e = engine();
+        let first = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        let last = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
+        e.handle(SyncInput::Local(local(20, "mine")), t0(), WALL);
+        assert_eq!(
+            e.handle(SyncInput::WriteFailed { offer: first }, t0(), WALL),
+            vec![]
+        );
+        assert_eq!(e.live_remote_offer(), Some(last));
+    }
+
+    #[test]
     fn echo_does_not_cancel_expiry() {
         let mut e = engine();
         let fx = e.handle(
@@ -947,7 +1074,7 @@ mod tests {
     #[test]
     fn stale_remote_offer_is_ignored_and_next_local_copy_wins() {
         let mut e = engine();
-        e.handle(
+        let fx = e.handle(
             SyncInput::Remote {
                 from: PEER_LO,
                 offer: remote(WALL + 5, "new"),
@@ -955,6 +1082,8 @@ mod tests {
             t0(),
             WALL,
         );
+        let offer = written_offer(&fx);
+        e.handle(SyncInput::WriteDone { offer, seq: 1 }, t0(), WALL);
         assert_eq!(
             e.handle(
                 SyncInput::Remote {
@@ -1000,6 +1129,7 @@ mod tests {
             WALL,
         );
         let offer = written_offer(&fx);
+        e.handle(SyncInput::WriteDone { offer, seq: 1 }, t0(), WALL);
         e.handle(SyncInput::Local(local(2, "recopied")), t0(), WALL);
         assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0(), WALL), vec![]);
     }
@@ -1016,6 +1146,7 @@ mod tests {
             WALL,
         );
         let offer = written_offer(&fx);
+        e.handle(SyncInput::WriteDone { offer, seq: 1 }, t0(), WALL);
         let secret = ClipboardSnapshot {
             owner_exe: Some("KeePass.exe".into()),
             ..local(2, "pw")
@@ -1322,6 +1453,7 @@ mod tests {
         assert_eq!(e.live_remote_offer(), None);
         let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(WALL + 2, "yo")));
         assert_eq!(e.live_remote_offer(), Some(offer));
+        e.handle(SyncInput::WriteDone { offer, seq: 4 }, t0(), WALL);
         e.handle(SyncInput::Local(local(5, "recopied")), t0(), WALL);
         assert_eq!(e.live_remote_offer(), None);
     }
@@ -1393,6 +1525,7 @@ mod tests {
         // And it cancels a pending expiry like any local copy.
         let mut e = engine();
         let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        e.handle(SyncInput::WriteDone { offer, seq: 1 }, t0(), WALL);
         let big = ClipboardSnapshot {
             seq: 2,
             oversized: true,
