@@ -247,8 +247,10 @@ impl fmt::Debug for FileDrop {
 ///
 /// Memory: one buffer of at most `MAX_TRANSFER_BYTES` (50 MiB), shared by every clone
 /// (`Bytes`), kept in memory for as long as the offer may be served. While it is
-/// produced, the raw image (up to `MAX_DIB_BYTES`, one at a time, see [`ImageGate`])
-/// and its decoded pixels are alive too.
+/// produced there are transiently two: the encoder's buffer and the larger one it
+/// grows into (or the raw PNG and its trimmed copy); the raw image (up to
+/// `MAX_DIB_BYTES`, one at a time, see [`ImageGate`]) and its decoded pixels are
+/// alive too.
 #[derive(Clone, PartialEq)]
 pub struct LargePng {
     pub png: Bytes,
@@ -375,20 +377,29 @@ impl ClipboardSnapshot {
     /// `normalize_image`, then the file scan: `file_drop` -> `files` (`truncated` ->
     /// `Err(TooLarge)`). Tagged or marked snapshots are neither normalized nor scanned
     /// (the raw image and the file list are just dropped). Returns the image error, if
-    /// any, for logging. Blocking: the node calls it on the blocking pool.
+    /// any, for logging. Blocking: call it on the blocking pool.
+    ///
+    /// The node does not call it for shareable content: it runs the two halves itself,
+    /// [`normalize_image_with`](Self::normalize_image_with) then
+    /// [`scan_files_with`](Self::scan_files_with), so that the image gate is released
+    /// before the scan and both stop on its cancel flag.
     pub fn prepare(&mut self) -> Result<(), image::ImageError> {
-        self.prepare_with(&AtomicBool::new(false))
+        let no_cancel = AtomicBool::new(false);
+        let result = self.normalize_image_with(&no_cancel);
+        self.scan_files_with(&no_cancel);
+        result
     }
 
-    /// [`prepare`](Self::prepare) that stops soon after `cancel` is set: the image
-    /// normalization ends with `Cancelled` and the scan stops (`files` left `None`).
+    /// [`prepare`](Self::prepare) that stops soon after `cancel` is set (tests only:
+    /// the node runs the two halves itself).
+    #[cfg(test)]
     pub fn prepare_with(&mut self, cancel: &AtomicBool) -> Result<(), image::ImageError> {
         let result = self.normalize_image_with(cancel);
         self.scan_files_with(cancel);
         result
     }
 
-    /// The file part of [`prepare_with`](Self::prepare_with): `file_drop` -> `files`.
+    /// The file part of [`prepare`](Self::prepare): `file_drop` -> `files`.
     /// Stops soon after `cancel` is set, leaving `files` at `None`.
     pub fn scan_files_with(&mut self, cancel: &AtomicBool) {
         let shareable = self.origin.is_none() && !self.markers.any();

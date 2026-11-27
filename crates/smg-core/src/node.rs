@@ -35,7 +35,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1851,6 +1851,30 @@ impl Drop for ImagePermit {
     }
 }
 
+/// Cancelled preparation jobs still running beyond which the forwarder warns. A
+/// cancelled job is detached, not awaited: it normally stops within a listed entry or
+/// a 256 KiB hash chunk, but a read on a hung disk or network share cannot be
+/// interrupted and keeps a blocking-pool thread until it returns. Each copy made
+/// meanwhile can leave one more such job; past this count a metadata-only warning
+/// (the count) is logged, nothing is refused.
+const MAX_DETACHED_PREPARATIONS: usize = 4;
+
+/// Counts one running preparation job in a shared counter until dropped.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Sets the flag when dropped: a preparation job is cancelled when it is superseded
 /// and when the forwarder stops or is aborted.
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -1899,6 +1923,8 @@ async fn forward_clipboard(
         gate: gate.clone(),
     };
     let mut next = None;
+    // Preparation jobs still running, the current one included.
+    let in_flight = Arc::new(AtomicUsize::new(0));
     loop {
         // Each snapshot gets its permit as soon as it leaves the channel (no await in
         // between), so an abort at any point still releases the gate.
@@ -1927,7 +1953,9 @@ async fn forward_clipboard(
             // Set when this job is superseded, or when the forwarder stops (abort).
             let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
             let flag = Arc::clone(&cancel.0);
+            let running = InFlight::start(&in_flight);
             let mut job = tokio::task::spawn_blocking(move || {
+                let _running = running; // ends with the job, however it ends
                 let result = snapshot.normalize_image_with(&flag);
                 drop(permit); // the raw image is gone: the gate is not held while scanning
                 snapshot.scan_files_with(&flag);
@@ -1944,6 +1972,16 @@ async fn forward_clipboard(
                             // Not awaited: the job stops soon and frees its own image,
                             // permit and file list; the newer change goes on at once.
                             drop(job);
+                            // Only the job being prepared is not cancelled, and it
+                            // is this one: every job still running is detached.
+                            let detached = in_flight.load(Ordering::Relaxed);
+                            if detached > MAX_DETACHED_PREPARATIONS {
+                                tracing::warn!(
+                                    detached,
+                                    "cancelled clipboard preparations still running \
+                                     (slow or unresponsive disk?)"
+                                );
+                            }
                             break None;
                         }
                         // No more changes: this one is still forwarded.
@@ -2420,7 +2458,7 @@ mod tests {
     #[tokio::test]
     async fn text_copied_during_a_slow_file_scan_is_forwarded_promptly() {
         use crate::clipboard::FileDrop;
-        use crate::transfer::source::BLOCKING_NAME;
+        use crate::transfer::source::{scan_blocked_at, BLOCKING_NAME};
         let tmp = tempfile::tempdir().unwrap();
         let blocked = tmp.path().join(BLOCKING_NAME);
         std::fs::create_dir(&blocked).unwrap();
@@ -2432,13 +2470,18 @@ mod tests {
             .send(ClipboardSnapshot {
                 seq: 1,
                 file_drop: Some(FileDrop {
-                    paths: vec![blocked],
+                    paths: vec![blocked.clone()],
                     truncated: false,
                 }),
                 ..Default::default()
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The text is copied once the scan is actually blocked.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !scan_blocked_at(&blocked) {
+            assert!(Instant::now() < deadline, "the scan never started");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let sent = Instant::now();
         snaps_tx
             .send(ClipboardSnapshot {

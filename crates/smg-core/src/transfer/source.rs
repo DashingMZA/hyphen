@@ -140,11 +140,23 @@ fn check(cancel: &AtomicBool) -> Result<(), Halt> {
 #[cfg(test)]
 pub(crate) const BLOCKING_NAME: &str = "__smg_scan_blocks_until_cancelled__";
 
+/// Blocking entries a scan has reached (tests run in parallel: each test
+/// waits for its own path).
 #[cfg(test)]
-fn test_block(name: &str, cancel: &AtomicBool) {
+static BLOCKED_AT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A scan has reached the blocking entry `path` (see [`BLOCKING_NAME`]).
+#[cfg(test)]
+pub(crate) fn scan_blocked_at(path: &Path) -> bool {
+    BLOCKED_AT.lock().unwrap().iter().any(|p| p == path)
+}
+
+#[cfg(test)]
+fn test_block(abs: &Path, name: &str, cancel: &AtomicBool) {
     if name != BLOCKING_NAME {
         return;
     }
+    BLOCKED_AT.lock().unwrap().push(abs.to_path_buf());
     let start = std::time::Instant::now();
     while !cancel.load(Ordering::Relaxed) && start.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -289,7 +301,7 @@ impl Walk<'_> {
         name: String,
     ) -> Result<(), Halt> {
         #[cfg(test)]
-        test_block(&name, self.cancel);
+        test_block(&abs, &name, self.cancel);
         check(self.cancel)?;
         let ft = meta.file_type();
         // Rust reports symbolic links and junctions both as `is_symlink`.
@@ -1049,9 +1061,12 @@ mod tests {
         fs::create_dir(&blocked).unwrap();
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let setter = {
-            let flag = flag.clone();
+            let (flag, blocked) = (flag.clone(), blocked.clone());
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
+                // Cancelled once the scan is actually blocked.
+                while !scan_blocked_at(&blocked) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 flag.store(true, Ordering::SeqCst);
                 std::time::Instant::now()
             })
