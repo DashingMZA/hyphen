@@ -34,10 +34,10 @@ pub const COMMANDS: &[&str] = &[
 /// is replaced.
 const RESTART_DELAY: Duration = Duration::from_millis(1500);
 
-/// Whether the organization's policy locks automatic updates (filled by the
-/// update task; never locked until then).
+/// Whether the organization's policy (`DisableUpdates` = 1 under HKLM or HKCU)
+/// locks automatic updates.
 fn updates_locked() -> bool {
-    false
+    crate::shell::updater::updates_locked()
 }
 
 /// Arguments the window sent, read here so that a malformed one is a French
@@ -208,14 +208,11 @@ pub struct AppInfo {
     pub update_status: String,
 }
 
-/// The update status text before the update task fills it.
-pub const UPDATE_STATUS_NONE: &str = "Aucune vérification des mises à jour pour l'instant.";
-
 #[tauri::command]
-pub async fn app_info() -> Result<AppInfo, String> {
+pub async fn app_info(app: AppHandle, core: State<'_, AppCore>) -> Result<AppInfo, String> {
     Ok(AppInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        update_status: UPDATE_STATUS_NONE.to_string(),
+        update_status: crate::shell::updater::status(&app, &core).await,
     })
 }
 

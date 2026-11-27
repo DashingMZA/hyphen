@@ -1,0 +1,173 @@
+//! The updater plugin on Tauri's mock runtime, against a local HTTP server on
+//! 127.0.0.1: a payload signed by the trusted key downloads; a tampered payload or
+//! one signed by another key is refused (« signature »). The keys are generated here,
+//! in memory, and never written anywhere. Plain http is allowed in this test only
+//! (`dangerousInsecureTransportProtocol` in the mock configuration).
+
+use std::io::{BufRead, BufReader, Cursor, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::sync::Arc;
+
+use base64::Engine;
+use minisign::KeyPair;
+use serde_json::{json, Value};
+use smg_app::shell::updater::{error_kind, updater_for};
+use smg_app::update::UpdateSource;
+use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+
+const VERSION: &str = "9.9.9";
+const PAYLOAD: &[u8] = b"pretend NSIS installer \x00\x01\x02 for the test";
+
+fn b64(bytes: impl AsRef<[u8]>) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn keypair() -> KeyPair {
+    KeyPair::generate_unencrypted_keypair().unwrap()
+}
+
+/// The `pubkey` the application trusts: base64 of the minisign public key file.
+fn pubkey_of(kp: &KeyPair) -> String {
+    b64(kp.pk.to_box().unwrap().into_string())
+}
+
+/// The `.sig` content the Tauri CLI writes: base64 of the minisign signature file,
+/// the version in the trusted comment.
+fn sign(kp: &KeyPair, data: &[u8]) -> String {
+    let trusted = format!("timestamp:1700000000\tfile:smg-setup.exe\tversion:{VERSION}");
+    let sig = minisign::sign(
+        Some(&kp.pk),
+        &kp.sk,
+        Cursor::new(data),
+        Some(&trusted),
+        None,
+    )
+    .unwrap();
+    b64(sig.into_string())
+}
+
+/// Serves `/smg/latest.json` and `/smg/smg-setup.exe` (one request per
+/// connection) until the process ends.
+fn serve(payload: Vec<u8>, signature: String) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let manifest = json!({
+        "version": VERSION,
+        "notes": "test",
+        "pub_date": "2026-11-27T00:00:00Z",
+        "platforms": {
+            "windows-x86_64": {
+                "signature": signature,
+                "url": format!("http://{addr}/smg/smg-setup.exe"),
+            }
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let (manifest, payload) = (Arc::new(manifest), Arc::new(payload));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            // Skip the headers.
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line == "\r\n" || line == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            let (status, body, kind): (&str, &[u8], &str) = match path {
+                "/smg/latest.json" => ("200 OK", &manifest, "application/json"),
+                "/smg/smg-setup.exe" => ("200 OK", &payload, "application/octet-stream"),
+                _ => ("404 Not Found", b"", "text/plain"),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    addr
+}
+
+/// A mock application with the updater plugin, configured from the real
+/// `tauri.conf.json` plus plain http (this test only).
+fn app() -> tauri::App<MockRuntime> {
+    let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let conf: Value = serde_json::from_str(&std::fs::read_to_string(conf_path).unwrap()).unwrap();
+    let mut updater = conf["plugins"]["updater"].clone();
+    assert_eq!(updater["pubkey"], json!(""), "no key in the repository");
+    assert_eq!(
+        updater["endpoints"],
+        json!([]),
+        "no endpoint in the repository"
+    );
+    updater["dangerousInsecureTransportProtocol"] = json!(true);
+    let mut context = mock_context(noop_assets());
+    context
+        .config_mut()
+        .plugins
+        .0
+        .insert("updater".into(), updater);
+    mock_builder()
+        .plugin(smg_app::shell::updater::plugin())
+        .build(context)
+        .unwrap()
+}
+
+fn source(addr: SocketAddr, trusted: &KeyPair) -> UpdateSource {
+    UpdateSource {
+        endpoint: format!("http://{addr}/smg/latest.json"),
+        pubkey: pubkey_of(trusted),
+    }
+}
+
+/// `check()` finds 9.9.9, then `download()`'s result.
+async fn check_and_download(src: &UpdateSource) -> Result<Vec<u8>, tauri_plugin_updater::Error> {
+    let app = app();
+    let updater = updater_for(app.handle(), src).unwrap();
+    let update = updater.check().await.unwrap().expect("an update");
+    assert_eq!(update.version, VERSION);
+    update.download(|_, _| {}, || {}).await
+}
+
+#[tokio::test]
+async fn good_signature_downloads() {
+    let key = keypair();
+    let addr = serve(PAYLOAD.to_vec(), sign(&key, PAYLOAD));
+    let bytes = check_and_download(&source(addr, &key)).await.unwrap();
+    assert_eq!(bytes, PAYLOAD);
+}
+
+#[tokio::test]
+async fn tampered_payload_is_refused() {
+    let key = keypair();
+    let signature = sign(&key, PAYLOAD);
+    let mut tampered = PAYLOAD.to_vec();
+    tampered[3] ^= 0x01;
+    let addr = serve(tampered, signature);
+    let e = check_and_download(&source(addr, &key)).await.unwrap_err();
+    assert_eq!(error_kind(&e), "signature", "{e}");
+}
+
+#[tokio::test]
+async fn other_key_is_refused() {
+    let (trusted, other) = (keypair(), keypair());
+    let addr = serve(PAYLOAD.to_vec(), sign(&other, PAYLOAD));
+    let e = check_and_download(&source(addr, &trusted))
+        .await
+        .unwrap_err();
+    assert_eq!(error_kind(&e), "signature", "{e}");
+}

@@ -8,3 +8,4 @@ pub mod messages;
 pub mod settings;
 pub mod shell;
 pub mod tray_model;
+pub mod update;

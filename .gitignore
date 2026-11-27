@@ -1,2 +1,5 @@
 target/
 .superpowers/
+# Updater signing keys and local release settings (never in the repository).
+*.key
+release.conf.json

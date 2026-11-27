@@ -7,6 +7,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{AppHandle, Emitter};
 
 use crate::app_core::{AppCore, Status};
+use crate::shell::updater::ready_version;
 use crate::shell::window::{open_page, Page, WINDOW_LABEL};
 use crate::tray_model::{
     menu_model, tooltip, tray_state, MenuModel, TrayState, MENU_ADD, MENU_JOIN, MENU_MACHINES,
@@ -142,10 +143,18 @@ fn on_menu_event(app: &AppHandle, core: &AppCore, event: MenuEvent) {
             });
             return;
         }
+        ID_UPDATE => {
+            let (app, core) = (app.clone(), core.clone());
+            tauri::async_runtime::spawn(async move {
+                tracing::info!("update install requested from the tray");
+                crate::shell::updater::install(&app, &core).await;
+            });
+            return;
+        }
         ID_ADD => Page::Ajouter,
         ID_JOIN => Page::Rejoindre,
         ID_SETTINGS => Page::Reglages,
-        // Machine lines are disabled; the update item is wired in a later task.
+        // Machine lines are disabled.
         _ => return,
     };
     if let Err(e) = open_page(app, page) {
@@ -162,8 +171,7 @@ pub async fn refresh(app: &AppHandle, core: &AppCore) {
     let next = Shown {
         state,
         tooltip: tooltip(state, status.connected),
-        // No update source yet (signed updates come later): `None`.
-        model: menu_model(&status, None),
+        model: menu_model(&status, ready_version(app).as_deref()),
     };
     // Most events (a received copy…) change nothing on screen: keep the menu as
     // is (rebuilding it would also close it if open).

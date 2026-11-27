@@ -4,6 +4,7 @@
 pub mod commands;
 pub mod notify;
 pub mod tray;
+pub mod updater;
 pub mod window;
 
 use std::ffi::OsString;
@@ -289,7 +290,9 @@ pub fn run(args: Args) -> ExitCode {
         .manage(DataDir(data_dir.clone()))
         .manage(owns_autostart)
         .manage(commands::RestartGuard::default())
+        .manage(updater::UpdateState::default())
         .plugin(tauri_plugin_notification::init())
+        .plugin(updater::plugin())
         .invoke_handler(commands::handler())
         .setup(move |app| {
             // Setup runs inside the event loop, where Tauri panics on an error:
@@ -354,6 +357,8 @@ fn setup(
     tray::build_tray(app, core.clone())
         .map_err(|e| start_failed(&format!("icône indisponible ({e}).")))?;
     let in_group = tauri::async_runtime::block_on(core.status()).in_group;
+    // Never contacts anything in a build without an update source.
+    updater::spawn(app.clone(), core.clone());
     tauri::async_runtime::spawn(follow_node_events(app.clone(), core));
     let page = start_page.or((open_join && !in_group).then_some(Page::Rejoindre));
     if let Some(page) = page {
