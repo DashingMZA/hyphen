@@ -7,27 +7,27 @@ edition = "2021"
 test-util = []
 
 [dependencies]
-ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "alloc", "zeroize", "rand_core"] }
+ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "alloc", "zeroize"] }
 getrandom = "0.4.3"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 mdns-sd = "0.22.0"
-prost = "0.14.6"
+prost = { workspace = true }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "crypto"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = { version = "0.11.2", features = ["zeroize"] }
 smg-proto = { path = "../smg-proto" }
 spake2 = "0.4.0"
-tokio = { version = "1.54.1", features = ["net", "rt", "time", "sync", "macros"] }
+tokio = { workspace = true, features = ["net", "rt", "time", "sync", "macros"] }
 toml = "1.2.3"
-tracing = "0.1.44"
+tracing = { workspace = true }
 x509-parser = "0.18.1"
-zeroize = "1.9.2"
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "io-util"] }
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }

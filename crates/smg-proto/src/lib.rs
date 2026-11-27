@@ -89,10 +89,18 @@ pub async fn read_frame_max<R: AsyncRead + Unpin>(
 ) -> Result<v1::Envelope, FrameError> {
     let max = max.min(MAX_FRAME_LEN);
     let mut len_buf = [0u8; 4];
-    match r.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(FrameError::Closed),
-        Err(e) => return Err(e.into()),
+    let mut got = 0;
+    while got < len_buf.len() {
+        let n = r.read(&mut len_buf[got..]).await?;
+        if n == 0 {
+            // A clean EOF only at a frame boundary; a cut length prefix is an error.
+            return Err(if got == 0 {
+                FrameError::Closed
+            } else {
+                FrameError::Io(std::io::ErrorKind::UnexpectedEof.into())
+            });
+        }
+        got += n;
     }
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > max {
@@ -121,6 +129,44 @@ impl fmt::Debug for v1::Offer {
             .field("id", &id_hex)
             .field("clock", &self.clock)
             .field("text_len", &self.text.as_ref().map_or(0, |t| t.len()))
+            .finish()
+    }
+}
+
+/// Hand-written `Debug` for the pairing messages: SPAKE2 messages and key
+/// confirmations are never printed, only their lengths.
+impl fmt::Debug for v1::PairStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairStart")
+            .field("spake_len", &self.spake.len())
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
+impl fmt::Debug for v1::PairReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairReply")
+            .field("spake_len", &self.spake.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for v1::PairConfirm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairConfirm")
+            .field("confirm_len", &self.confirm.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for v1::PairResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairResult")
+            .field("ok", &self.ok)
+            .field("confirm_len", &self.confirm.len())
+            .field("entries", &self.entries.len())
+            .field("reason", &self.reason)
             .finish()
     }
 }
@@ -196,6 +242,103 @@ mod tests {
         let d = format!("{o:?}");
         assert!(!d.contains("s3cret"));
         assert!(d.contains("text_len: 6"));
+    }
+    #[tokio::test]
+    async fn truncated_length_prefix_is_io_error_not_closed() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[0, 0]).await.unwrap();
+        drop(a);
+        assert!(matches!(
+            read_frame(&mut b).await,
+            Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+    #[tokio::test]
+    async fn truncated_payload_is_io_error() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[0, 0, 0, 10, 1, 2, 3]).await.unwrap();
+        drop(a);
+        assert!(matches!(
+            read_frame(&mut b).await,
+            Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+    /// An `Envelope{Offer}` whose encoded length is exactly `target`.
+    fn offer_of_encoded_len(target: usize) -> Envelope {
+        let mut text_len = target;
+        loop {
+            let env = Envelope {
+                body: Some(Body::Offer(Offer {
+                    id: vec![],
+                    clock: 0,
+                    text: Some("a".repeat(text_len)),
+                })),
+            };
+            let len = env.encoded_len();
+            if len == target {
+                return env;
+            }
+            text_len -= len - target;
+        }
+    }
+    #[tokio::test]
+    async fn write_frame_refuses_too_large() {
+        let env = offer_of_encoded_len(MAX_FRAME_LEN + 1);
+        let mut sink = tokio::io::sink();
+        assert!(matches!(
+            write_frame(&mut sink, &env).await,
+            Err(FrameError::TooLarge(n)) if n == MAX_FRAME_LEN + 1
+        ));
+    }
+    #[tokio::test]
+    async fn exact_max_frame_is_accepted() {
+        let env = offer_of_encoded_len(MAX_FRAME_LEN);
+        let expected = env.clone();
+        let (mut a, mut b) = tokio::io::duplex(1024 * 1024);
+        let writer = async move { write_frame(&mut a, &env).await.unwrap() };
+        let (_, got) = tokio::join!(writer, read_frame(&mut b));
+        assert_eq!(got.unwrap(), expected);
+    }
+    #[test]
+    fn envelope_offer_debug_redacts_text() {
+        let env = Envelope {
+            body: Some(Body::Offer(Offer {
+                id: vec![1; 16],
+                clock: 7,
+                text: Some("s3cret".into()),
+            })),
+        };
+        let d = format!("{env:?}");
+        assert!(!d.contains("s3cret"), "{d}");
+        assert!(d.contains("text_len: 6"), "{d}");
+    }
+    #[test]
+    fn pair_messages_debug_redacts_spake_and_confirm() {
+        use v1::{PairConfirm, PairReply, PairResult, PairStart};
+        let secret = vec![0xAB; 33];
+        let bodies = [
+            Body::PairStart(PairStart {
+                spake: secret.clone(),
+                device_name: "pc".into(),
+            }),
+            Body::PairReply(PairReply {
+                spake: secret.clone(),
+            }),
+            Body::PairConfirm(PairConfirm {
+                confirm: secret.clone(),
+            }),
+            Body::PairResult(PairResult {
+                ok: true,
+                confirm: secret.clone(),
+                entries: vec![],
+                reason: 0,
+            }),
+        ];
+        for body in bodies {
+            let d = format!("{:?}", Envelope { body: Some(body) });
+            assert!(!d.contains("171"), "{d}");
+            assert!(d.contains("_len: 33"), "{d}");
+        }
     }
     #[test]
     fn version_rule() {
