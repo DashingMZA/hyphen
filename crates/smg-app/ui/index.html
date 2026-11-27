@@ -18,12 +18,14 @@
 </nav>
 
 <main>
+<div id="annonce-polie" class="visuellement-cache" role="status" aria-live="polite"></div>
+<div id="annonce-urgente" class="visuellement-cache" role="alert" aria-live="assertive"></div>
 <p id="sans-tauri" class="banner erreur" role="alert" hidden>Cette page ne fonctionne que dans la fenêtre de Share My Glue.</p>
 
 <!-- Réglages -->
 <section id="reglages" aria-labelledby="titre-reglages" hidden>
   <h1 id="titre-reglages" tabindex="-1">Réglages</h1>
-  <p id="reglages-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <p id="reglages-banniere" class="banner" hidden></p>
   <form id="reglages-form" novalidate>
     <div class="champ">
       <label for="deviceName">Nom de la machine</label>
@@ -93,7 +95,7 @@
 <!-- Machines -->
 <section id="machines" aria-labelledby="titre-machines" hidden>
   <h1 id="titre-machines" tabindex="-1">Machines</h1>
-  <p id="machines-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <p id="machines-banniere" class="banner" hidden></p>
   <table id="machines-table">
     <thead>
       <tr><th scope="col">Nom</th><th scope="col">État</th><th scope="col">Partage</th><th scope="col"><span class="visuellement-cache">Actions</span></th></tr>
@@ -113,9 +115,9 @@
 <!-- Ajouter une machine -->
 <section id="ajouter" aria-labelledby="titre-ajouter" hidden>
   <h1 id="titre-ajouter" tabindex="-1">Ajouter une machine</h1>
-  <p id="ajouter-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <p id="ajouter-banniere" class="banner" hidden></p>
   <div id="ajouter-code-bloc" hidden>
-    <p class="code" id="ajouter-code" aria-label="Code d'appairage"></p>
+    <p class="code"><span class="visuellement-cache">Code d'appairage : </span><span id="ajouter-code"></span></p>
     <p id="ajouter-decompte" class="decompte" aria-live="off"></p>
     <p>Sur l'autre machine : Rejoindre un groupe, puis saisissez ce code.</p>
   </div>
@@ -128,7 +130,7 @@
 <!-- Rejoindre un groupe -->
 <section id="rejoindre" aria-labelledby="titre-rejoindre" hidden>
   <h1 id="titre-rejoindre" tabindex="-1">Rejoindre un groupe</h1>
-  <p id="rejoindre-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <p id="rejoindre-banniere" class="banner" hidden></p>
   <form id="rejoindre-form" novalidate>
     <fieldset class="champ">
       <legend>Machine du groupe</legend>
@@ -153,7 +155,7 @@
 <!-- À propos -->
 <section id="a-propos" aria-labelledby="titre-a-propos" hidden>
   <h1 id="titre-a-propos" tabindex="-1">À propos</h1>
-  <p id="a-propos-banniere" class="banner" role="status" aria-live="polite" hidden></p>
+  <p id="a-propos-banniere" class="banner" hidden></p>
   <dl class="infos">
     <dt>Version</dt><dd id="version">…</dd>
     <dt>Mises à jour</dt><dd id="etat-mise-a-jour">…</dd>

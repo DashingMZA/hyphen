@@ -38,14 +38,22 @@
     return "Erreur inattendue.";
   }
 
-  /** kind: "info" | "ok" | "erreur"; empty text hides the banner. */
+  /**
+   * kind: "info" | "ok" | "erreur"; empty text hides the banner. The visible banner
+   * is not live: the text is announced through one of two fixed live regions
+   * (polite for information, assertive for errors).
+   */
   function banner(id, text, kind) {
-    const el = $(id);
-    el.textContent = text || "";
-    el.classList.remove("ok", "erreur");
-    if (kind === "ok" || kind === "erreur") el.classList.add(kind);
-    el.setAttribute("role", kind === "erreur" ? "alert" : "status");
-    el.hidden = !text;
+    const box = $(id);
+    box.textContent = text || "";
+    box.classList.remove("ok", "erreur");
+    if (kind === "ok" || kind === "erreur") box.classList.add(kind);
+    box.hidden = !text;
+    const polite = $("annonce-polie");
+    const urgent = $("annonce-urgente");
+    polite.textContent = "";
+    urgent.textContent = "";
+    if (text) (kind === "erreur" ? urgent : polite).textContent = text;
   }
 
   function el(tag, props, children) {
@@ -71,7 +79,8 @@
   function show(name) {
     if (!SECTIONS.includes(name)) name = "reglages";
     if (name === current) {
-      if (onShow[name]) onShow[name]();
+      // Shown again (smg://page on the open window): each page decides what to redo.
+      if (onShow[name]) onShow[name](true);
       return;
     }
     if (current && onHide[current]) onHide[current]();
@@ -83,7 +92,7 @@
     }
     const title = $("titre-" + name);
     if (title) title.focus({ preventScroll: true });
-    if (onShow[name]) onShow[name]();
+    if (onShow[name]) onShow[name](false);
   }
 
   function fromHash() {
@@ -126,10 +135,6 @@
       if (input) {
         input.setAttribute("aria-invalid", "true");
         if (!first) first = input;
-      }
-      if (!err) {
-        // A field this page does not know: still shown, in the banner.
-        banner("reglages-banniere", messages.join("\n"), "erreur");
       }
     }
     if (first) first.focus();
@@ -198,10 +203,15 @@
       const result = await api.saveSettings(readForm());
       const errors = result.errors || [];
       if (errors.length > 0) {
-        banner("reglages-banniere", "Réglages non enregistrés : corrigez les champs signalés.", "erreur");
+        // Every message also in the banner (one announcement; unknown fields still shown).
+        const lines = ["Réglages non enregistrés : corrigez les champs signalés."];
+        for (const e of errors) lines.push(e.message);
+        banner("reglages-banniere", lines.join("\n"), "erreur");
         showFieldErrors(errors);
       } else if (result.message) {
         banner("reglages-banniere", result.message, "info");
+      } else if (result.restart) {
+        banner("reglages-banniere", "Redémarrez share-my-glue pour appliquer les changements.", "info");
       } else {
         banner("reglages-banniere", "Réglages enregistrés.", "ok");
       }
@@ -212,7 +222,9 @@
     }
   }
 
-  onShow.reglages = () => {
+  onShow.reglages = (again) => {
+    // Shown again: keep what the user is typing.
+    if (again) return;
     banner("reglages-banniere", "");
     loadSettings();
   };
@@ -313,6 +325,7 @@
 
   let pairingTimer = null;
   let pairingDeadline = 0;
+  let pairingGeneration = 0; // bumped by every start and by leaving the page
   let knownMembers = null; // Set of ids before the code was shown
 
   function stopPairingTimer() {
@@ -320,11 +333,18 @@
     pairingTimer = null;
   }
 
+  /** Hides and forgets the shown code (expired, used, or page left). */
+  function clearCode() {
+    stopPairingTimer();
+    $("ajouter-code").textContent = "";
+    $("ajouter-decompte").textContent = "";
+    $("ajouter-code-bloc").hidden = true;
+  }
+
   function tickPairing() {
     const left = Math.max(0, Math.ceil((pairingDeadline - Date.now()) / 1000));
     if (left === 0) {
-      stopPairingTimer();
-      $("ajouter-code-bloc").hidden = true;
+      clearCode();
       $("ajouter-expire").hidden = false;
       $("nouveau-code").hidden = false;
       return;
@@ -335,25 +355,34 @@
   }
 
   async function startPairing() {
-    stopPairingTimer();
+    const generation = ++pairingGeneration;
+    const stale = () => generation !== pairingGeneration || current !== "ajouter";
+    clearCode();
     banner("ajouter-banniere", "");
     $("ajouter-expire").hidden = true;
     $("nouveau-code").hidden = true;
-    $("ajouter-code-bloc").hidden = true;
+    let known;
     try {
-      knownMembers = new Set((await api.listMembers()).map((m) => m.id));
+      known = new Set((await api.listMembers()).map((m) => m.id));
     } catch (e) {
-      knownMembers = null;
+      if (stale()) return;
+      // Arrivals are still detected (every member then looks new once).
+      known = new Set();
+      banner("ajouter-banniere", errorText(e), "erreur");
     }
+    if (stale()) return;
+    knownMembers = known;
     try {
       const p = await api.openPairing();
-      if (current !== "ajouter") return;
+      if (stale()) return;
       $("ajouter-code").textContent = p.code;
       pairingDeadline = Date.now() + p.expiresInSecs * 1000;
       $("ajouter-code-bloc").hidden = false;
       tickPairing();
+      stopPairingTimer();
       pairingTimer = setInterval(tickPairing, 1000);
     } catch (e) {
+      if (stale()) return;
       banner("ajouter-banniere", errorText(e), "erreur");
       $("nouveau-code").hidden = false;
     }
@@ -363,13 +392,13 @@
     if (knownMembers === null) return;
     try {
       const members = await api.listMembers();
+      if (knownMembers === null || current !== "ajouter") return;
       const arrived = members.filter((m) => !m.isSelf && !knownMembers.has(m.id));
       for (const m of members) knownMembers.add(m.id);
       if (arrived.length > 0) {
         banner("ajouter-banniere", arrived.map((m) => m.name + " a rejoint le groupe.").join("\n"), "ok");
         // The code has been used: another machine needs a new one.
-        stopPairingTimer();
-        $("ajouter-code-bloc").hidden = true;
+        clearCode();
         $("nouveau-code").hidden = false;
       }
     } catch (e) {
@@ -377,16 +406,22 @@
     }
   }
 
-  onShow.ajouter = startPairing;
+  onShow.ajouter = (again) => {
+    // Shown again while a code is still counting down: keep that code.
+    if (again && pairingTimer !== null) return;
+    startPairing();
+  };
   onHide.ajouter = () => {
-    stopPairingTimer();
+    pairingGeneration++;
+    clearCode();
     knownMembers = null;
   };
 
   // ---- Rejoindre un groupe ----
 
   let nearbyTimer = null;
-  let nearbyKey = null; // "name\u0000addr" of the selected nearby machine
+  let nearbyKey = null; // JSON [name, addr] of the selected nearby machine
+  let nearbyShown = null; // signature of the list on screen
 
   function selectedTarget() {
     if ($("cible-adresse").checked) {
@@ -398,11 +433,18 @@
   }
 
   function renderNearby(list) {
+    // Unchanged list: leave the radios alone (selection and keyboard focus stay).
+    const signature = JSON.stringify(list.map((p) => [p.index, p.name, p.addr]));
+    if (signature === nearbyShown) return;
+    nearbyShown = signature;
+    const focused = document.activeElement;
+    const focusedKey = focused && $("proches-liste").contains(focused) ? focused.dataset.key : null;
     const rows = list.map((p, i) => {
       const id = "proche-" + i;
-      const key = p.name + "\u0000" + p.addr;
+      const key = JSON.stringify([p.name, p.addr]);
       const radio = el("input", { type: "radio", name: "cible", id, value: "proche" });
       radio.dataset.index = String(p.index);
+      radio.dataset.key = key;
       radio.checked = key === nearbyKey;
       radio.addEventListener("change", () => { nearbyKey = key; });
       const label = el("label", { className: "en-ligne", text: p.name + " (" + p.addr + ")" });
@@ -410,6 +452,11 @@
       return el("div", null, [radio, label]);
     });
     $("proches-liste").replaceChildren(...rows);
+    if (focusedKey !== null) {
+      const again = rows.map((r) => r.firstChild).find((r) => r.dataset.key === focusedKey);
+      if (again) again.focus();
+      else $("cible-adresse").focus();
+    }
     $("proches-vide").textContent = list.length === 0
       ? "Aucune machine proche détectée pour l'instant. Vous pouvez saisir son adresse."
       : "";
@@ -418,7 +465,8 @@
 
   async function refreshNearby() {
     try {
-      renderNearby(await api.nearby());
+      const list = await api.nearby();
+      if (current === "rejoindre") renderNearby(list);
     } catch (e) {
       banner("rejoindre-banniere", errorText(e), "erreur");
     }
@@ -451,7 +499,10 @@
       $("code").value = "";
       banner("rejoindre-banniere", "Cette machine a rejoint le groupe.", "ok");
     } catch (e) {
-      banner("rejoindre-banniere", errorText(e), "erreur");
+      const text = errorText(e);
+      // A refused or unknown code cannot be retried: clear it for a new one.
+      if (/code/i.test(text)) $("code").value = "";
+      banner("rejoindre-banniere", text, "erreur");
     } finally {
       button.disabled = false;
     }
@@ -466,6 +517,7 @@
   onHide.rejoindre = () => {
     if (nearbyTimer !== null) clearInterval(nearbyTimer);
     nearbyTimer = null;
+    nearbyShown = null;
   };
 
   // ---- À propos ----

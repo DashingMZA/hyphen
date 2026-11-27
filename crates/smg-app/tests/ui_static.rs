@@ -77,11 +77,12 @@ fn invoked_commands(js: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// `\son[a-z]+\s*=`: an inline event handler attribute.
+/// `[\s/]on[a-z]+\s*=` (case-insensitive): an inline event handler attribute, also
+/// in the `<svg/onload=…>` form.
 fn has_inline_handler(html: &str) -> bool {
-    let chars: Vec<char> = html.chars().collect();
+    let chars: Vec<char> = html.to_ascii_lowercase().chars().collect();
     (0..chars.len()).any(|i| {
-        if !chars[i].is_whitespace()
+        if !(chars[i].is_whitespace() || chars[i] == '/')
             || chars.get(i + 1) != Some(&'o')
             || chars.get(i + 2) != Some(&'n')
         {
@@ -102,6 +103,82 @@ fn has_inline_handler(html: &str) -> bool {
     })
 }
 
+/// For every call `name\s*(` where `name` is not the tail of a longer identifier
+/// (`window.name(` counts), the text after the parenthesis, leading spaces removed.
+fn call_arguments<'a>(js: &'a str, name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = js[from..].find(name) {
+        let at = from + pos;
+        from = at + name.len();
+        if js[..at].chars().next_back().is_some_and(is_ident) {
+            continue;
+        }
+        let after = js[from..].trim_start();
+        if let Some(args) = after.strip_prefix('(') {
+            out.push(args.trim_start());
+        }
+    }
+    out
+}
+
+fn starts_with_string_literal(text: &str) -> bool {
+    text.starts_with(['"', '\'', '`'])
+}
+
+/// Every reason `js` could build markup or code from a string, or reach the network.
+fn js_violations(js: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for bad in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "srcdoc",
+        "createContextualFragment",
+        "DOMParser",
+        "WebSocket",
+        "XMLHttpRequest",
+        "EventSource",
+    ] {
+        if js.contains(bad) {
+            found.push(bad.to_string());
+        }
+    }
+    if js.to_ascii_lowercase().contains("javascript:") {
+        found.push("javascript:".to_string());
+    }
+    for call in ["eval", "Function", "fetch"] {
+        if !call_arguments(js, call).is_empty() {
+            found.push(format!("{call}("));
+        }
+    }
+    for timer in ["setTimeout", "setInterval"] {
+        if call_arguments(js, timer)
+            .iter()
+            .any(|a| starts_with_string_literal(a))
+        {
+            found.push(format!("{timer} with a string"));
+        }
+    }
+    for args in call_arguments(js, "setAttribute") {
+        if !starts_with_string_literal(args) {
+            continue;
+        }
+        let attr = args[1..].to_ascii_lowercase();
+        if ["on", "style", "href", "src"]
+            .iter()
+            .any(|p| attr.starts_with(p))
+        {
+            found.push(format!(
+                "setAttribute({})",
+                args.chars().take(12).collect::<String>()
+            ));
+        }
+    }
+    found
+}
+
 /// The values of every `attr="…"` in `html` (double quotes, as the page is written).
 fn attribute_values(html: &str, attr: &str) -> Vec<String> {
     let needle = format!(" {attr}=\"");
@@ -119,6 +196,8 @@ fn attribute_values(html: &str, attr: &str) -> Vec<String> {
 #[test]
 fn every_invoked_command_exists() {
     let js = read("ui/app.js");
+    // One bridge: the only Tauri call is the `invoke` wrapper.
+    assert_eq!(js.matches(".invoke(").count(), 1);
     let invoked = invoked_commands(&js).unwrap();
     assert!(!invoked.is_empty());
     for name in &invoked {
@@ -142,36 +221,58 @@ fn scanners_catch_what_they_should() {
     assert!(invoked_commands(r#"invoke("Bad")"#).is_err());
     assert!(has_inline_handler(r#"<img src=x onerror=alert(1)>"#));
     assert!(has_inline_handler("<body\nonload = \"f()\">"));
+    assert!(has_inline_handler("<svg/onload=f()>"));
+    assert!(has_inline_handler("<IMG SRC=x ONERROR=f()>"));
     assert!(!has_inline_handler(r##"<p>on peut = </p><a href="#on">"##));
     assert_eq!(
         attribute_values(r##"<a href="#x"><link href="app.css">"##, "href"),
         ["#x", "app.css"]
     );
+    for bad in [
+        "eval (x)",
+        "window.eval(x)",
+        "Function('a')",
+        "new Function ('a')",
+        "fetch('/x')",
+        "setTimeout('f()', 1)",
+        "setInterval(`f()`, 1)",
+        "new WebSocket(u)",
+        "el.srcdoc = x",
+        "r.createContextualFragment(s)",
+        "new DOMParser()",
+        "document.writeln(s)",
+        "a.href = 'JavaScript:f()'",
+        "e.setAttribute('onclick', f)",
+        "e.setAttribute(\"Style\", s)",
+        "e.setAttribute(`href`, u)",
+        "e.setAttribute( 'src', u)",
+    ] {
+        assert!(!js_violations(bad).is_empty(), "{bad}");
+    }
+    for good in [
+        "medieval(x)",
+        "toFunction(x)",
+        "setInterval(tick, 1000)",
+        "e.setAttribute(\"aria-label\", name)",
+        "prefetch(x)",
+    ] {
+        assert!(js_violations(good).is_empty(), "{good}");
+    }
 }
 
 #[test]
 fn ui_never_builds_html_from_strings() {
     let js = read("ui/app.js");
-    for bad in [
-        "innerHTML",
-        "outerHTML",
-        "insertAdjacentHTML",
-        "document.write",
-        "eval(",
-        "new Function",
-        "setAttribute(\"on",
-        "setAttribute('on",
-        "setAttribute(\"style",
-        "setAttribute(\"href",
-        "setAttribute(\"src",
-    ] {
-        assert!(!js.contains(bad), "{bad}");
-    }
+    assert_eq!(js_violations(&js), Vec::<String>::new());
     let html = read("ui/index.html");
+    let lower = html.to_ascii_lowercase();
     assert!(!has_inline_handler(&html));
-    assert!(!html.contains("<script>") && !html.contains("style=\""));
-    assert!(!html.contains("<style"));
-    assert!(!html.contains("javascript:"));
+    // One script element, the deferred app.js; no inline style or script.
+    assert_eq!(lower.matches("<script").count(), 1);
+    assert!(lower.contains("<script src=\"app.js\" defer></script>"));
+    assert!(!lower.contains("style="));
+    assert!(!lower.contains("<style"));
+    assert!(!lower.contains("javascript:"));
 }
 
 #[test]
@@ -209,18 +310,30 @@ fn all_sections_exist() {
 #[test]
 fn every_input_has_a_label() {
     let html = read("ui/index.html");
-    let ids: Vec<String> = html
-        .split("<input ")
-        .skip(1)
-        .chain(html.split("<textarea ").skip(1))
-        .map(|tag| {
-            let tag = &tag[..tag.find('>').unwrap()];
-            attribute_values(&format!(" {tag}"), "id")
+    let lower = html.to_ascii_lowercase();
+    let mut ids = Vec::new();
+    for element in ["<input", "<textarea", "<select"] {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(element) {
+            let start = from + pos + element.len();
+            from = start;
+            // `<inputs` or `<input>` are not this element; any whitespace may follow.
+            if !lower[start..].starts_with(char::is_whitespace) {
+                assert!(!lower[start..].starts_with('>'), "{element} without id");
+                continue;
+            }
+            let end = start + html[start..].find('>').expect("unterminated tag");
+            let tag: String = html[start..end]
+                .chars()
+                .map(|c| if c.is_whitespace() { ' ' } else { c })
+                .collect();
+            let id = attribute_values(&format!(" {tag}"), "id")
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| panic!("input without id: {tag}"))
-        })
-        .collect();
+                .unwrap_or_else(|| panic!("{element} without id: {tag}"));
+            ids.push(id);
+        }
+    }
     assert!(!ids.is_empty());
     for id in ids {
         assert!(
