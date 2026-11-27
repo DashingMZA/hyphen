@@ -25,6 +25,17 @@
 //! to a unique tombstone `<hex>.<n>.del` next to it, and only the tombstone is
 //! removed (possibly in the background): a removal never hits a newer folder
 //! of the same offer. Leftover tombstones are removed by the purges.
+//! An `OfferDir` has a single owner and must be dropped, finished or
+//! discarded: one that is leaked (`mem::forget`, a task never polled again)
+//! blocks its offer with `Io` until the process restarts.
+//!
+//! The registry compares paths as spelled, after the same lexical
+//! normalization in `create` and the purges (`std::path::absolute`, which
+//! resolves `.`, `..`, `/` and relative paths but never junctions or 8.3
+//! names, then `\\?\` and lowercase). Callers pass one and the same `root`
+//! value to `create` and `purge_*` (the node computes it once); two spellings
+//! that only a junction or a short name make equal are not recognized as the
+//! same folder.
 //!
 //! Blocking: [`OfferDir::create`], [`OfferDir::finish`], [`free_space`],
 //! [`purge_except`] and [`purge_older_than`] do blocking file-system work
@@ -34,8 +45,9 @@
 //! folder to a tombstone (one quick rename) and hands the removal of the
 //! tombstone to `spawn_blocking` when a Tokio runtime is current, else removes
 //! it at once; use [`OfferDir::discard`] to wait for the removal. If the
-//! rename fails (a handle open inside), the folder is removed in place at
-//! once, still registered, so even then nothing races.
+//! rename fails (a handle open inside), the folder stays registered while it
+//! is removed in place (same blocking-pool rule, outside the registry lock)
+//! and is unregistered afterwards, so even then nothing races.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -181,32 +193,14 @@ impl OfferDir {
         Ok(())
     }
 
-    /// Unregisters the folder and removes it: renamed to a tombstone first (under the
-    /// `LIVE` lock), then the tombstone removed through `rt`'s blocking pool, or at once
-    /// without `rt`. If the rename fails, removes the folder in place at once, while still
-    /// registered. Idempotent.
+    /// Takes the folder and its registry key out of `self` (which then owns nothing) and
+    /// hands them to [`release`]. Idempotent.
     fn release(&mut self, rt: Option<tokio::runtime::Handle>) {
         self.finished = true;
         let dir = std::mem::take(&mut self.dir);
-        if dir.as_os_str().is_empty() {
-            return;
-        }
-        let mut live = live();
-        let tomb = match entomb(&dir) {
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => {
-                remove_quietly(&dir);
-                None
-            }
-        };
-        live.retain(|k| *k != self.key);
-        drop(live);
-        if let Some(t) = tomb {
-            match rt {
-                Some(rt) => drop(rt.spawn_blocking(move || remove_quietly(&t))),
-                None => remove_quietly(&t),
-            }
+        let key = std::mem::take(&mut self.key);
+        if !dir.as_os_str().is_empty() {
+            release(dir, key, rt);
         }
     }
 
@@ -269,17 +263,47 @@ impl OfferDir {
 
     /// Removes the folder of an unfinished `OfferDir` and waits until it is gone.
     pub async fn discard(mut self) {
-        let mut od = OfferDir {
-            dir: std::mem::take(&mut self.dir),
-            key: std::mem::take(&mut self.key),
-            shown: PathBuf::new(),
-            manifest: self.manifest.clone(),
-            next: self.next,
-            failed: self.failed,
-            finished: false,
-        };
-        self.finished = true; // `od` now owns the folder
-        let _ = tokio::task::spawn_blocking(move || od.release(None)).await;
+        self.finished = true; // the folder moves to the blocking task
+        let dir = std::mem::take(&mut self.dir);
+        let key = std::mem::take(&mut self.key);
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || release(dir, key, None)).await;
+    }
+}
+
+/// Unregisters the offer folder `dir` (registry entry `key`) and removes it. Under the
+/// `LIVE` lock it is renamed to a tombstone and unregistered; the tombstone is then removed
+/// through `rt`'s blocking pool, or at once without `rt`. If the rename fails (a handle
+/// open inside), `dir` stays registered while it is removed in place (blocking pool or at
+/// once, outside the lock) and is unregistered afterwards, so a new `create` of the same
+/// offer cannot start meanwhile.
+fn release(dir: PathBuf, key: String, rt: Option<tokio::runtime::Handle>) {
+    let tomb = {
+        let mut live = live();
+        match entomb(&dir) {
+            Ok(t) => {
+                live.retain(|k| *k != key);
+                Some(t)
+            }
+            Err(_) if fs::symlink_metadata(&dir).is_err() => {
+                live.retain(|k| *k != key);
+                return; // already gone
+            }
+            Err(_) => None, // keep it registered: removed in place below
+        }
+    };
+    let job: Box<dyn FnOnce() + Send> = match tomb {
+        Some(t) => Box::new(move || remove_quietly(&t)),
+        None => Box::new(move || {
+            remove_quietly(&dir);
+            live().retain(|k| *k != key);
+        }),
+    };
+    match rt {
+        Some(rt) => drop(rt.spawn_blocking(job)),
+        None => job(),
     }
 }
 
@@ -298,10 +322,16 @@ fn entomb(path: &Path) -> io::Result<PathBuf> {
     else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     };
+    // `<n>` = time in ns, process id and a per-process sequence number: unique in this
+    // process by the sequence, across processes by the pid and the time. The retries only
+    // guard against a name left by an earlier process.
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
     for _ in 0..16 {
-        let n = (u64::from(std::process::id()) << 32)
-            | (TOMB_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF);
-        let tomb = parent.join(format!("{name}.{n}{TOMB_SUFFIX}"));
+        let seq = TOMB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tomb = parent.join(format!("{name}.{nanos:x}-{pid:x}-{seq:x}{TOMB_SUFFIX}"));
         match fs::symlink_metadata(&tomb) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             _ => continue, // taken (or unreadable): try another name
@@ -848,6 +878,33 @@ mod tests {
         let od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
         od.discard().await;
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_renamed_is_removed_in_place_then_released() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        // An open handle inside makes the rename of the folder fail.
+        let held = fs::File::open(base.join("d").join("a")).unwrap();
+        assert!(fs::rename(&base, tmp.path().join("probe")).is_err());
+        drop(od); // in-place removal on the blocking pool, still registered
+        drop(held);
+        // Unregistered once that removal is over: the offer can be created again.
+        let mut again = None;
+        for _ in 0..500 {
+            if let Ok(od) = OfferDir::create(tmp.path(), O1, &sample()) {
+                again = Some(od);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut od = again.expect("the offer stays registered");
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        od.finish().unwrap();
+        assert_eq!(fs::read(base.join("b")).unwrap(), b"b");
     }
 
     #[test]
