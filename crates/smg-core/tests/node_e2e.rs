@@ -1658,7 +1658,7 @@ async fn source_changes_are_reported() {
 
 #[tokio::test]
 async fn text_flows_during_a_large_transfer() {
-    let ((_a, ca, _da), (_b, cb, _db)) = paired(config("b")).await;
+    let ((a, ca, _da), (_b, cb, _db)) = paired(config("b")).await;
     let src = tempfile::tempdir().unwrap();
     let file = src.path().join("big.bin");
     std::fs::write(&file, noise_bytes(40 * 1024 * 1024, 11)).unwrap();
@@ -1671,7 +1671,12 @@ async fn text_flows_during_a_large_transfer() {
             (got, Instant::now())
         })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The text is copied as soon as the source has started serving (not after a
+    // fixed delay that a fast transfer could outlast).
+    eventually(Duration::from_secs(5), || async {
+        a.serves_started().await == 1
+    })
+    .await;
     let copied = Instant::now();
     ca.copy_text("vite");
     eventually(Duration::from_millis(500), || async {
@@ -1973,6 +1978,8 @@ async fn replaced_content_is_not_downloaded_and_raises_no_notice() {
     // The partial folder goes, the files are never written, no failure is shown.
     eventually(Duration::from_secs(3), || async { offer_folders(&db) == 0 }).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // Aborted, not merely left unwritten: the download never ended.
+    assert_eq!(b.downloads_done().await, 0, "the download ran to its end");
     assert_eq!(cb.on_demand_kind(), None);
     assert_eq!(cb.current_text().as_deref(), Some("vite"));
     loop {
@@ -2006,4 +2013,92 @@ async fn immediate_text_and_image_survive_an_expiry_shorter_than_the_download() 
         decode_png(cb.current().png.as_deref().unwrap()).unwrap() == img,
         "image differs"
     );
+}
+
+#[tokio::test]
+async fn a_new_offer_does_not_cut_a_paste_in_progress() {
+    // M3: the replaced offer is kept for the paste waiting on it, which completes;
+    // the new offer then pastes as usual.
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let mut events = b.events();
+    let src = tempfile::tempdir().unwrap();
+    let big = src.path().join("big.bin");
+    std::fs::write(&big, noise_bytes(40 * 1024 * 1024, 19)).unwrap();
+    ca.copy_files(vec![big.clone()]);
+    let first = deferred_write(&cb, Duration::from_secs(10), None).await;
+    let pasting = {
+        let cb = Arc::clone(&cb);
+        tokio::spawn(async move { paste(&cb, RenderKind::Files).await })
+    };
+    eventually(Duration::from_secs(5), || async {
+        a.serves_started().await == 1
+    })
+    .await;
+    let other = tempfile::tempdir().unwrap();
+    let paths = tree(other.path());
+    ca.copy_files(paths.clone());
+    deferred_write(&cb, Duration::from_secs(5), Some(first)).await;
+    let got = files_of(pasting.await.unwrap());
+    assert_same(&big, &got[0]);
+    let second = files_of(paste(&cb, RenderKind::Files).await);
+    for (g, p) in second.iter().zip(&paths) {
+        assert_same(p, g);
+    }
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(ev, NodeEvent::TransferFailed(_)),
+            "unexpected failure notice: {ev:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_local_copy_during_an_immediate_download_wins() {
+    let ((_a, ca, _da), (b, cb, db)) = paired(immediat("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("big.bin");
+    std::fs::write(&file, noise_bytes(40 * 1024 * 1024, 23)).unwrap();
+    ca.copy_files(vec![file]);
+    eventually(Duration::from_secs(10), || async {
+        offer_folders(&db) == 1
+    })
+    .await;
+    // The user copies on b while the files download.
+    cb.copy_text("mine");
+    eventually(Duration::from_secs(2), || async {
+        ca.current_text().as_deref() == Some("mine")
+    })
+    .await;
+    eventually(Duration::from_secs(3), || async { offer_folders(&db) == 0 }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.downloads_done().await, 0, "the download was not aborted");
+    assert_eq!(cb.remote_writes(), 0, "the files overwrote the local copy");
+    assert_eq!(cb.current_text().as_deref(), Some("mine"));
+}
+
+#[tokio::test]
+async fn an_immediate_write_waits_for_a_local_copy_being_prepared() {
+    // M9: b's own copy is still being prepared (a long image normalization) when
+    // the files finish downloading: it goes first and wins; the files are not
+    // written over it.
+    let ((_a, ca, _da), (_b, cb, _db)) = paired(immediat("b")).await;
+    let img = flat_image(3072, 7);
+    cb.copy(dib_snapshot(100, None, &img));
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("small.txt"), b"small").unwrap();
+    ca.copy_files(vec![src.path().join("small.txt")]);
+    eventually(Duration::from_secs(10), || async {
+        ca.current()
+            .png
+            .as_deref()
+            .is_some_and(|p| decode_png(p).unwrap() == img)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        cb.remote_writes(),
+        0,
+        "the files were written over the copy"
+    );
+    assert_eq!(cb.on_demand_kind(), None);
 }

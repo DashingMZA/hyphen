@@ -360,10 +360,12 @@ impl Node {
 
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
+        let delivering = Arc::new(AtomicUsize::new(0));
         tasks.spawn(forward_clipboard(
             snapshots,
             msg_tx.clone(),
             clipboard.image_gate(),
+            Arc::clone(&delivering),
         ));
         tasks.spawn(clipboard_worker(
             Arc::clone(&clipboard),
@@ -411,7 +413,10 @@ impl Node {
             serving_by_peer: HashMap::new(),
             serves_started: 0,
             remote: None,
+            draining: Vec::new(),
             stopping: Arc::new(AtomicBool::new(false)),
+            delivering,
+            downloads_done: 0,
         };
         let central = tokio::spawn(state.run(msg_rx));
         tracing::info!(id = %me.short(), %local_addr, "node started");
@@ -544,6 +549,12 @@ impl NodeHandle {
         self.request(Cmd::ServesStarted).await.unwrap_or_default()
     }
 
+    /// Test helper: downloads that ended (done or failed; an aborted one never ends).
+    #[cfg(feature = "test-util")]
+    pub async fn downloads_done(&self) -> usize {
+        self.request(Cmd::DownloadsDone).await.unwrap_or_default()
+    }
+
     /// Stops every task, closes the transport, expires received text still on the
     /// clipboard (when expiry is enabled; a received image stays), empties it if it
     /// holds received on-demand parts never pasted, and waits (bounded) for the
@@ -580,6 +591,8 @@ enum Cmd {
     ConnectionCount(DeviceId, oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
     ServesStarted(oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    DownloadsDone(oneshot::Sender<usize>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -588,7 +601,10 @@ enum Cmd {
 enum Msg {
     Cmd(Cmd),
     Incoming(Incoming),
-    Clip(ClipboardSnapshot),
+    /// A local snapshot, with its delivery token (dropped once handled).
+    Clip(ClipboardSnapshot, Delivery),
+    /// Look again whether the held immediate write can go (see inish_immediate).
+    RetryImmediate,
     WriteDone {
         offer: OfferId,
         seq: u32,
@@ -741,9 +757,6 @@ struct RemoteOffer {
     content: Option<ClipboardContent>,
     files: Slot,
     image: Slot,
-    /// No longer on the clipboard: kept only for the pastes still waiting on it,
-    /// released once they are answered.
-    replaced: bool,
 }
 
 impl RemoteOffer {
@@ -770,6 +783,22 @@ impl RemoteOffer {
             RenderKind::Files => &mut self.files,
             RenderKind::Image => &mut self.image,
         }
+    }
+
+    /// A download of `kind` ended: its waiters get `result`, the slot becomes `Done`
+    /// (or `Idle` again on a failure). `false` if no download of `kind` was running.
+    fn settle(&mut self, kind: RenderKind, result: &Result<Rendered, FetchFailure>) -> bool {
+        let slot = self.slot(kind);
+        let Slot::Running { waiters, .. } = std::mem::replace(slot, Slot::Idle) else {
+            return false;
+        };
+        if let Ok(rendered) = result {
+            *slot = Slot::Done(rendered.clone());
+        }
+        for w in waiters {
+            let _ = w.send(result.clone());
+        }
+        true
     }
 
     /// Every part it carries is downloaded.
@@ -980,9 +1009,38 @@ struct State {
     serves_started: usize,
     /// The received offer with on-demand parts last placed (see [`RemoteOffer`]).
     remote: Option<RemoteOffer>,
+    /// Remote offers no longer on the clipboard, kept only for the pastes still
+    /// waiting on their running download (M3); each goes once they are answered.
+    draining: Vec<RemoteOffer>,
     /// Set when shutdown starts; shared with every [`NodeRender`].
     stopping: Arc<AtomicBool>,
+    /// Local snapshots taken from the adapter and not yet handled here (see
+    /// [`Delivery`]): an immediate write waits for them (M9).
+    delivering: Arc<AtomicUsize>,
+    /// Download results received (test helper).
+    downloads_done: usize,
 }
+
+/// One local snapshot taken from the adapter by the forwarder and not yet handled
+/// by the central task (being prepared, or queued): counted while it lives.
+struct Delivery(Arc<AtomicUsize>);
+
+impl Delivery {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How long an immediate write waits before looking again for local snapshots
+/// still on their way (see `State::finish_immediate`).
+const IMMEDIATE_HOLD_RETRY: Duration = Duration::from_millis(20);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1024,6 +1082,7 @@ impl State {
         // up the final clear).
         self.stopping.store(true, Ordering::SeqCst);
         self.remote = None;
+        self.draining.clear();
         self.served = None;
         self.close_all(0);
         self.window = None;
@@ -1100,7 +1159,11 @@ impl State {
         match msg {
             Msg::Cmd(cmd) => self.on_command(cmd),
             Msg::Incoming(inc) => self.on_incoming(inc),
-            Msg::Clip(snapshot) => self.feed(SyncInput::Local(snapshot)),
+            Msg::Clip(snapshot, delivery) => {
+                self.feed(SyncInput::Local(snapshot));
+                drop(delivery);
+            }
+            Msg::RetryImmediate => self.finish_immediate(),
             Msg::WriteDone { offer, seq } => self.feed(SyncInput::WriteDone { offer, seq }),
             Msg::WriteFailed {
                 offer,
@@ -1209,6 +1272,10 @@ impl State {
                 let _ = reply.send(count);
             }
             #[cfg(feature = "test-util")]
+            Cmd::DownloadsDone(reply) => {
+                let _ = reply.send(self.downloads_done);
+            }
+            #[cfg(feature = "test-util")]
             Cmd::ServesStarted(reply) => {
                 let _ = reply.send(self.serves_started);
             }
@@ -1225,6 +1292,18 @@ impl State {
         let effects = self.engine.handle(input, Instant::now(), now_ms());
         if let Some(keep) = self.purge_for(&effects) {
             self.spawn_purge(keep);
+        }
+        // A new local copy or remote placement replaces the remote offer on the
+        // clipboard (even when no purge runs, e.g. a re-copy spanning folders).
+        let replaced = effects.iter().any(|e| {
+            matches!(
+                e,
+                SyncEffect::Broadcast(_)
+                    | SyncEffect::Write { .. }
+                    | SyncEffect::WriteOnDemand { .. }
+            )
+        });
+        if replaced {
             self.remote_replaced();
         }
         self.apply(effects);
@@ -1242,28 +1321,25 @@ impl State {
     }
 
     /// The clipboard no longer holds the remote offer (plan decision 6): an
-    /// immediate download stops; in `differe` the offer is kept only while pastes
-    /// wait on a running download (then released, see `on_download_done`), so
-    /// nothing is downloaded for content that was replaced.
+    /// immediate download stops; in `differe` the offer moves to `draining` only
+    /// while pastes wait on a running download (released once they are answered,
+    /// see `on_download_done`), so nothing is downloaded for replaced content and
+    /// a paste in progress still completes (M3).
     fn remote_replaced(&mut self) {
-        let Some(remote) = self.remote.as_mut() else {
+        let Some(remote) = self.remote.take() else {
             return;
         };
         if !remote.immediate && remote.waiting() > 0 {
-            remote.replaced = true;
-        } else {
-            self.remote = None;
+            self.draining.push(remote);
         }
+        // Else dropped here: its downloads stop (nobody waits on them).
     }
 
-    /// Replaces the remote offer. Pastes still waiting on the old one fail
-    /// (`SourceGone`, see `RemoteOffer::drop`), and the user is told.
+    /// Replaces the remote offer; an old one with pastes waiting is drained, never
+    /// dropped under them.
     fn set_remote(&mut self, remote: Option<RemoteOffer>) {
-        let failed = self.remote.as_ref().is_some_and(|r| r.waiting() > 0);
+        self.remote_replaced();
         self.remote = remote;
-        if failed {
-            self.transfer_failed(FetchFailure::SourceGone);
-        }
     }
 
     fn apply(&mut self, effects: Vec<SyncEffect>) {
@@ -1413,7 +1489,6 @@ impl State {
             content: None,
             files: Slot::Idle,
             image: Slot::Idle,
-            replaced: false,
         }));
         if !immediate {
             let render = Arc::new(NodeRender {
@@ -1521,7 +1596,7 @@ impl State {
         let Some(remote) = self
             .remote
             .as_mut()
-            .filter(|r| r.offer == offer && !r.immediate && !r.replaced && r.offers(kind))
+            .filter(|r| r.offer == offer && !r.immediate && r.offers(kind))
         else {
             let _ = reply.send(Err(FetchFailure::SourceGone));
             return;
@@ -1553,22 +1628,26 @@ impl State {
         kind: RenderKind,
         result: Result<Rendered, FetchFailure>,
     ) {
+        self.downloads_done += 1;
+        // A replaced offer kept for the pastes waiting on it: answered, then let go.
+        if let Some(i) = self.draining.iter().position(|r| r.offer == offer) {
+            let drained = &mut self.draining[i];
+            let answered = drained.settle(kind, &result);
+            if drained.waiting() == 0 {
+                self.draining.swap_remove(i);
+            }
+            if let (true, Err(failure)) = (answered, result) {
+                self.transfer_failed(failure);
+            }
+            return;
+        }
         let Some(remote) = self.remote.as_mut().filter(|r| r.offer == offer) else {
             return; // replaced meanwhile (its downloads were aborted)
         };
-        let slot = remote.slot(kind);
-        let Slot::Running { waiters, .. } = std::mem::replace(slot, Slot::Idle) else {
+        if !remote.settle(kind, &result) {
             return;
-        };
-        if let Ok(rendered) = &result {
-            *slot = Slot::Done(rendered.clone());
-        }
-        for w in waiters {
-            let _ = w.send(result.clone());
         }
         let immediate = remote.immediate;
-        // Kept only for the pastes just answered: its data is let go now.
-        let release = remote.replaced && remote.waiting() == 0;
         match result {
             Err(failure) => {
                 // Back to `Idle` (differe: the next paste tries again); immediat
@@ -1581,36 +1660,60 @@ impl State {
             Ok(_) if immediate => self.finish_immediate(),
             Ok(_) => {}
         }
-        if release {
-            self.remote = None;
-        }
     }
 
     /// `immediat`: once every part is there, writes the offer, unless something
     /// else replaced it meanwhile. Files go through `write_remote_on_demand`; an
     /// image is written as the offer's PNG (F8; files never come with anything else).
+    /// The remote offer is then let go (M4): nothing is rendered from it.
+    ///
+    /// A local snapshot still on its way to the engine (being prepared, or queued:
+    /// see [`Delivery`]) goes first (M9): the write waits for it, looking again every
+    /// `IMMEDIATE_HOLD_RETRY`, so a copy made before the write landed is judged as
+    /// the newer copy it is (it replaces this offer, which is then not written).
+    /// Residual race: a change the adapter has not yet reported at all.
     fn finish_immediate(&mut self) {
-        let Some(remote) = self.remote.as_mut().filter(|r| r.immediate && r.complete()) else {
+        let ready = self
+            .remote
+            .as_ref()
+            .filter(|r| r.immediate && r.complete() && r.content.is_some())
+            .map(|r| r.offer);
+        let Some(offer) = ready else {
+            return;
+        };
+        if self.engine.live_remote_offer() != Some(offer) {
+            tracing::debug!("downloaded offer replaced meanwhile: not written");
+            self.remote = None;
+            return;
+        }
+        if self.delivering.load(Ordering::SeqCst) > 0 {
+            let tx = self.msg_tx.clone();
+            self.tasks.spawn(async move {
+                tokio::time::sleep(IMMEDIATE_HOLD_RETRY).await;
+                let _ = tx.send(Msg::RetryImmediate);
+            });
+            return;
+        }
+        let Some(mut remote) = self.remote.take() else {
             return;
         };
         let Some(mut content) = remote.content.take() else {
-            return; // already written
+            return;
         };
-        let offer = remote.offer;
-        let op = match (&remote.files, &remote.image) {
+        let files = std::mem::replace(&mut remote.files, Slot::Idle);
+        let image = std::mem::replace(&mut remote.image, Slot::Idle);
+        drop(remote);
+        let op = match (files, image) {
             (Slot::Done(Rendered::Files(paths)), _) => {
-                ClipOp::WriteOnDemand(offer, content, OnDemand::Files(paths.clone()))
+                ClipOp::WriteOnDemand(offer, content, OnDemand::Files(paths))
             }
             (_, Slot::Done(Rendered::Png(png))) => {
-                content.png = Some(png.to_vec());
+                // No copy when the downloaded buffer is not shared (it is not).
+                content.png = Some(Vec::from(png));
                 ClipOp::Write(offer, content)
             }
             _ => return,
         };
-        if self.engine.live_remote_offer() != Some(offer) {
-            tracing::debug!("downloaded offer replaced meanwhile: not written");
-            return;
-        }
         // From here on local copies wait for this write's report again, so one
         // read before it lands cannot pass for a new copy.
         self.feed(SyncInput::WriteStarting(offer));
@@ -2572,10 +2675,15 @@ impl Drop for Snapshots {
 /// snapshot (its image was not copied, see `ImageGate`) is dropped: the adapter
 /// reports that change again once the gate is released. Content with privacy markers
 /// or from our own writes is not normalized (the engine drops it).
+///
+/// Every snapshot taken from the adapter's channel carries a [`Delivery`] token
+/// (counted in `delivering`) until the central task has handled it, or until it is
+/// dropped here (superseded, deferred, failed).
 async fn forward_clipboard(
     rx: mpsc::UnboundedReceiver<ClipboardSnapshot>,
     tx: mpsc::UnboundedSender<Msg>,
     gate: Option<Arc<ImageGate>>,
+    delivering: Arc<AtomicUsize>,
 ) {
     let mut snapshots = Snapshots {
         rx,
@@ -2587,12 +2695,12 @@ async fn forward_clipboard(
     loop {
         // Each snapshot gets its permit as soon as it leaves the channel (no await in
         // between), so an abort at any point still releases the gate.
-        let (mut snapshot, mut permit) = match next.take() {
+        let (mut snapshot, mut permit, mut delivery) = match next.take() {
             Some(held) => held,
             None => match snapshots.rx.recv().await {
                 Some(s) => {
                     let permit = ImagePermit::of(&gate, &s);
-                    (s, permit)
+                    (s, permit, Delivery::start(&delivering))
                 }
                 None => break,
             },
@@ -2603,6 +2711,7 @@ async fn forward_clipboard(
                 drop((snapshot, permit));
                 permit = ImagePermit::of(&gate, &newer);
                 snapshot = newer;
+                delivery = Delivery::start(&delivering);
             }
         }
         if snapshot.image_deferred {
@@ -2627,7 +2736,7 @@ async fn forward_clipboard(
                     newer = snapshots.rx.recv(), if open => match newer {
                         Some(newer) => {
                             let permit = ImagePermit::of(&gate, &newer);
-                            next = Some((newer, permit));
+                            next = Some((newer, permit, Delivery::start(&delivering)));
                             // Not awaited: the job stops soon and frees its own image,
                             // permit and file list; the newer change goes on at once.
                             drop(job);
@@ -2670,7 +2779,7 @@ async fn forward_clipboard(
             let _ = snapshot.prepare();
             drop(permit);
         }
-        if tx.send(Msg::Clip(snapshot)).is_err() {
+        if tx.send(Msg::Clip(snapshot, delivery)).is_err() {
             break;
         }
     }
@@ -3256,7 +3365,7 @@ mod tests {
     fn forwarded(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Vec<ClipboardSnapshot> {
         let mut out = vec![];
         while let Ok(msg) = rx.try_recv() {
-            if let Msg::Clip(s) = msg {
+            if let Msg::Clip(s, _) = msg {
                 out.push(s);
             }
         }
@@ -3271,11 +3380,42 @@ mod tests {
             snaps_tx.send(image_snapshot(seq, 8, "t")).unwrap();
         }
         drop(snaps_tx);
-        forward_clipboard(snaps_rx, tx, None).await;
+        forward_clipboard(snaps_rx, tx, None, Default::default()).await;
         let out = forwarded(&mut rx);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].seq, 5);
         assert!(out[0].content.png.is_some() && out[0].image.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshots_are_counted_until_handled_or_dropped() {
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let delivering = Arc::new(AtomicUsize::new(0));
+        // Five queued images: four superseded (dropped), one prepared and sent.
+        for seq in 1..=5 {
+            snaps_tx.send(image_snapshot(seq, 8, "t")).unwrap();
+        }
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 6,
+                content: ClipboardContent::from_text("x"),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(snaps_tx);
+        forward_clipboard(snaps_rx, tx, None, Arc::clone(&delivering)).await;
+        // Sent but not handled yet: still counted.
+        let mut held = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Clip(s, d) = msg {
+                held.push((s.seq, d));
+            }
+        }
+        assert_eq!(held.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![6]);
+        assert_eq!(delivering.load(Ordering::SeqCst), 1);
+        drop(held); // handled
+        assert_eq!(delivering.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -3286,7 +3426,12 @@ mod tests {
         let gate = fake.image_gate().unwrap();
         // The fake holds nothing here; the gate is taken as an adapter would.
         assert!(gate.acquire_or_defer());
-        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, Some(gate.clone())));
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            Some(gate.clone()),
+            Default::default(),
+        ));
         // Very compressible: about 1.5 s to normalize unoptimized.
         snaps_tx.send(image_snapshot(1, 3072, "img")).unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3300,7 +3445,7 @@ mod tests {
             .unwrap();
         let first = loop {
             match rx.recv().await {
-                Some(Msg::Clip(s)) => break s,
+                Some(Msg::Clip(s, _)) => break s,
                 Some(_) => {}
                 None => panic!("forwarder stopped"),
             }
@@ -3328,7 +3473,7 @@ mod tests {
         std::fs::create_dir(&blocked).unwrap();
         let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None));
+        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None, Default::default()));
         // The scan of this folder blocks until it is cancelled (test hook).
         snaps_tx
             .send(ClipboardSnapshot {
@@ -3357,7 +3502,7 @@ mod tests {
         let first = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 match rx.recv().await {
-                    Some(Msg::Clip(s)) => break s,
+                    Some(Msg::Clip(s, _)) => break s,
                     Some(_) => {}
                     None => panic!("forwarder stopped"),
                 }
@@ -3385,7 +3530,7 @@ mod tests {
         drop(rx); // the central task is gone: the first send fails
         fake.copy_text("t");
         fake.copy(image_snapshot(5, 8, "img")); // takes the gate, stays queued
-        forward_clipboard(snaps, tx, Some(gate.clone())).await;
+        forward_clipboard(snaps, tx, Some(gate.clone()), Default::default()).await;
         assert!(gate.acquire_or_defer(), "gate left held by a queued image");
         gate.release();
         // A copy after the forwarder is gone frees the gate too.
