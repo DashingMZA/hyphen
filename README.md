@@ -115,6 +115,7 @@ Certaines vérifications ne peuvent pas être automatisées (presse-papiers rée
    | Attendre 60 s sur la machine réceptrice | Son presse-papiers est vide ; celui de la source est intact |
    | Capture d'écran (outil Capture d'écran) sur A, coller dans Paint sur B | L'image est collée |
    | Copier des cellules Excel sur A, coller dans Word sur B | Le tableau est collé avec sa mise en forme |
+   | Copier une grande plage Excel (plusieurs milliers de cellules) sur A, coller dans Word sur B ; noter le délai | Le texte et la mise en forme arrivent ; l'image de la plage peut manquer (notification si elle dépasse 2 Mo). Le délai peut être de quelques secondes : Office ne produit ses formats différés (PNG, DIB) qu'au moment où on les lit, et Excel reste occupé pendant ce temps |
    | Copier une image dans Edge (clic droit > Copier l'image) sur A, coller dans Paint sur B | L'image est collée |
    | Sur A, copier du texte (Notepad) puis une image ; sur B, attendre 60 s après chaque réception | Le texte reçu disparaît, l'image reçue reste |
    | Une machine encore en version précédente dans le groupe, copier du texte mis en forme sur A | Elle reçoit le texte (sans mise en forme) |

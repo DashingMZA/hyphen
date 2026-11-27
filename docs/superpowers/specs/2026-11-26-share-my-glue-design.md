@@ -129,6 +129,8 @@ Le copier-coller de fichiers est donc la vraie valeur ajoutée.
 
 Les autres formats sont ignorés. Le format pivot est indépendant de Windows (texte UTF-8, HTML, RTF, PNG, liste de fichiers), pour préparer la v2.
 
+Amendement (jalon 2) : Images > 2 Mo : notification au jalon 2, transfert à la demande au jalon 3.
+
 ### 6.3 Anti-boucle
 
 Quand B écrit dans son presse-papiers un contenu reçu, il y ajoute un format privé `ShareMyGlue.Origin` (identifiant de l'offre) et mémorise le numéro de séquence (`GetClipboardSequenceNumber`). Une mise à jour qui porte ce marqueur ou ce numéro n'est pas rediffusée.
