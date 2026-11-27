@@ -8,6 +8,9 @@ fuzz_target!(|data: &[u8]| {
     let _ = png_dimensions(data);
     if let Ok(img) = decode_png(data) {
         assert!(dimensions_allowed(img.width, img.height));
-        assert_eq!(img.pixels.len(), img.width as usize * img.height as usize * 4);
+        assert_eq!(
+            img.pixels.len(),
+            img.width as usize * img.height as usize * 4
+        );
     }
 });
