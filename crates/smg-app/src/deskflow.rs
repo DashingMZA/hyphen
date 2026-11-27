@@ -24,6 +24,8 @@ use windows_registry::{Key, CURRENT_USER, LOCAL_MACHINE};
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Files examined per tool folder, and registry entries examined per Uninstall key.
 const MAX_FILES_PER_DIR: usize = 64;
+/// Directory entries looked at per tool folder before the names are sorted.
+const MAX_ENTRIES_SCANNED: usize = 4096;
 const MAX_UNINSTALL_ENTRIES: usize = 4096;
 
 /// Keyboard/mouse sharing tools that can share the clipboard too.
@@ -243,6 +245,17 @@ fn installed(tool: KvmTool, env: &DetectEnv) -> bool {
             .any(|p| is_real_dir(&p.join(tool.folder())))
 }
 
+/// `\\server\share`, `//server/share`, `\\?\…`, `\\.\…`: the path is read from an
+/// untrusted file and must not point at the network or a device.
+fn is_network_or_device_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with("\\\\") || s.starts_with("//") || s.starts_with("\\/") || s.starts_with("/\\")
+}
+
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
 /// What the configuration files of `tool` say about clipboard sharing: INI values
 /// first, then the server config they reference, then server configs found beside.
 fn sharing_of(tool: KvmTool, env: &DetectEnv) -> Option<bool> {
@@ -257,20 +270,27 @@ fn sharing_of(tool: KvmTool, env: &DetectEnv) -> Option<bool> {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut files: Vec<PathBuf> = entries
+        // Deterministic: the tool's own settings file first, then the other regular
+        // files with a config extension in name order, at most MAX_FILES_PER_DIR.
+        let main_file = dir.join(format!("{}.conf", tool.folder()));
+        let mut others: Vec<PathBuf> = entries
+            .take(MAX_ENTRIES_SCANNED)
             .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .map(|e| e.path())
-            .filter(|p| is_config_name(p))
-            .take(MAX_FILES_PER_DIR)
+            .filter(|p| is_config_name(p) && !same_path_ci(p, &main_file))
             .collect();
-        files.sort();
+        others.sort_by_key(|p| p.file_name().map(|n| n.to_ascii_lowercase()));
+        others.truncate(MAX_FILES_PER_DIR);
+        let files = std::iter::once(main_file).chain(others);
         for file in files {
             let Some(text) = read_bounded(&file) else {
                 continue;
             };
             let (value, path) = ini_hints(&text);
             ini = ini.or(value);
-            if let Some(p) = path {
+            // A UNC or device path would reach the network or a device: never read.
+            if let Some(p) = path.filter(|p| !is_network_or_device_path(p)) {
                 referenced.push(if p.is_absolute() { p } else { dir.join(p) });
             }
             direct = direct.or(clipboard_sharing_in_server_config(&text));
@@ -362,8 +382,8 @@ pub fn should_remind(found: &[Detection], already_shown: bool) -> bool {
 /// The toast body for `tool`.
 pub fn reminder_text(tool: KvmTool) -> String {
     format!(
-        "{} est installé sur cette machine. Désactivez son partage du presse-papiers \
-         (Deskflow : Réglages du serveur > décocher « Partage du presse-papiers ») pour \
+        "{0} est installé sur cette machine. Désactivez son partage du presse-papiers \
+         ({0} : Réglages du serveur > décocher « Partage du presse-papiers ») pour \
          éviter les conflits avec Share My Glue. Voir la documentation Deskflow de Share My Glue.",
         tool.display_name()
     )
@@ -574,6 +594,85 @@ mod tests {
         assert!(t.contains("« Partage du presse-papiers »"));
         assert!(t.ends_with("Voir la documentation Deskflow de Share My Glue."));
         assert!(reminder_text(KvmTool::InputLeap).starts_with("Input Leap est installé"));
+        // The parenthesis names the detected tool.
+        assert!(t.contains("(Deskflow : Réglages du serveur"));
+        assert!(reminder_text(KvmTool::Barrier).contains("(Barrier : Réglages du serveur"));
+    }
+
+    fn write_ini_pointing_to(dir: &Path, target: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("Barrier.conf"), format!("configFile={target}\n")).unwrap();
+    }
+
+    #[test]
+    fn unc_and_device_paths_are_never_read() {
+        for p in [
+            r"\\server\share\s.conf",
+            "//server/share/s.conf",
+            r"\\?\C:\x\s.conf",
+            r"\\.\pipe\x",
+            r"\/server/s.conf",
+        ] {
+            assert!(is_network_or_device_path(Path::new(p)), "{p}");
+        }
+        assert!(!is_network_or_device_path(Path::new(r"C:\x\s.conf")));
+        assert!(!is_network_or_device_path(Path::new("C:/x/s.conf")));
+        assert!(!is_network_or_device_path(Path::new("s.conf")));
+
+        let mut e = env();
+        e.env.uninstall_names = vec!["Barrier".into()];
+        let dir = e.env.app_data.join("Barrier");
+        // A local server config that says "false": reached by a local path only.
+        // Outside the scanned folder, so only the INI reference can reach it.
+        let local = e.dir.path().join("elsewhere.conf");
+        write_ini_pointing_to(&dir, &local.display().to_string().replace('\\', "/"));
+        fs::write(&local, "section: options\nclipboardSharing=false\nend").unwrap();
+        assert_eq!(detect(&e.env)[0].clipboard_sharing, Some(false));
+        // The same existing file through the `\\?\` device spelling (as an INI would
+        // write it, backslashes doubled): readable by itself, but never followed.
+        let device = format!(r"\\?\{}", local.display());
+        assert!(read_bounded(Path::new(&device)).is_some());
+        let escaped = device.replace('\\', r"\\");
+        write_ini_pointing_to(&dir, &escaped);
+        assert_eq!(
+            ini_hints(&format!("configFile={escaped}")).1,
+            Some(PathBuf::from(&device))
+        );
+        assert_eq!(detect(&e.env)[0].clipboard_sharing, None);
+    }
+
+    #[test]
+    fn file_selection_is_deterministic_and_capped() {
+        let mut e = env();
+        e.env.uninstall_names = vec!["Deskflow".into()];
+        let dir = e.env.local_app_data.join("Deskflow");
+        fs::create_dir_all(&dir).unwrap();
+        // A directory named like a config does not count against the cap.
+        fs::create_dir_all(dir.join("a.conf")).unwrap();
+        for i in 0..70 {
+            fs::write(dir.join(format!("f{i:02}.conf")), "").unwrap();
+        }
+        // The 70th name in order is beyond the cap: ignored.
+        fs::write(
+            dir.join("f69.conf"),
+            "section: options\nclipboardSharing=false\nend",
+        )
+        .unwrap();
+        assert_eq!(detect(&e.env)[0].clipboard_sharing, None);
+        // The 64th is read.
+        fs::write(
+            dir.join("f63.conf"),
+            "section: options\nclipboardSharing=true\nend",
+        )
+        .unwrap();
+        assert_eq!(detect(&e.env)[0].clipboard_sharing, Some(true));
+        // The tool's own settings file is read first, whatever the names sort like.
+        fs::write(
+            dir.join("Deskflow.conf"),
+            "[server]\nenableClipboard=false\n",
+        )
+        .unwrap();
+        assert_eq!(detect(&e.env)[0].clipboard_sharing, Some(false));
     }
 
     /// `HKCU\Software\ShareMyGlue-tests\<random>` removed on drop: the real

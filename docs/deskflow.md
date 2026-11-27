@@ -26,7 +26,7 @@ Choisissez un seul serveur. Lancez Deskflow sur le serveur, choisissez « Serveu
 
 ## TLS activé
 
-Activez le chiffrement TLS dans les réglages de Deskflow, sur le serveur et sur les clients. Sans TLS, le clavier tapé (mots de passe compris) circule en clair sur le réseau.
+Activez le chiffrement TLS dans les réglages de Deskflow, sur le serveur et sur les clients. Sans TLS, ce que vous tapez au clavier (mots de passe compris) circule en clair sur le réseau.
 
 Au premier appairage, Deskflow affiche l'**empreinte du certificat** du serveur. Comparez cette empreinte sur les deux PC (celle affichée côté client et celle du serveur) : elles doivent être identiques. Si elles diffèrent, refusez la connexion : un autre appareil se fait peut-être passer pour le serveur. Ne validez une empreinte qu'après cette comparaison.
 
@@ -36,20 +36,22 @@ C'est le réglage le plus important. Si Deskflow et Share My Glue partagent tous
 
 Désactivez-le **côté serveur Deskflow** :
 
-- dans l'interface : Réglages du serveur, décochez « Partage du presse-papiers » ;
-- ou, si vous utilisez un fichier de configuration du serveur, dans la section d'options :
+- dans l'interface : Réglages du serveur, décochez « Partage du presse-papiers ». C'est la voie fiable : la case correspond à la clé `enableClipboard` du groupe `[server]` du fichier de réglages de Deskflow (`%APPDATA%\Deskflow\Deskflow.conf`, ou `C:\ProgramData\Deskflow\Deskflow.conf`), et le nom exact de cette clé peut changer d'une version à l'autre ;
+- ou, pour Synergy, Barrier et Input Leap, si vous utilisez un fichier de configuration du serveur, dans la section d'options :
 
-```
+```text
 section: options
     clipboardSharing = false
 end
 ```
 
+L'option `clipboardSharing` d'un fichier de configuration texte vaut pour Synergy, Barrier et Input Leap ; avec Deskflow, passez par la case de l'interface.
+
 Redémarrez le serveur Deskflow après le changement. Share My Glue s'occupe alors seul du presse-papiers.
 
 ## Disposition des écrans
 
-Dans les réglages du serveur, placez les icônes des écrans comme sont posés vos écrans sur le bureau : le PC serveur au centre, les autres à gauche, à droite, au-dessus ou au-dessous. Le nom de chaque icône doit être exactement le nom d'écran du client (visible dans ses réglages Deskflow). Faites ensuite sortir la souris par le bord de l'écran pour passer d'un PC à l'autre.
+Dans les réglages du serveur, placez les icônes des écrans comme le sont vos écrans sur le bureau : le PC serveur au centre, les autres à gauche, à droite, au-dessus ou au-dessous. Le nom de chaque icône doit être exactement le nom d'écran du client (visible dans ses réglages Deskflow). Faites ensuite sortir la souris par le bord de l'écran pour passer d'un PC à l'autre.
 
 ## Pare-feu
 
@@ -59,7 +61,7 @@ Ne redirigez jamais ce port depuis votre box Internet.
 
 ## Le risque à connaître
 
-Le serveur Deskflow peut taper au clavier et bouger la souris sur les autres machines : c'est une **prise de contrôle complète** de chaque client. Quiconque se connecte au serveur ou se fait passer pour lui peut agir comme vous sur ces PC. D'où les consignes ci-dessus : TLS activé, empreinte vérifiée, réseau local seulement, et un serveur protégé comme un accès complet (session verrouillée quand vous vous absentez, compte protégé).
+Le serveur Deskflow peut taper au clavier et bouger la souris sur les autres machines : c'est une **prise de contrôle complète** de chaque client. Quiconque prend le contrôle du serveur, ou se fait passer pour lui auprès d'un client, peut agir comme vous sur ces PC. D'où les consignes ci-dessus : TLS activé, empreinte vérifiée, réseau local seulement, et un serveur protégé comme un accès complet (session verrouillée quand vous vous absentez, compte protégé).
 
 ## Mode service (seulement si nécessaire)
 
@@ -67,6 +69,6 @@ Par défaut, Deskflow tourne dans votre session et ne peut pas agir sur l'écran
 
 ## Le rappel de Share My Glue
 
-Si Share My Glue détecte Deskflow (ou Synergy, Barrier, Input Leap) installé sur la machine, avec le partage du presse-papiers activé ou introuvable, il affiche **une seule fois** une notification qui vous rappelle de désactiver ce partage. Cette détection ne fait que lire les fichiers de réglages de ces outils et la liste des programmes installés dans votre profil ; elle ne modifie rien.
+Si Share My Glue détecte Deskflow (ou Synergy, Barrier, Input Leap) installé sur la machine, avec le partage du presse-papiers activé ou introuvable, il affiche **une seule fois** une notification qui vous rappelle de désactiver ce partage. Cette détection ne fait que lire les fichiers de réglages de ces outils et la liste des programmes installés sur la machine (registre Windows, dossiers de votre profil, `ProgramData` et Program Files) ; elle ne modifie rien.
 
 Pour revoir le rappel, arrêtez Share My Glue, ouvrez `%LOCALAPPDATA%\ShareMyGlue\config.toml`, mettez `deskflow_reminder_shown = false`, enregistrez, puis relancez Share My Glue : le rappel peut s'afficher de nouveau, une trentaine de secondes après le démarrage, tant que le partage du presse-papiers de l'autre outil n'est pas désactivé.
