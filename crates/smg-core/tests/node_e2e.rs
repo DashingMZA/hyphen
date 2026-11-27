@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,20 +12,26 @@ use quinn::ConnectionError;
 use smg_core::clipboard::fake::FakeClipboard;
 use smg_core::clipboard::image::{decode_png, encode_png, rgba_to_dibv5, Rgba};
 use smg_core::clipboard::{
-    Clipboard, ClipboardContent, ClipboardSnapshot, Html, OfferId, RawImage,
+    Clipboard, ClipboardContent, ClipboardSnapshot, Html, Markers, OfferId, RawImage, RenderKind,
+    Rendered,
 };
-use smg_core::config::Config;
+use smg_core::config::{Config, FileTransfer};
 use smg_core::identity::{DeviceId, Identity};
 use smg_core::membership::Membership;
 use smg_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use smg_core::pairing::PairError;
 use smg_core::store::PlainProtector;
 use smg_core::sync::SkipReason;
-use smg_core::transfer::MAX_TRANSFER_BYTES;
+use smg_core::transfer::fetch::MAX_REQUEST_FRAME;
+use smg_core::transfer::receive::offer_dir_name;
+use smg_core::transfer::{FetchFailure, MAX_TRANSFER_BYTES};
 use smg_core::transport::{
     Alpn, Transport, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
 };
-use smg_proto::v1::{envelope::Body, Envelope, Hello, MembershipSync, Offer, SignedEntry};
+use smg_proto::v1::{
+    envelope::Body, fetch_request::Item, Envelope, FetchRequest, Hello, MembershipSync, Offer,
+    SignedEntry,
+};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
@@ -1369,4 +1375,563 @@ async fn text_copied_during_a_long_image_normalization_flows_at_once() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(cb.remote_writes(), 1);
     assert!(cb.current().png.is_none());
+}
+
+// --- Files and large images (plan 3) ---
+
+/// Deterministic noise bytes (xorshift).
+fn noise_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+const PHOTO_A: &[u8] = b"photo a";
+const NOTE: &[u8] = b"note";
+const B_BIN_LEN: usize = 2 * 1024 * 1024;
+
+/// `dir/Photos/{a.txt, sub/b.bin (2 MiB of noise)}` and `dir/note.txt`; returns the
+/// two top-level paths, as Explorer would drop them.
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let photos = dir.join("Photos");
+    std::fs::create_dir_all(photos.join("sub")).unwrap();
+    std::fs::write(photos.join("a.txt"), PHOTO_A).unwrap();
+    std::fs::write(photos.join("sub").join("b.bin"), noise_bytes(B_BIN_LEN, 5)).unwrap();
+    std::fs::write(dir.join("note.txt"), NOTE).unwrap();
+    vec![photos, dir.join("note.txt")]
+}
+
+/// Total size of the files of `tree`.
+fn tree_bytes() -> usize {
+    PHOTO_A.len() + B_BIN_LEN + NOTE.len()
+}
+
+/// Asserts `got` (a received file or folder) has the same content as `src`.
+fn assert_same(src: &Path, got: &Path) {
+    if src.is_dir() {
+        assert!(got.is_dir(), "{got:?} is not a folder");
+        let list = |d: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let names = list(src);
+        assert_eq!(names, list(got));
+        for n in names {
+            assert_same(&src.join(&n), &got.join(&n));
+        }
+    } else {
+        assert!(
+            std::fs::read(src).unwrap() == std::fs::read(got).unwrap(),
+            "{got:?} differs"
+        );
+    }
+}
+
+/// A paste of `kind` by another application (blocks in the render, off the runtime).
+async fn paste(fake: &Arc<FakeClipboard>, kind: RenderKind) -> Result<Rendered, FetchFailure> {
+    let fake = Arc::clone(fake);
+    tokio::task::spawn_blocking(move || fake.paste(kind))
+        .await
+        .unwrap()
+}
+
+/// A local copy of a raw DIB of `side` x `side` noise: its PNG is over the 2 MiB
+/// inline budget, so it is offered on demand.
+fn noise_dib(side: u32, seq: u32, text: Option<&str>) -> ClipboardSnapshot {
+    dib_snapshot(seq, text, &noise_image(side, side, 9))
+}
+
+fn immediat(name: &str) -> Config {
+    Config {
+        file_transfer: FileTransfer::Immediat,
+        ..config(name)
+    }
+}
+
+type Spawned = (NodeHandle, Arc<FakeClipboard>, TempDir);
+
+async fn paired(b_config: Config) -> (Spawned, Spawned) {
+    let (a, ca, da) = spawn("a").await;
+    let (b, cb, db) = spawn_with("b", b_config).await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || async {
+        connected_to(&a, b.device_id()).await && connected_to(&b, a.device_id()).await
+    })
+    .await;
+    ((a, ca, da), (b, cb, db))
+}
+
+/// Waits until `fake` holds a received offer with delayed formats other than `not`.
+async fn deferred_write(
+    fake: &Arc<FakeClipboard>,
+    within: Duration,
+    not: Option<OfferId>,
+) -> OfferId {
+    eventually(within, || async {
+        fake.on_demand_kind() == Some("deferred") && fake.origin().is_some() && fake.origin() != not
+    })
+    .await;
+    fake.origin().unwrap()
+}
+
+/// The received folder of `offer` in `dir`'s receive folder.
+fn received_folder(dir: &TempDir, offer: OfferId) -> PathBuf {
+    dir.path().join("recus").join(offer_dir_name(offer))
+}
+
+fn files_of(r: Result<Rendered, FetchFailure>) -> Vec<PathBuf> {
+    match r {
+        Ok(Rendered::Files(paths)) => paths,
+        other => panic!("expected files, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn folder_is_downloaded_only_when_pasted() {
+    let ((a, ca, _da), (_b, cb, db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let paths = tree(src.path());
+    ca.copy_files(paths.clone());
+    let offer = deferred_write(&cb, Duration::from_secs(1), None).await;
+    let folder = received_folder(&db, offer);
+    assert!(!folder.exists(), "downloaded before the paste");
+    assert_eq!(a.serves_started().await, 0);
+
+    let got = files_of(paste(&cb, RenderKind::Files).await);
+    assert_eq!(got.len(), 2);
+    for (g, p) in got.iter().zip(&paths) {
+        assert!(g.starts_with(&folder), "{g:?}");
+        assert_eq!(g.file_name(), p.file_name());
+        assert_same(p, g);
+    }
+    let zone = folder.join("Photos").join("a.txt:Zone.Identifier");
+    assert!(std::fs::read(&zone).is_ok(), "no Mark-of-the-Web");
+    assert_eq!(a.serves_started().await, 1);
+}
+
+#[tokio::test]
+async fn immediate_mode_downloads_at_reception() {
+    let ((a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let paths = tree(src.path());
+    ca.copy_files(paths.clone());
+    eventually(Duration::from_secs(3), || async {
+        cb.on_demand_kind() == Some("files")
+    })
+    .await;
+    assert_eq!(a.serves_started().await, 1);
+    let folder = received_folder(&db, cb.origin().unwrap());
+    // Written as plain files: no render, no new transfer.
+    let got = files_of(paste(&cb, RenderKind::Files).await);
+    assert_eq!(got.len(), 2);
+    for (g, p) in got.iter().zip(&paths) {
+        assert!(g.starts_with(&folder), "{g:?}");
+        assert_eq!(g.file_name(), p.file_name());
+        assert_same(p, g);
+    }
+    assert_eq!(a.serves_started().await, 1);
+}
+
+#[tokio::test]
+async fn large_image_in_both_modes() {
+    let ((a, ca, _da), (_b, cb, _db)) = paired(config("b")).await;
+    let (c, cc, _dc) = spawn_with("c", immediat("c")).await;
+    pair(&a, &c).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, c.device_id())).await;
+    let img = noise_image(1500, 1500, 9);
+    ca.copy(noise_dib(1500, 100, None));
+    // b (differe): the image is declared, fetched on paste.
+    deferred_write(&cb, Duration::from_secs(20), None).await;
+    assert!(cb.current().png.is_none());
+    let png = match paste(&cb, RenderKind::Image).await {
+        Ok(Rendered::Png(png)) => png,
+        other => panic!("expected a PNG, got {other:?}"),
+    };
+    assert!(png.len() > 2 * 1024 * 1024);
+    assert!(decode_png(&png).unwrap() == img, "image differs");
+    // c (immediat): written as the offer's PNG without a paste.
+    eventually(Duration::from_secs(10), || async {
+        cc.current().png.is_some()
+    })
+    .await;
+    assert!(
+        decode_png(cc.current().png.as_deref().unwrap()).unwrap() == img,
+        "image differs on c"
+    );
+    assert_eq!(cc.on_demand_kind(), None);
+}
+
+#[tokio::test]
+async fn second_paste_reuses_the_download() {
+    let ((a, ca, _da), (_b, cb, _db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, Duration::from_secs(2), None).await;
+    let (first, second) =
+        tokio::join!(paste(&cb, RenderKind::Files), paste(&cb, RenderKind::Files));
+    let (first, second) = (files_of(first), files_of(second));
+    let third = files_of(paste(&cb, RenderKind::Files).await);
+    assert_eq!(first, second);
+    assert_eq!(first, third);
+    assert_eq!(a.serves_started().await, 1);
+}
+
+#[tokio::test]
+async fn paste_after_source_moved_on_fails_fast() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    let offer = deferred_write(&cb, Duration::from_secs(2), None).await;
+    let mut events = b.events();
+    // A filtered copy on a: not broadcast (b keeps the files offer), but a no
+    // longer serves it.
+    ca.copy(ClipboardSnapshot {
+        seq: ca.seq() + 1,
+        content: ClipboardContent::from_text("secret"),
+        markers: Markers {
+            exclude_monitor: true,
+            ..Markers::default()
+        },
+        ..Default::default()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cb.origin(), Some(offer));
+    let t = Instant::now();
+    assert_eq!(
+        paste(&cb, RenderKind::Files).await,
+        Err(FetchFailure::SourceGone)
+    );
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    expect_event(&mut events, Duration::from_secs(1), |e| {
+        *e == NodeEvent::TransferFailed(FetchFailure::SourceGone)
+    })
+    .await;
+    // The source is gone altogether.
+    a.shutdown().await;
+    let t = Instant::now();
+    assert_eq!(
+        paste(&cb, RenderKind::Files).await,
+        Err(FetchFailure::SourceGone)
+    );
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    expect_event(&mut events, Duration::from_secs(1), |e| {
+        *e == NodeEvent::TransferFailed(FetchFailure::SourceGone)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn source_changes_are_reported() {
+    let ((_a, ca, _da), (b, cb, db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("x.bin");
+    std::fs::write(&file, noise_bytes(100 * 1024, 3)).unwrap();
+    ca.copy_files(vec![file.clone()]);
+    let offer = deferred_write(&cb, Duration::from_secs(2), None).await;
+    let mut appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    std::io::Write::write_all(&mut appended, b"!").unwrap();
+    drop(appended);
+    let mut events = b.events();
+    assert_eq!(
+        paste(&cb, RenderKind::Files).await,
+        Err(FetchFailure::Changed)
+    );
+    expect_event(&mut events, Duration::from_secs(1), |e| {
+        *e == NodeEvent::TransferFailed(FetchFailure::Changed)
+    })
+    .await;
+    assert!(!received_folder(&db, offer).exists());
+}
+
+#[tokio::test]
+async fn text_flows_during_a_large_transfer() {
+    let ((_a, ca, _da), (_b, cb, _db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("big.bin");
+    std::fs::write(&file, noise_bytes(40 * 1024 * 1024, 11)).unwrap();
+    ca.copy_files(vec![file.clone()]);
+    deferred_write(&cb, Duration::from_secs(10), None).await;
+    let pasting = {
+        let cb = Arc::clone(&cb);
+        tokio::spawn(async move {
+            let got = paste(&cb, RenderKind::Files).await;
+            (got, Instant::now())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let copied = Instant::now();
+    ca.copy_text("vite");
+    eventually(Duration::from_millis(500), || async {
+        cb.current_text().as_deref() == Some("vite")
+    })
+    .await;
+    let arrived = Instant::now();
+    let (got, done) = pasting.await.unwrap();
+    // The transfer itself goes on (a paste started before the new copy completes).
+    let got = files_of(got);
+    assert_same(&file, &got[0]);
+    assert!(
+        arrived < done,
+        "the text ({:?}) came after the transfer ({:?})",
+        arrived - copied,
+        done - copied
+    );
+}
+
+#[tokio::test]
+async fn replacement_purges_received_files_and_shutdown_clears_unrendered() {
+    let ((_a, ca, _da), (b, cb, db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let paths = tree(src.path());
+    ca.copy_files(paths.clone());
+    let offer = deferred_write(&cb, Duration::from_secs(2), None).await;
+    files_of(paste(&cb, RenderKind::Files).await);
+    let folder = received_folder(&db, offer);
+    assert!(folder.exists());
+    ca.copy_text("next");
+    eventually(Duration::from_secs(2), || async { !folder.exists() }).await;
+
+    ca.copy_files(paths);
+    deferred_write(&cb, Duration::from_secs(2), Some(offer)).await;
+    b.shutdown().await;
+    assert!(cb.current().is_empty());
+    assert_eq!(cb.on_demand_kind(), None);
+    assert_eq!(cb.origin(), None);
+}
+
+#[tokio::test]
+async fn received_files_copied_again_keep_their_folder() {
+    // F13: the user copies the files just received: they are served from the
+    // receive folder, which this local copy must not purge.
+    let ((_a, ca, _da), (_b, cb, db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let paths = tree(src.path());
+    ca.copy_files(paths.clone());
+    let offer = deferred_write(&cb, Duration::from_secs(2), None).await;
+    let got = files_of(paste(&cb, RenderKind::Files).await);
+    let folder = received_folder(&db, offer);
+    cb.copy_files(got);
+    deferred_write(&ca, Duration::from_secs(3), None).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(folder.exists(), "the folder being served was purged");
+    let back = files_of(paste(&ca, RenderKind::Files).await);
+    assert_eq!(back.len(), 2);
+    for (g, p) in back.iter().zip(&paths) {
+        assert_same(p, g);
+    }
+}
+
+/// `c`, a member of `a`'s group, comes back as a raw client speaking protocol
+/// `1.minor`: returns `a`, the raw connection (with its transport and identity),
+/// and every offer `a` sends on it.
+async fn raw_member(
+    minor: u32,
+) -> (
+    Spawned,
+    (Transport, quinn::Connection, Identity),
+    tokio::sync::mpsc::UnboundedReceiver<Offer>,
+) {
+    let (a, ca, da) = spawn("a").await;
+    let (c, _cc, dc) = spawn("c").await;
+    pair(&a, &c).await;
+    let c_id = c.device_id();
+    eventually(Duration::from_secs(3), || connected_to(&a, c_id)).await;
+    c.shutdown().await;
+    eventually(Duration::from_secs(3), || async {
+        !connected_to(&a, c_id).await
+    })
+    .await;
+    let identity = Identity::load_or_create(dc.path(), &PlainProtector, "c").unwrap();
+    let raw = Transport::bind(&identity, localhost()).unwrap();
+    let (conn, _) = raw
+        .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: minor,
+            device_name: "c".into(),
+            clock: 0,
+        })),
+    };
+    smg_proto::write_frame(&mut send, &hello).await.unwrap();
+    let (offers_tx, offers) = tokio::sync::mpsc::unbounded_channel();
+    let reader_conn = conn.clone();
+    tokio::spawn(async move {
+        // The control stream stays open for the whole test.
+        let _send = send;
+        let (_s, mut recv) = reader_conn.accept_bi().await.unwrap();
+        while let Ok(env) = smg_proto::read_frame(&mut recv).await {
+            if let Some(Body::Offer(offer)) = env.body {
+                let _ = offers_tx.send(offer);
+            }
+        }
+    });
+    eventually(Duration::from_secs(3), || connected_to(&a, c_id)).await;
+    ((a, ca, da), (raw, conn, identity), offers)
+}
+
+fn fetch_env(offer_id: &[u8], item: Item) -> Envelope {
+    Envelope {
+        body: Some(Body::FetchRequest(FetchRequest {
+            offer_id: offer_id.to_vec(),
+            item: Some(item),
+        })),
+    }
+}
+
+/// Opens a fetch stream, sends the request, returns the status and the byte
+/// count after it.
+async fn raw_fetch(conn: &quinn::Connection, offer_id: &[u8], item: Item) -> (u32, usize) {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    smg_proto::write_frame(&mut send, &fetch_env(offer_id, item))
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        smg_proto::read_frame_max(&mut recv, MAX_REQUEST_FRAME),
+    )
+    .await
+    .expect("no status")
+    .unwrap();
+    let Some(Body::FetchResponse(resp)) = status.body else {
+        panic!("not a fetch response");
+    };
+    let rest = recv.read_to_end(64 * 1024 * 1024).await.unwrap();
+    (resp.status, rest.len())
+}
+
+#[tokio::test]
+async fn fetches_are_refused_unless_for_the_current_offer() {
+    let ((a, ca, _da), (raw, conn, identity), mut offers) = raw_member(3).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    let offer = tokio::time::timeout(Duration::from_secs(3), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    assert!(offer.files.is_some());
+    assert_eq!(
+        raw_fetch(&conn, &[0x42; 16], Item::AllFiles(true)).await,
+        (1, 0)
+    );
+    assert_eq!(
+        raw_fetch(&conn, &offer.id, Item::FileIndex(99)).await,
+        (4, 0)
+    );
+    assert_eq!(
+        raw_fetch(&conn, &offer.id, Item::AllFiles(true)).await,
+        (0, tree_bytes())
+    );
+    assert_eq!(raw_fetch(&conn, &offer.id, Item::Image(true)).await, (1, 0));
+    assert_eq!(a.serves_started().await, 1);
+
+    // A second connection of the same member whose Hello has not come (F9: its
+    // control stream carries a log only): not its live connection.
+    let raw2 = Transport::bind(&identity, localhost()).unwrap();
+    let (conn2, _) = raw2
+        .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
+        .await
+        .unwrap();
+    let (mut ctl, _ctl_recv) = conn2.open_bi().await.unwrap();
+    smg_proto::write_frame(&mut ctl, &sync_env(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_fetch(&conn2, &offer.id, Item::AllFiles(true)).await,
+        (1, 0)
+    );
+    assert_eq!(a.serves_started().await, 1);
+
+    // Streams that never send their request: only a few wait for it (one past them
+    // is reset at once), and each is dropped after REQUEST_TIMEOUT.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut stalled = Vec::new();
+    for _ in 0..4 {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        send.write_all(&[0, 0]).await.unwrap(); // half a length prefix
+        stalled.push((send, recv));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let opened = Instant::now();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&[0, 0]).await.unwrap();
+    let over = tokio::time::timeout(Duration::from_secs(1), recv.read_to_end(1024))
+        .await
+        .expect("the stream past the cap was not refused at once");
+    assert!(over.is_err(), "{over:?}");
+    for (_send, mut recv) in stalled {
+        let end = tokio::time::timeout(Duration::from_secs(8), recv.read_to_end(1024))
+            .await
+            .expect("a stalled fetch stream was kept");
+        assert!(end.map_or(true, |b| b.is_empty()));
+    }
+    assert!(
+        opened.elapsed() > Duration::from_secs(3),
+        "{:?}",
+        opened.elapsed()
+    );
+    drop((raw, raw2, send));
+}
+
+#[tokio::test]
+async fn older_peers_get_no_file_parts() {
+    let ((_a, ca, _da), (_raw, _conn, _identity), mut offers) = raw_member(2).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), offers.recv())
+            .await
+            .is_err(),
+        "a files offer reached a 1.2 peer"
+    );
+    ca.copy(noise_dib(1500, ca.seq() + 1, Some("t")));
+    let offer = tokio::time::timeout(Duration::from_secs(20), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    assert_eq!(offer.text.as_deref(), Some("t"));
+    assert!(offer.image.is_none() && offer.png.is_none() && offer.files.is_none());
+}
+
+#[tokio::test]
+async fn revoking_a_peer_stops_its_running_transfer() {
+    let [(a, ca, _da), (_b, _cb, _db), (c, cc, _dc)] = three_connected().await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("big.bin");
+    std::fs::write(&file, noise_bytes(48 * 1024 * 1024, 13)).unwrap();
+    ca.copy_files(vec![file]);
+    deferred_write(&cc, Duration::from_secs(10), None).await;
+    let pasting = {
+        let cc = Arc::clone(&cc);
+        tokio::spawn(async move { paste(&cc, RenderKind::Files).await })
+    };
+    eventually(Duration::from_secs(5), || async {
+        a.serves_started().await == 1
+    })
+    .await;
+    let revoked = Instant::now();
+    a.revoke(c.device_id()).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(3), pasting)
+        .await
+        .expect("the transfer went on after the revocation")
+        .unwrap();
+    assert!(got.is_err(), "a revoked peer got the files: {got:?}");
+    assert!(revoked.elapsed() < Duration::from_secs(3));
 }

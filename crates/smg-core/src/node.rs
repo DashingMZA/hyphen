@@ -28,35 +28,58 @@
 //! and user commands (pairing, revoke) can report a failed save.
 //!
 //! Logs carry metadata only (peer ids, sizes, error kinds), never clipboard text,
-//! pairing material or `Debug` of `Pair*` messages.
+//! pairing material, file names or paths, or `Debug` of `Pair*` messages.
+//!
+//! Files and large images (on demand): after its control stream, a peer may open
+//! fetch streams on the same connection. Each is served only for our own current
+//! offer, to the live connection of an active member, for an item we captured
+//! (else `Gone`), within `MAX_SERVES` / `MAX_SERVES_PER_PEER` (else `Busy`); a
+//! serve runs under `IMMEDIATE_DEADLINE` and is aborted when its connection closes
+//! or its peer is revoked. Received on-demand parts are downloaded into one receive
+//! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
+//! render callback (`differe`), or at once (`immediat`).
 
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use prost::Message as _;
 use quinn::{Connection, SendStream};
 use smg_proto::v1::envelope::Body;
-use smg_proto::v1::{Envelope, Hello, MembershipSync, Offer, SignedEntry};
-use smg_proto::{
-    read_frame_max, versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR,
-    RICH_FORMATS_MINOR,
-};
+use smg_proto::v1::{Envelope, FetchRequest, Hello, MembershipSync, Offer, SignedEntry};
+use smg_proto::{versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
-use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, OfferId};
-use crate::config::Config;
+use crate::clipboard::{
+    Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, OfferId, OnDemand, Render,
+    RenderKind, Rendered,
+};
+use crate::config::{Config, FileTransfer};
 use crate::discovery::{DiscoveredPeer, Discovery};
 use crate::identity::{DeviceId, Identity};
 use crate::membership::{MemberInfo, Membership, MembershipError, MergeOutcome};
 use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
 use crate::store::Protector;
-use crate::sync::{downgrade_offer, SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput};
+use crate::sync::{
+    offer_for_minor, RemoteParts, Served, SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput,
+};
+use crate::transfer::fetch::{
+    fetch_files, fetch_image, parse_request, read_request, refuse, serve_stream, FetchStatus,
+    ServeJob, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
+};
+use crate::transfer::receive::{purge_except, purge_older_than, PURGE_AGE, RECEIVED_DIR};
+use crate::transfer::{
+    FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_DEPTH, MAX_ENTRIES, MAX_SERVES,
+    MAX_SERVES_PER_PEER, PURGE_INTERVAL, RENDER_TIMEOUT,
+};
 use crate::transport::{
     Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE, CLOSE_INCOMPATIBLE,
     CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SLOW,
@@ -107,6 +130,12 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bound on expiring received text on the clipboard at shutdown.
 const FINAL_CLEAR_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NAME_BYTES: usize = 64;
+/// Fetch streams of one connection handled at once (awaiting their request or
+/// being served); past it a new stream is reset at once.
+const MAX_FETCH_STREAMS_PER_CONN: usize = MAX_SERVES_PER_PEER + 2;
+/// Age past which the periodic sweep removes a received folder: one interval short
+/// of `PURGE_AGE`, so none outlives it (F14).
+const SWEEP_AGE: Duration = PURGE_AGE.saturating_sub(PURGE_INTERVAL);
 
 pub struct NodeOptions {
     pub data_dir: PathBuf,
@@ -130,6 +159,8 @@ pub enum NodeEvent {
     SelfRevoked,
     Skipped(SkipReason),
     IncompatiblePeer(DeviceId),
+    /// A download of received files or of a large image failed (once per attempt).
+    TransferFailed(FetchFailure),
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +370,11 @@ impl Node {
             clip_rx,
             msg_tx.clone(),
         ));
+        // The one spelling of the receive folder, for downloads and purges alike (the
+        // receive registry compares paths as spelled).
+        let recus = data_dir.join(RECEIVED_DIR);
+        let recus = std::path::absolute(&recus).unwrap_or(recus);
+        tasks.spawn(sweep_received(recus.clone()));
 
         let state = State {
             me,
@@ -369,6 +405,12 @@ impl Node {
             manual_ids: HashMap::new(),
             protector,
             identity_reset: false,
+            recus,
+            served: None,
+            serving_total: 0,
+            serving_by_peer: HashMap::new(),
+            serves_started: 0,
+            remote: None,
         };
         let central = tokio::spawn(state.run(msg_rx));
         tracing::info!(id = %me.short(), %local_addr, "node started");
@@ -495,9 +537,16 @@ impl NodeHandle {
             .unwrap_or_default()
     }
 
+    /// Test helper: fetch streams this node agreed to serve so far.
+    #[cfg(feature = "test-util")]
+    pub async fn serves_started(&self) -> usize {
+        self.request(Cmd::ServesStarted).await.unwrap_or_default()
+    }
+
     /// Stops every task, closes the transport, expires received text still on the
-    /// clipboard (when expiry is enabled; a received image stays) and waits (bounded)
-    /// for the runtime to end.
+    /// clipboard (when expiry is enabled; a received image stays), empties it if it
+    /// holds received on-demand parts never pasted, and waits (bounded) for the
+    /// runtime to end.
     pub async fn shutdown(self) {
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.request(Cmd::Shutdown)).await;
         let central = self
@@ -528,6 +577,8 @@ enum Cmd {
     SetPaused(bool, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     ConnectionCount(DeviceId, oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    ServesStarted(oneshot::Sender<usize>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -582,6 +633,128 @@ enum Msg {
         result: Result<Vec<SignedEntry>, NodeError>,
         reply: oneshot::Sender<Result<(), NodeError>>,
     },
+    /// A fetch stream of connection `gen` sent its request: answered with what to
+    /// stream (and the guard holding its serve slot), or a refusal status.
+    FetchRequest {
+        peer: DeviceId,
+        gen: u64,
+        request: FetchRequest,
+        reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
+    },
+    /// A serve of `peer` ended (sent by its `ServeGuard`).
+    ServeDone {
+        peer: DeviceId,
+    },
+    /// The clipboard asks for a delayed format (from `NodeRender`, clipboard thread).
+    Render {
+        offer: OfferId,
+        kind: RenderKind,
+        reply: std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>,
+    },
+    /// A download of the remote offer `offer` ended.
+    DownloadDone {
+        offer: OfferId,
+        kind: RenderKind,
+        result: Result<Rendered, FetchFailure>,
+    },
+    /// An offer frame of `gen` was dropped unread: its file list was over the caps.
+    OversizedOffer {
+        peer: DeviceId,
+        gen: u64,
+    },
+}
+
+/// Holds one serve slot of `peer`; frees it (`ServeDone`) when dropped, however the
+/// serve ends (done, failed, aborted), so the counters cannot leak.
+struct ServeGuard {
+    tx: mpsc::UnboundedSender<Msg>,
+    peer: DeviceId,
+}
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::ServeDone { peer: self.peer });
+    }
+}
+
+/// The node's [`Render`]: asks the central task for a delayed format and waits for
+/// it on the clipboard thread, at most `RENDER_TIMEOUT`.
+struct NodeRender {
+    tx: mpsc::UnboundedSender<Msg>,
+}
+
+impl Render for NodeRender {
+    fn render(&self, offer: OfferId, kind: RenderKind) -> Result<Rendered, FetchFailure> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        if self.tx.send(Msg::Render { offer, kind, reply }).is_err() {
+            return Err(FetchFailure::SourceGone); // the node is gone
+        }
+        match rx.recv_timeout(RENDER_TIMEOUT) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FetchFailure::Timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(FetchFailure::SourceGone),
+        }
+    }
+}
+
+/// Download state of one on-demand part of the remote offer.
+enum Slot {
+    Idle,
+    Running {
+        /// Renders waiting for this download (pastes made meanwhile).
+        waiters: Vec<std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>>,
+        abort: AbortHandle,
+    },
+    /// Downloaded: a second paste gets it again, with no new transfer.
+    Done(Rendered),
+}
+
+/// The received offer with on-demand parts last placed on the clipboard.
+struct RemoteOffer {
+    offer: OfferId,
+    from: DeviceId,
+    parts: RemoteParts,
+    immediate: bool,
+    /// `immediat`: the inline parts, written together with the downloaded ones.
+    content: Option<ClipboardContent>,
+    files: Slot,
+    image: Slot,
+}
+
+impl RemoteOffer {
+    fn offers(&self, kind: RenderKind) -> bool {
+        match kind {
+            RenderKind::Files => self.parts.files.is_some(),
+            RenderKind::Image => self.parts.image.is_some(),
+        }
+    }
+
+    fn slot(&mut self, kind: RenderKind) -> &mut Slot {
+        match kind {
+            RenderKind::Files => &mut self.files,
+            RenderKind::Image => &mut self.image,
+        }
+    }
+
+    /// Every part it carries is downloaded.
+    fn complete(&self) -> bool {
+        (self.parts.files.is_none() || matches!(self.files, Slot::Done(_)))
+            && (self.parts.image.is_none() || matches!(self.image, Slot::Done(_)))
+    }
+}
+
+impl Drop for RemoteOffer {
+    /// Replaced or dropped: its running downloads stop and their waiters get `SourceGone`.
+    fn drop(&mut self) {
+        for slot in [&mut self.files, &mut self.image] {
+            if let Slot::Running { waiters, abort } = std::mem::replace(slot, Slot::Idle) {
+                abort.abort();
+                for w in waiters {
+                    let _ = w.send(Err(FetchFailure::SourceGone));
+                }
+            }
+        }
+    }
 }
 
 /// Deliberate close of a connection: queued frames are discarded, `last` (if
@@ -593,6 +766,8 @@ struct CloseReq {
 
 enum ClipOp {
     Write(OfferId, ClipboardContent),
+    /// `write_remote_on_demand`.
+    WriteOnDemand(OfferId, ClipboardContent, OnDemand),
     /// Removes the text-like parts of a received offer (an image stays).
     ExpireText(OfferId),
 }
@@ -661,9 +836,16 @@ struct ConnInfo {
     /// Minor protocol version from the peer's `Hello` (0 until it arrives). Below
     /// `RICH_FORMATS_MINOR` the peer only gets text offers.
     proto_minor: u32,
+    /// Fetch streams of this connection being handled (shared with its reader).
+    serves: Arc<Mutex<ServeTasks>>,
 }
 
 impl ConnInfo {
+    /// Stops every fetch stream of this connection (each serve resets its stream).
+    fn abort_serves(&self) {
+        lock(&self.serves).abort_all();
+    }
+
     /// Queues a frame. `false` means the queue is full: the peer is too slow.
     /// A closed queue (the writer already ended) is not reported: the
     /// connection's `ConnClosed` follows.
@@ -750,6 +932,22 @@ struct State {
     protector: Arc<dyn Protector>,
     /// `reset_identity` ran: the stored identity is no longer the one in use.
     identity_reset: bool,
+    /// Receive folder (`<data_dir>\recus`, absolute), the one value passed to
+    /// `OfferDir::create` (through the fetches) and to the purges.
+    recus: PathBuf,
+    /// What our current offer may serve (last `Serve`, until `StopServing`).
+    served: Option<Arc<Served>>,
+    /// Serves running, in all and per peer.
+    serving_total: usize,
+    serving_by_peer: HashMap<DeviceId, usize>,
+    /// Serves granted since start (test helper).
+    serves_started: usize,
+    /// The received offer with on-demand parts last placed (see [`RemoteOffer`]).
+    remote: Option<RemoteOffer>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl State {
@@ -783,6 +981,10 @@ impl State {
     }
 
     async fn shutdown(&mut self) {
+        // Downloads stop and pastes waiting for them fail at once (a render blocked
+        // on the clipboard thread would otherwise hold up the final clear).
+        self.remote = None;
+        self.served = None;
         self.close_all(0);
         self.window = None;
         self.transport.close();
@@ -791,7 +993,23 @@ impl State {
         self.discovery = None;
         self.tasks.shutdown().await;
         self.expire_received_text().await;
+        self.clear_unrendered().await;
         tracing::info!(id = %self.me.short(), "node stopped");
+    }
+
+    /// Received on-demand parts never pasted cannot be rendered once we are gone:
+    /// the clipboard is emptied if it still holds them (bounded).
+    async fn clear_unrendered(&mut self) {
+        let cb = Arc::clone(&self.clipboard);
+        let clear = tokio::task::spawn_blocking(move || cb.clear_unrendered());
+        match tokio::time::timeout(FINAL_CLEAR_TIMEOUT, clear).await {
+            Ok(Ok(Ok(cleared))) => tracing::debug!(cleared, "unrendered formats handled"),
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear unrendered formats")
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "clipboard clear task failed"),
+            Err(_) => tracing::warn!("clearing unrendered formats at shutdown timed out"),
+        }
     }
 
     /// Received text still on the clipboard would never expire once we are gone:
@@ -873,7 +1091,39 @@ impl State {
             } => {
                 let _ = reply.send(result.and_then(|entries| self.finish_join(addr, entries)));
             }
+            Msg::FetchRequest {
+                peer,
+                gen,
+                request,
+                reply,
+            } => self.on_fetch_request(peer, gen, &request, reply),
+            Msg::ServeDone { peer } => {
+                self.serving_total = self.serving_total.saturating_sub(1);
+                if let Some(n) = self.serving_by_peer.get_mut(&peer) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        self.serving_by_peer.remove(&peer);
+                    }
+                }
+            }
+            Msg::Render { offer, kind, reply } => self.on_render(offer, kind, reply),
+            Msg::DownloadDone {
+                offer,
+                kind,
+                result,
+            } => self.on_download_done(offer, kind, result),
+            Msg::OversizedOffer { peer, gen } => {
+                if self.is_live(peer, gen) && self.membership.is_active(&peer) {
+                    self.emit(NodeEvent::Skipped(SkipReason::Malformed(peer)));
+                }
+            }
         }
+    }
+
+    /// `gen` is the connection in use for `peer`, or one of its standby connections.
+    fn is_live(&self, peer: DeviceId, gen: u64) -> bool {
+        self.peers.get(&peer).is_some_and(|c| c.gen == gen)
+            || self.standby.get(&gen).is_some_and(|c| c.peer == peer)
     }
 
     fn on_command(&mut self, cmd: Cmd) {
@@ -918,6 +1168,10 @@ impl State {
                     + self.verifying.values().filter(|c| c.peer == peer).count();
                 let _ = reply.send(count);
             }
+            #[cfg(feature = "test-util")]
+            Cmd::ServesStarted(reply) => {
+                let _ = reply.send(self.serves_started);
+            }
             // Handled by `run`.
             Cmd::Shutdown(reply) => {
                 let _ = reply.send(());
@@ -929,6 +1183,19 @@ impl State {
 
     fn feed(&mut self, input: SyncInput) {
         let effects = self.engine.handle(input, Instant::now(), now_ms());
+        if let Some(keep) = self.purge_for(&effects) {
+            self.spawn_purge(keep);
+            // The clipboard no longer holds the remote offer: what was downloaded for
+            // it is let go (a download still running serves a paste in progress).
+            let running = |s: &Slot| matches!(s, Slot::Running { .. });
+            if self
+                .remote
+                .as_ref()
+                .is_some_and(|r| !running(&r.files) && !running(&r.image))
+            {
+                self.remote = None;
+            }
+        }
         for effect in effects {
             match effect {
                 SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
@@ -953,23 +1220,322 @@ impl State {
                     let _ = self.clip_tx.send(ClipOp::ExpireText(offer));
                 }
                 SyncEffect::Notify(reason) => self.emit(NodeEvent::Skipped(reason)),
-                // Serving and on-demand writes come with Task 8: dropped for now.
                 SyncEffect::Serve(served) => {
-                    tracing::debug!(?served, "on-demand serving not implemented yet");
+                    tracing::debug!(?served, "serving our offer on demand");
+                    self.served = Some(Arc::new(served));
                 }
-                SyncEffect::StopServing => {
-                    tracing::debug!("stop serving (nothing served yet)");
-                }
-                SyncEffect::WriteOnDemand { offer, parts, .. } => {
-                    tracing::debug!(?parts, "on-demand write not implemented yet");
-                    // Never written: the engine must not keep holding local copies.
-                    self.feed(SyncInput::WriteFailed {
-                        offer,
-                        outcome_unknown: false,
-                    });
+                SyncEffect::StopServing => self.served = None,
+                SyncEffect::WriteOnDemand {
+                    offer,
+                    from,
+                    content,
+                    parts,
+                } => self.place_on_demand(offer, from, content, parts),
+            }
+        }
+    }
+
+    // --- Files and large images ---
+
+    /// Which purge the first effect of a batch calls for: a new local broadcast
+    /// keeps nothing but the received folder its files come from (F13: the user
+    /// re-copied received files; several such folders: no purge this time); a new
+    /// remote placement keeps its own folder. `None`: no purge.
+    fn purge_for(&self, effects: &[SyncEffect]) -> Option<Option<OfferId>> {
+        let first = effects.iter().find(|e| {
+            matches!(
+                e,
+                SyncEffect::Broadcast(_)
+                    | SyncEffect::Write { .. }
+                    | SyncEffect::WriteOnDemand { .. }
+            )
+        })?;
+        match first {
+            SyncEffect::Write { offer, .. } | SyncEffect::WriteOnDemand { offer, .. } => {
+                Some(Some(*offer))
+            }
+            _ => {
+                let mut held: Vec<OfferId> = effects
+                    .iter()
+                    .filter_map(|e| match e {
+                        SyncEffect::Serve(Served {
+                            files: Some(files), ..
+                        }) => Some(files),
+                        _ => None,
+                    })
+                    .flat_map(|files| files.sources.iter())
+                    .filter_map(|s| received_offer_of(&self.recus, &s.path))
+                    .collect();
+                held.sort_by_key(|o| o.0);
+                held.dedup();
+                match held[..] {
+                    [] => Some(None),
+                    [one] => Some(Some(one)),
+                    _ => None,
                 }
             }
         }
+    }
+
+    /// Removes every received folder but `keep`'s, on the blocking pool.
+    fn spawn_purge(&mut self, keep: Option<OfferId>) {
+        let root = self.recus.clone();
+        self.tasks.spawn(async move {
+            match tokio::task::spawn_blocking(move || purge_except(&root, keep)).await {
+                Ok(removed) => tracing::debug!(removed, "received folders purged"),
+                Err(e) => tracing::warn!(error = %e, "purge task failed"),
+            }
+        });
+    }
+
+    /// A fetch stream's request: what to serve, decided from our own state only.
+    fn on_fetch_request(
+        &mut self,
+        peer: DeviceId,
+        gen: u64,
+        request: &FetchRequest,
+        reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
+    ) {
+        let member = self.is_live(peer, gen) && self.membership.is_active(&peer);
+        let decision = decide_fetch(
+            member,
+            self.served.as_deref(),
+            request,
+            self.serving_total,
+            self.serving_by_peer.get(&peer).copied().unwrap_or(0),
+        );
+        let answer = decision.map(|job| {
+            self.serving_total += 1;
+            *self.serving_by_peer.entry(peer).or_default() += 1;
+            self.serves_started += 1;
+            let guard = ServeGuard {
+                tx: self.msg_tx.clone(),
+                peer,
+            };
+            (job, guard)
+        });
+        if let Err(status) = &answer {
+            tracing::debug!(peer = %peer.short(), ?status, "fetch refused");
+        }
+        // A stream gone meanwhile drops the guard with the answer: the slot is freed.
+        let _ = reply.send(answer);
+    }
+
+    /// Places a received offer with on-demand parts: `differe` writes it with
+    /// delayed formats rendered through [`NodeRender`]; `immediat` downloads every
+    /// part at once and writes only when all are there (nothing on a failure).
+    fn place_on_demand(
+        &mut self,
+        offer: OfferId,
+        from: DeviceId,
+        content: ClipboardContent,
+        parts: RemoteParts,
+    ) {
+        let immediate = self.config.file_transfer == FileTransfer::Immediat;
+        let (files, image) = (parts.files.is_some(), parts.image.is_some());
+        // The previous remote offer's downloads stop here (see `RemoteOffer::drop`).
+        self.remote = Some(RemoteOffer {
+            offer,
+            from,
+            parts,
+            immediate,
+            content: None,
+            files: Slot::Idle,
+            image: Slot::Idle,
+        });
+        if !immediate {
+            let render = Arc::new(NodeRender {
+                tx: self.msg_tx.clone(),
+            });
+            let op = ClipOp::WriteOnDemand(
+                offer,
+                content,
+                OnDemand::Deferred {
+                    files,
+                    image,
+                    render,
+                },
+            );
+            if self.clip_tx.send(op).is_err() {
+                self.feed(SyncInput::WriteFailed {
+                    offer,
+                    outcome_unknown: false,
+                });
+            }
+            return;
+        }
+        if let Some(remote) = self.remote.as_mut() {
+            remote.content = Some(content);
+        }
+        for kind in [RenderKind::Files, RenderKind::Image] {
+            let offered = self.remote.as_ref().is_some_and(|r| r.offers(kind));
+            if offered {
+                if let Err(failure) = self.start_download(kind, IMMEDIATE_DEADLINE) {
+                    self.transfer_failed(failure);
+                    self.remote = None;
+                    break;
+                }
+            }
+        }
+        // Nothing is written until the downloads end: the engine must not hold local
+        // copies meanwhile (a copy made now replaces this offer, which then is not
+        // written at all, see `finish_immediate`).
+        self.feed(SyncInput::WriteFailed {
+            offer,
+            outcome_unknown: false,
+        });
+    }
+
+    /// Starts downloading `kind` of the remote offer from its source (which must be
+    /// connected, else `SourceGone`).
+    fn start_download(&mut self, kind: RenderKind, deadline: Duration) -> Result<(), FetchFailure> {
+        let remote = self.remote.as_ref().ok_or(FetchFailure::SourceGone)?;
+        let conn = self
+            .peers
+            .get(&remote.from)
+            .map(|c| c.conn.clone())
+            .ok_or(FetchFailure::SourceGone)?;
+        let (offer, manifest, image) =
+            (remote.offer, remote.parts.files.clone(), remote.parts.image);
+        let root = self.recus.clone();
+        let tx = self.msg_tx.clone();
+        let abort = self.tasks.spawn(async move {
+            let download = async {
+                match kind {
+                    RenderKind::Files => {
+                        let manifest = manifest.ok_or(FetchFailure::SourceGone)?;
+                        // Any failure removes the offer folder (`fetch_files_on`); on
+                        // the deadline its `OfferDir` is dropped, which moves the
+                        // folder aside at once and removes it on the blocking pool.
+                        fetch_files(&conn, offer, &manifest, &root)
+                            .await
+                            .map(Rendered::Files)
+                    }
+                    RenderKind::Image => {
+                        let image = image.ok_or(FetchFailure::SourceGone)?;
+                        fetch_image(&conn, offer, &image).await.map(Rendered::Png)
+                    }
+                }
+            };
+            let result = tokio::time::timeout(deadline, download)
+                .await
+                .unwrap_or(Err(FetchFailure::Timeout));
+            let _ = tx.send(Msg::DownloadDone {
+                offer,
+                kind,
+                result,
+            });
+        });
+        if let Some(remote) = self.remote.as_mut() {
+            *remote.slot(kind) = Slot::Running {
+                waiters: Vec::new(),
+                abort,
+            };
+        }
+        Ok(())
+    }
+
+    fn transfer_failed(&self, failure: FetchFailure) {
+        tracing::info!(?failure, "transfer failed");
+        self.emit(NodeEvent::TransferFailed(failure));
+    }
+
+    /// A paste asks for `kind` of `offer` (differe).
+    fn on_render(
+        &mut self,
+        offer: OfferId,
+        kind: RenderKind,
+        reply: std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>,
+    ) {
+        let Some(remote) = self
+            .remote
+            .as_mut()
+            .filter(|r| r.offer == offer && !r.immediate && r.offers(kind))
+        else {
+            let _ = reply.send(Err(FetchFailure::SourceGone));
+            return;
+        };
+        match remote.slot(kind) {
+            Slot::Done(rendered) => {
+                let _ = reply.send(Ok(rendered.clone()));
+            }
+            Slot::Running { waiters, .. } => waiters.push(reply),
+            Slot::Idle => match self.start_download(kind, DOWNLOAD_DEADLINE) {
+                Ok(()) => {
+                    if let Some(Slot::Running { waiters, .. }) =
+                        self.remote.as_mut().map(|r| r.slot(kind))
+                    {
+                        waiters.push(reply);
+                    }
+                }
+                Err(failure) => {
+                    self.transfer_failed(failure);
+                    let _ = reply.send(Err(failure));
+                }
+            },
+        }
+    }
+
+    fn on_download_done(
+        &mut self,
+        offer: OfferId,
+        kind: RenderKind,
+        result: Result<Rendered, FetchFailure>,
+    ) {
+        let Some(remote) = self.remote.as_mut().filter(|r| r.offer == offer) else {
+            return; // replaced meanwhile (its downloads were aborted)
+        };
+        let slot = remote.slot(kind);
+        let Slot::Running { waiters, .. } = std::mem::replace(slot, Slot::Idle) else {
+            return;
+        };
+        if let Ok(rendered) = &result {
+            *slot = Slot::Done(rendered.clone());
+        }
+        for w in waiters {
+            let _ = w.send(result.clone());
+        }
+        let immediate = remote.immediate;
+        match result {
+            Err(failure) => {
+                // Back to `Idle` (differe: the next paste tries again); immediat
+                // writes nothing.
+                self.transfer_failed(failure);
+                if immediate {
+                    self.remote = None;
+                }
+            }
+            Ok(_) if immediate => self.finish_immediate(),
+            Ok(_) => {}
+        }
+    }
+
+    /// `immediat`: once every part is there, writes the offer, unless something
+    /// else replaced it meanwhile. Files go through `write_remote_on_demand`; an
+    /// image is written as the offer's PNG (F8; files never come with anything else).
+    fn finish_immediate(&mut self) {
+        let Some(remote) = self.remote.as_mut().filter(|r| r.immediate && r.complete()) else {
+            return;
+        };
+        let Some(mut content) = remote.content.take() else {
+            return; // already written
+        };
+        let offer = remote.offer;
+        let op = match (&remote.files, &remote.image) {
+            (Slot::Done(Rendered::Files(paths)), _) => {
+                ClipOp::WriteOnDemand(offer, content, OnDemand::Files(paths.clone()))
+            }
+            (_, Slot::Done(Rendered::Png(png))) => {
+                content.png = Some(png.to_vec());
+                ClipOp::Write(offer, content)
+            }
+            _ => return,
+        };
+        if self.engine.live_remote_offer() != Some(offer) {
+            tracing::debug!("downloaded offer replaced meanwhile: not written");
+            return;
+        }
+        let _ = self.clip_tx.send(op);
     }
 
     // --- Membership ---
@@ -1013,21 +1579,13 @@ impl State {
         self.send_to_peers(except, |_| Some(env.clone()));
     }
 
-    /// Sends a local offer: in full to peers at `RICH_FORMATS_MINOR` or above, its
-    /// text only to older ones (nothing when it has no text).
+    /// Sends a local offer to each peer as its protocol version may receive it
+    /// ([`offer_for_minor`]; nothing when no part is left for it).
     fn broadcast_offer(&mut self, offer: Offer) {
-        let legacy = downgrade_offer(&offer).map(|o| Envelope {
-            body: Some(Body::Offer(o)),
-        });
-        let full = Envelope {
-            body: Some(Body::Offer(offer)),
-        };
         self.send_to_peers(None, |conn| {
-            if conn.proto_minor >= RICH_FORMATS_MINOR {
-                Some(full.clone())
-            } else {
-                legacy.clone()
-            }
+            offer_for_minor(&offer, conn.proto_minor).map(|o| Envelope {
+                body: Some(Body::Offer(o)),
+            })
         });
     }
 
@@ -1055,6 +1613,7 @@ impl State {
     fn drop_slow(&mut self, peer: DeviceId) {
         if let Some(c) = self.peers.remove(&peer) {
             tracing::warn!(peer = %peer.short(), queued = OUT_CAPACITY, "peer too slow, connection closed");
+            c.abort_serves();
             c.conn.close(CLOSE_SLOW.into(), b"too slow");
             self.promote_or_disconnect(peer);
         }
@@ -1464,13 +2023,13 @@ impl State {
             let _ = tx.try_send(self.hello());
         }
         let admitted = Arc::new(AtomicBool::new(authorized));
+        let serves = Arc::new(Mutex::new(ServeTasks::new()));
         self.tasks.spawn(run_conn(
-            conn.clone(),
-            peer,
-            gen,
+            (conn.clone(), peer, gen),
             (!authorized, Arc::clone(&admitted)),
             (rx, close_rx),
             self.msg_tx.clone(),
+            Arc::clone(&serves),
         ));
         self.pending.insert(
             gen,
@@ -1485,6 +2044,7 @@ impl State {
                 authorized,
                 admitted,
                 proto_minor: 0,
+                serves,
             },
         );
     }
@@ -1520,6 +2080,14 @@ impl State {
                 self.on_membership(peer, sync.entries);
                 return;
             }
+            // Fetch messages belong on fetch streams: ignored on the control stream.
+            if matches!(
+                env.body,
+                Some(Body::FetchRequest(_)) | Some(Body::FetchResponse(_))
+            ) {
+                tracing::debug!(peer = %peer.short(), "fetch message on the control stream ignored");
+                return;
+            }
             let Some(mut info) = self.pending.remove(&gen) else {
                 return;
             };
@@ -1546,9 +2114,7 @@ impl State {
             }
             return;
         }
-        let live = self.peers.get(&peer).is_some_and(|c| c.gen == gen)
-            || self.standby.get(&gen).is_some_and(|c| c.peer == peer);
-        if !live {
+        if !self.is_live(peer, gen) {
             return; // Stale connection (replaced or closed).
         }
         match env.body {
@@ -1605,14 +2171,18 @@ impl State {
 
     fn on_conn_closed(&mut self, peer: DeviceId, gen: u64) {
         self.early_frames.remove(&gen);
-        if self.pending.remove(&gen).is_some()
-            || self.standby.remove(&gen).is_some()
-            || self.verifying.remove(&gen).is_some()
-        {
+        let other = self
+            .pending
+            .remove(&gen)
+            .or_else(|| self.standby.remove(&gen))
+            .or_else(|| self.verifying.remove(&gen));
+        if let Some(c) = other {
+            c.abort_serves();
             return;
         }
         if self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
             if let Some(c) = self.peers.remove(&peer) {
+                c.abort_serves();
                 c.conn.close(0u32.into(), b"");
             }
             self.promote_or_disconnect(peer);
@@ -1626,12 +2196,15 @@ impl State {
         for map in [&mut self.pending, &mut self.standby, &mut self.verifying] {
             map.retain(|_, c| {
                 if c.peer == peer {
+                    c.abort_serves();
                     c.conn.close(code.into(), b"");
                 }
                 c.peer != peer
             });
         }
         if let Some(c) = self.peers.remove(&peer) {
+            // A revoked peer's transfers stop now, not when the close is flushed.
+            c.abort_serves();
             c.close_flushed(Some(last.clone()), code, &mut self.tasks);
             self.emit(NodeEvent::PeerDisconnected(peer));
         }
@@ -1644,11 +2217,13 @@ impl State {
             .chain(self.standby.drain())
             .chain(self.verifying.drain())
         {
+            c.abort_serves();
             c.conn.close(code.into(), b"");
         }
         self.early_frames.clear();
         let peers: Vec<_> = self.peers.drain().collect();
         for (id, c) in peers {
+            c.abort_serves();
             c.conn.close(code.into(), b"");
             self.emit(NodeEvent::PeerDisconnected(id));
         }
@@ -2037,34 +2612,23 @@ async fn clipboard_worker(
         while let Ok(more) = ops.try_recv() {
             queued.push_back(more);
         }
-        if matches!(op, ClipOp::Write(..)) && queued.iter().any(|o| matches!(o, ClipOp::Write(..)))
-        {
+        let is_write = |o: &ClipOp| matches!(o, ClipOp::Write(..) | ClipOp::WriteOnDemand(..));
+        if is_write(&op) && queued.iter().any(is_write) {
             continue;
         }
         let cb = Arc::clone(&clipboard);
         match op {
             ClipOp::Write(offer, content) => {
-                match tokio::task::spawn_blocking(move || cb.write_remote(offer, &content)).await {
-                    Ok(Ok(seq)) => {
-                        let _ = tx.send(Msg::WriteDone { offer, seq });
-                    }
-                    // TimedOut means "outcome unknown"; either way the engine stops
-                    // holding local snapshots for this write.
-                    Ok(Err(e)) => {
-                        tracing::warn!(kind = ?e.kind(), error = %e, "clipboard write failed");
-                        let _ = tx.send(Msg::WriteFailed {
-                            offer,
-                            outcome_unknown: e.kind() == io::ErrorKind::TimedOut,
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "clipboard write task failed");
-                        let _ = tx.send(Msg::WriteFailed {
-                            offer,
-                            outcome_unknown: true,
-                        });
-                    }
-                }
+                let written =
+                    tokio::task::spawn_blocking(move || cb.write_remote(offer, &content)).await;
+                report_write(&tx, offer, written);
+            }
+            ClipOp::WriteOnDemand(offer, content, on_demand) => {
+                let written = tokio::task::spawn_blocking(move || {
+                    cb.write_remote_on_demand(offer, &content, on_demand)
+                })
+                .await;
+                report_write(&tx, offer, written);
             }
             ClipOp::ExpireText(offer) => {
                 match tokio::task::spawn_blocking(move || cb.expire_text_if_origin(offer)).await {
@@ -2080,23 +2644,322 @@ async fn clipboard_worker(
     }
 }
 
+/// Reports a clipboard write to the central task.
+fn report_write(
+    tx: &mpsc::UnboundedSender<Msg>,
+    offer: OfferId,
+    written: Result<io::Result<u32>, tokio::task::JoinError>,
+) {
+    match written {
+        Ok(Ok(seq)) => {
+            let _ = tx.send(Msg::WriteDone { offer, seq });
+        }
+        // TimedOut means "outcome unknown"; either way the engine stops
+        // holding local snapshots for this write.
+        Ok(Err(e)) => {
+            tracing::warn!(kind = ?e.kind(), error = %e, "clipboard write failed");
+            let _ = tx.send(Msg::WriteFailed {
+                offer,
+                outcome_unknown: e.kind() == io::ErrorKind::TimedOut,
+            });
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "clipboard write task failed");
+            let _ = tx.send(Msg::WriteFailed {
+                offer,
+                outcome_unknown: true,
+            });
+        }
+    }
+}
+
+/// Every `PURGE_INTERVAL` (the first at start), removes received folders older
+/// than `SWEEP_AGE`, on the blocking pool.
+async fn sweep_received(root: PathBuf) {
+    let mut tick = tokio::time::interval(PURGE_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let root = root.clone();
+        let swept = tokio::task::spawn_blocking(move || {
+            purge_older_than(&root, SystemTime::now(), SWEEP_AGE)
+        })
+        .await;
+        match swept {
+            Ok(removed) => tracing::debug!(removed, "old received folders swept"),
+            Err(e) => tracing::warn!(error = %e, "sweep task failed"),
+        }
+    }
+}
+
+/// The received offer whose folder (`<root>\<offer hex>\...`) holds `path`, if any.
+/// `root` is absolute; components compare without ASCII case, as Windows does.
+fn received_offer_of(root: &Path, path: &Path) -> Option<OfferId> {
+    let mut parts = path.components();
+    for r in root.components() {
+        let p = parts.next()?;
+        if !r.as_os_str().eq_ignore_ascii_case(p.as_os_str()) {
+            return None;
+        }
+    }
+    let Some(Component::Normal(name)) = parts.next() else {
+        return None;
+    };
+    let name = name.to_str()?;
+    if name.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(name.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    // Only the spelling `offer_dir_name` makes (lowercase hex) is an offer folder.
+    (crate::transfer::receive::offer_dir_name(OfferId(id)) == name).then_some(OfferId(id))
+}
+
+/// What a fetch request gets, decided by the node alone: only from our own current
+/// offer (`served`), for an authenticated active member on its live connection
+/// (`member`), for an item we captured; else `Gone` (`BadRequest` for a malformed
+/// request or a file index out of range). Within the caps, else `Busy`.
+fn decide_fetch(
+    member: bool,
+    served: Option<&Served>,
+    request: &FetchRequest,
+    total: usize,
+    of_peer: usize,
+) -> Result<ServeJob, FetchStatus> {
+    if !member {
+        return Err(FetchStatus::Gone);
+    }
+    let (offer, wanted) = parse_request(request)?;
+    let served = served
+        .filter(|s| s.offer == offer)
+        .ok_or(FetchStatus::Gone)?;
+    let job = match wanted {
+        Wanted::AllFiles => ServeJob::AllFiles(served.files.clone().ok_or(FetchStatus::Gone)?),
+        Wanted::File(i) => {
+            let files = served.files.clone().ok_or(FetchStatus::Gone)?;
+            if i >= files.sources.len() {
+                return Err(FetchStatus::BadRequest);
+            }
+            ServeJob::File(files, i)
+        }
+        Wanted::Image => ServeJob::Image(served.png.clone().ok_or(FetchStatus::Gone)?),
+    };
+    if total >= MAX_SERVES || of_peer >= MAX_SERVES_PER_PEER {
+        return Err(FetchStatus::Busy);
+    }
+    Ok(job)
+}
+
+/// Accepts the peer's fetch streams (after its control stream) for as long as the
+/// connection lives; each is handled in `serves`, at most
+/// `MAX_FETCH_STREAMS_PER_CONN` at a time (a stream past it is reset at once).
+async fn accept_fetches(
+    conn: &Connection,
+    peer: DeviceId,
+    gen: u64,
+    tx: &mpsc::UnboundedSender<Msg>,
+    serves: &Mutex<ServeTasks>,
+) -> Infallible {
+    loop {
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            // Closed: the control stream ends too and decides.
+            loop {
+                std::future::pending::<()>().await;
+            }
+        };
+        let mut tasks = lock(serves);
+        if tasks.len() >= MAX_FETCH_STREAMS_PER_CONN {
+            tracing::debug!(peer = %peer.short(), "too many fetch streams, one reset");
+            let _ = send.reset(RESET_CODE.into());
+            let _ = recv.stop(RESET_CODE.into());
+            continue;
+        }
+        tasks.spawn(serve_fetch(send, recv, peer, gen, tx.clone()));
+    }
+}
+
+/// One fetch stream: reads its request (within `REQUEST_TIMEOUT`, else the stream is
+/// dropped), asks the central task, then serves (`serve_stream`: bounded by
+/// `IMMEDIATE_DEADLINE`, reset on error or abort) or refuses with a status.
+async fn serve_fetch(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    peer: DeviceId,
+    gen: u64,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    let _ = send.set_priority(FETCH_PRIORITY);
+    let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut recv)).await {
+        Ok(Ok(request)) => request,
+        Ok(Err(e)) => {
+            tracing::debug!(peer = %peer.short(), error = %e, "unusable fetch request");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(peer = %peer.short(), "no fetch request in time");
+            return;
+        }
+    };
+    drop(recv);
+    let (reply, answer) = oneshot::channel();
+    let asked = Msg::FetchRequest {
+        peer,
+        gen,
+        request,
+        reply,
+    };
+    if tx.send(asked).is_err() {
+        return;
+    }
+    match answer.await {
+        Ok(Ok((job, _guard))) => {
+            if let Err(e) = serve_stream(send, job, IMMEDIATE_DEADLINE).await {
+                tracing::debug!(peer = %peer.short(), kind = ?e.kind(), "serve ended early");
+            }
+        }
+        Ok(Err(status)) => {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, refuse(&mut send, status)).await;
+        }
+        Err(_) => {}
+    }
+}
+
+/// Wire pre-scan of a control frame before it is decoded (decode amplification):
+/// an `Offer` whose `files` list holds more than `MAX_ENTRIES` entries, or an entry
+/// of more than `MAX_DEPTH` path components, is refused (`false`) without
+/// allocating them (each 2-byte wire entry would cost a decoded struct). Anything
+/// it cannot parse is left to the decoder (`true`).
+fn file_list_within_caps(payload: &[u8]) -> bool {
+    /// Calls `f(field, wire_type, value)` for each field of `msg`, `value` being the
+    /// bytes of a length-delimited field (else empty). `None` on a parse error.
+    fn fields(msg: &[u8], mut f: impl FnMut(u64, u8, &[u8]) -> bool) -> Option<bool> {
+        let mut pos = 0;
+        while pos < msg.len() {
+            let key = varint(msg, &mut pos)?;
+            let (field, wire) = (key >> 3, (key & 7) as u8);
+            let value: &[u8] = match wire {
+                0 => {
+                    varint(msg, &mut pos)?;
+                    &[]
+                }
+                1 => {
+                    pos = pos.checked_add(8).filter(|p| *p <= msg.len())?;
+                    &[]
+                }
+                2 => {
+                    let len = usize::try_from(varint(msg, &mut pos)?).ok()?;
+                    let end = pos.checked_add(len).filter(|e| *e <= msg.len())?;
+                    let v = &msg[pos..end];
+                    pos = end;
+                    v
+                }
+                5 => {
+                    pos = pos.checked_add(4).filter(|p| *p <= msg.len())?;
+                    &[]
+                }
+                _ => return None,
+            };
+            if !f(field, wire, value) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+    fn varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = *buf.get(*pos)?;
+            *pos += 1;
+            value |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    // Envelope.offer = 3, Offer.files = 7, FileList.entries = 1, FileEntry.path = 1
+    // (length-delimited; repeated message occurrences merge, so they add up).
+    let mut entries = 0usize;
+    fields(payload, |field, wire, envelope_field| {
+        field != 3
+            || wire != 2
+            || fields(envelope_field, |field, wire, offer_field| {
+                field != 7
+                    || wire != 2
+                    || fields(offer_field, |field, wire, entry| {
+                        if field != 1 || wire != 2 {
+                            return true;
+                        }
+                        entries += 1;
+                        let mut depth = 0usize;
+                        let ok = fields(entry, |field, _, _| {
+                            depth += usize::from(field == 1);
+                            depth <= MAX_DEPTH
+                        });
+                        entries <= MAX_ENTRIES && ok != Some(false)
+                    }) != Some(false)
+            }) != Some(false)
+    }) != Some(false)
+}
+
+/// Reads one control frame whose size limit is `limit(announced length)`, then
+/// pre-scans it ([`file_list_within_caps`]) before decoding: `Ok(None)` for an
+/// offer refused by the pre-scan (the stream stays in step).
+async fn read_control_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+    limit: impl FnOnce(usize) -> usize,
+) -> Result<Option<Envelope>, FrameError> {
+    let mut len_buf = [0u8; 4];
+    let mut got = 0;
+    while got < len_buf.len() {
+        let n = r.read(&mut len_buf[got..]).await?;
+        if n == 0 {
+            // A clean EOF only at a frame boundary; a cut length prefix is an error.
+            return Err(if got == 0 {
+                FrameError::Closed
+            } else {
+                FrameError::Io(io::ErrorKind::UnexpectedEof.into())
+            });
+        }
+        got += n;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > limit(len).min(smg_proto::MAX_FRAME_LEN) {
+        return Err(FrameError::TooLarge(len));
+    }
+    // Grows as data arrives: a large announced length allocates nothing up front.
+    let mut payload = Vec::new();
+    let read = r.take(len as u64).read_to_end(&mut payload).await?;
+    if read < len {
+        return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
+    }
+    if !file_list_within_caps(&payload) {
+        return Ok(None);
+    }
+    Ok(Some(Envelope::decode(payload.as_slice())?))
+}
+
 /// I/O of one connection. Each side writes on a stream it opens itself, lazily on
 /// its first frame (so nothing at all reaches a peer we have not accepted), and
-/// reads the one stream the peer opens. Frames are read in one future and written
+/// reads the one stream the peer opens; streams the peer opens after it are fetch
+/// streams (see [`accept_fetches`]). Frames are read in one future and written
 /// from `out` in another. `presentation`: the peer is unknown and its first frame
 /// (its log) is bounded by `PRESENTATION_TIMEOUT` and `MAX_PRESENTATION_BYTES`.
 async fn run_conn(
-    conn: Connection,
-    peer: DeviceId,
-    gen: u64,
+    (conn, peer, gen): (Connection, DeviceId, u64),
     (presentation, admitted): (bool, Arc<AtomicBool>),
     out: (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
     tx: mpsc::UnboundedSender<Msg>,
+    serves: Arc<Mutex<ServeTasks>>,
 ) {
     tokio::join!(
-        read_loop(&conn, peer, gen, (presentation, &admitted), &tx),
+        read_loop(&conn, peer, gen, (presentation, &admitted), &tx, &serves),
         write_loop(&conn, out)
     );
+    // However the connection ended, its serves stop with it.
+    lock(&serves).abort_all();
 }
 
 async fn read_loop(
@@ -2105,19 +2968,23 @@ async fn read_loop(
     gen: u64,
     presentation: (bool, &AtomicBool),
     tx: &mpsc::UnboundedSender<Msg>,
+    serves: &Mutex<ServeTasks>,
 ) {
-    let code = read_frames(conn, peer, gen, presentation, tx).await;
+    let code = read_frames(conn, peer, gen, presentation, tx, serves).await;
     conn.close(code.into(), b"");
     let _ = tx.send(Msg::ConnClosed { peer, gen });
 }
 
-/// Forwards the peer's frames until its stream ends; returns the close code.
+/// Forwards the peer's frames until its stream ends; returns the close code. Once
+/// the control stream is there, the peer's later streams are accepted as fetch
+/// streams alongside.
 async fn read_frames(
     conn: &Connection,
     peer: DeviceId,
     gen: u64,
     (presentation, admitted): (bool, &AtomicBool),
     tx: &mpsc::UnboundedSender<Msg>,
+    serves: &Mutex<ServeTasks>,
 ) -> u32 {
     let (first_wait, first_max, refused) = if presentation {
         (
@@ -2131,11 +2998,11 @@ async fn read_frames(
     let first = tokio::time::timeout(first_wait, async {
         // The send half of the peer's stream is unused: we answer on our own stream.
         let (_unused, mut recv) = conn.accept_bi().await.ok()?;
-        let frame = read_frame_max(&mut recv, first_max).await;
+        let frame = read_control_frame(&mut recv, |_| first_max).await;
         Some((recv, frame))
     })
     .await;
-    let (mut recv, mut frame) = match first {
+    let (recv, frame) = match first {
         Ok(Some(first)) => first,
         Ok(None) => return 0,
         Err(_) => {
@@ -2143,18 +3010,42 @@ async fn read_frames(
             return refused;
         }
     };
-    if presentation && frame.is_err() {
+    if presentation && !matches!(frame, Ok(Some(_))) {
         tracing::debug!(peer = %peer.short(), "unusable presentation");
         return refused;
     }
+    let control = control_frames(recv, frame, peer, gen, (presentation, admitted), tx);
+    tokio::select! {
+        code = control => code,
+        never = accept_fetches(conn, peer, gen, tx, serves) => match never {},
+    }
+}
+
+/// The control stream after its first frame (`frame`): forwards each frame until
+/// the stream ends; returns the close code.
+async fn control_frames(
+    mut recv: quinn::RecvStream,
+    mut frame: Result<Option<Envelope>, FrameError>,
+    peer: DeviceId,
+    gen: u64,
+    (presentation, admitted): (bool, &AtomicBool),
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> u32 {
+    let refused = if presentation { CLOSE_NOT_MEMBER } else { 0 };
     // Until its `Hello`, the peer is bounded by `HELLO_TIMEOUT`.
     let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
     let mut hello_seen = false;
     loop {
         match frame {
-            Ok(env) => {
+            Ok(Some(env)) => {
                 hello_seen |= matches!(env.body, Some(Body::Hello(_)));
                 if tx.send(Msg::Frame { peer, gen, env }).is_err() {
+                    return 0;
+                }
+            }
+            Ok(None) => {
+                tracing::debug!(peer = %peer.short(), "offer over the file caps dropped unread");
+                if tx.send(Msg::OversizedOffer { peer, gen }).is_err() {
                     return 0;
                 }
             }
@@ -2190,12 +3081,13 @@ async fn read_frames(
 /// Reads one frame whose size limit is decided when its length prefix has
 /// arrived, from `admitted` at that moment: a large frame sent right after
 /// the peer was accepted is not refused because the limit was read earlier.
+/// `Ok(None)`: an offer refused by the pre-scan (see [`read_control_frame`]).
 async fn read_frame_admitted<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
     presentation: bool,
     admitted: &AtomicBool,
-) -> Result<Envelope, FrameError> {
-    smg_proto::read_frame_with(r, |_| {
+) -> Result<Option<Envelope>, FrameError> {
+    read_control_frame(r, |_| {
         next_frame_limit(presentation, admitted.load(Ordering::SeqCst))
     })
     .await
@@ -2611,7 +3503,7 @@ mod tests {
         tokio::task::yield_now().await;
         admitted.store(true, Ordering::SeqCst);
         write_frame(&mut a, &big).await.unwrap();
-        assert_eq!(reader.await.unwrap().unwrap(), big);
+        assert_eq!(reader.await.unwrap().unwrap(), Some(big));
         // Clean EOF at a frame boundary.
         let (a, mut b) = tokio::io::duplex(64);
         drop(a);
@@ -2699,6 +3591,216 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn file_offer_frame(entries: usize, depth: usize) -> Vec<u8> {
+        use smg_proto::v1::{FileEntry, FileList};
+        let entry = FileEntry {
+            path: vec!["a".to_string(); depth],
+            dir: false,
+            size: 1,
+            blake3: vec![0; 32],
+        };
+        Envelope {
+            body: Some(Body::Offer(Offer {
+                id: vec![1; 16],
+                files: Some(FileList {
+                    entries: vec![entry; entries],
+                }),
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn offers_over_the_file_caps_are_refused_before_decoding() {
+        assert!(file_list_within_caps(&file_offer_frame(MAX_ENTRIES, 1)));
+        assert!(!file_list_within_caps(&file_offer_frame(
+            MAX_ENTRIES + 1,
+            1
+        )));
+        assert!(file_list_within_caps(&file_offer_frame(1, MAX_DEPTH)));
+        assert!(!file_list_within_caps(&file_offer_frame(1, MAX_DEPTH + 1)));
+        // Two `files` occurrences merge: their entries add up.
+        let mut twice = file_offer_frame(MAX_ENTRIES / 2 + 1, 1);
+        let half = file_offer_frame(MAX_ENTRIES / 2 + 1, 1);
+        // Append the second offer's body as another Envelope.offer field.
+        twice.extend_from_slice(&half);
+        assert!(!file_list_within_caps(&twice));
+        // Anything else, or what cannot be parsed, is left to the decoder.
+        assert!(file_list_within_caps(&hello_of(10).encode_to_vec()));
+        assert!(file_list_within_caps(&[0xff, 0xff, 0xff]));
+        assert!(file_list_within_caps(&[]));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_offer_is_skipped_and_the_stream_stays_in_step() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let big = file_offer_frame(MAX_ENTRIES + 1, 1);
+        let mut framed = (big.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&big);
+        tokio::io::AsyncWriteExt::write_all(&mut a, &framed)
+            .await
+            .unwrap();
+        write_frame(&mut a, &hello_of(3)).await.unwrap();
+        let admitted = AtomicBool::new(true);
+        assert!(matches!(
+            read_frame_admitted(&mut b, false, &admitted).await,
+            Ok(None)
+        ));
+        assert_eq!(
+            read_frame_admitted(&mut b, false, &admitted).await.unwrap(),
+            Some(hello_of(3))
+        );
+    }
+
+    #[test]
+    fn received_files_are_traced_to_their_offer_folder() {
+        let root = Path::new(r"C:\Users\u\AppData\Local\ShareMyGlue\recus");
+        let hex = "0123456789abcdef0123456789abcdef";
+        let id = received_offer_of(root, &root.join(hex).join("Photos").join("a.txt"));
+        assert_eq!(
+            id.map(crate::transfer::receive::offer_dir_name),
+            Some(hex.to_string())
+        );
+        // Case-insensitive above the offer folder, as Windows compares.
+        let upper = Path::new(r"c:\USERS\u\appdata\local\sharemyglue\RECUS")
+            .join(hex)
+            .join("x");
+        assert!(received_offer_of(root, &upper).is_some());
+        for other in [
+            root.join("not-an-offer").join("x"),
+            root.join(hex.to_uppercase()).join("x"),
+            PathBuf::from(r"C:\Users\u\Documents\a.txt"),
+            root.to_path_buf(),
+        ] {
+            assert_eq!(received_offer_of(root, &other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn fetches_are_decided_from_our_own_offer_only() {
+        use smg_proto::v1::fetch_request::Item;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a"), b"aaa").unwrap();
+        let files = Arc::new(crate::transfer::source::scan(&[tmp.path().join("a")]).unwrap());
+        let offer = OfferId([7; 16]);
+        let served = Served {
+            offer,
+            files: Some(files),
+            png: None,
+            image: None,
+        };
+        let req = |id: OfferId, item| FetchRequest {
+            offer_id: id.0.to_vec(),
+            item: Some(item),
+        };
+        let all = req(offer, Item::AllFiles(true));
+        let status = |r: Result<ServeJob, FetchStatus>| r.err();
+        assert!(matches!(
+            decide_fetch(true, Some(&served), &all, 0, 0),
+            Ok(ServeJob::AllFiles(_))
+        ));
+        assert!(matches!(
+            decide_fetch(true, Some(&served), &req(offer, Item::FileIndex(0)), 0, 0),
+            Ok(ServeJob::File(_, 0))
+        ));
+        // Not an authenticated member on its live connection, nothing served, another
+        // offer, an item we did not capture: Gone.
+        assert_eq!(
+            status(decide_fetch(false, Some(&served), &all, 0, 0)),
+            Some(FetchStatus::Gone)
+        );
+        assert_eq!(
+            status(decide_fetch(true, None, &all, 0, 0)),
+            Some(FetchStatus::Gone)
+        );
+        assert_eq!(
+            status(decide_fetch(
+                true,
+                Some(&served),
+                &req(OfferId([8; 16]), Item::AllFiles(true)),
+                0,
+                0
+            )),
+            Some(FetchStatus::Gone)
+        );
+        assert_eq!(
+            status(decide_fetch(
+                true,
+                Some(&served),
+                &req(offer, Item::Image(true)),
+                0,
+                0
+            )),
+            Some(FetchStatus::Gone)
+        );
+        // A file index out of range, a malformed request: BadRequest.
+        assert_eq!(
+            status(decide_fetch(
+                true,
+                Some(&served),
+                &req(offer, Item::FileIndex(1)),
+                0,
+                0
+            )),
+            Some(FetchStatus::BadRequest)
+        );
+        let malformed = FetchRequest {
+            offer_id: vec![7; 3],
+            item: Some(Item::AllFiles(true)),
+        };
+        assert_eq!(
+            status(decide_fetch(true, Some(&served), &malformed, 0, 0)),
+            Some(FetchStatus::BadRequest)
+        );
+        // The caps: Busy.
+        assert_eq!(
+            status(decide_fetch(true, Some(&served), &all, MAX_SERVES, 0)),
+            Some(FetchStatus::Busy)
+        );
+        assert_eq!(
+            status(decide_fetch(
+                true,
+                Some(&served),
+                &all,
+                1,
+                MAX_SERVES_PER_PEER
+            )),
+            Some(FetchStatus::Busy)
+        );
+        assert!(decide_fetch(
+            true,
+            Some(&served),
+            &all,
+            MAX_SERVES - 1,
+            MAX_SERVES_PER_PEER - 1
+        )
+        .is_ok());
+        // An image we serve.
+        let image = Served {
+            offer,
+            files: None,
+            png: Some(bytes::Bytes::from_static(b"png")),
+            image: None,
+        };
+        assert!(matches!(
+            decide_fetch(true, Some(&image), &req(offer, Item::Image(true)), 0, 0),
+            Ok(ServeJob::Image(_))
+        ));
+        assert_eq!(
+            status(decide_fetch(true, Some(&image), &all, 0, 0)),
+            Some(FetchStatus::Gone)
+        );
+    }
+
+    #[test]
+    fn sweep_age_keeps_folders_under_purge_age() {
+        assert_eq!(SWEEP_AGE + PURGE_INTERVAL, PURGE_AGE);
+        assert_eq!(MAX_SERVES, 4);
+        assert_eq!(MAX_SERVES_PER_PEER, 2);
+        assert!(DOWNLOAD_DEADLINE < RENDER_TIMEOUT);
     }
 
     #[test]

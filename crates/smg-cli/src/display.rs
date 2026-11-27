@@ -4,6 +4,7 @@ use smg_core::identity::{is_unreadable_identity, DeviceId};
 use smg_core::node::{MemberStatus, NodeError, NodeEvent};
 use smg_core::pairing::PairError;
 use smg_core::sync::SkipReason;
+use smg_core::transfer::FetchFailure;
 use smg_core::transport::TransportError;
 
 use smg_core::membership::MembershipError;
@@ -89,6 +90,24 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
             "{} utilise une version incompatible de Share My Glue.",
             name(id)
         ),
+        NodeEvent::TransferFailed(failure) => transfer_failed(*failure).to_string(),
+    }
+}
+
+/// Why a paste of received files or of a large image failed.
+fn transfer_failed(failure: FetchFailure) -> &'static str {
+    match failure {
+        FetchFailure::SourceGone => {
+            "Collage impossible : la machine source n'est plus disponible ou a copié autre chose."
+        }
+        FetchFailure::Changed => {
+            "Collage impossible : les fichiers ont changé sur la machine source."
+        }
+        FetchFailure::Busy => "Collage impossible : la machine source est occupée, réessayez.",
+        FetchFailure::Timeout => "Collage impossible : le transfert a dépassé le délai.",
+        FetchFailure::NoSpace => "Collage impossible : espace disque insuffisant.",
+        FetchFailure::Corrupt => "Collage impossible : les données reçues sont invalides.",
+        FetchFailure::Io => "Collage impossible : les fichiers reçus n'ont pas pu être écrits.",
     }
 }
 
@@ -390,5 +409,45 @@ mod tests {
             describe_event(&NodeEvent::Skipped(SkipReason::FilesUnsupported), name),
             "Fichiers non partagés : lien, nom ou chemin non pris en charge, ou fichier illisible."
         );
+    }
+
+    #[test]
+    fn transfer_failures_have_their_own_message() {
+        let name = |_: &DeviceId| "pc-b".to_string();
+        for (failure, text) in [
+            (
+                FetchFailure::SourceGone,
+                "Collage impossible : la machine source n'est plus disponible ou a copié autre chose.",
+            ),
+            (
+                FetchFailure::Changed,
+                "Collage impossible : les fichiers ont changé sur la machine source.",
+            ),
+            (
+                FetchFailure::Busy,
+                "Collage impossible : la machine source est occupée, réessayez.",
+            ),
+            (
+                FetchFailure::Timeout,
+                "Collage impossible : le transfert a dépassé le délai.",
+            ),
+            (
+                FetchFailure::NoSpace,
+                "Collage impossible : espace disque insuffisant.",
+            ),
+            (
+                FetchFailure::Corrupt,
+                "Collage impossible : les données reçues sont invalides.",
+            ),
+            (
+                FetchFailure::Io,
+                "Collage impossible : les fichiers reçus n'ont pas pu être écrits.",
+            ),
+        ] {
+            assert_eq!(
+                describe_event(&NodeEvent::TransferFailed(failure), name),
+                text
+            );
+        }
     }
 }

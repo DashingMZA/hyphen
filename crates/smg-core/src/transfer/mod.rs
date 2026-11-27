@@ -7,6 +7,7 @@ pub mod receive;
 pub mod source;
 
 use std::fmt;
+use std::time::Duration;
 
 use smg_proto::v1::ImageRef as WireImage;
 
@@ -25,6 +26,19 @@ pub const MAX_REL_PATH_UNITS: usize = 160;
 /// Length of a BLAKE3 hash.
 pub const HASH_LEN: usize = 32;
 const _: () = assert!(HASH_LEN == blake3::OUT_LEN);
+
+/// Longest a paste waits for a delayed format (the clipboard side of a render).
+pub const RENDER_TIMEOUT: Duration = Duration::from_secs(10);
+/// The node gives up a little before the clipboard does, so its notification is the one shown.
+pub const DOWNLOAD_DEADLINE: Duration = Duration::from_millis(9_500);
+/// Bound on a download in `immediat` mode, and on every serve (F10).
+pub const IMMEDIATE_DEADLINE: Duration = Duration::from_secs(60);
+/// How often old received folders are swept.
+pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+/// Most serves running at once on a source.
+pub const MAX_SERVES: usize = 4;
+/// Most serves running at once for one peer.
+pub const MAX_SERVES_PER_PEER: usize = 2;
 
 /// On-demand image, validated (size 1..=MAX_TRANSFER_BYTES, dimensions_allowed, 32-byte hash).
 #[derive(Clone, Copy, PartialEq, Eq)]

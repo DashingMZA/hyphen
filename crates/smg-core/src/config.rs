@@ -26,6 +26,17 @@ pub fn default_device_name() -> String {
         .unwrap_or_else(|| "machine".to_string())
 }
 
+/// When received files and large images are downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileTransfer {
+    /// On paste (delayed clipboard formats).
+    #[default]
+    Differe,
+    /// As soon as the offer arrives.
+    Immediat,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -35,6 +46,7 @@ pub struct Config {
     pub text_expiry_secs: u64,
     pub excluded_apps: Vec<String>,
     pub manual_peers: Vec<SocketAddr>,
+    pub file_transfer: FileTransfer,
     /// Set by [`Config::load`] when `config.toml` exists but could not be read or
     /// parsed (defaults are then in use). While that file is still there, `save`
     /// refuses to replace it. Never serialized.
@@ -63,6 +75,7 @@ impl Default for Config {
             .map(String::from)
             .to_vec(),
             manual_peers: Vec::new(),
+            file_transfer: FileTransfer::Differe,
             invalid_on_disk: false,
             #[cfg(feature = "test-util")]
             text_expiry_override: None,
@@ -258,6 +271,41 @@ mod tests {
             Config::load(dir.path()).text_expiry(),
             Some(Duration::from_secs(60))
         );
+    }
+
+    #[test]
+    fn file_transfer_defaults_to_differe_and_loads_immediat() {
+        assert_eq!(Config::default().file_transfer, FileTransfer::Differe);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "port = 5000").unwrap();
+        assert_eq!(
+            Config::load(dir.path()).file_transfer,
+            FileTransfer::Differe
+        );
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "file_transfer = \"immediat\"",
+        )
+        .unwrap();
+        let c = Config::load(dir.path());
+        assert_eq!(c.file_transfer, FileTransfer::Immediat);
+        assert!(!c.invalid_on_disk);
+        // Saved as written.
+        c.save(dir.path()).unwrap();
+        assert_eq!(
+            Config::load(dir.path()).file_transfer,
+            FileTransfer::Immediat
+        );
+    }
+
+    #[test]
+    fn unknown_file_transfer_makes_the_file_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "file_transfer = \"autre\"").unwrap();
+        let c = Config::load(dir.path());
+        assert!(c.invalid_on_disk);
+        assert_eq!(c.file_transfer, FileTransfer::Differe);
+        assert_eq!(c.port, DEFAULT_PORT);
     }
 
     #[test]
