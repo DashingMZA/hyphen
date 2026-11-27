@@ -319,7 +319,7 @@ mod imp {
     use std::cell::{Cell, OnceCell};
     use std::io;
     use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
 
     use ::windows::core::{w, HSTRING, PWSTR};
@@ -485,9 +485,9 @@ mod imp {
             let hook_window: HookWindow = Arc::new(Mutex::new(0));
             let window = hook_window.clone();
             let gate = Arc::new(ImageGate::new(move || {
-                let Ok(hwnd) = window.lock() else {
-                    return;
-                };
+                // A poisoned lock still holds a valid value: never skip the reset or post
+                // check because of it.
+                let hwnd = window.lock().unwrap_or_else(PoisonError::into_inner);
                 if *hwnd != 0 {
                     // SAFETY: posting to our live window (see above).
                     unsafe {
@@ -683,9 +683,7 @@ mod imp {
         }
         // SAFETY: plain FFI query.
         let thread_id = unsafe { GetCurrentThreadId() };
-        if let Ok(mut w) = hook_window.lock() {
-            *w = hwnd.0 as isize;
-        }
+        *hook_window.lock().unwrap_or_else(PoisonError::into_inner) = hwnd.0 as isize;
         let _ = init.send(Ok((hwnd.0 as isize, thread_id)));
         let mut msg = MSG::default();
         // SAFETY: standard message loop on the thread that owns the window.
@@ -697,9 +695,7 @@ mod imp {
             }
         }
         // Normally already reset in WM_DESTROY (an error can also end the loop).
-        if let Ok(mut w) = hook_window.lock() {
-            *w = 0;
-        }
+        *hook_window.lock().unwrap_or_else(PoisonError::into_inner) = 0;
         tracing::debug!("clipboard thread stopped");
     }
 
@@ -774,11 +770,13 @@ mod imp {
             WM_DESTROY => {
                 // From here the handle may die: the re-read hook stops posting to it
                 // (it posts under this lock, so no post can be in progress after it).
-                STATE.with(|s| {
+                // `try_with`: WM_DESTROY can come while thread-locals are torn down.
+                let _ = STATE.try_with(|s| {
                     if let Some(state) = s.get() {
-                        if let Ok(mut w) = state.hook_window.lock() {
-                            *w = 0;
-                        }
+                        *state
+                            .hook_window
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = 0;
                     }
                 });
                 // SAFETY: our own window, on its thread.
@@ -1208,6 +1206,24 @@ mod imp {
             // The window is gone (its handle may be reused): the late release must not
             // post to it.
             assert_eq!(*hook.lock().unwrap(), 0);
+            gate.release();
+        }
+
+        #[test]
+        fn a_poisoned_hook_lock_is_still_reset() {
+            let cb = WindowsClipboard::start().unwrap();
+            let hook = cb.hook_window.clone();
+            let poisoner = hook.clone();
+            let _ = std::thread::spawn(move || {
+                let _held = poisoner.lock().unwrap();
+                panic!("poison the hook lock (test)");
+            })
+            .join();
+            assert!(hook.is_poisoned());
+            drop(cb);
+            assert_eq!(*hook.lock().unwrap_or_else(PoisonError::into_inner), 0);
+            // The re-read hook still works (and posts nothing) on a poisoned lock.
+            let gate = ImageGate::new(|| {});
             gate.release();
         }
     }
