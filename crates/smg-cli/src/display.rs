@@ -68,7 +68,15 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
             "Contenu ignoré : trop volumineux (2 Mio au maximum).".to_string()
         }
         NodeEvent::Skipped(SkipReason::ImageTooLarge) => {
-            "Image non partagée : trop volumineuse (2 Mio au maximum).".to_string()
+            "Image non partagée : trop volumineuse (50 Mio au maximum).".to_string()
+        }
+        NodeEvent::Skipped(SkipReason::FilesTooLarge) => {
+            "Fichiers non partagés : plus de 50 Mio au total ou plus de 10 000 éléments."
+                .to_string()
+        }
+        NodeEvent::Skipped(SkipReason::FilesUnsupported) => {
+            "Fichiers non partagés : lien, nom ou chemin non pris en charge, ou fichier illisible."
+                .to_string()
         }
         NodeEvent::Skipped(SkipReason::RateLimited(id)) => format!(
             "Contenu de {} ignoré : trop d'envois en peu de temps.",
@@ -372,7 +380,15 @@ mod tests {
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::ImageTooLarge), name),
-            "Image non partagée : trop volumineuse (2 Mio au maximum)."
+            "Image non partagée : trop volumineuse (50 Mio au maximum)."
+        );
+        assert_eq!(
+            describe_event(&NodeEvent::Skipped(SkipReason::FilesTooLarge), name),
+            "Fichiers non partagés : plus de 50 Mio au total ou plus de 10 000 éléments."
+        );
+        assert_eq!(
+            describe_event(&NodeEvent::Skipped(SkipReason::FilesUnsupported), name),
+            "Fichiers non partagés : lien, nom ou chemin non pris en charge, ou fichier illisible."
         );
     }
 }

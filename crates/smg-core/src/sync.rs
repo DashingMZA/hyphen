@@ -5,15 +5,23 @@
 //! generator fails, the local copy is not shared and a warning is logged).
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use prost::bytes::Bytes;
 use smg_proto::v1::{self, Offer};
+use smg_proto::{FILE_TRANSFER_MINOR, RICH_FORMATS_MINOR};
 
 use crate::clipboard::image::{dimensions_allowed, png_dimensions};
-use crate::clipboard::{is_rtf, ClipboardContent, ClipboardSnapshot, Html, OfferId};
+use crate::clipboard::{
+    is_rtf, wiped_bytes, ClipboardContent, ClipboardSnapshot, Html, LargePng, OfferId,
+};
 use crate::config::MAX_INLINE_BYTES;
 use crate::identity::DeviceId;
+use crate::transfer::manifest::{FileManifest, ManifestError};
+use crate::transfer::source::{FilesRefusal, LocalFiles};
+use crate::transfer::{ImageRef, MAX_TRANSFER_BYTES};
 
 /// Maximum number of remote offers accepted from one peer per window.
 pub const RATE_LIMIT_OFFERS: usize = 20;
@@ -73,13 +81,72 @@ pub enum SyncEffect {
         offer: OfferId,
     },
     Notify(SkipReason),
+    /// Our new current offer has on-demand parts (replaces any previous `Served`).
+    Serve(Served),
+    /// The served offer is no longer our current clipboard content.
+    StopServing,
+    /// Like `Write`, for an offer with on-demand parts (`content` holds its inline
+    /// parts, possibly none).
+    WriteOnDemand {
+        offer: OfferId,
+        from: DeviceId,
+        content: ClipboardContent,
+        parts: RemoteParts,
+    },
+}
+
+/// What the node may serve for our current offer.
+#[derive(Clone, PartialEq)]
+pub struct Served {
+    pub offer: OfferId,
+    pub files: Option<Arc<LocalFiles>>,
+    pub png: Option<Bytes>,
+    pub image: Option<ImageRef>,
+}
+
+impl fmt::Debug for Served {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Served")
+            .field("files", &self.files)
+            .field("png_len", &self.png.as_ref().map(Bytes::len))
+            .field("image", &self.image)
+            .finish_non_exhaustive()
+    }
+}
+
+/// On-demand parts of a remote offer, validated.
+#[derive(Clone, PartialEq)]
+pub struct RemoteParts {
+    pub files: Option<FileManifest>,
+    pub image: Option<ImageRef>,
+}
+
+impl RemoteParts {
+    fn is_empty(&self) -> bool {
+        self.files.is_none() && self.image.is_none()
+    }
+}
+
+impl fmt::Debug for RemoteParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteParts")
+            .field("files", &self.files)
+            .field("image", &self.image)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SkipReason {
     TooLarge,
-    /// A local image was not shared: too large for the inline budget.
+    /// A local image was not shared: over `MAX_TRANSFER_BYTES` (smaller ones beyond
+    /// the inline budget are sent on demand).
     ImageTooLarge,
+    /// A local file copy was not shared: over `MAX_TRANSFER_BYTES` or `MAX_ENTRIES`.
+    FilesTooLarge,
+    /// A local file copy was not shared: a link, a name or path that cannot be sent,
+    /// or an unreadable file.
+    FilesUnsupported,
     RateLimited(DeviceId),
     Malformed(DeviceId),
 }
@@ -116,6 +183,9 @@ pub struct SyncEngine {
     /// removes that offer's own content (the adapter checks the origin), so the
     /// local copy is never touched. One slot: a later timeout replaces it.
     unsettled: Option<OfferId>,
+    /// Our offer whose on-demand parts the node serves (last `Serve` not yet
+    /// followed by `StopServing`).
+    serving: Option<OfferId>,
     peers: HashMap<DeviceId, PeerWindow>,
 }
 
@@ -130,6 +200,7 @@ impl SyncEngine {
             pending_write: None,
             held_local: None,
             unsettled: None,
+            serving: None,
             peers: HashMap::new(),
         }
     }
@@ -237,7 +308,7 @@ impl SyncEngine {
             .any(|app| app.eq_ignore_ascii_case(exe))
     }
 
-    fn on_local(&mut self, mut snapshot: ClipboardSnapshot, wall_ms: u64) -> Vec<SyncEffect> {
+    fn on_local(&mut self, snapshot: ClipboardSnapshot, wall_ms: u64) -> Vec<SyncEffect> {
         // Echo of our own write: neither broadcast nor a change of current content.
         // A snapshot older than our last write (Windows sequence numbers only grow
         // within a session) was read before it and handled late (e.g. after a long
@@ -252,9 +323,22 @@ impl SyncEngine {
             self.held_local = Some(snapshot);
             return vec![];
         }
-        // From here on the user changed the clipboard: a pending expiry must not clear it.
+        // From here on the user changed the clipboard: a pending expiry must not clear it,
+        // and our served offer (if any) is no longer what sits on it.
         self.forget_current_offer();
+        let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
+        effects.extend(self.share_local(snapshot, wall_ms));
+        effects
+    }
 
+    /// `StopServing` if something is served (once).
+    fn stop_serving(&mut self) -> Option<SyncEffect> {
+        self.serving.take().map(|_| SyncEffect::StopServing)
+    }
+
+    /// The local-copy rules after the echo check: filters, then files, then the inline
+    /// budget with an on-demand image.
+    fn share_local(&mut self, mut snapshot: ClipboardSnapshot, wall_ms: u64) -> Vec<SyncEffect> {
         if self.paused {
             return vec![];
         }
@@ -267,6 +351,37 @@ impl SyncEngine {
             .is_some_and(|exe| self.is_excluded(exe))
         {
             return vec![];
+        }
+        match snapshot.files.take() {
+            Some(Err(FilesRefusal::TooLarge)) => {
+                return vec![SyncEffect::Notify(SkipReason::FilesTooLarge)];
+            }
+            Some(Err(FilesRefusal::Unsupported)) => {
+                return vec![SyncEffect::Notify(SkipReason::FilesUnsupported)];
+            }
+            Some(Ok(local)) => {
+                // An offer with files carries nothing else: the other parts of the
+                // snapshot are wiped with it.
+                let Some(id) = self.next_local_offer(wall_ms) else {
+                    return vec![];
+                };
+                self.serving = Some(id);
+                return vec![
+                    SyncEffect::Broadcast(Offer {
+                        id: id.0.to_vec(),
+                        clock: self.clock,
+                        files: Some(local.manifest.to_proto()),
+                        ..Default::default()
+                    }),
+                    SyncEffect::Serve(Served {
+                        offer: id,
+                        files: Some(Arc::new(local)),
+                        png: None,
+                        image: None,
+                    }),
+                ];
+            }
+            None => {}
         }
         if snapshot.oversized {
             return vec![SyncEffect::Notify(SkipReason::TooLarge)];
@@ -283,27 +398,27 @@ impl SyncEngine {
             return vec![SyncEffect::Notify(SkipReason::TooLarge)];
         }
         discard_invalid_local_parts(content);
-        let image_dropped = fit_budget(content) || snapshot.image_oversized;
-        let image_notice = image_dropped.then_some(SyncEffect::Notify(SkipReason::ImageTooLarge));
-        if snapshot.content.is_empty() {
+        let pushed_out = fit_budget(content);
+        let large = snapshot.large_png.take();
+        // At most one image: an inline PNG wins over a large one (not expected together).
+        let (on_demand, over_cap) = if content.png.is_some() {
+            (None, false)
+        } else if let Some(large) = large {
+            on_demand_image(large)
+        } else if let Some(png) = pushed_out {
+            pushed_out_image(png)
+        } else {
+            (None, false)
+        };
+        let image_notice = (over_cap || snapshot.image_oversized)
+            .then_some(SyncEffect::Notify(SkipReason::ImageTooLarge));
+        if snapshot.content.is_empty() && on_demand.is_none() {
             return image_notice.into_iter().collect();
         }
 
-        let id = match new_offer_id() {
-            Ok(id) => id,
-            Err(e) => {
-                // Only the local user's copy is lost; a peer cannot trigger this.
-                tracing::warn!(error = %e, "OS random generator unavailable: copy not shared");
-                return vec![];
-            }
+        let Some(id) = self.next_local_offer(wall_ms) else {
+            return vec![];
         };
-        self.clock = self.clock.saturating_add(1).max(wall_ms);
-        self.current = Some(Current {
-            clock: self.clock,
-            author: self.cfg.me,
-            id: id.0,
-            live: true,
-        });
         // Moved out (not copied) so the snapshot's Drop has nothing left to wipe.
         let (text, html, rtf, png) = offer_parts(&mut snapshot.content);
         let mut effects = vec![SyncEffect::Broadcast(Offer {
@@ -313,10 +428,41 @@ impl SyncEngine {
             html,
             rtf,
             png,
+            image: on_demand.as_ref().map(|l| l.image.to_proto()),
             ..Default::default()
         })];
+        if let Some(LargePng { png, image }) = on_demand {
+            self.serving = Some(id);
+            effects.push(SyncEffect::Serve(Served {
+                offer: id,
+                files: None,
+                png: Some(png),
+                image: Some(image),
+            }));
+        }
         effects.extend(image_notice);
         effects
+    }
+
+    /// Draws the id of a new local offer, advances the clock and makes it current.
+    /// `None` (logged) when the OS generator fails: the copy is not shared.
+    fn next_local_offer(&mut self, wall_ms: u64) -> Option<OfferId> {
+        let id = match new_offer_id() {
+            Ok(id) => id,
+            Err(e) => {
+                // Only the local user's copy is lost; a peer cannot trigger this.
+                tracing::warn!(error = %e, "OS random generator unavailable: copy not shared");
+                return None;
+            }
+        };
+        self.clock = self.clock.saturating_add(1).max(wall_ms);
+        self.current = Some(Current {
+            clock: self.clock,
+            author: self.cfg.me,
+            id: id.0,
+            live: true,
+        });
+        Some(id)
     }
 
     fn on_remote(
@@ -330,8 +476,8 @@ impl SyncEngine {
         // wipes them. The PNG stays in the wire offer until the offer is accepted: it
         // is checked in place and copied only to be written.
         let mut content = content_from_offer(&mut offer);
-        let id = match validate_remote(from, &offer, &content, wall_ms) {
-            Ok(id) => id,
+        let (id, parts) = match validate_remote(from, &offer, &content, wall_ms) {
+            Ok(valid) => valid,
             Err(reason) => {
                 wipe_content(content);
                 // Pause produces no effects at all, not even notifications.
@@ -349,7 +495,7 @@ impl SyncEngine {
             return vec![];
         }
         // Only parts unknown to this version (a newer peer): nothing to write.
-        if content.is_empty() && offer.png.is_none() {
+        if content.is_empty() && offer.png.is_none() && parts.is_empty() {
             return vec![];
         }
         if let Some(effects) = self.rate_limit(from, now) {
@@ -379,11 +525,23 @@ impl SyncEngine {
             live: true,
         });
         self.pending_write = Some(offer_id);
-        let mut effects = vec![SyncEffect::Write {
-            offer: offer_id,
-            content,
-        }];
-        // Expiry only removes text-like parts: an image alone is never expired.
+        // Our served offer is replaced on the clipboard.
+        let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
+        effects.push(if parts.is_empty() {
+            SyncEffect::Write {
+                offer: offer_id,
+                content,
+            }
+        } else {
+            SyncEffect::WriteOnDemand {
+                offer: offer_id,
+                from,
+                content,
+                parts,
+            }
+        });
+        // Expiry only removes text-like parts: an image alone, or files (which carry
+        // nothing else), are never expired. Text with an on-demand image is.
         if let Some(after) = self.cfg.text_expiry.filter(|_| text_like) {
             effects.push(SyncEffect::ArmExpiry {
                 offer: offer_id,
@@ -468,20 +626,30 @@ pub fn downgrade_offer(offer: &Offer) -> Option<Offer> {
 
 /// Structural checks on a remote offer whose text, HTML and RTF were moved into
 /// `content` (the PNG is still in `offer` and is checked in place, without a copy).
-/// Every `Malformed` check comes before the size check.
+/// Returns the id and the validated on-demand parts. An offer with files carries
+/// nothing else, and a PNG excludes an image reference. Every `Malformed` check comes
+/// before the size checks.
 fn validate_remote(
     from: DeviceId,
     offer: &Offer,
     content: &ClipboardContent,
     wall_ms: u64,
-) -> Result<[u8; 16], SkipReason> {
+) -> Result<([u8; 16], RemoteParts), SkipReason> {
     let malformed = SkipReason::Malformed(from);
     let id = <[u8; 16]>::try_from(offer.id.as_slice()).map_err(|_| malformed.clone())?;
+    let image = match &offer.image {
+        Some(w) => Some(ImageRef::from_proto(w).ok_or_else(|| malformed.clone())?),
+        None => None,
+    };
+    let files = offer.files.as_ref().map(FileManifest::from_proto);
     if clock_too_far(offer.clock, wall_ms)
         || content.text.as_deref() == Some("")
         || content.html.as_ref().is_some_and(|h| !h.is_valid())
         || content.rtf.as_deref().is_some_and(|r| !is_rtf(r))
         || offer.png.as_deref().is_some_and(|p| !png_ok(p))
+        || (offer.png.is_some() && image.is_some())
+        || (files.is_some() && (!content.is_empty() || offer.png.is_some() || image.is_some()))
+        || matches!(files, Some(Err(ManifestError::Invalid)))
     {
         return Err(malformed);
     }
@@ -489,7 +657,12 @@ fn validate_remote(
     if content.inline_len().saturating_add(png_len) > MAX_INLINE_BYTES {
         return Err(SkipReason::TooLarge);
     }
-    Ok(id)
+    let files = match files {
+        Some(Ok(manifest)) => Some(manifest),
+        Some(Err(_)) => return Err(SkipReason::TooLarge),
+        None => None,
+    };
+    Ok((id, RemoteParts { files, image }))
 }
 
 /// Valid signature and IHDR, dimensions within bounds (the pixels are not decoded).
@@ -575,10 +748,77 @@ fn discard_invalid_local_parts(content: &mut ClipboardContent) {
     // `invalid` is wiped on drop.
 }
 
+/// A large local image to offer on demand, checked as a peer will check its reference
+/// (an invalid one is dropped: the whole offer would be refused). The flag is true when
+/// it is over `MAX_TRANSFER_BYTES` (the user is told).
+fn on_demand_image(large: LargePng) -> (Option<LargePng>, bool) {
+    if large.image.size > MAX_TRANSFER_BYTES {
+        return (None, true);
+    }
+    let valid = large.png.len() as u64 == large.image.size
+        && ImageRef::from_proto(&large.image.to_proto()) == Some(large.image);
+    if !valid {
+        tracing::debug!(image = ?large.image, "invalid local image reference not shared");
+        return (None, false);
+    }
+    (Some(large), false)
+}
+
+/// An inline PNG pushed out of the budget, offered on demand instead (its hash is
+/// computed here). Over `MAX_TRANSFER_BYTES` it is wiped and the flag is true.
+fn pushed_out_image(mut png: Vec<u8>) -> (Option<LargePng>, bool) {
+    use zeroize::Zeroize;
+    let dims = png_dimensions(&png);
+    let (Some((width, height)), Ok(size)) = (dims, u64::try_from(png.len())) else {
+        // Unreachable: `discard_invalid_local_parts` kept only valid PNGs.
+        png.zeroize();
+        return (None, false);
+    };
+    if size > MAX_TRANSFER_BYTES {
+        png.zeroize();
+        return (None, true);
+    }
+    let image = ImageRef {
+        size,
+        width,
+        height,
+        hash: *blake3::hash(&png).as_bytes(),
+    };
+    on_demand_image(LargePng {
+        png: wiped_bytes(png),
+        image,
+    })
+}
+
+/// The offer as a peer speaking `minor` may receive it: at `FILE_TRANSFER_MINOR` or
+/// above as is; at `RICH_FORMATS_MINOR` without files or image (`None` if nothing is
+/// left); below, [`downgrade_offer`]. The kept parts are copied.
+pub fn offer_for_minor(offer: &Offer, minor: u32) -> Option<Offer> {
+    if minor >= FILE_TRANSFER_MINOR {
+        return Some(offer.clone());
+    }
+    if minor < RICH_FORMATS_MINOR {
+        return downgrade_offer(offer);
+    }
+    if offer.text.is_none() && offer.html.is_none() && offer.rtf.is_none() && offer.png.is_none() {
+        return None;
+    }
+    Some(Offer {
+        id: offer.id.clone(),
+        clock: offer.clock,
+        text: offer.text.clone(),
+        html: offer.html.clone(),
+        rtf: offer.rtf.clone(),
+        png: offer.png.clone(),
+        files: None,
+        image: None,
+    })
+}
+
 /// Keeps the text, then HTML, RTF and PNG while the running total stays within
-/// `MAX_INLINE_BYTES`; a skipped part does not stop the next ones. Skipped parts are
-/// wiped. Returns true when the PNG was skipped.
-fn fit_budget(content: &mut ClipboardContent) -> bool {
+/// `MAX_INLINE_BYTES`; a skipped part does not stop the next ones. Skipped HTML and RTF
+/// are wiped; a skipped PNG is returned (to be offered on demand).
+fn fit_budget(content: &mut ClipboardContent) -> Option<Vec<u8>> {
     fn fits(total: &mut usize, len: usize) -> bool {
         match total.checked_add(len) {
             Some(t) if t <= MAX_INLINE_BYTES => {
@@ -599,11 +839,13 @@ fn fit_budget(content: &mut ClipboardContent) -> bool {
     if !fits(&mut total, content.rtf.as_ref().map_or(0, Vec::len)) {
         skipped.rtf = content.rtf.take();
     }
-    if !fits(&mut total, content.png.as_ref().map_or(0, Vec::len)) {
-        skipped.png = content.png.take();
-    }
-    skipped.png.is_some()
+    let pushed_out = if fits(&mut total, content.png.as_ref().map_or(0, Vec::len)) {
+        None
+    } else {
+        content.png.take()
+    };
     // `skipped` is wiped on drop.
+    pushed_out
 }
 
 /// Wipes and drops every part of a remote offer that is not written (refused, paused,
@@ -1814,7 +2056,7 @@ mod tests {
             matches!(&fx[..], [SyncEffect::Broadcast(o)] if parts(o) == (true, false, true, true)),
             "{fx:?}"
         );
-        // The PNG is the one that does not fit: the user is told.
+        // The PNG is the one that does not fit: it is offered on demand instead.
         let fx = local_fx(rich(
             1,
             Some(&t),
@@ -1823,13 +2065,16 @@ mod tests {
             Some(png_of(m / 4 + 1)),
         ));
         assert!(
-            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Notify(SkipReason::ImageTooLarge)]
-                if parts(o) == (true, true, true, false)),
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Serve(_)]
+                if parts(o) == (true, true, true, false) && o.image.is_some()),
             "{fx:?}"
         );
-        assert_eq!(
-            local_fx(rich(1, None, None, None, Some(png_of(m + 1)))),
-            vec![SyncEffect::Notify(SkipReason::ImageTooLarge)]
+        let fx = local_fx(rich(1, None, None, None, Some(png_of(m + 1))));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Serve(_)]
+                if parts(o) == (false, false, false, false)
+                    && o.image.as_ref().is_some_and(|i| i.size == m as u64 + 1)),
+            "{fx:?}"
         );
         let fx = local_fx(ClipboardSnapshot {
             image_oversized: true,
@@ -2033,5 +2278,385 @@ mod tests {
             downgrade_offer(&remote_rich(7, Some(""), None, None, None)),
             None
         );
+    }
+
+    // --- Files and on-demand images ---
+
+    use crate::clipboard::LargePng;
+    use crate::transfer::manifest::{EntryKind, FileEntry, FileManifest};
+    use crate::transfer::source::{FilesRefusal, LocalFiles};
+    use crate::transfer::{ImageRef, MAX_TRANSFER_BYTES};
+    use smg_proto::v1::{FileEntry as WireEntry, FileList, ImageRef as WireImage};
+
+    const MIB: usize = 1024 * 1024;
+
+    fn file_entry(path: &[&str], size: u64) -> FileEntry {
+        FileEntry {
+            path: path.iter().map(|c| c.to_string()).collect(),
+            kind: EntryKind::File {
+                size,
+                hash: [3; 32],
+            },
+        }
+    }
+
+    fn dir_entry(path: &[&str]) -> FileEntry {
+        FileEntry {
+            path: path.iter().map(|c| c.to_string()).collect(),
+            kind: EntryKind::Dir,
+        }
+    }
+
+    /// A folder with one file and a top-level file. The engine never looks at the
+    /// sources (only the node serves them): none are listed.
+    fn local_files() -> LocalFiles {
+        LocalFiles {
+            manifest: FileManifest::new(vec![
+                dir_entry(&["Photos"]),
+                file_entry(&["Photos", "a.jpg"], 10),
+                file_entry(&["notes.txt"], 5),
+            ])
+            .unwrap(),
+            sources: vec![],
+        }
+    }
+
+    /// A file copy (with the text Explorer may also put on the clipboard).
+    fn files_snapshot(seq: u32, files: Result<LocalFiles, FilesRefusal>) -> ClipboardSnapshot {
+        ClipboardSnapshot {
+            files: Some(files),
+            ..local(seq, "t")
+        }
+    }
+
+    fn image_ref_of(png: &[u8]) -> ImageRef {
+        ImageRef {
+            size: png.len() as u64,
+            width: 1,
+            height: 1,
+            hash: *blake3::hash(png).as_bytes(),
+        }
+    }
+
+    /// A snapshot with a normalized PNG of `n` bytes over the inline budget, plus text "t".
+    fn large(seq: u32, n: usize) -> ClipboardSnapshot {
+        let png = png_of(n);
+        ClipboardSnapshot {
+            large_png: Some(LargePng {
+                image: image_ref_of(&png),
+                png: Bytes::from(png),
+            }),
+            ..local(seq, "t")
+        }
+    }
+
+    fn wire_file(path: &[&str], size: u64, hash_len: usize) -> WireEntry {
+        WireEntry {
+            path: path.iter().map(|c| c.to_string()).collect(),
+            dir: false,
+            size,
+            blake3: vec![3; hash_len],
+        }
+    }
+
+    fn wire_dir(path: &[&str]) -> WireEntry {
+        WireEntry {
+            path: path.iter().map(|c| c.to_string()).collect(),
+            dir: true,
+            size: 0,
+            blake3: vec![],
+        }
+    }
+
+    fn remote_files(clock: u64, list: Vec<WireEntry>) -> Offer {
+        let mut id = vec![0u8; 16];
+        id[..8].copy_from_slice(&clock.to_be_bytes());
+        id[15] = 0xF1;
+        Offer {
+            id,
+            clock,
+            files: Some(FileList { entries: list }),
+            ..Default::default()
+        }
+    }
+
+    fn wire_image(size: u64, width: u32) -> WireImage {
+        WireImage {
+            size,
+            width,
+            height: 1,
+            blake3: vec![4; 32],
+        }
+    }
+
+    fn served(fx: &[SyncEffect]) -> Option<&Served> {
+        fx.iter().find_map(|f| match f {
+            SyncEffect::Serve(s) => Some(s),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn file_copy_is_broadcast_alone_and_served() {
+        WIPED.with(|w| w.set(None));
+        let fx = local_fx(files_snapshot(1, Ok(local_files())));
+        let [SyncEffect::Broadcast(o), SyncEffect::Serve(s)] = &fx[..] else {
+            panic!("expected Broadcast + Serve: {fx:?}")
+        };
+        assert_eq!(o.files, Some(local_files().manifest.to_proto()));
+        assert_eq!(parts(o), (false, false, false, false));
+        assert_eq!(o.image, None);
+        assert_eq!((o.clock, o.id.len()), (WALL, 16));
+        assert_eq!(s.offer.0[..], o.id[..]);
+        assert_eq!(s.files.as_deref(), Some(&local_files()));
+        assert_eq!((s.png.as_ref(), s.image), (None, None));
+        // Kinds and sizes only.
+        let d = format!("{s:?}");
+        assert!(!d.contains("Photos") && !d.contains("notes"), "{d}");
+    }
+
+    #[test]
+    fn source_refusals_notify() {
+        assert_eq!(
+            local_fx(files_snapshot(1, Err(FilesRefusal::TooLarge))),
+            vec![SyncEffect::Notify(SkipReason::FilesTooLarge)]
+        );
+        assert_eq!(
+            local_fx(files_snapshot(1, Err(FilesRefusal::Unsupported))),
+            vec![SyncEffect::Notify(SkipReason::FilesUnsupported)]
+        );
+        // Filters still win: a marked file copy stays silent.
+        let marked = ClipboardSnapshot {
+            markers: Markers {
+                exclude_monitor: true,
+                ..Default::default()
+            },
+            ..files_snapshot(1, Err(FilesRefusal::TooLarge))
+        };
+        assert_eq!(local_fx(marked), vec![]);
+    }
+
+    #[test]
+    fn large_or_pushed_out_png_goes_on_demand() {
+        let fx = local_fx(large(1, 3 * MIB));
+        let [SyncEffect::Broadcast(o), SyncEffect::Serve(s)] = &fx[..] else {
+            panic!("expected Broadcast + Serve: {fx:?}")
+        };
+        assert_eq!(parts(o), (true, false, false, false));
+        let image = o.image.as_ref().expect("image ref");
+        assert_eq!(
+            (image.size, image.width, image.height),
+            (3 * MIB as u64, 1, 1)
+        );
+        assert_eq!(o.files, None);
+        assert_eq!(s.offer.0[..], o.id[..]);
+        assert_eq!(s.png.as_ref().map(Bytes::len), Some(3 * MIB));
+        assert_eq!(s.image.map(|i| i.size), Some(3 * MIB as u64));
+        assert_eq!(s.files, None);
+        assert_eq!(ImageRef::from_proto(image), s.image);
+
+        // An inline PNG pushed out of the budget by the text.
+        let png = png_of(100);
+        let t = "t".repeat(MAX_INLINE_BYTES - 10);
+        let fx = local_fx(rich(1, Some(&t), None, None, Some(png.clone())));
+        let [SyncEffect::Broadcast(o), SyncEffect::Serve(s)] = &fx[..] else {
+            panic!("expected Broadcast + Serve: {fx:?}")
+        };
+        assert_eq!(parts(o), (true, false, false, false));
+        let image = o.image.as_ref().expect("image ref");
+        assert_eq!(image.blake3, blake3::hash(&png).as_bytes().to_vec());
+        assert_eq!(image.size, 100);
+        assert_eq!(s.png.as_deref(), Some(&png[..]));
+        assert_eq!(s.image, Some(image_ref_of(&png)));
+
+        // Over MAX_TRANSFER_BYTES: still a notification.
+        let fx = local_fx(ClipboardSnapshot {
+            image_oversized: true,
+            ..local(1, "x")
+        });
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Notify(SkipReason::ImageTooLarge)]
+                if parts(o) == (true, false, false, false) && o.image.is_none()),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn serving_stops_when_our_offer_is_no_longer_current() {
+        // A filtered local copy stops serving, once.
+        let mut e = engine();
+        let fx = e.handle(
+            SyncInput::Local(files_snapshot(1, Ok(local_files()))),
+            t0(),
+            WALL,
+        );
+        assert!(served(&fx).is_some());
+        let marked = ClipboardSnapshot {
+            markers: Markers {
+                history_disabled: true,
+                ..Default::default()
+            },
+            ..local(2, "pw")
+        };
+        assert_eq!(
+            e.handle(SyncInput::Local(marked), t0(), WALL),
+            vec![SyncEffect::StopServing]
+        );
+        let fx = e.handle(SyncInput::Local(local(3, "plain")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+
+        // A broadcast without on-demand parts stops it too.
+        let mut e = engine();
+        e.handle(SyncInput::Local(large(1, 3 * MIB)), t0(), WALL);
+        let fx = e.handle(SyncInput::Local(local(2, "plain")), t0(), WALL);
+        assert!(
+            matches!(&fx[..], [SyncEffect::StopServing, SyncEffect::Broadcast(_)]),
+            "{fx:?}"
+        );
+
+        // A newer remote offer replaces it.
+        let mut e = engine();
+        e.handle(
+            SyncInput::Local(files_snapshot(1, Ok(local_files()))),
+            t0(),
+            WALL,
+        );
+        let fx = remote_from(&mut e, PEER_LO, remote(WALL + 1, "yo"));
+        assert!(
+            matches!(
+                &fx[..],
+                [
+                    SyncEffect::StopServing,
+                    SyncEffect::Write { .. },
+                    SyncEffect::ArmExpiry { .. }
+                ]
+            ),
+            "{fx:?}"
+        );
+        // Not twice.
+        let fx = remote_from(&mut e, PEER_LO, remote(WALL + 2, "yo2"));
+        assert!(
+            matches!(
+                &fx[..],
+                [SyncEffect::Write { .. }, SyncEffect::ArmExpiry { .. }]
+            ),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn remote_files_are_validated_and_placed_on_demand() {
+        let list = vec![
+            wire_dir(&["Photos"]),
+            wire_file(&["Photos", "a.jpg"], 10, 32),
+            wire_file(&["notes.txt"], 5, 32),
+        ];
+        let mut e = engine();
+        let fx = remote_from(&mut e, PEER_LO, remote_files(1, list.clone()));
+        let [SyncEffect::WriteOnDemand {
+            offer,
+            from,
+            content,
+            parts,
+        }] = &fx[..]
+        else {
+            panic!("expected a lone WriteOnDemand: {fx:?}")
+        };
+        assert_eq!(*from, PEER_LO);
+        assert!(content.is_empty());
+        assert_eq!(
+            parts.files,
+            Some(FileManifest::from_proto(&FileList { entries: list }).unwrap())
+        );
+        assert_eq!(parts.image, None);
+        assert_eq!(e.live_remote_offer(), Some(*offer));
+
+        // Text with an on-demand image keeps its expiry (the image formats remain).
+        let mut with_image = remote(2, "t");
+        with_image.image = Some(wire_image(3 * MIB as u64, 1));
+        let fx = remote_from(&mut engine(), PEER_LO, with_image);
+        let [SyncEffect::WriteOnDemand { content, parts, .. }, SyncEffect::ArmExpiry { .. }] =
+            &fx[..]
+        else {
+            panic!("expected WriteOnDemand + ArmExpiry: {fx:?}")
+        };
+        assert_eq!(content.text.as_deref(), Some("t"));
+        assert_eq!(parts.files, None);
+        assert_eq!(parts.image.map(|i| i.size), Some(3 * MIB as u64));
+
+        let malformed = vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))];
+        let mut files_and_text = remote_files(3, vec![wire_file(&["a"], 1, 32)]);
+        files_and_text.text = Some("t".into());
+        let mut files_and_image = remote_files(3, vec![wire_file(&["a"], 1, 32)]);
+        files_and_image.image = Some(wire_image(10, 1));
+        let mut png_and_image = remote_rich(3, None, None, None, Some(tiny_png()));
+        png_and_image.image = Some(wire_image(10, 1));
+        let mut wide_image = remote(3, "t");
+        wide_image.image = Some(wire_image(10, 16_385));
+        for (name, offer) in [
+            ("dot-dot", remote_files(3, vec![wire_file(&[".."], 1, 32)])),
+            (
+                "short hash",
+                remote_files(3, vec![wire_file(&["a"], 1, 31)]),
+            ),
+            (
+                "orphan",
+                remote_files(3, vec![wire_file(&["d", "a"], 1, 32)]),
+            ),
+            ("files + text", files_and_text),
+            ("files + image", files_and_image),
+            ("png + image", png_and_image),
+            ("wide image", wide_image),
+        ] {
+            WIPED.with(|w| w.set(None));
+            assert_eq!(
+                remote_from(&mut engine(), PEER_LO, offer),
+                malformed,
+                "{name}"
+            );
+        }
+        // The text of a refused offer is wiped.
+        let mut files_and_text = remote_files(3, vec![wire_file(&["a"], 1, 32)]);
+        files_and_text.text = Some("s3cret".into());
+        WIPED.with(|w| w.set(None));
+        remote_from(&mut engine(), PEER_LO, files_and_text);
+        assert_eq!(WIPED.with(|w| w.get()), Some(6));
+
+        let too_large = remote_files(
+            3,
+            vec![
+                wire_file(&["a"], MAX_TRANSFER_BYTES, 32),
+                wire_file(&["b"], 1, 32),
+            ],
+        );
+        assert_eq!(
+            remote_from(&mut engine(), PEER_LO, too_large),
+            vec![SyncEffect::Notify(SkipReason::TooLarge)]
+        );
+    }
+
+    #[test]
+    fn offer_for_minor_strips_what_older_peers_cannot_read() {
+        let files_only = remote_files(7, vec![wire_file(&["a"], 1, 32)]);
+        assert_eq!(offer_for_minor(&files_only, 3), Some(files_only.clone()));
+        assert_eq!(offer_for_minor(&files_only, 2), None);
+        assert_eq!(offer_for_minor(&files_only, 1), None);
+
+        let mut with_image =
+            remote_rich(7, Some("t"), Some(wire_html("<b>t</b>", 0, 8)), None, None);
+        with_image.image = Some(wire_image(10, 1));
+        assert_eq!(offer_for_minor(&with_image, 3), Some(with_image.clone()));
+        let mut stripped = with_image.clone();
+        stripped.image = None;
+        assert_eq!(offer_for_minor(&with_image, 2), Some(stripped));
+        assert_eq!(
+            offer_for_minor(&with_image, 1),
+            downgrade_offer(&with_image)
+        );
+        assert!(offer_for_minor(&with_image, 1).is_some_and(|o| o.html.is_none()));
+
+        let mut image_only = remote_rich(7, None, None, None, None);
+        image_only.image = Some(wire_image(10, 1));
+        assert_eq!(offer_for_minor(&image_only, 2), None);
     }
 }

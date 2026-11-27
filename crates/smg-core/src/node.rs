@@ -953,6 +953,21 @@ impl State {
                     let _ = self.clip_tx.send(ClipOp::ExpireText(offer));
                 }
                 SyncEffect::Notify(reason) => self.emit(NodeEvent::Skipped(reason)),
+                // Serving and on-demand writes come with Task 8: dropped for now.
+                SyncEffect::Serve(served) => {
+                    tracing::debug!(?served, "on-demand serving not implemented yet");
+                }
+                SyncEffect::StopServing => {
+                    tracing::debug!("stop serving (nothing served yet)");
+                }
+                SyncEffect::WriteOnDemand { offer, parts, .. } => {
+                    tracing::debug!(?parts, "on-demand write not implemented yet");
+                    // Never written: the engine must not keep holding local copies.
+                    self.feed(SyncInput::WriteFailed {
+                        offer,
+                        outcome_unknown: false,
+                    });
+                }
             }
         }
     }
