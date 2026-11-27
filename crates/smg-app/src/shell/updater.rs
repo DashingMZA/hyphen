@@ -13,8 +13,8 @@ use tauri_plugin_updater::{Error, Update, Updater, UpdaterExt};
 use crate::app_core::AppCore;
 use crate::shell::{message_box, tray};
 use crate::update::{
-    build_source, current_policy, policy_disables, ready_toast, status_text, UpdatePolicy,
-    UpdateSource, BLOCKED_BY_POLICY, CHECK_DELAY, CHECK_INTERVAL, INSTALL_FAILED,
+    build_source, current_policy, is_https, policy_disables, ready_toast, status_text,
+    UpdatePolicy, UpdateSource, BLOCKED_BY_POLICY, CHECK_DELAY, CHECK_INTERVAL, INSTALL_FAILED,
 };
 
 /// Bound on each request (manifest, then installer).
@@ -27,13 +27,45 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R, tauri_plugin_update
     tauri_plugin_updater::Builder::new().build()
 }
 
-/// An updater that trusts only `src.pubkey` and asks only `src.endpoint`.
+/// An updater that trusts only `src.pubkey` and asks only `src.endpoint`. Before
+/// the installer starts, the plugin runs `on_before_exit` (Tauri's cleanup: tray
+/// icon removed, plugins dropped) and then ends the process itself.
 pub fn updater_for<R: Runtime>(app: &AppHandle<R>, src: &UpdateSource) -> Result<Updater, Error> {
+    let handle = app.clone();
     app.updater_builder()
         .pubkey(src.pubkey.clone())
         .endpoints(vec![src.endpoint.parse::<tauri::Url>()?])?
         .timeout(REQUEST_TIMEOUT)
+        .on_before_exit(move || handle.cleanup_before_exit())
         .build()
+}
+
+/// The installer must come over https too: the manifest's `url` is not signed
+/// (only the package is), and a plain-http download is refused before any request.
+/// `Err`: the kind for the logs (« manifest »).
+pub fn require_https_download(update: &Update) -> Result<(), &'static str> {
+    if is_https(update.download_url.as_str()) {
+        Ok(())
+    } else {
+        Err("manifest")
+    }
+}
+
+/// Error details for the logs, without any URL (an endpoint or download URL may
+/// carry a token): an HTTP error gives its status and class only.
+pub fn error_detail(error: &Error) -> String {
+    match error {
+        Error::Reqwest(e) => format!(
+            "http status {}, timeout {}, connect {}",
+            e.status()
+                .map_or_else(|| "none".to_string(), |s| s.as_u16().to_string()),
+            e.is_timeout(),
+            e.is_connect()
+        ),
+        // The plugin's own texts for these can quote the URL.
+        Error::UrlParse(_) => "invalid url".to_string(),
+        e => e.to_string(),
+    }
 }
 
 /// What failed, for the logs (« signature »: the package or its signature does not
@@ -141,17 +173,25 @@ async fn check_round(app: &AppHandle, core: &AppCore, src: &UpdateSource) {
             return;
         }
         Err(e) => {
-            tracing::warn!(kind = error_kind(&e), error = %e, "update check failed");
+            tracing::warn!(
+                kind = error_kind(&e),
+                detail = %error_detail(&e),
+                "update check failed"
+            );
             return;
         }
     };
+    if let Err(kind) = require_https_download(&update) {
+        tracing::warn!(kind, version = %update.version, "update download url is not https");
+        return;
+    }
     // The plugin verifies the signature against `src.pubkey` before returning.
     let bytes = match update.download(|_, _| {}, || {}).await {
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::warn!(
                 kind = error_kind(&e),
-                error = %e,
+                detail = %error_detail(&e),
                 version = %update.version,
                 "update download refused"
             );
@@ -184,11 +224,18 @@ pub async fn install(app: &AppHandle, core: &AppCore) {
     tracing::info!(version = %ready.update.version, "installing the update");
     core.shutdown().await;
     match ready.update.install(&ready.bytes) {
-        // On Windows the plugin exits the process once the installer is started.
+        // On Windows the plugin starts the installer, runs `on_before_exit` and ends
+        // the process itself: this line is a fallback only.
         Ok(()) => app.exit(0),
         Err(e) => {
-            tracing::error!(kind = error_kind(&e), error = %e, "update install failed");
-            message_box(INSTALL_FAILED, true);
+            tracing::error!(
+                kind = error_kind(&e),
+                detail = %error_detail(&e),
+                "update install failed"
+            );
+            // Modal: kept off the async workers.
+            let _ =
+                tauri::async_runtime::spawn_blocking(|| message_box(INSTALL_FAILED, true)).await;
             crate::shell::restart(app, core).await;
         }
     }

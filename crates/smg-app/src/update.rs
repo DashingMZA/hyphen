@@ -34,7 +34,7 @@ pub struct UpdateSource {
 pub fn update_source(endpoint: Option<&str>, pubkey: Option<&str>) -> Option<UpdateSource> {
     let endpoint = endpoint?.trim();
     let pubkey = pubkey?.trim();
-    if !endpoint.starts_with("https://") || endpoint.len() == "https://".len() {
+    if !is_https(endpoint) {
         return None;
     }
     let decoded = base64::engine::general_purpose::STANDARD
@@ -50,6 +50,13 @@ pub fn update_source(endpoint: Option<&str>, pubkey: Option<&str>) -> Option<Upd
         endpoint: endpoint.to_string(),
         pubkey: pubkey.to_string(),
     })
+}
+
+/// An `https://` URL with something after the scheme (case-insensitive scheme).
+pub fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        && url.len() > 8
 }
 
 /// The source compiled into this build (`None` in development and test builds).
@@ -187,6 +194,17 @@ mod tests {
                 pubkey: key,
             })
         );
+    }
+
+    #[test]
+    fn https_only() {
+        assert!(is_https("https://h/smg/setup.exe"));
+        assert!(is_https("HTTPS://h/x"));
+        assert!(!is_https("http://h/smg/setup.exe"));
+        assert!(!is_https("https://"));
+        assert!(!is_https("file:///C:/x.exe"));
+        assert!(!is_https(""));
+        assert!(!is_https("é"));
     }
 
     #[test]

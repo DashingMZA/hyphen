@@ -12,9 +12,10 @@ use std::sync::Arc;
 use base64::Engine;
 use minisign::KeyPair;
 use serde_json::{json, Value};
-use smg_app::shell::updater::{error_kind, updater_for};
+use smg_app::shell::updater::{error_detail, error_kind, require_https_download, updater_for};
 use smg_app::update::UpdateSource;
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+use tauri_plugin_updater::Error;
 
 const VERSION: &str = "9.9.9";
 const PAYLOAD: &[u8] = b"pretend NSIS installer \x00\x01\x02 for the test";
@@ -35,15 +36,16 @@ fn pubkey_of(kp: &KeyPair) -> String {
 /// The `.sig` content the Tauri CLI writes: base64 of the minisign signature file,
 /// the version in the trusted comment.
 fn sign(kp: &KeyPair, data: &[u8]) -> String {
-    let trusted = format!("timestamp:1700000000\tfile:smg-setup.exe\tversion:{VERSION}");
-    let sig = minisign::sign(
-        Some(&kp.pk),
-        &kp.sk,
-        Cursor::new(data),
-        Some(&trusted),
-        None,
+    sign_with_comment(
+        kp,
+        data,
+        &format!("timestamp:1700000000\tfile:smg-setup.exe\tversion:{VERSION}"),
     )
-    .unwrap();
+}
+
+/// Same, with any trusted comment (another version, or none, as older CLIs wrote).
+fn sign_with_comment(kp: &KeyPair, data: &[u8], trusted: &str) -> String {
+    let sig = minisign::sign(Some(&kp.pk), &kp.sk, Cursor::new(data), Some(trusted), None).unwrap();
     b64(sig.into_string())
 }
 
@@ -170,4 +172,74 @@ async fn other_key_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(error_kind(&e), "signature", "{e}");
+}
+
+/// A genuine older release offered under a newer version number (manifest edited).
+#[tokio::test]
+async fn signed_version_mismatch_is_refused() {
+    let key = keypair();
+    let signature = sign_with_comment(
+        &key,
+        PAYLOAD,
+        "timestamp:1700000000\tfile:smg-setup.exe\tversion:1.0.0",
+    );
+    let addr = serve(PAYLOAD.to_vec(), signature);
+    let e = check_and_download(&source(addr, &key)).await.unwrap_err();
+    assert!(matches!(e, Error::SignedVersionMismatch { .. }), "{e}");
+    assert_eq!(error_kind(&e), "signature");
+}
+
+/// A signature without a version (older CLI, or `signer sign` without
+/// `--app-version`): refused because the configuration requires it.
+#[tokio::test]
+async fn missing_signed_version_is_refused() {
+    let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let conf: Value = serde_json::from_str(&std::fs::read_to_string(conf_path).unwrap()).unwrap();
+    assert_eq!(
+        conf["plugins"]["updater"]["requireSignedVersion"],
+        json!(true)
+    );
+    let key = keypair();
+    let signature = sign_with_comment(&key, PAYLOAD, "timestamp:1700000000\tfile:smg-setup.exe");
+    let addr = serve(PAYLOAD.to_vec(), signature);
+    let e = check_and_download(&source(addr, &key)).await.unwrap_err();
+    assert!(matches!(e, Error::MissingSignedVersion), "{e}");
+    assert_eq!(error_kind(&e), "signature");
+}
+
+/// The application never downloads an installer announced over plain http.
+#[tokio::test]
+async fn http_download_url_is_refused() {
+    let key = keypair();
+    let addr = serve(PAYLOAD.to_vec(), sign(&key, PAYLOAD));
+    let app = app();
+    let updater = updater_for(app.handle(), &source(addr, &key)).unwrap();
+    let update = updater.check().await.unwrap().expect("an update");
+    assert!(update.download_url.as_str().starts_with("http://"));
+    assert_eq!(require_https_download(&update), Err("manifest"));
+}
+
+/// Log details never quote a URL (it may carry a token).
+#[tokio::test]
+async fn network_error_detail_has_no_url() {
+    // A port nobody listens on any more.
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let src = UpdateSource {
+        endpoint: format!("http://{addr}/smg/latest.json?token=secret"),
+        pubkey: pubkey_of(&keypair()),
+    };
+    let app = app();
+    let e = updater_for(app.handle(), &src)
+        .unwrap()
+        .check()
+        .await
+        .err()
+        .expect("no server");
+    assert_eq!(error_kind(&e), "network", "{e}");
+    let detail = error_detail(&e);
+    assert!(!detail.contains("127.0.0.1"), "{detail}");
+    assert!(!detail.contains("secret"), "{detail}");
 }

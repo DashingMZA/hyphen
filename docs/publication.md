@@ -46,7 +46,14 @@ cargo tauri signer generate -w "$env:USERPROFILE\.smg\smg-updater.key"
 
 N'importe quel hébergement **HTTPS statique** que vous contrôlez (le choix reste
 ouvert, §12 : site web existant, stockage objet avec un nom de domaine, etc.). Les
-adresses en `http://` sont refusées par l'application.
+adresses en `http://` sont refusées par l'application, pour `latest.json` comme pour
+l'installeur.
+
+Les adresses (`SMG_UPDATE_ENDPOINT` et les `url` de `latest.json`) ne doivent porter
+**aucun jeton ni secret** (pas de `?token=`, pas d'URL signée à durée limitée, pas
+d'identifiant dans l'adresse) : elles sont compilées dans l'application, lisibles par
+tout utilisateur et visibles du serveur et des proxys. Le contenu publié est public par
+nature ; c'est la signature qui le protège.
 
 Arborescence :
 
@@ -98,9 +105,25 @@ Certificat installé dans le magasin Windows :
       "digestAlgorithm": "sha256",
       "timestampUrl": "http://timestamp.digicert.com"
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "<contenu exact de smg-updater.key.pub (une ligne base64)>"
+    }
   }
 }
 ```
+
+`plugins.updater.pubkey` : le `tauri.conf.json` du dépôt laisse cette clé **vide**
+(aucune clé dans le dépôt) ; `release.conf.json` la renseigne pour la compilation de
+publication. Ce fichier reste **local** au PC de publication (il est exclu par
+`.gitignore`). Il ne remplace pas `SMG_UPDATER_PUBKEY` (étape 4) : c'est cette variable,
+compilée dans l'application, qui fixe la clé vérifiée à l'exécution ; la valeur de
+`release.conf.json` sert à la CLI au moment de signer. Les deux doivent être la même
+clé publique, celle de la clé privée utilisée pour signer : **la CLI se contente d'un
+avertissement** si la clé privée ne correspond pas à `pubkey`, elle ne bloque pas la
+compilation. Lire ses messages, et faire l'essai de l'étape 4 (mise à jour depuis une
+version installée) avant toute diffusion.
 
 HSM en ligne (Azure Trusted Signing ou autre) : remplacer les trois clés
 `certificateThumbprint`, `digestAlgorithm` et `timestampUrl` par une commande de
@@ -122,14 +145,16 @@ $env:SMG_UPDATE_ENDPOINT = "https://<hôte>/smg/latest.json"
 $env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.smg\smg-updater.key"   # chemin ou contenu
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = Read-Host "Mot de passe de la clé" -MaskInput   # PowerShell 7
 
-cd crates\smg-app
+Push-Location crates\smg-app
 cargo tauri build --config release.conf.json
+Pop-Location
 ```
 
 - `bundle.createUpdaterArtifacts: true` (dans `release.conf.json`) produit le fichier
   `.sig` à côté de l'installeur, avec la version dans la signature.
-- L'installeur est dans
-  `target\release\bundle\nsis\Share My Glue_<version>_x64-setup.exe`.
+- L'installeur est dans le dossier `target` de l'espace de travail, à la racine du
+  dépôt (chemins ci-dessous relatifs à cette racine) :
+  `target\release\bundle\nsis\Share My Glue_<version>_x64-setup.exe` (et `….exe.sig`).
 - Vérifier la signature Authenticode :
 
   ```powershell
@@ -162,7 +187,11 @@ reg add HKLM\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_DWORD /d 1 /
   profil personnalisé **OMA-URI** de type registre, valeur
   `HKLM\Software\Policies\ShareMyGlue\DisableUpdates` = `1` (DWORD) ; ou un script
   de correction exécutant la commande ci-dessus.
-- Alternative par utilisateur (sans droits d'administrateur) :
+- Alternative par utilisateur : la même valeur sous `HKCU`, **déployée par le
+  service informatique** (profil Intune affecté aux utilisateurs, ou GPO
+  « Configuration utilisateur > Préférences > Registre »), pas par l'utilisateur
+  lui-même : la clé `HKCU\Software\Policies` est réservée aux stratégies et n'est pas
+  modifiable par un compte standard. Valeur déployée :
 
   ```cmd
   reg add HKCU\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_DWORD /d 1 /f
