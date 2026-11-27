@@ -1,7 +1,11 @@
 //! The one settings window, created on demand and destroyed when closed (the tray
 //! keeps the application running).
 
+use std::path::{Path, PathBuf};
+
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+
+use crate::shell::DataDir;
 
 /// Label of the settings window (the capability file grants permissions to it only).
 pub const WINDOW_LABEL: &str = "principale";
@@ -32,6 +36,25 @@ impl Page {
             Page::APropos => "a-propos",
         }
     }
+
+    pub const ALL: [Page; 5] = [
+        Page::Reglages,
+        Page::Machines,
+        Page::Ajouter,
+        Page::Rejoindre,
+        Page::APropos,
+    ];
+
+    pub fn from_anchor(anchor: &str) -> Option<Page> {
+        Page::ALL.into_iter().find(|p| p.anchor() == anchor)
+    }
+}
+
+/// The WebView2 profile of the window: under the node's data folder (so a
+/// `--data-dir` instance is isolated), not Tauri's default
+/// `%LOCALAPPDATA%\<identifier>`.
+pub fn webview_data_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("webview")
 }
 
 /// Creates the window on `index.html#<anchor>` (title « Share My Glue », 720×560,
@@ -48,12 +71,16 @@ pub fn open_page<R: Runtime>(app: &AppHandle<R>, page: Page) -> tauri::Result<()
         return Ok(());
     }
     let url = WebviewUrl::App(format!("index.html#{}", page.anchor()).into());
-    WebviewWindowBuilder::new(app, WINDOW_LABEL, url)
+    let mut builder = WebviewWindowBuilder::new(app, WINDOW_LABEL, url)
         .title(TITLE)
         .inner_size(WIDTH, HEIGHT)
         .resizable(true)
-        .center()
-        .build()?;
+        .center();
+    // Always managed by `shell::run`; absent only in a bare test app.
+    if let Some(dir) = app.try_state::<DataDir>() {
+        builder = builder.data_directory(webview_data_dir(&dir.0));
+    }
+    builder.build()?;
     tracing::info!(page = page.anchor(), "settings window opened");
     Ok(())
 }

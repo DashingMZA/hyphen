@@ -96,7 +96,10 @@ impl AppCore {
             let dir = self.shared.data_dir.clone();
             tokio::task::spawn_blocking(move || Membership::is_stored(&dir))
                 .await
-                .unwrap_or(false)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "membership check failed");
+                    false
+                })
         };
         Status {
             paused,

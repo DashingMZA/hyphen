@@ -90,4 +90,17 @@ fn pages_have_distinct_anchors() {
     for a in anchors {
         assert!(!a.is_empty() && a.chars().all(|c| c.is_ascii_lowercase() || c == '-'));
     }
+    assert_eq!(Page::ALL, pages);
+    for p in pages {
+        assert_eq!(Page::from_anchor(p.anchor()), Some(p));
+    }
+    assert_eq!(Page::from_anchor("inconnue"), None);
+}
+
+#[test]
+fn webview_profile_lives_in_the_data_folder() {
+    use smg_app::shell::window::webview_data_dir;
+
+    let data = Path::new(r"E:\essai\smg");
+    assert_eq!(webview_data_dir(data), Path::new(r"E:\essai\smg\webview"));
 }

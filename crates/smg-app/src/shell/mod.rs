@@ -15,10 +15,11 @@ use std::time::Duration;
 use smg_core::clipboard::windows::WindowsClipboard;
 use smg_core::clipboard::Clipboard;
 use smg_core::instance::{InstanceLock, INSTANCE_LOCK_NAME};
-use smg_core::node::NodeError;
+use smg_core::node::{NodeError, NodeEvent};
 use smg_core::store::{default_data_dir, DpapiProtector};
 use tauri::{AppHandle, Manager, RunEvent};
 use tokio::sync::broadcast::error::RecvError;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 use crate::app_core::{AppCore, AppOptions};
 use window::{open_page, Page};
@@ -45,7 +46,13 @@ pub struct Args {
     pub apres_redemarrage: bool,
     /// Test instance on another data folder (default: `%LOCALAPPDATA%\ShareMyGlue`).
     pub data_dir: Option<PathBuf>,
+    /// `--page <anchor>`: page opened at start (a restart reopens the settings).
+    pub page: Option<Page>,
 }
+
+/// The data folder in use (managed state): the WebView profile lives under it.
+#[derive(Debug, Clone)]
+pub struct DataDir(pub PathBuf);
 
 impl Args {
     pub fn from_env() -> Args {
@@ -61,15 +68,24 @@ impl Args {
                 Some("--demarrage") => out.demarrage = true,
                 Some("--apres-redemarrage") => out.apres_redemarrage = true,
                 Some("--data-dir") => out.data_dir = it.next().map(PathBuf::from),
+                Some("--page") => {
+                    out.page = it
+                        .next()
+                        .and_then(|a| a.to_str().and_then(Page::from_anchor))
+                }
                 _ => {}
             }
         }
         out
     }
 
-    /// Arguments for the process started by [`restart`].
+    /// Arguments for the process started by [`restart`]: it reopens the settings.
     fn restart_args(&self) -> Vec<OsString> {
-        let mut out = vec![OsString::from("--apres-redemarrage")];
+        let mut out = vec![
+            OsString::from("--apres-redemarrage"),
+            "--page".into(),
+            Page::Reglages.anchor().into(),
+        ];
         if let Some(dir) = &self.data_dir {
             out.push("--data-dir".into());
             out.push(dir.clone().into_os_string());
@@ -78,32 +94,24 @@ impl Args {
     }
 }
 
-/// Keeps the newest `keep` files named `<file_name>*` in `dir` (the daily appender
-/// suffixes the date, so the names sort by age) and deletes the others.
-pub fn prune_logs(dir: &Path, file_name: &str, keep: usize) -> io::Result<()> {
-    let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter(|e| e.file_name().to_string_lossy().starts_with(file_name))
-        .map(|e| e.path())
-        .collect();
-    logs.sort();
-    let excess = logs.len().saturating_sub(keep);
-    for old in &logs[..excess] {
-        std::fs::remove_file(old)?;
-    }
-    Ok(())
+/// Daily files `<dir>\smg-app.log.<date>`. The appender deletes the oldest beyond 7
+/// at start and at each rotation, best-effort: a file it cannot delete stays and
+/// logging goes on.
+fn log_appender(dir: &Path) -> io::Result<RollingFileAppender> {
+    std::fs::create_dir_all(dir)?;
+    RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix(LOG_FILE_NAME)
+        .max_log_files(LOG_FILES_KEPT)
+        .build(dir)
+        .map_err(io::Error::other)
 }
 
 /// INFO logs to `<data_dir>\journaux\smg-app.log.<date>` (metadata only).
 fn init_logs(data_dir: &Path) -> io::Result<()> {
-    let dir = data_dir.join("journaux");
-    std::fs::create_dir_all(&dir)?;
-    // Before the appender opens today's file: at most 7 remain with it.
-    prune_logs(&dir, LOG_FILE_NAME, LOG_FILES_KEPT - 1)?;
     // A blocking writer: the event loop may end the process without unwinding, so a
     // background writer's buffer could be lost.
-    let appender = tracing_appender::rolling::daily(&dir, LOG_FILE_NAME);
+    let appender = log_appender(&data_dir.join("journaux"))?;
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
@@ -159,16 +167,27 @@ fn describe_start_error(error: &NodeError) -> String {
 }
 
 /// Restart with the same data folder: stops the node, starts a new process with
-/// `--apres-redemarrage` (it waits for this one to release the lock), then exits.
+/// `--apres-redemarrage` (it waits for this one to release the lock) that reopens
+/// the settings, then exits.
 pub async fn restart(app: &AppHandle, core: &AppCore) {
     core.shutdown().await;
     let args = app.state::<Args>().restart_args();
     match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn())
     {
-        Ok(_) => tracing::info!("restarting"),
-        Err(e) => tracing::error!(error = %e, "cannot start the new process"),
+        Ok(_) => {
+            tracing::info!("restarting");
+            app.exit(0);
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "cannot start the new process");
+            message_box(&restart_failed_text(&e), true);
+            app.exit(1);
+        }
     }
-    app.exit(0);
+}
+
+fn restart_failed_text(error: &io::Error) -> String {
+    format!("Share My Glue n'a pas pu redémarrer ({error}). Relancez-le depuis le menu Démarrer.")
 }
 
 async fn follow_node_events(app: AppHandle, core: AppCore) {
@@ -176,8 +195,19 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
     tray::refresh(&app, &core).await;
     // A lagged receiver missed events: the status is read afresh anyway. Closed =
     // the node stopped.
-    while let Ok(_) | Err(RecvError::Lagged(_)) = events.recv().await {
-        tray::refresh(&app, &core).await;
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                tray::refresh(&app, &core).await;
+                // The window shows « {nom} a rejoint le groupe. » even when the
+                // tray itself did not change.
+                if matches!(event, NodeEvent::MemberJoined { .. }) {
+                    tray::notify_window(&app);
+                }
+            }
+            Err(RecvError::Lagged(_)) => tray::refresh(&app, &core).await,
+            Err(RecvError::Closed) => break,
+        }
     }
 }
 
@@ -214,12 +244,14 @@ pub fn run(args: Args) -> ExitCode {
     };
 
     let open_join = !args.demarrage;
+    let start_page = args.page;
     let app = tauri::Builder::default()
         .manage(args)
+        .manage(DataDir(data_dir.clone()))
         .setup(move |app| {
             // Setup runs inside the event loop, where Tauri panics on an error:
             // report it and leave the process here instead.
-            if let Err(reason) = setup(app.handle(), data_dir, open_join) {
+            if let Err(reason) = setup(app.handle(), data_dir, open_join, start_page) {
                 let _ = fail(&reason);
                 std::process::exit(1);
             }
@@ -250,7 +282,12 @@ pub fn run(args: Args) -> ExitCode {
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
-fn setup(app: &AppHandle, data_dir: PathBuf, open_join: bool) -> Result<(), String> {
+fn setup(
+    app: &AppHandle,
+    data_dir: PathBuf,
+    open_join: bool,
+    start_page: Option<Page>,
+) -> Result<(), String> {
     let clipboard = WindowsClipboard::start()
         .map_err(|e| format!("presse-papiers Windows inaccessible ({e})."))?;
     let core = tauri::async_runtime::block_on(AppCore::start(AppOptions {
@@ -266,8 +303,9 @@ fn setup(app: &AppHandle, data_dir: PathBuf, open_join: bool) -> Result<(), Stri
     tray::build_tray(app, core.clone()).map_err(|e| format!("icône indisponible ({e})."))?;
     let in_group = tauri::async_runtime::block_on(core.status()).in_group;
     tauri::async_runtime::spawn(follow_node_events(app.clone(), core));
-    if open_join && !in_group {
-        if let Err(e) = open_page(app, Page::Rejoindre) {
+    let page = start_page.or((open_join && !in_group).then_some(Page::Rejoindre));
+    if let Some(page) = page {
+        if let Err(e) = open_page(app, page) {
             tracing::warn!(error = %e, "cannot open the settings window");
         }
     }
@@ -290,34 +328,94 @@ mod tests {
         let b = parse(&["--apres-redemarrage", "--data-dir", r"C:\t"]);
         assert!(b.apres_redemarrage && !b.demarrage);
         assert_eq!(b.data_dir.as_deref(), Some(Path::new(r"C:\t")));
+        assert_eq!(b.page, None);
         assert_eq!(
             b.restart_args(),
-            ["--apres-redemarrage", "--data-dir", r"C:\t"].map(OsString::from)
+            [
+                "--apres-redemarrage",
+                "--page",
+                "reglages",
+                "--data-dir",
+                r"C:\t"
+            ]
+            .map(OsString::from)
         );
+        // A restarted process reopens the settings.
+        assert_eq!(Args::parse(b.restart_args()).page, Some(Page::Reglages));
         assert_eq!(parse(&["--data-dir"]).data_dir, None);
+        assert_eq!(parse(&["--page", "inconnue"]).page, None);
+        assert_eq!(parse(&["--page", "a-propos"]).page, Some(Page::APropos));
     }
 
-    #[test]
-    fn old_logs_are_pruned() {
-        let dir = tempfile::tempdir().unwrap();
-        for day in 1..=9 {
-            std::fs::write(dir.path().join(format!("smg-app.log.2026-11-0{day}")), "x").unwrap();
-        }
-        std::fs::write(dir.path().join("autre.txt"), "x").unwrap();
-        prune_logs(dir.path(), "smg-app.log", 6).unwrap();
-        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        left.sort();
-        let mut expected: Vec<String> = (4..=9)
-            .map(|d| format!("smg-app.log.2026-11-0{d}"))
-            .collect();
-        expected.insert(0, "autre.txt".to_string());
-        assert_eq!(left, expected);
-        // Fewer than `keep`: nothing deleted.
-        prune_logs(dir.path(), "smg-app.log", 10).unwrap();
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 7);
+        v.sort();
+        v
+    }
+
+    fn old_logs(dir: &Path, n: u32) {
+        for day in 1..=n {
+            std::fs::write(dir.join(format!("smg-app.log.2020-01-{day:02}")), "x").unwrap();
+            // Creation times order the files.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn logs_keep_seven_files() {
+        let dir = tempfile::tempdir().unwrap();
+        old_logs(dir.path(), 9);
+        std::fs::write(dir.path().join("autre.txt"), "x").unwrap();
+        let _appender = log_appender(dir.path()).unwrap();
+        let left = names(dir.path());
+        // Today's file + the 6 newest old ones; other files untouched.
+        assert_eq!(left.len(), 8, "{left:?}");
+        assert!(left.contains(&"autre.txt".to_string()));
+        for day in 1..=3 {
+            assert!(!left.contains(&format!("smg-app.log.2020-01-{day:02}")));
+        }
+        for day in 4..=9 {
+            assert!(left.contains(&format!("smg-app.log.2020-01-{day:02}")));
+        }
+    }
+
+    #[test]
+    fn an_undeletable_old_log_never_prevents_logging() {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        old_logs(dir.path(), 9);
+        // Held open without FILE_SHARE_DELETE: it cannot be deleted.
+        let locked = dir.path().join("smg-app.log.2020-01-01");
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&locked)
+            .unwrap();
+        let appender = log_appender(dir.path()).unwrap();
+        assert!(locked.exists());
+        let mut w = appender.make_writer();
+        w.write_all(b"ligne\n").unwrap();
+        w.flush().unwrap();
+        let today = names(dir.path())
+            .into_iter()
+            .find(|n| !n.starts_with("smg-app.log.2020"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(today)).unwrap(),
+            "ligne\n"
+        );
+    }
+
+    #[test]
+    fn restart_failure_text() {
+        let t = restart_failed_text(&io::Error::other("x"));
+        assert!(t.starts_with("Share My Glue n'a pas pu redémarrer"));
     }
 
     #[test]

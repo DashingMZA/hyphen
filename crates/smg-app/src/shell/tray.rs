@@ -4,10 +4,10 @@
 use tauri::image::Image;
 use tauri::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 use crate::app_core::{AppCore, Status};
-use crate::shell::window::{open_page, Page};
+use crate::shell::window::{open_page, Page, WINDOW_LABEL};
 use crate::tray_model::{
     menu_model, tooltip, tray_state, MenuModel, TrayState, MENU_ADD, MENU_JOIN, MENU_MACHINES,
     MENU_QUIT, MENU_SETTINGS,
@@ -23,9 +23,21 @@ const ID_JOIN: &str = "rejoindre";
 const ID_SETTINGS: &str = "reglages";
 const ID_QUIT: &str = "quitter";
 
-/// Serializes the rebuilds: two concurrent refreshes would otherwise race on the
+/// Event sent to the settings window when the state it shows may have changed.
+pub const STATE_EVENT: &str = "smg://etat";
+
+/// What the tray currently shows.
+#[derive(PartialEq)]
+struct Shown {
+    state: TrayState,
+    tooltip: String,
+    model: MenuModel,
+}
+
+/// The last applied [`Shown`] (`None` until the first refresh). The lock also
+/// serializes the rebuilds: two concurrent refreshes would otherwise race on the
 /// icon and the menu, leaving the older status on screen.
-static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static REFRESH: tokio::sync::Mutex<Option<Shown>> = tokio::sync::Mutex::const_new(None);
 
 fn icon(state: TrayState) -> Image<'static> {
     match state {
@@ -144,20 +156,36 @@ fn on_menu_event(app: &AppHandle, core: &AppCore, event: MenuEvent) {
 /// Rebuilds icon, tooltip and menu from `AppCore::status()` (+ ready update);
 /// called on every node event.
 pub async fn refresh(app: &AppHandle, core: &AppCore) {
-    let _serial = REFRESH.lock().await;
+    let mut shown = REFRESH.lock().await;
     let status = core.status().await;
     let state = tray_state(status.paused, status.connected);
-    // No update source yet (signed updates come later): `None`.
-    let model = menu_model(&status, None);
+    let next = Shown {
+        state,
+        tooltip: tooltip(state, status.connected),
+        // No update source yet (signed updates come later): `None`.
+        model: menu_model(&status, None),
+    };
+    // Most events (a received copy…) change nothing on screen: keep the menu as
+    // is (rebuilding it would also close it if open).
+    if shown.as_ref() == Some(&next) {
+        return;
+    }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    let result = build_menu(app, &model).and_then(|menu| {
+    let result = build_menu(app, &next.model).and_then(|menu| {
         tray.set_menu(Some(menu))?;
-        tray.set_icon(Some(icon(state)))?;
-        tray.set_tooltip(Some(tooltip(state, status.connected)))
+        tray.set_icon(Some(icon(next.state)))?;
+        tray.set_tooltip(Some(&next.tooltip))
     });
-    if let Err(e) = result {
-        tracing::warn!(error = %e, "cannot update the tray icon");
+    match result {
+        Ok(()) => *shown = Some(next),
+        Err(e) => tracing::warn!(error = %e, "cannot update the tray icon"),
     }
+    notify_window(app);
+}
+
+/// Tells the settings window, if open, to reload its state.
+pub fn notify_window(app: &AppHandle) {
+    let _ = app.emit_to(WINDOW_LABEL, STATE_EVENT, ());
 }
