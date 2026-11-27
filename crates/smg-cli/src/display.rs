@@ -66,7 +66,7 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
             "Cette machine a été révoquée du groupe par un autre membre.".to_string()
         }
         NodeEvent::Skipped(SkipReason::TooLarge) => {
-            "Contenu ignoré : trop volumineux (2 Mio au maximum).".to_string()
+            "Contenu non partagé : trop volumineux.".to_string()
         }
         NodeEvent::Skipped(SkipReason::ImageTooLarge) => {
             "Image non partagée : taille maximale réglée dépassée.".to_string()
@@ -422,9 +422,9 @@ mod tests {
             ),
             "pc-b a rejoint le groupe."
         );
-        assert!(
-            describe_event(&NodeEvent::Skipped(SkipReason::TooLarge), name)
-                .contains("trop volumineux")
+        assert_eq!(
+            describe_event(&NodeEvent::Skipped(SkipReason::TooLarge), name),
+            "Contenu non partagé : trop volumineux."
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::ImageTooLarge), name),

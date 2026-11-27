@@ -59,7 +59,7 @@ impl SyncConfig {
             excluded_apps: c.excluded_apps.clone(),
             immediate_transfers: c.file_transfer == FileTransfer::Immediat,
             text_only: c.text_only,
-            max_transfer_bytes: c.file_cap_bytes().min(MAX_TRANSFER_BYTES),
+            max_transfer_bytes: c.file_cap_bytes(),
             disabled_peers: c.disabled_peer_ids(),
         }
     }
@@ -125,6 +125,15 @@ pub enum SyncEffect {
         from: DeviceId,
         content: ClipboardContent,
         parts: RemoteParts,
+    },
+    /// Emitted by `reconfigure` only: the live received offer `offer` had on-demand
+    /// parts (files or image) and is no longer accepted (its author was disabled, or
+    /// text-only mode was switched on). The engine forgot it as current; the node
+    /// removes its parts not yet rendered (`clear_unrendered`, nothing pasted is
+    /// touched) and aborts its download (`immediat`). Its text, if any, is left to
+    /// its expiry; a write already in flight is still reported as usual.
+    WithdrawRemote {
+        offer: OfferId,
     },
 }
 
@@ -199,6 +208,8 @@ struct Current {
     author: DeviceId,
     id: [u8; 16],
     live: bool,
+    /// A received offer with on-demand parts (files or image reference).
+    on_demand: bool,
 }
 
 #[derive(Default)]
@@ -229,15 +240,31 @@ pub struct SyncEngine {
     /// Our offer whose on-demand parts the node serves (last `Serve` not yet
     /// followed by `StopServing`).
     serving: Option<OfferId>,
+    /// Size of what `serving` serves (file list total or image size), checked
+    /// against a lowered user cap by `reconfigure`.
+    serving_bytes: u64,
     /// `immediat`: the received offer whose text expiry is armed by `WriteStarting`.
     expiry_on_write: Option<OfferId>,
+    /// A received offer withdrawn by `reconfigure` whose text expiry may still be due
+    /// (its text stays on the clipboard until then). One slot.
+    withdrawn: Option<OfferId>,
     peers: HashMap<DeviceId, PeerWindow>,
+}
+
+/// The user cap is clamped once, here: the engine then compares against it directly.
+fn checked(mut cfg: SyncConfig) -> SyncConfig {
+    debug_assert!(
+        cfg.max_transfer_bytes <= MAX_TRANSFER_BYTES,
+        "user cap above the protocol cap"
+    );
+    cfg.max_transfer_bytes = cfg.max_transfer_bytes.min(MAX_TRANSFER_BYTES);
+    cfg
 }
 
 impl SyncEngine {
     pub fn new(cfg: SyncConfig) -> Self {
         Self {
-            cfg,
+            cfg: checked(cfg),
             paused: false,
             clock: 0,
             current: None,
@@ -247,7 +274,9 @@ impl SyncEngine {
             held_local: None,
             unsettled: None,
             serving: None,
+            serving_bytes: 0,
             expiry_on_write: None,
+            withdrawn: None,
             peers: HashMap::new(),
         }
     }
@@ -306,7 +335,13 @@ impl SyncEngine {
                 if unsettled {
                     self.unsettled = None;
                 }
-                if still_current || unsettled {
+                // A withdrawn offer's text stays until its expiry (the adapter checks
+                // the origin: a later local copy is never touched).
+                let withdrawn = self.withdrawn == Some(offer);
+                if withdrawn {
+                    self.withdrawn = None;
+                }
+                if still_current || unsettled || withdrawn {
                     // The text-like parts are about to be removed: this offer can no
                     // longer be expired (an image of the offer may remain).
                     if still_current {
@@ -335,11 +370,42 @@ impl SyncEngine {
         }
     }
 
-    /// Replaces the settings, keeps clock, current offer, rate windows and serving state.
+    /// Replaces the settings, keeps clock, current offer, rate windows and serving state,
+    /// then applies the new settings to what is shared now:
+    /// - `StopServing` when we serve an offer and text-only mode is on, or what we
+    ///   serve exceeds the (lowered) user cap;
+    /// - `WithdrawRemote` when the live received offer has on-demand parts and its
+    ///   author is now disabled, or text-only mode is on.
+    ///
     /// Panics in debug if `cfg.me` differs.
-    pub fn reconfigure(&mut self, cfg: SyncConfig) {
+    pub fn reconfigure(&mut self, cfg: SyncConfig) -> Vec<SyncEffect> {
         debug_assert!(cfg.me == self.cfg.me, "reconfigure cannot change identity");
-        self.cfg = cfg;
+        self.cfg = checked(cfg);
+        let mut effects = Vec::new();
+        if self.serving.is_some()
+            && (self.cfg.text_only || self.serving_bytes > self.cfg.max_transfer_bytes)
+        {
+            effects.extend(self.stop_serving());
+        }
+        let withdraw = self.current.as_ref().and_then(|c| {
+            let refused = self.cfg.text_only || self.cfg.disabled_peers.contains(&c.author);
+            (c.live && c.on_demand && c.author != self.cfg.me && refused).then_some(OfferId(c.id))
+        });
+        if let Some(offer) = withdraw {
+            // No longer current: a later `WriteStarting` for it is ignored and its
+            // expiry is not cleared by the current-offer path. A write already in
+            // flight stays awaited (its report still comes).
+            self.forget_current_offer();
+            if self.expiry_on_write == Some(offer) {
+                // `immediat`, not written yet: the download is aborted, nothing of
+                // it reaches the clipboard, so nothing is to expire.
+                self.expiry_on_write = None;
+            } else {
+                self.withdrawn = Some(offer);
+            }
+            effects.push(SyncEffect::WithdrawRemote { offer });
+        }
+        effects
     }
 
     /// Current logical clock (sent in our `Hello`).
@@ -480,6 +546,7 @@ impl SyncEngine {
                     return vec![];
                 };
                 self.serving = Some(id);
+                self.serving_bytes = local.manifest.total_bytes();
                 return vec![
                     SyncEffect::Broadcast(Offer {
                         id: id.0.to_vec(),
@@ -547,6 +614,7 @@ impl SyncEngine {
         })];
         if let Some(LargePng { png, image }) = on_demand {
             self.serving = Some(id);
+            self.serving_bytes = image.size;
             effects.push(SyncEffect::Serve(Served {
                 offer: id,
                 files: None,
@@ -575,6 +643,7 @@ impl SyncEngine {
             author: self.cfg.me,
             id: id.0,
             live: true,
+            on_demand: false,
         });
         Some(id)
     }
@@ -594,16 +663,18 @@ impl SyncEngine {
         }
         if self.cfg.text_only {
             let reduced = downgrade_offer(&offer);
-            wipe_content(content_from_offer(&mut offer));
+            let content = content_from_offer(&mut offer);
+            if reduced.is_none()
+                && validate_remote(from, &offer, &content, MAX_TRANSFER_BYTES, wall_ms).is_ok()
+            {
+                // Nothing we share: ignored silently, but a well-formed, in-bound
+                // offer still orders our next copy (a malformed one does not).
+                self.clock = self.clock.max(offer.clock);
+            }
+            wipe_content(content);
             match reduced {
                 Some(reduced) => offer = reduced,
-                None => {
-                    // Nothing we share: ignored, but it still orders our next copy.
-                    if !clock_too_far(offer.clock, wall_ms) {
-                        self.clock = self.clock.max(offer.clock);
-                    }
-                    return vec![];
-                }
+                None => return vec![],
             }
         }
         // Text, HTML and RTF are moved out first (no copy), so each refusal path below
@@ -653,16 +724,17 @@ impl SyncEngine {
         content.png = offer.png.take().map(Vec::from);
         let text_like = content.has_text_like();
         let offer_id = OfferId(id);
+        let on_demand = !parts.is_empty();
         self.current = Some(Current {
             clock: offer.clock,
             author: from,
             id,
             live: true,
+            on_demand,
         });
         self.pending_before = self.pending_write.replace(offer_id);
         // Our served offer is replaced on the clipboard.
         let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
-        let on_demand = !parts.is_empty();
         effects.push(if !on_demand {
             SyncEffect::Write {
                 offer: offer_id,
@@ -901,7 +973,7 @@ fn discard_invalid_local_parts(content: &mut ClipboardContent) {
 /// (an invalid one is dropped: the whole offer would be refused). The flag is true when
 /// it is over `cap` (the user cap, at most `MAX_TRANSFER_BYTES`; the user is told).
 fn on_demand_image(large: LargePng, cap: u64) -> (Option<LargePng>, bool) {
-    if large.image.size > cap.min(MAX_TRANSFER_BYTES) {
+    if large.image.size > cap {
         return (None, true);
     }
     let valid = large.png.len() as u64 == large.image.size
@@ -924,7 +996,7 @@ fn pushed_out_image(mut png: Vec<u8>, cap: u64) -> (Option<LargePng>, bool) {
         png.zeroize();
         return (None, false);
     };
-    if size > cap.min(MAX_TRANSFER_BYTES) {
+    if size > cap {
         png.zeroize();
         return (None, true);
     }
@@ -3141,26 +3213,147 @@ mod tests {
             vec![SyncEffect::Notify(SkipReason::TooLarge)]
         );
 
-        // Serving, then text-only: a refused copy still stops serving.
+        // Serving, then text-only: reconfigure stops serving, once.
+        for snap in [files_snapshot(1, Ok(local_files())), large(1, 3 * MIB)] {
+            let mut e = engine();
+            let fx = e.handle(SyncInput::Local(snap), t0(), WALL);
+            assert!(served(&fx).is_some());
+            assert_eq!(
+                e.reconfigure(config_with(|c| c.text_only = true)),
+                vec![SyncEffect::StopServing]
+            );
+            assert_eq!(e.reconfigure(config_with(|c| c.text_only = true)), vec![]);
+            assert_eq!(
+                e.handle(
+                    SyncInput::Local(files_snapshot(2, Ok(local_files()))),
+                    t0(),
+                    WALL
+                ),
+                vec![SyncEffect::Notify(SkipReason::TextOnly)]
+            );
+        }
+    }
+
+    #[test]
+    fn lowered_cap_stops_serving_what_exceeds_it() {
+        const CAP: u64 = 4 * MIB as u64;
+        let snaps: [fn() -> ClipboardSnapshot; 2] = [
+            || files_snapshot(1, Ok(files_of(CAP + 1))),
+            || large(1, CAP as usize + 1),
+        ];
+        for snap in snaps {
+            // Still within the new cap: kept.
+            let mut e = engine();
+            assert!(served(&e.handle(SyncInput::Local(snap()), t0(), WALL)).is_some());
+            assert_eq!(
+                e.reconfigure(config_with(|c| c.max_transfer_bytes = CAP + 1)),
+                vec![]
+            );
+            // Below it: stopped, once.
+            assert_eq!(
+                e.reconfigure(config_with(|c| c.max_transfer_bytes = CAP)),
+                vec![SyncEffect::StopServing]
+            );
+            assert_eq!(
+                e.reconfigure(config_with(|c| c.max_transfer_bytes = 1)),
+                vec![]
+            );
+        }
+        // Disabling a peer does not touch what we serve.
         let mut e = engine();
-        let fx = e.handle(
-            SyncInput::Local(files_snapshot(1, Ok(local_files()))),
-            t0(),
-            WALL,
-        );
-        assert!(served(&fx).is_some());
-        e.reconfigure(config_with(|c| c.text_only = true));
+        e.handle(SyncInput::Local(large(1, 3 * MIB)), t0(), WALL);
         assert_eq!(
-            e.handle(
-                SyncInput::Local(files_snapshot(2, Ok(local_files()))),
-                t0(),
-                WALL
-            ),
-            vec![
-                SyncEffect::StopServing,
-                SyncEffect::Notify(SkipReason::TextOnly)
-            ]
+            e.reconfigure(config_with(|c| c.disabled_peers = HashSet::from([PEER_LO]))),
+            vec![]
         );
+    }
+
+    #[test]
+    fn reconfigure_withdraws_a_refused_on_demand_offer() {
+        let files = || remote_files(WALL + 10, vec![wire_file(&["a"], 1, 32)]);
+        let text_and_image = || {
+            let mut o = remote(WALL + 10, "t");
+            o.image = Some(wire_image(3 * MIB as u64, 1));
+            o
+        };
+        let disable_lo = || config_with(|c| c.disabled_peers = HashSet::from([PEER_LO]));
+        let text_only = || config_with(|c| c.text_only = true);
+
+        // Delayed mode, both triggers, files and image.
+        for (offer, cfg) in [
+            (files(), disable_lo()),
+            (files(), text_only()),
+            (text_and_image(), disable_lo()),
+            (text_and_image(), text_only()),
+        ] {
+            let mut e = engine();
+            let o = on_demand_offer(&remote_from(&mut e, PEER_LO, offer));
+            e.handle(SyncInput::WriteDone { offer: o, seq: 1 }, t0(), WALL);
+            assert_eq!(
+                e.reconfigure(cfg),
+                vec![SyncEffect::WithdrawRemote { offer: o }]
+            );
+            assert_eq!(e.live_remote_offer(), None);
+            // Once only.
+            assert_eq!(e.reconfigure(text_only()), vec![]);
+        }
+
+        // The withdrawn offer's text still expires, once.
+        let mut e = engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, text_and_image()));
+        e.handle(SyncInput::WriteDone { offer: o, seq: 1 }, t0(), WALL);
+        e.reconfigure(text_only());
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(o), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: o }]
+        );
+        assert_eq!(e.handle(SyncInput::ExpiryDue(o), t0(), WALL), vec![]);
+
+        // A write in flight is still awaited: a local copy waits for its report.
+        let mut e = engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, files()));
+        assert_eq!(
+            e.reconfigure(disable_lo()),
+            vec![SyncEffect::WithdrawRemote { offer: o }]
+        );
+        assert_eq!(
+            e.handle(SyncInput::Local(local(5, "mine")), t0(), WALL),
+            vec![]
+        );
+        let fx = e.handle(SyncInput::WriteDone { offer: o, seq: 4 }, t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+
+        // immediat, downloading: withdrawn; its later WriteStarting arms nothing.
+        let mut e = immediate_engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, text_and_image()));
+        e.handle(SyncInput::WriteDeferred(o), t0(), WALL);
+        assert_eq!(
+            e.reconfigure(config_with(|c| {
+                c.immediate_transfers = true;
+                c.disabled_peers = HashSet::from([PEER_LO]);
+            })),
+            vec![SyncEffect::WithdrawRemote { offer: o }]
+        );
+        assert_eq!(e.handle(SyncInput::WriteStarting(o), t0(), WALL), vec![]);
+        assert_eq!(e.handle(SyncInput::ExpiryDue(o), t0(), WALL), vec![]);
+        assert!(!e.has_held_local());
+        let fx = e.handle(SyncInput::Local(local(2, "mine")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+
+        // Not withdrawn: an inline offer, another author, or a local copy since.
+        let mut e = engine();
+        remote_from(&mut e, PEER_LO, remote(WALL + 10, "t"));
+        assert_eq!(e.reconfigure(disable_lo()), vec![]);
+        assert_eq!(e.reconfigure(text_only()), vec![]);
+        let mut e = engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_HI, files()));
+        assert_eq!(e.reconfigure(disable_lo()), vec![]);
+        assert_eq!(e.live_remote_offer(), Some(o));
+        let mut e = engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, files()));
+        e.handle(SyncInput::WriteDone { offer: o, seq: 1 }, t0(), WALL);
+        e.handle(SyncInput::Local(local(2, "mine")), t0(), WALL);
+        assert_eq!(e.reconfigure(disable_lo()), vec![]);
     }
 
     #[test]
@@ -3234,6 +3427,18 @@ mod tests {
         assert_eq!(remote_from(&mut e, PEER_LO, image_only), vec![]);
         assert_eq!(e.current_key(), key);
         assert_eq!(e.live_remote_offer(), live);
+        assert_eq!(e.clock(), WALL + 5);
+        // A malformed one does not order anything, and is not reported.
+        for bad in [
+            remote_files(WALL + 100, vec![wire_file(&["d", "a"], 1, 32)]),
+            remote_rich(WALL + 100, None, Some(wire_html("<b>", 0, 99)), None, None),
+            Offer {
+                id: vec![1; 3],
+                ..remote_files(WALL + 100, vec![wire_file(&["a"], 1, 32)])
+            },
+        ] {
+            assert_eq!(remote_from(&mut e, PEER_LO, bad), vec![]);
+        }
         assert_eq!(e.clock(), WALL + 5);
     }
 

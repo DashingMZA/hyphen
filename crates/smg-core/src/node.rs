@@ -1464,6 +1464,8 @@ impl State {
                     content,
                     parts,
                 } => self.place_on_demand(offer, from, content, parts),
+                // Only `reconfigure` emits it; mapped by Task 3 (clear_unrendered + abort).
+                SyncEffect::WithdrawRemote { .. } => {}
             }
         }
     }
