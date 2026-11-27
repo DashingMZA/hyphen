@@ -1,0 +1,163 @@
+//! The notification-area icon: three states, a tooltip and the menu, rebuilt from
+//! [`AppCore::status`] on every node event.
+
+use tauri::image::Image;
+use tauri::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::AppHandle;
+
+use crate::app_core::{AppCore, Status};
+use crate::shell::window::{open_page, Page};
+use crate::tray_model::{
+    menu_model, tooltip, tray_state, MenuModel, TrayState, MENU_ADD, MENU_JOIN, MENU_MACHINES,
+    MENU_QUIT, MENU_SETTINGS,
+};
+
+/// Id of the one tray icon.
+pub const TRAY_ID: &str = "smg";
+
+const ID_PAUSE: &str = "pause";
+const ID_UPDATE: &str = "mise-a-jour";
+const ID_ADD: &str = "ajouter";
+const ID_JOIN: &str = "rejoindre";
+const ID_SETTINGS: &str = "reglages";
+const ID_QUIT: &str = "quitter";
+
+/// Serializes the rebuilds: two concurrent refreshes would otherwise race on the
+/// icon and the menu, leaving the older status on screen.
+static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn icon(state: TrayState) -> Image<'static> {
+    match state {
+        TrayState::Actif => tauri::include_image!("icons/tray-actif.png"),
+        TrayState::EnPause => tauri::include_image!("icons/tray-pause.png"),
+        TrayState::AucunPair => tauri::include_image!("icons/tray-deconnecte.png"),
+    }
+}
+
+fn build_menu(app: &AppHandle, model: &MenuModel) -> tauri::Result<Menu<tauri::Wry>> {
+    // Information only: the machine lines are disabled.
+    let machines: Vec<MenuItem<tauri::Wry>> = model
+        .machines
+        .iter()
+        .enumerate()
+        .map(|(i, m)| MenuItem::with_id(app, format!("machine-{i}"), &m.label, false, None::<&str>))
+        .collect::<tauri::Result<_>>()?;
+    let machine_refs: Vec<&dyn IsMenuItem<tauri::Wry>> = machines
+        .iter()
+        .map(|m| m as &dyn IsMenuItem<tauri::Wry>)
+        .collect();
+    let machines_menu = Submenu::with_items(app, MENU_MACHINES, true, &machine_refs)?;
+
+    let pause = MenuItem::with_id(app, ID_PAUSE, model.pause_label, true, None::<&str>)?;
+    let add = MenuItem::with_id(app, ID_ADD, MENU_ADD, true, None::<&str>)?;
+    let join = MenuItem::with_id(app, ID_JOIN, MENU_JOIN, true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, ID_SETTINGS, MENU_SETTINGS, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, ID_QUIT, MENU_QUIT, true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let sep3 = PredefinedMenuItem::separator(app)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[&pause, &sep1, &machines_menu, &sep2, &add, &join, &settings],
+    )?;
+    if let Some(label) = &model.update {
+        menu.append(&MenuItem::with_id(
+            app,
+            ID_UPDATE,
+            label,
+            true,
+            None::<&str>,
+        )?)?;
+    }
+    menu.append_items(&[&sep3, &quit])?;
+    Ok(menu)
+}
+
+/// What the tray shows before the first status is read.
+fn initial_status() -> Status {
+    Status {
+        paused: false,
+        connected: 0,
+        in_group: false,
+        members: Vec::new(),
+    }
+}
+
+pub fn build_tray(app: &AppHandle, core: AppCore) -> tauri::Result<TrayIcon> {
+    let status = initial_status();
+    let state = tray_state(status.paused, status.connected);
+    let menu = build_menu(app, &menu_model(&status, None))?;
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(icon(state))
+        .tooltip(tooltip(state, status.connected))
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| on_menu_event(app, &core, event))
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Err(e) = open_page(tray.app_handle(), Page::Reglages) {
+                    tracing::warn!(error = %e, "cannot open the settings window");
+                }
+            }
+        })
+        .build(app)
+}
+
+fn on_menu_event(app: &AppHandle, core: &AppCore, event: MenuEvent) {
+    let page = match event.id().as_ref() {
+        ID_PAUSE => {
+            let (app, core) = (app.clone(), core.clone());
+            tauri::async_runtime::spawn(async move {
+                let paused = core.toggle_pause().await;
+                tracing::info!(paused, "pause toggled from the tray");
+                refresh(&app, &core).await;
+            });
+            return;
+        }
+        ID_QUIT => {
+            let (app, core) = (app.clone(), core.clone());
+            tauri::async_runtime::spawn(async move {
+                tracing::info!("quit requested from the tray");
+                core.shutdown().await;
+                app.exit(0);
+            });
+            return;
+        }
+        ID_ADD => Page::Ajouter,
+        ID_JOIN => Page::Rejoindre,
+        ID_SETTINGS => Page::Reglages,
+        // Machine lines are disabled; the update item is wired in a later task.
+        _ => return,
+    };
+    if let Err(e) = open_page(app, page) {
+        tracing::warn!(error = %e, "cannot open the settings window");
+    }
+}
+
+/// Rebuilds icon, tooltip and menu from `AppCore::status()` (+ ready update);
+/// called on every node event.
+pub async fn refresh(app: &AppHandle, core: &AppCore) {
+    let _serial = REFRESH.lock().await;
+    let status = core.status().await;
+    let state = tray_state(status.paused, status.connected);
+    // No update source yet (signed updates come later): `None`.
+    let model = menu_model(&status, None);
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let result = build_menu(app, &model).and_then(|menu| {
+        tray.set_menu(Some(menu))?;
+        tray.set_icon(Some(icon(state)))?;
+        tray.set_tooltip(Some(tooltip(state, status.connected)))
+    });
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "cannot update the tray icon");
+    }
+}

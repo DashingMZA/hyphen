@@ -1,0 +1,6 @@
+{
+  "identifier": "principale",
+  "description": "Fenêtre des réglages : événements et API de base seulement.",
+  "windows": ["principale"],
+  "permissions": ["core:default", "core:event:default"]
+}

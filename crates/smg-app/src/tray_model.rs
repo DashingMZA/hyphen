@@ -121,7 +121,7 @@ mod tests {
     fn status(paused: bool, members: Vec<MemberStatus>) -> Status {
         Status {
             paused,
-            connected: members.iter().filter(|m| m.connected).count(),
+            connected: members.iter().filter(|m| !m.is_self && m.connected).count(),
             in_group: members.len() > 1,
             members,
         }

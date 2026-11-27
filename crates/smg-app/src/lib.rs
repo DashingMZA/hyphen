@@ -1,6 +1,7 @@
-//! UI-independent core of the Share My Glue tray application: the node lifecycle
-//! ([`app_core`]) and what the tray shows ([`tray_model`]). The Tauri shell
-//! drives these.
+//! Share My Glue tray application: the UI-independent core ([`app_core`]: node
+//! lifecycle; [`tray_model`]: what the tray shows) and the Tauri [`shell`] that
+//! drives them.
 
 pub mod app_core;
+pub mod shell;
 pub mod tray_model;

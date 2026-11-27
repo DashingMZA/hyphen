@@ -90,7 +90,14 @@ impl AppCore {
         let paused = *self.shared.paused.lock().await;
         let members = self.shared.node.members().await;
         let connected = members.iter().filter(|m| !m.is_self && m.connected).count();
-        let in_group = members.len() > 1 || Membership::is_stored(&self.shared.data_dir);
+        // Other active members decide; otherwise a stored log (alone after every
+        // other member was revoked) says so, read off the async workers.
+        let in_group = members.len() > 1 || {
+            let dir = self.shared.data_dir.clone();
+            tokio::task::spawn_blocking(move || Membership::is_stored(&dir))
+                .await
+                .unwrap_or(false)
+        };
         Status {
             paused,
             connected,

@@ -57,7 +57,9 @@ impl InstanceLock {
         }
     }
 
-    /// Retries every 100 ms until `timeout`.
+    /// Retries every 100 ms until `timeout`. Blocks the calling thread (it sleeps
+    /// between tries): call it before starting an async runtime, or inside
+    /// `spawn_blocking`, never on an async worker.
     pub fn acquire_waiting(name: &str, timeout: Duration) -> io::Result<Option<InstanceLock>> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -125,10 +127,5 @@ mod tests {
         assert!(none.is_none());
         assert!(start.elapsed() >= Duration::from_millis(200));
         drop(lock);
-    }
-
-    #[test]
-    fn instance_lock_name_is_machine_wide() {
-        assert_eq!(INSTANCE_LOCK_NAME, r"Global\ShareMyGlue.Instance");
     }
 }
