@@ -1983,3 +1983,27 @@ async fn replaced_content_is_not_downloaded_and_raises_no_notice() {
         }
     }
 }
+
+#[tokio::test]
+async fn immediate_text_and_image_survive_an_expiry_shorter_than_the_download() {
+    // The text expiry is armed when the deferred write is sent: an expiry far
+    // shorter than the download no longer loses the offer. The text is written with
+    // the image, then expires; the image stays.
+    let config = immediat("b").with_text_expiry(Duration::from_millis(1));
+    let ((_a, ca, _da), (_b, cb, _db)) = paired(config).await;
+    let img = noise_image(1500, 1500, 9);
+    ca.copy(noise_dib(1500, 100, Some("legend")));
+    eventually(Duration::from_secs(20), || async {
+        cb.current().png.is_some()
+    })
+    .await;
+    eventually(Duration::from_secs(1), || async {
+        cb.current().text.is_none()
+    })
+    .await;
+    assert_eq!(cb.remote_writes(), 1, "text and image in one write");
+    assert!(
+        decode_png(cb.current().png.as_deref().unwrap()).unwrap() == img,
+        "image differs"
+    );
+}

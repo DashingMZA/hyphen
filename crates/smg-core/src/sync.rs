@@ -38,6 +38,10 @@ pub struct SyncConfig {
     pub me: DeviceId,
     pub text_expiry: Option<Duration>,
     pub excluded_apps: Vec<String>,
+    /// `immediat` mode: an offer with on-demand parts is written only once they are
+    /// downloaded, so its text expiry is armed then (`WriteStarting`), not at
+    /// reception: a download longer than the expiry would otherwise lose the offer.
+    pub immediate_transfers: bool,
 }
 
 pub enum SyncInput {
@@ -197,6 +201,8 @@ pub struct SyncEngine {
     /// Our offer whose on-demand parts the node serves (last `Serve` not yet
     /// followed by `StopServing`).
     serving: Option<OfferId>,
+    /// `immediat`: the received offer whose text expiry is armed by `WriteStarting`.
+    expiry_on_write: Option<OfferId>,
     peers: HashMap<DeviceId, PeerWindow>,
 }
 
@@ -213,6 +219,7 @@ impl SyncEngine {
             held_local: None,
             unsettled: None,
             serving: None,
+            expiry_on_write: None,
             peers: HashMap::new(),
         }
     }
@@ -249,11 +256,18 @@ impl SyncEngine {
                 self.write_settled(offer, wall_ms)
             }
             SyncInput::WriteStarting(offer) => {
-                if self.live_remote_offer() == Some(offer) {
-                    self.pending_write = Some(offer);
-                    self.pending_before = None;
+                if self.live_remote_offer() != Some(offer) {
+                    return vec![];
                 }
-                vec![]
+                self.pending_write = Some(offer);
+                self.pending_before = None;
+                // `immediat`: the text expiry starts with the actual write.
+                match (self.expiry_on_write.take(), self.cfg.text_expiry) {
+                    (Some(o), Some(after)) if o == offer => {
+                        vec![SyncEffect::ArmExpiry { offer, after }]
+                    }
+                    _ => vec![],
+                }
             }
             SyncInput::ExpiryDue(offer) => {
                 let still_current = self
@@ -564,7 +578,8 @@ impl SyncEngine {
         self.pending_before = self.pending_write.replace(offer_id);
         // Our served offer is replaced on the clipboard.
         let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
-        effects.push(if parts.is_empty() {
+        let on_demand = !parts.is_empty();
+        effects.push(if !on_demand {
             SyncEffect::Write {
                 offer: offer_id,
                 content,
@@ -579,11 +594,17 @@ impl SyncEngine {
         });
         // Expiry only removes text-like parts: an image alone, or files (which carry
         // nothing else), are never expired. Text with an on-demand image is.
+        self.expiry_on_write = None;
         if let Some(after) = self.cfg.text_expiry.filter(|_| text_like) {
-            effects.push(SyncEffect::ArmExpiry {
-                offer: offer_id,
-                after,
-            });
+            if on_demand && self.cfg.immediate_transfers {
+                // Armed when the write is sent (`WriteStarting`).
+                self.expiry_on_write = Some(offer_id);
+            } else {
+                effects.push(SyncEffect::ArmExpiry {
+                    offer: offer_id,
+                    after,
+                });
+            }
         }
         effects
     }
@@ -948,6 +969,16 @@ mod tests {
             me: ME,
             text_expiry: Some(Duration::from_secs(60)),
             excluded_apps: vec!["KeePass.exe".to_string()],
+            immediate_transfers: false,
+        })
+    }
+
+    fn immediate_engine() -> SyncEngine {
+        SyncEngine::new(SyncConfig {
+            me: ME,
+            text_expiry: Some(Duration::from_secs(60)),
+            excluded_apps: vec![],
+            immediate_transfers: true,
         })
     }
 
@@ -1526,6 +1557,7 @@ mod tests {
             me: ME,
             text_expiry: None,
             excluded_apps: vec![],
+            immediate_transfers: false,
         });
         let fx = e.handle(
             SyncInput::Remote {
@@ -2664,6 +2696,52 @@ mod tests {
         e.handle(SyncInput::WriteStarting(o), t0(), WALL);
         let fx = e.handle(SyncInput::Local(local(3, "again")), t0(), WALL);
         assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+    }
+
+    #[test]
+    fn immediate_text_expiry_starts_with_the_write() {
+        let text_and_image = || {
+            let mut o = remote(WALL + 10, "t");
+            o.image = Some(wire_image(3 * MIB as u64, 1));
+            o
+        };
+        // immediat: nothing armed at reception, armed once the write is sent.
+        let mut e = immediate_engine();
+        let fx = remote_from(&mut e, PEER_LO, text_and_image());
+        assert!(
+            matches!(&fx[..], [SyncEffect::WriteOnDemand { .. }]),
+            "{fx:?}"
+        );
+        let o = on_demand_offer(&fx);
+        assert_eq!(e.handle(SyncInput::WriteDeferred(o), t0(), WALL), vec![]);
+        assert_eq!(
+            e.handle(SyncInput::WriteStarting(o), t0(), WALL),
+            vec![SyncEffect::ArmExpiry {
+                offer: o,
+                after: Duration::from_secs(60)
+            }]
+        );
+        // Once only.
+        e.handle(SyncInput::WriteDone { offer: o, seq: 1 }, t0(), WALL);
+        assert_eq!(e.handle(SyncInput::WriteStarting(o), t0(), WALL), vec![]);
+        // Plain text is still armed at reception in immediat mode.
+        let fx = remote_from(&mut immediate_engine(), PEER_LO, remote(WALL + 10, "t"));
+        assert!(matches!(
+            &fx[..],
+            [SyncEffect::Write { .. }, SyncEffect::ArmExpiry { .. }]
+        ));
+        // differe: armed at reception, as the text is written then.
+        let fx = remote_from(&mut engine(), PEER_LO, text_and_image());
+        assert!(
+            matches!(
+                &fx[..],
+                [
+                    SyncEffect::WriteOnDemand { .. },
+                    SyncEffect::ArmExpiry { .. }
+                ]
+            ),
+            "{fx:?}"
+        );
     }
 
     #[test]

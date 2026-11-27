@@ -356,6 +356,7 @@ impl Node {
             me,
             text_expiry: config.text_expiry(),
             excluded_apps: config.excluded_apps.clone(),
+            immediate_transfers: config.file_transfer == FileTransfer::Immediat,
         });
 
         let mut tasks = JoinSet::new();
