@@ -57,17 +57,34 @@ struct PeerTable {
 }
 
 impl PeerTable {
-    /// The peer for `id`: union of the addresses of all its announcements
-    /// (sorted, deduped, capped) and the name of the most recent one.
+    /// The peer for `id`: the addresses of its announcements and the name of the
+    /// most recent one.
+    ///
+    /// At most [`MAX_ADDRS_PER_PEER`] addresses are kept, picked round-robin
+    /// across announcements (most recently resolved first): every announcement
+    /// gets its first address in before any gets a second, so a host announcing
+    /// many addresses for someone else's id cannot crowd the real ones out (many
+    /// spoofed *announcements* still can; TLS refuses them anyway). The result is
+    /// sorted.
     fn merged(&self, id: &DeviceId) -> Option<DiscoveredPeer> {
         let mut mine: Vec<&Entry> = self.entries.values().filter(|e| e.id == *id).collect();
-        mine.sort_by_key(|e| e.seq);
-        let newest = mine.last()?;
-        let mut addrs: Vec<SocketAddr> =
-            mine.iter().flat_map(|e| e.addrs.iter().copied()).collect();
+        mine.sort_by_key(|e| std::cmp::Reverse(e.seq));
+        let newest = mine.first()?;
+        let mut addrs: Vec<SocketAddr> = Vec::with_capacity(MAX_ADDRS_PER_PEER);
+        let longest = mine.iter().map(|e| e.addrs.len()).max().unwrap_or(0);
+        'pick: for rank in 0..longest {
+            for entry in &mine {
+                if let Some(addr) = entry.addrs.get(rank) {
+                    if !addrs.contains(addr) {
+                        if addrs.len() == MAX_ADDRS_PER_PEER {
+                            break 'pick;
+                        }
+                        addrs.push(*addr);
+                    }
+                }
+            }
+        }
         addrs.sort();
-        addrs.dedup();
-        addrs.truncate(MAX_ADDRS_PER_PEER);
         Some(DiscoveredPeer {
             id: *id,
             name: newest.name.clone(),
@@ -156,9 +173,19 @@ fn apply_resolved(
     (before.as_ref() != Some(&after)).then_some(after)
 }
 
-/// Forgets one announcement; returns the id it claimed.
-fn apply_removed(table: &mut PeerTable, fullname: &str) -> Option<DeviceId> {
-    table.entries.remove(fullname).map(|e| e.id)
+/// Forgets one announcement. When that changes the peer it claimed, returns the
+/// peer as it is now: fewer addresses, or none at all once no announcement is
+/// left for its id.
+fn apply_removed(table: &mut PeerTable, fullname: &str) -> Option<DiscoveredPeer> {
+    let id = table.entries.get(fullname)?.id;
+    let before = table.merged(&id);
+    table.entries.remove(fullname);
+    let after = table.merged(&id).unwrap_or_else(|| DiscoveredPeer {
+        id,
+        name: before.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
+        addrs: Vec::new(),
+    });
+    (before.as_ref() != Some(&after)).then_some(after)
 }
 
 struct Shared {
@@ -228,7 +255,9 @@ impl Discovery {
         self.shared.lock().snapshot()
     }
 
-    /// New or updated peers, as they are resolved. Receivers may lag and miss events.
+    /// New or updated peers, as they are resolved or as announcements disappear (an
+    /// empty `addrs` means the peer is no longer announced at all). Receivers may lag
+    /// and miss events.
     pub fn subscribe(&self) -> broadcast::Receiver<DiscoveredPeer> {
         self.shared.tx.subscribe()
     }
@@ -270,8 +299,14 @@ fn handle_event(shared: &Shared, me: &DeviceId, event: ServiceEvent) {
             }
         }
         ServiceEvent::ServiceRemoved(_, fullname) => {
-            if let Some(id) = apply_removed(&mut shared.lock(), &fullname) {
-                tracing::debug!(peer = %id.short(), "mDNS announcement removed");
+            let changed = apply_removed(&mut shared.lock(), &fullname);
+            if let Some(peer) = changed {
+                tracing::debug!(
+                    peer = %peer.id.short(),
+                    addrs = peer.addrs.len(),
+                    "mDNS announcement removed"
+                );
+                let _ = shared.tx.send(peer);
             }
         }
         _ => {}
@@ -522,7 +557,7 @@ mod tests {
         resolve(&mut t, "a._x", &PEER, 47600, &[ip(1)]).unwrap();
         assert_eq!(apply_removed(&mut t, "other._x"), None);
         assert_eq!(t.snapshot().len(), 1);
-        assert_eq!(apply_removed(&mut t, "a._x"), Some(PEER));
+        assert_eq!(apply_removed(&mut t, "a._x").map(|p| p.id), Some(PEER));
         assert!(t.snapshot().is_empty());
         assert_eq!(apply_removed(&mut t, "a._x"), None);
     }
@@ -536,7 +571,7 @@ mod tests {
         let both = t.snapshot();
         assert_eq!(both.len(), 1);
         assert_eq!(both[0].addrs, vec![sa(1, 47600), sa(66, 9)]);
-        assert_eq!(apply_removed(&mut t, "evil._x"), Some(PEER));
+        assert_eq!(apply_removed(&mut t, "evil._x").map(|p| p.id), Some(PEER));
         let after = t.snapshot();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].addrs, vec![sa(1, 47600)]);
@@ -578,6 +613,38 @@ mod tests {
         let p = &t.snapshot()[0];
         assert_eq!(p.addrs.len(), MAX_ADDRS_PER_PEER);
         assert!(p.addrs.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn spoofed_sources_cannot_crowd_out_the_real_address() {
+        let mut t = PeerTable::default();
+        resolve(&mut t, "real._x", &PEER, 47600, &[ip(250)]).unwrap();
+        // Three hostile announcements, each with 8 addresses sorting first.
+        for s in 0..3u8 {
+            let ips: Vec<Ipv4Addr> = (1..=8).map(|i| ip(10 * s + i)).collect();
+            resolve(&mut t, &format!("evil{s}._x"), &PEER, 47600, &ips);
+        }
+        let p = &t.snapshot()[0];
+        assert_eq!(p.addrs.len(), MAX_ADDRS_PER_PEER);
+        assert!(p.addrs.contains(&sa(250, 47600)), "{:?}", p.addrs);
+        assert!(p.addrs.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn removal_reports_the_shrunk_or_emptied_peer() {
+        let mut t = PeerTable::default();
+        resolve(&mut t, "a._x", &PEER, 1, &[ip(1)]).unwrap();
+        resolve(&mut t, "b._x", &PEER, 1, &[ip(2)]).unwrap();
+        let shrunk = apply_removed(&mut t, "b._x").unwrap();
+        assert_eq!((shrunk.id, shrunk.addrs), (PEER, vec![sa(1, 1)]));
+        let gone = apply_removed(&mut t, "a._x").unwrap();
+        assert_eq!(gone.id, PEER);
+        assert!(gone.addrs.is_empty());
+        assert_eq!(apply_removed(&mut t, "a._x"), None);
+        // Removing a duplicate announcement that changes nothing is quiet.
+        resolve(&mut t, "a._x", &PEER, 1, &[ip(1)]).unwrap();
+        resolve(&mut t, "c._x", &PEER, 1, &[ip(1)]);
+        assert_eq!(apply_removed(&mut t, "c._x"), None);
     }
 
     #[test]
