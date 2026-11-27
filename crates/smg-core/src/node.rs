@@ -1591,7 +1591,7 @@ async fn clipboard_worker(
         let cb = Arc::clone(&clipboard);
         match op {
             ClipOp::Write(offer, content) => {
-                match tokio::task::spawn_blocking(move || cb.write_remote(offer, &content)).await {
+                match tokio::task::spawn_blocking(move || cb.write_remote(offer, content)).await {
                     Ok(Ok(seq)) => {
                         let _ = tx.send(Msg::WriteDone { offer, seq });
                     }

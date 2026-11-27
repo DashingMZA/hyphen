@@ -29,13 +29,6 @@ async fn next(rx: &mut UnboundedReceiver<ClipboardSnapshot>) -> ClipboardSnapsho
         .expect("snapshot channel closed")
 }
 
-/// Fails if a snapshot arrives within `d`.
-async fn assert_silent(rx: &mut UnboundedReceiver<ClipboardSnapshot>, d: Duration) {
-    if let Ok(s) = tokio::time::timeout(d, rx.recv()).await {
-        panic!("unexpected snapshot: {s:?}");
-    }
-}
-
 unsafe extern "system" fn helper_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -213,7 +206,7 @@ async fn remote_write_is_tagged_and_excluded_from_history() {
     let seq = cb
         .write_remote(
             OfferId([3; 16]),
-            &ClipboardContent {
+            ClipboardContent {
                 text: Some("from-b".into()),
             },
         )
@@ -230,7 +223,7 @@ async fn clear_if_origin_respects_newer_content() {
     let cb = WindowsClipboard::start().unwrap();
     cb.write_remote(
         OfferId([3; 16]),
-        &ClipboardContent {
+        ClipboardContent {
             text: Some("a".into()),
         },
     )
@@ -265,16 +258,27 @@ async fn locked_clipboard_is_retried_then_skipped() {
         next(&mut rx).await.content.text.as_deref(),
         Some("held-short")
     );
-    // Held 500 ms: retries exhausted, the update is skipped.
-    let holder = std::thread::spawn(|| {
-        set_raw(
-            "held-long".encode_utf16().collect(),
-            vec![],
-            Duration::from_millis(500),
-        )
-    });
-    assert_silent(&mut rx, Duration::from_millis(300)).await;
-    holder.join().unwrap();
+    // Held 500 ms: retries exhausted, the update is skipped. The helper closes the
+    // clipboard (which notifies us) and then re-opens it: if our thread reads in
+    // between, it wins the race and the change is seen; retry a few times so the
+    // test checks the locked case instead of failing on that race.
+    let mut skipped = false;
+    for attempt in 0..5 {
+        let text: Vec<u16> = format!("held-long-{attempt}").encode_utf16().collect();
+        let holder = std::thread::spawn(move || set_raw(text, vec![], Duration::from_millis(500)));
+        let seen = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+        holder.join().unwrap();
+        if seen.is_err() {
+            skipped = true;
+            break;
+        }
+        // Lost the race; nothing else may be pending before the next attempt.
+        while rx.try_recv().is_ok() {}
+    }
+    assert!(
+        skipped,
+        "a change made while the clipboard is held must be skipped"
+    );
     // The next change is observed normally.
     set_text_raw("after", &[]);
     assert_eq!(next(&mut rx).await.content.text.as_deref(), Some("after"));

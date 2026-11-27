@@ -90,11 +90,35 @@ fn write_formats(
     result
 }
 
-/// The origin format must hold exactly the 16 bytes of an offer id.
+/// The origin format holds the 16 bytes of an offer id. `GlobalSize` may report a
+/// block rounded up past what was allocated, so a longer block is accepted and its
+/// first 16 bytes are used; a shorter one is malformed.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn parse_origin(bytes: &[u8]) -> Option<super::OfferId> {
-    bytes.try_into().ok().map(super::OfferId)
+    bytes
+        .get(..16)
+        .and_then(|b| b.try_into().ok())
+        .map(super::OfferId)
 }
+
+/// Waits at most `timeout` for `thread` to finish, then joins it. Returns `false`
+/// (the thread is left detached) if it is still running: a hung thread must not
+/// block the caller forever.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn join_bounded(thread: std::thread::JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while !thread.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = thread.join();
+    true
+}
+
+/// Longest wait for the clipboard thread to stop when the adapter is dropped.
+pub const DROP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether a clear request applies. `present`: `None` when the clipboard has no
 /// origin format, `Some(parsed)` when it has one (`parsed` is `None` if malformed).
@@ -179,8 +203,9 @@ mod imp {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
     use super::{
-        decode_unicode_text, dword_marker_set, parse_origin, should_clear, text_block_oversized,
-        write_formats, Slot, CALL_TIMEOUT, OPEN_RETRIES, OPEN_RETRY_DELAY, ORIGIN_FORMAT,
+        decode_unicode_text, dword_marker_set, join_bounded, parse_origin, should_clear,
+        text_block_oversized, write_formats, Slot, CALL_TIMEOUT, DROP_JOIN_TIMEOUT, OPEN_RETRIES,
+        OPEN_RETRY_DELAY, ORIGIN_FORMAT,
     };
     use crate::clipboard::{Clipboard, ClipboardContent, ClipboardSnapshot, Markers, OfferId};
 
@@ -246,7 +271,9 @@ mod imp {
         static STATE: OnceCell<ThreadState> = const { OnceCell::new() };
     }
 
-    /// Windows clipboard adapter. Dropping it closes the window and joins its thread.
+    /// Windows clipboard adapter. Dropping it closes the window and joins its thread,
+    /// waiting at most [`DROP_JOIN_TIMEOUT`](super::DROP_JOIN_TIMEOUT) (then the thread
+    /// is left detached and a warning logged).
     ///
     /// `watch()` may be called more than once: each call replaces the previous
     /// receiver, which then sees its channel closed. Changes observed before the
@@ -295,7 +322,9 @@ mod imp {
 
         /// Sends a request to the clipboard thread and waits for its answer, at most
         /// `CALL_TIMEOUT` (then `ErrorKind::TimedOut`), so a hung foreign clipboard owner
-        /// cannot block the caller forever.
+        /// cannot block the caller forever. After `TimedOut` the outcome is unknown: the
+        /// request stays queued and may still be applied later (a write may land, a
+        /// clear may empty the clipboard).
         fn call<T>(
             &self,
             make: impl FnOnce(mpsc::Sender<io::Result<T>>) -> Request,
@@ -331,11 +360,15 @@ mod imp {
             let Some(thread) = self.thread.lock().ok().and_then(|mut t| t.take()) else {
                 return;
             };
-            if posted || thread.is_finished() {
-                let _ = thread.join();
-            } else {
+            if !posted && !thread.is_finished() {
                 // Joining could hang forever: leave the thread detached.
                 tracing::warn!("clipboard thread could not be told to stop; not joined");
+            } else if !join_bounded(thread, DROP_JOIN_TIMEOUT) {
+                // Stuck in a foreign clipboard call (e.g. a hung owner): detached.
+                tracing::warn!(
+                    timeout_ms = DROP_JOIN_TIMEOUT.as_millis() as u64,
+                    "clipboard thread did not stop in time; detached"
+                );
             }
         }
     }
@@ -349,8 +382,7 @@ mod imp {
             rx
         }
 
-        fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32> {
-            let content = content.clone();
+        fn write_remote(&self, offer: OfferId, content: ClipboardContent) -> io::Result<u32> {
             self.call(|reply| Request::Write {
                 offer,
                 content,
@@ -780,10 +812,28 @@ mod tests {
     }
 
     #[test]
-    fn origin_needs_exactly_16_bytes() {
-        assert_eq!(parse_origin(&[3; 16]), Some(super::super::OfferId([3; 16])));
+    fn origin_needs_at_least_16_bytes_and_uses_the_first_16() {
+        use super::super::OfferId;
+        assert_eq!(parse_origin(&[3; 16]), Some(OfferId([3; 16])));
         assert_eq!(parse_origin(&[3; 15]), None);
-        assert_eq!(parse_origin(&[3; 17]), None);
+        assert_eq!(parse_origin(&[]), None);
+        // GlobalSize may round the block up.
+        let mut rounded = [3u8; 32];
+        rounded[16..].fill(0xFF);
+        assert_eq!(parse_origin(&rounded), Some(OfferId([3; 16])));
+    }
+
+    #[test]
+    fn join_is_bounded_for_a_hung_thread() {
+        let quick = std::thread::spawn(|| {});
+        assert!(join_bounded(quick, Duration::from_secs(2)));
+        let (_keep, hold) = std::sync::mpsc::channel::<()>();
+        let hung = std::thread::spawn(move || {
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+        });
+        let start = std::time::Instant::now();
+        assert!(!join_bounded(hung, Duration::from_millis(100)));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     /// Runs `write_formats` against a fake clipboard whose `fail_at`-th put (1-based)

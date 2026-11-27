@@ -83,7 +83,7 @@ impl Clipboard for FakeClipboard {
             .expect("FakeClipboard::watch called more than once")
     }
 
-    fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32> {
+    fn write_remote(&self, offer: OfferId, content: ClipboardContent) -> io::Result<u32> {
         let mut st = self.state.lock().unwrap();
         st.seq += 1;
         st.text = content.text.clone();
@@ -91,7 +91,7 @@ impl Clipboard for FakeClipboard {
         st.remote_writes += 1;
         let snapshot = ClipboardSnapshot {
             seq: st.seq,
-            content: content.clone(),
+            content,
             origin: Some(offer),
             ..Default::default()
         };
@@ -153,7 +153,7 @@ mod tests {
         let content = ClipboardContent {
             text: Some("yo".into()),
         };
-        fake.write_remote(OfferId([9; 16]), &content).unwrap();
+        fake.write_remote(OfferId([9; 16]), content).unwrap();
         assert!(fake.clear_if_any_origin().unwrap());
         assert_eq!(fake.current_text(), None);
     }
@@ -166,7 +166,7 @@ mod tests {
         let content = ClipboardContent {
             text: Some("yo".into()),
         };
-        let seq = fake.write_remote(offer, &content).unwrap();
+        let seq = fake.write_remote(offer, content.clone()).unwrap();
         let snap = rx.try_recv().unwrap();
         assert_eq!((snap.seq, snap.origin), (seq, Some(offer)));
         assert_eq!(fake.remote_writes(), 1);
@@ -177,7 +177,7 @@ mod tests {
         assert!(!fake.clear_if_origin(offer).unwrap());
         assert_eq!(fake.current_text().as_deref(), Some("local"));
 
-        fake.write_remote(offer, &content).unwrap();
+        fake.write_remote(offer, content).unwrap();
         while rx.try_recv().is_ok() {}
         assert!(fake.clear_if_origin(offer).unwrap());
         assert_eq!(fake.current_text(), None);
