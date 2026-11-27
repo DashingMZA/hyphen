@@ -623,3 +623,19 @@ async fn nothing_encodable_is_refused_without_touching_the_clipboard() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(seq(), before);
 }
+
+/// Review fix: a present but truncated PNG cannot be kept, so the clipboard is emptied
+/// (and no locked block survives the `EmptyClipboard`).
+#[tokio::test]
+#[ignore]
+async fn expiry_with_truncated_png_empties_the_clipboard() {
+    let cb = WindowsClipboard::start().unwrap();
+    let png = tiny_png();
+    let cut = &png[..png.len() - 1];
+    set_text_raw("t", &[(ORIGIN_FORMAT, &[5u8; 16]), (PNG_FORMAT, cut)]);
+    assert!(cb.expire_text_if_any_origin().unwrap());
+    assert_eq!(read_raw(Format::Std(CF_UNICODETEXT.0 as u32)), None);
+    assert_eq!(read_raw(Format::named(PNG_FORMAT)), None);
+    assert_eq!(read_raw(Format::named(ORIGIN_FORMAT)), None);
+    assert_eq!(read_raw(Format::Std(CF_DIBV5.0 as u32)), None);
+}

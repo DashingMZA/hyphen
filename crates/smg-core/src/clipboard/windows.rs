@@ -166,7 +166,7 @@ enum ExpirePlan {
 }
 
 /// `matches`: `should_clear` said yes; `text_like`: text, HTML or RTF available;
-/// `image`: see `image_kept`.
+/// `image`: `kept_png` returned a copy.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn expire_plan(matches: bool, text_like: bool, image: bool) -> ExpirePlan {
     match (matches && text_like, image) {
@@ -176,11 +176,17 @@ fn expire_plan(matches: bool, text_like: bool, image: bool) -> ExpirePlan {
     }
 }
 
-/// The image can be kept on expiry: the origin id parsed (so it can be re-applied) and
-/// the PNG block holds a complete PNG.
+/// The PNG to keep on expiry, as an owned copy (trimmed after IEND): only when the
+/// origin id parsed (so it can be re-applied) and the block holds a complete PNG. The
+/// copy outlives the clipboard block, which `EmptyClipboard` frees.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn image_kept(origin_parsed: bool, png_block: Option<&[u8]>) -> bool {
-    origin_parsed && png_block.and_then(super::image::trim_png).is_some()
+fn kept_png(origin_parsed: bool, png_block: Option<&[u8]>) -> Option<Vec<u8>> {
+    if !origin_parsed {
+        return None;
+    }
+    png_block
+        .and_then(super::image::trim_png)
+        .map(<[u8]>::to_vec)
 }
 
 /// Largest "PNG" block that is read: 2 MiB plus room for `GlobalSize` rounding. The
@@ -344,7 +350,7 @@ mod imp {
 
     use super::{
         block_fits, decode_unicode_text, dib_block_oversized, dword_marker_set, expire_plan,
-        image_kept, join_bounded, parse_origin, payloads, read_png_block, read_rich, should_clear,
+        join_bounded, kept_png, parse_origin, payloads, read_png_block, read_rich, should_clear,
         text_block_oversized, write_formats, ExpirePlan, PngRead, Slot, WipedPayloads,
         CALL_TIMEOUT, DROP_JOIN_TIMEOUT, HTML_FORMAT, OPEN_RETRIES, OPEN_RETRY_DELAY,
         ORIGIN_FORMAT, PNG_FORMAT, RTF_FORMAT,
@@ -928,6 +934,10 @@ mod imp {
     /// The raw local image and whether it is too large: the "PNG" block first, else
     /// `CF_DIBV5` (synthesized by Windows from `CF_DIB` / `CF_BITMAP`). The clipboard
     /// must be open.
+    ///
+    /// A "PNG" block that is present but not a complete PNG (`PngRead::Invalid`) also
+    /// falls back to `CF_DIBV5`: normalization would reject that PNG anyway, and the
+    /// application usually offers a usable DIB alongside it.
     fn read_image(png_fmt: u32) -> (Option<RawImage>, bool) {
         if let Some(d) = data(png_fmt) {
             match read_png_block(d.bytes()) {
@@ -1021,44 +1031,57 @@ mod imp {
     /// Removes the text-like parts if the clipboard holds `offer` (or, with `None`, any
     /// origin), in one clipboard session; see `expire_plan`. A failure to put the image
     /// back leaves the clipboard empty and is returned.
+    ///
+    /// No `Locked` guard may be alive across `EmptyClipboard`, which frees the blocks:
+    /// every block is copied in a scope that ends before it.
     fn expire_if_origin(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
         let f = state.formats;
         let _guard = OpenGuard::open(state.hwnd)?;
-        let parsed = data(f.origin).and_then(|d| parse_origin(d.bytes()));
+        let parsed = {
+            let block = data(f.origin);
+            block.as_ref().and_then(|d| parse_origin(d.bytes()))
+        };
         let present = available(f.origin).then_some(parsed);
         let matches = should_clear(offer, present);
         let text_like = available(CF_UNICODETEXT.0 as u32) || available(f.html) || available(f.rtf);
-        let png_block = if matches && text_like && parsed.is_some() {
-            data(f.png)
+        let keep_png: Option<Vec<u8>> = if matches && text_like {
+            let block = data(f.png);
+            kept_png(parsed.is_some(), block.as_ref().map(Locked::bytes))
         } else {
             None
         };
-        let png = png_block.as_ref().map(Locked::bytes);
-        let plan = expire_plan(matches, text_like, image_kept(parsed.is_some(), png));
-        match plan {
+        match expire_plan(matches, text_like, keep_png.is_some()) {
             ExpirePlan::Nothing => Ok(false),
             ExpirePlan::Empty => {
-                // SAFETY: clipboard open by this thread.
+                // SAFETY: clipboard open by this thread; no block is locked.
                 unsafe { EmptyClipboard()? };
                 Ok(true)
             }
             ExpirePlan::KeepImage => {
-                // Copy before emptying: the blocks are freed by EmptyClipboard.
-                let mut keep = Vec::with_capacity(2);
-                if let Some(png) = png.and_then(crate::clipboard::image::trim_png) {
-                    keep.push((Slot::Png, png.to_vec()));
-                }
-                drop(png_block);
-                if let Some(d) = data(CF_DIBV5.0 as u32) {
-                    if !dib_block_oversized(d.len) {
-                        keep.push((Slot::Dib, d.bytes().to_vec()));
-                    }
-                }
-                // SAFETY: clipboard open by this thread.
+                let keep_dib: Option<Vec<u8>> = {
+                    let block = data(CF_DIBV5.0 as u32);
+                    block
+                        .as_ref()
+                        .filter(|d| !dib_block_oversized(d.len))
+                        .map(|d| d.bytes().to_vec())
+                };
+                let keep: Vec<(Slot, Vec<u8>)> = keep_png
+                    .map(|p| (Slot::Png, p))
+                    .into_iter()
+                    .chain(keep_dib.map(|d| (Slot::Dib, d)))
+                    .collect();
+                // SAFETY: clipboard open by this thread; no block is locked.
                 unsafe { EmptyClipboard()? };
-                // KeepImage implies a parsed origin (`image_kept`).
+                // KeepImage implies a parsed origin (`kept_png`).
                 if let Some(origin) = parsed {
-                    put_all(&f, &origin, &keep)?;
+                    if let Err(e) = put_all(&f, &origin, &keep) {
+                        tracing::warn!(
+                            lost_formats = keep.len(),
+                            error = %e,
+                            "received text expired but the image could not be put back"
+                        );
+                        return Err(e);
+                    }
                 }
                 tracing::debug!(formats = keep.len(), "received text expired, image kept");
                 Ok(true)
@@ -1262,13 +1285,37 @@ mod tests {
     #[test]
     fn keep_image_needs_parsed_origin_and_complete_png() {
         let png = tiny_png();
-        assert!(image_kept(true, Some(&png)));
-        assert!(!image_kept(false, Some(&png)), "malformed origin");
-        assert!(!image_kept(true, None), "no PNG block");
-        assert!(!image_kept(true, Some(&png[..png.len() - 1])), "cut IEND");
+        assert_eq!(kept_png(true, Some(&png)), Some(png.clone()));
+        assert_eq!(kept_png(false, Some(&png)), None, "malformed origin");
+        assert_eq!(kept_png(true, None), None, "no PNG block");
+        assert_eq!(
+            kept_png(true, Some(&png[..png.len() - 1])),
+            None,
+            "cut IEND"
+        );
         let mut rounded = png.clone();
         rounded.extend_from_slice(&[0; 13]);
-        assert!(image_kept(true, Some(&rounded)), "GlobalSize rounding");
+        assert_eq!(
+            kept_png(true, Some(&rounded)),
+            Some(png.clone()),
+            "GlobalSize rounding is trimmed off"
+        );
+    }
+
+    #[test]
+    fn expiry_decision_from_the_clipboard_state() {
+        use ExpirePlan::*;
+        let png = tiny_png();
+        let cut = &png[..png.len() - 1];
+        let plan = |matches, text_like, origin_parsed, block: Option<&[u8]>| {
+            expire_plan(matches, text_like, kept_png(origin_parsed, block).is_some())
+        };
+        assert_eq!(plan(true, true, true, Some(&png)), KeepImage);
+        assert_eq!(plan(true, true, true, Some(cut)), Empty, "truncated PNG");
+        assert_eq!(plan(true, true, false, Some(&png)), Empty, "malformed tag");
+        assert_eq!(plan(true, true, true, None), Empty);
+        assert_eq!(plan(true, false, true, Some(&png)), Nothing, "image only");
+        assert_eq!(plan(false, true, true, Some(&png)), Nothing, "other offer");
     }
 
     #[test]
@@ -1328,7 +1375,10 @@ mod tests {
     }
 
     #[test]
-    fn wiped_payloads_zero_text_like_buffers_on_drop() {
+    /// Checks that `wipe_text_like` (what `Drop` calls) runs `zeroize` on exactly the
+    /// text-like buffers: `Vec::zeroize` zeroes then clears, observed as empty buffers.
+    /// The zeroing of the freed memory itself is zeroize's guarantee, not observed here.
+    fn wipe_text_like_zeroizes_only_text_like_buffers() {
         let mut p = WipedPayloads(payloads(&full_content()));
         p.wipe_text_like();
         for (slot, bytes) in &p.0 {
