@@ -12,7 +12,9 @@ pub mod v1 {
 }
 
 pub const PROTO_MAJOR: u32 = 1;
-pub const PROTO_MINOR: u32 = 1;
+pub const PROTO_MINOR: u32 = 2;
+/// First minor version whose peers understand `Offer.html`, `rtf`, `png`.
+pub const RICH_FORMATS_MINOR: u32 = 2;
 /// Maximum size of one framed control message (16 MiB), checked before any allocation.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -121,7 +123,7 @@ pub fn versions_compatible(local_major: u32, remote_major: u32) -> bool {
     local_major == remote_major
 }
 
-/// Hand-written `Debug`: never prints the clipboard text, only its length.
+/// Hand-written `Debug`: never prints clipboard content, only the length of each part.
 impl fmt::Debug for v1::Offer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let id_hex: String = self.id.iter().map(|b| format!("{b:02x}")).collect();
@@ -129,6 +131,24 @@ impl fmt::Debug for v1::Offer {
             .field("id", &id_hex)
             .field("clock", &self.clock)
             .field("text_len", &self.text.as_ref().map_or(0, |t| t.len()))
+            .field(
+                "html_len",
+                &self.html.as_ref().map_or(0, |h| h.markup.len()),
+            )
+            .field("rtf_len", &self.rtf.as_ref().map_or(0, |r| r.len()))
+            .field("png_len", &self.png.as_ref().map_or(0, |p| p.len()))
+            .finish()
+    }
+}
+
+/// Hand-written `Debug`: never prints the markup or the source URL.
+impl fmt::Debug for v1::Html {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Html")
+            .field("markup_len", &self.markup.len())
+            .field("fragment_start", &self.fragment_start)
+            .field("fragment_end", &self.fragment_end)
+            .field("has_source_url", &self.source_url.is_some())
             .finish()
     }
 }
@@ -174,9 +194,10 @@ impl fmt::Debug for v1::PairResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::bytes::Bytes;
     use tokio::io::AsyncWriteExt;
     use v1::envelope::Body;
-    use v1::{Envelope, Hello, Offer};
+    use v1::{Envelope, Hello, Html, Offer};
 
     fn hello() -> Envelope {
         Envelope {
@@ -238,6 +259,7 @@ mod tests {
             id: vec![1; 16],
             clock: 7,
             text: Some("s3cret".into()),
+            ..Default::default()
         };
         let d = format!("{o:?}");
         assert!(!d.contains("s3cret"));
@@ -272,6 +294,7 @@ mod tests {
                     id: vec![],
                     clock: 0,
                     text: Some("a".repeat(text_len)),
+                    ..Default::default()
                 })),
             };
             let len = env.encoded_len();
@@ -306,6 +329,7 @@ mod tests {
                 id: vec![1; 16],
                 clock: 7,
                 text: Some("s3cret".into()),
+                ..Default::default()
             })),
         };
         let d = format!("{env:?}");
@@ -339,6 +363,74 @@ mod tests {
             assert!(!d.contains("171"), "{d}");
             assert!(d.contains("_len: 33"), "{d}");
         }
+    }
+    #[test]
+    fn rich_offer_debug_redacts_every_part() {
+        let o = Offer {
+            id: vec![1; 16],
+            clock: 7,
+            text: Some("s3cret".into()),
+            html: Some(Html {
+                markup: "<b>m4rkup</b>".into(),
+                fragment_start: 0,
+                fragment_end: 13,
+                source_url: Some("https://intra/x".into()),
+            }),
+            rtf: Some(b"{\\rtf1 r1ch}".to_vec()),
+            png: Some(Bytes::from_static(b"\x89PNGpix3ls")),
+        };
+        let secrets = ["s3cret", "m4rkup", "intra", "r1ch", "pix3ls"];
+        let d = format!("{o:?}");
+        for secret in secrets {
+            assert!(!d.contains(secret), "{secret} leaked: {d}");
+        }
+        assert!(
+            d.contains("html_len: 13") && d.contains("rtf_len: 12") && d.contains("png_len: 10"),
+            "{d}"
+        );
+        // Through the Envelope and through Html's own Debug as well.
+        let env = Envelope {
+            body: Some(Body::Offer(o.clone())),
+        };
+        let d = format!("{env:?} {:?}", o.html.as_ref().unwrap());
+        for secret in secrets {
+            assert!(!d.contains(secret), "{secret} leaked: {d}");
+        }
+        assert!(
+            d.contains("markup_len: 13") && d.contains("has_source_url: true"),
+            "{d}"
+        );
+    }
+    #[test]
+    fn plan_1_reader_skips_rich_fields_and_keeps_text() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyOffer {
+            #[prost(bytes = "vec", tag = "1")]
+            id: Vec<u8>,
+            #[prost(uint64, tag = "2")]
+            clock: u64,
+            #[prost(string, optional, tag = "3")]
+            text: Option<String>,
+        }
+        let new = Offer {
+            id: vec![2; 16],
+            clock: 9,
+            text: Some("t".into()),
+            rtf: Some(b"{\\rtf1}".to_vec()),
+            png: Some(Bytes::from_static(b"png")),
+            ..Default::default()
+        };
+        let old = LegacyOffer::decode(new.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            (old.id.clone(), old.clock, old.text.as_deref()),
+            (vec![2; 16], 9, Some("t"))
+        );
+        let back = Offer::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert!(back.html.is_none() && back.rtf.is_none() && back.png.is_none());
+    }
+    #[test]
+    fn minor_version_is_2() {
+        assert_eq!((PROTO_MAJOR, PROTO_MINOR, RICH_FORMATS_MINOR), (1, 2, 2));
     }
     #[test]
     fn version_rule() {

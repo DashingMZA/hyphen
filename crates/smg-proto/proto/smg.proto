@@ -14,7 +14,10 @@ message Envelope {
 }
 // `clock`: the sender's logical clock, so a restarted peer orders its next copy after it.
 message Hello { uint32 proto_major = 1; uint32 proto_minor = 2; string device_name = 3; uint64 clock = 4; }
-message Offer { bytes id = 1; uint64 clock = 2; optional string text = 3; }
+// Fragment offsets are UTF-8 byte offsets into `markup`.
+message Html { string markup = 1; uint32 fragment_start = 2; uint32 fragment_end = 3; optional string source_url = 4; }
+message Offer { bytes id = 1; uint64 clock = 2; optional string text = 3;
+                optional Html html = 4; optional bytes rtf = 5; optional bytes png = 6; }
 
 message SignedEntry { bytes payload = 1; bytes signer = 2; bytes signature = 3; }
 message Entry {

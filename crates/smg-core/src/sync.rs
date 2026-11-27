@@ -225,6 +225,7 @@ impl SyncEngine {
             clock: self.clock,
             // Moved out (not copied) so the snapshot's Drop has nothing left to wipe.
             text: snapshot.content.text.take(),
+            ..Default::default()
         })]
     }
 
@@ -429,6 +430,7 @@ mod tests {
             id,
             clock,
             text: Some(text.to_string()),
+            ..Default::default()
         }
     }
 
@@ -804,6 +806,7 @@ mod tests {
             id: vec![1; 3],
             clock: 1,
             text: Some("x".into()),
+            ..Default::default()
         };
         assert_eq!(
             engine().handle(
@@ -820,6 +823,7 @@ mod tests {
             id: vec![1; 16],
             clock: 1,
             text: None,
+            ..Default::default()
         };
         assert_eq!(
             engine().handle(
@@ -945,6 +949,7 @@ mod tests {
             id: vec![id; 16],
             clock,
             text: Some(format!("t{clock}-{id}")),
+            ..Default::default()
         }
     }
 

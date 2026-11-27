@@ -615,6 +615,7 @@ async fn offers_from_revoked_peer_are_refused() {
                 .as_millis() as u64
                 + 60_000,
             text: Some("from the revoked machine".into()),
+            ..Default::default()
         })),
     };
     let _ = smg_proto::write_frame(&mut send, &offer).await;
