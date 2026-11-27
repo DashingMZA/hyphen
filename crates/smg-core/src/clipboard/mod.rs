@@ -571,6 +571,9 @@ pub trait Clipboard: Send + Sync + 'static {
     /// If the clipboard holds one of our offers with a delayed format still unrendered,
     /// empties it (never renders). Returns whether it did.
     fn clear_unrendered(&self) -> io::Result<bool>;
+    /// Like `clear_unrendered`, only if the clipboard still holds `offer` (a withdrawn
+    /// received offer): another offer, or a local copy, is never touched.
+    fn clear_unrendered_if_origin(&self, offer: OfferId) -> io::Result<bool>;
     /// The source cap on raw images this adapter honours, if any: the node releases
     /// it once each raw image it received is gone.
     fn image_gate(&self) -> Option<Arc<ImageGate>> {

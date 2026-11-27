@@ -206,9 +206,14 @@ pub fn describe_error(error: &NodeError) -> String {
         NodeError::Transport(e) => format!("Erreur réseau : {e}"),
         // Already a complete French message.
         NodeError::Io(e) if is_unreadable_identity(e) => e.to_string(),
+        e @ NodeError::Io(_) if e.is_rename_pending() => RENAME_PENDING.to_string(),
         NodeError::Io(e) => format!("Erreur : {e}"),
     }
 }
+
+/// `add` / `join` refused: a new device name waits for a restart.
+pub const RENAME_PENDING: &str =
+    "Redémarrez share-my-glue pour appliquer le nouveau nom avant d'appairer.";
 
 /// Answer to `connect <addr>`: the address is always saved, but nothing is dialed
 /// before this machine belongs to a group.
@@ -466,6 +471,11 @@ mod tests {
             "pc-b a rejoint le groupe (partage désactivé : appairage direct exigé)."
         );
         assert!(is_silent(&NodeEvent::Received { from: id }));
+        let pending = NodeError::Io(std::io::Error::other(smg_core::node::RenamePending));
+        assert_eq!(
+            describe_error(&pending),
+            "Redémarrez share-my-glue pour appliquer le nouveau nom avant d'appairer."
+        );
         assert!(!is_silent(&NodeEvent::PeerConnected(id)));
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::TooLarge), name),

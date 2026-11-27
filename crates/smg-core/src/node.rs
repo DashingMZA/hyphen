@@ -155,7 +155,13 @@ pub enum NodeEvent {
         /// just now by `require_direct_pairing`).
         sharing_enabled: bool,
     },
-    /// A remote offer from `from` was written to the clipboard (once per offer).
+    /// A remote offer from `from` was written to the clipboard (once per offer, when the
+    /// write is confirmed): a plain write, the placement of a `differe` offer's delayed
+    /// formats, or the final `immediat` write. Never for our own content.
+    ///
+    /// Exception: an offer withdrawn by new settings (its author disabled, or text-only
+    /// switched on) while its write was in flight raises none, although that write
+    /// still lands (its delayed formats not yet rendered are then cleared).
     Received {
         from: DeviceId,
     },
@@ -177,7 +183,8 @@ pub enum NodeEvent {
 /// Outcome of [`NodeHandle::apply_config`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Applied {
-    /// The port or the device name changed: saved, used after a restart.
+    /// The port or the device name differs from the one in use since start: saved,
+    /// used after a restart.
     pub restart_required: bool,
 }
 
@@ -240,6 +247,28 @@ impl From<TransportError> for NodeError {
 impl From<io::Error> for NodeError {
     fn from(e: io::Error) -> Self {
         NodeError::Io(e)
+    }
+}
+
+/// `open_pairing` / `join` refused: a new device name is saved and takes effect only
+/// after a restart (pairing would otherwise announce the old one). Carried as
+/// `NodeError::Io`; see [`NodeError::is_rename_pending`]. Its text is the French
+/// message shown to the user.
+#[derive(Debug)]
+pub struct RenamePending;
+
+impl fmt::Display for RenamePending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Redémarrez share-my-glue pour appliquer le nouveau nom avant d'appairer.")
+    }
+}
+
+impl std::error::Error for RenamePending {}
+
+impl NodeError {
+    /// Pairing refused until a restart applies the new device name.
+    pub fn is_rename_pending(&self) -> bool {
+        matches!(self, NodeError::Io(e) if e.get_ref().is_some_and(|r| r.is::<RenamePending>()))
     }
 }
 
@@ -397,6 +426,9 @@ impl Node {
             identity,
             data_dir,
             device_name: config.device_name.clone(),
+            start_port: config.port,
+            #[cfg(feature = "test-util")]
+            serve_hold: tokio::sync::watch::channel(false).0,
             disabled: config.disabled_peer_ids(),
             config,
             paused: false,
@@ -561,7 +593,8 @@ impl NodeHandle {
     }
 
     /// The configuration in use (including `manual_peers` and `disabled_peers` the
-    /// node changed).
+    /// node changed). Once the node has stopped, `Config::default()` (not what is
+    /// saved: read `config.toml` with `Config::load` for that).
     pub async fn config(&self) -> Config {
         self.request(Cmd::Config).await.unwrap_or_default()
     }
@@ -570,8 +603,10 @@ impl NodeHandle {
     /// `deskflow_reminder_shown` and `invalid_on_disk`, saves `config.toml` (an error
     /// -> `Err(Io)`, nothing applied), then applies it live (sync engine, file
     /// transfer mode). `restart_required`: the port or the device name differs from
-    /// the saved ones (both are used after a restart). A name change while in a
-    /// group -> `Err(Membership(AlreadyInGroup))`, nothing saved.
+    /// the ones in use since start (both are used after a restart). A name change
+    /// while in a group -> `Err(Membership(AlreadyInGroup))`, nothing saved. While a
+    /// new name waits for the restart, `open_pairing` and `join` are refused
+    /// ([`NodeError::is_rename_pending`]).
     pub async fn apply_config(&self, new: Config) -> Result<Applied, NodeError> {
         self.request(|reply| Cmd::ApplyConfig(Box::new(new), reply))
             .await
@@ -579,7 +614,8 @@ impl NodeHandle {
     }
 
     /// Switches sharing with `id` on or off (`disabled_peers`, saved first: an error
-    /// -> `Err(Io)`, nothing applied).
+    /// -> `Err(Io)`, nothing applied). `id` must be another active member, else
+    /// `Err(Membership(NotMember))`.
     pub async fn set_peer_sharing(&self, id: DeviceId, enabled: bool) -> Result<(), NodeError> {
         self.request(|reply| Cmd::SetPeerSharing(id, enabled, reply))
             .await
@@ -591,6 +627,13 @@ impl NodeHandle {
         self.request(Cmd::MarkDeskflowReminderShown)
             .await
             .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Test helper: while `held`, serves this node grants wait before streaming
+    /// (counted in `serves_started` already).
+    #[cfg(feature = "test-util")]
+    pub async fn hold_serves(&self, held: bool) {
+        self.request(|reply| Cmd::HoldServes(held, reply)).await;
     }
 
     /// Test helper: open connections to `peer` (established, standby and
@@ -662,6 +705,8 @@ enum Cmd {
     ConnectionCount(DeviceId, oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
     ServesStarted(oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    HoldServes(bool, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     DownloadsDone(oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
@@ -759,6 +804,9 @@ enum Msg {
 struct ServeGuard {
     tx: mpsc::UnboundedSender<Msg>,
     peer: DeviceId,
+    /// Test hook (`hold_serves`): the serve waits while it reads `true`.
+    #[cfg(feature = "test-util")]
+    hold: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Drop for ServeGuard {
@@ -910,8 +958,8 @@ enum ClipOp {
     WriteOnDemand(OfferId, ClipboardContent, OnDemand),
     /// Removes the text-like parts of a received offer (an image stays).
     ExpireText(OfferId),
-    /// `Clipboard::clear_unrendered` (a withdrawn offer's delayed formats).
-    ClearUnrendered,
+    /// `Clipboard::clear_unrendered_if_origin` (a withdrawn offer's delayed formats).
+    ClearUnrendered(OfferId),
 }
 
 /// Remote writes awaiting their report remembered for `Received` (the worker skips a
@@ -1047,6 +1095,11 @@ struct State {
     config: Config,
     /// Device name at start (Hello, pairing): a renamed one is used after a restart.
     device_name: String,
+    /// `config.port` at start (what `restart_required` compares with).
+    start_port: u16,
+    /// Test hook: while `true`, granted serves wait before streaming.
+    #[cfg(feature = "test-util")]
+    serve_hold: tokio::sync::watch::Sender<bool>,
     /// `config.disabled_peers` as ids: nothing is sent to them, nothing taken from them.
     disabled: HashSet<DeviceId>,
     /// Set through `set_paused`.
@@ -1439,15 +1492,7 @@ impl State {
                 let _ = reply.send(self.apply_config(*new));
             }
             Cmd::SetPeerSharing(id, enabled, reply) => {
-                let mut new = self.config.clone();
-                let hex = id.to_hex();
-                new.disabled_peers.retain(|p| !p.eq_ignore_ascii_case(&hex));
-                if !enabled {
-                    // First: kept even when the list is at its cap (`normalized`).
-                    new.disabled_peers.insert(0, hex);
-                }
-                tracing::info!(peer = %id.short(), enabled, "peer sharing changed");
-                let _ = reply.send(self.commit_config(new.normalized()));
+                let _ = reply.send(self.set_peer_sharing(id, enabled));
             }
             Cmd::MarkDeskflowReminderShown(reply) => {
                 let mut new = self.config.clone();
@@ -1484,6 +1529,11 @@ impl State {
             Cmd::ServesStarted(reply) => {
                 let _ = reply.send(self.serves_started);
             }
+            #[cfg(feature = "test-util")]
+            Cmd::HoldServes(held, reply) => {
+                self.serve_hold.send_replace(held);
+                let _ = reply.send(());
+            }
             // Handled by `run`.
             Cmd::Shutdown(reply) => {
                 let _ = reply.send(());
@@ -1506,10 +1556,29 @@ impl State {
         if renamed && self.membership.group_id().is_some() {
             return Err(MembershipError::AlreadyInGroup.into());
         }
-        let restart_required = renamed || new.port != self.config.port;
+        // Against the values in use since start (never the bound address, F1): a change
+        // undone before a restart needs none.
+        let restart_required = new.device_name != self.device_name || new.port != self.start_port;
         self.commit_config(new)?;
         tracing::info!(restart_required, "settings applied");
         Ok(Applied { restart_required })
+    }
+
+    /// See [`NodeHandle::set_peer_sharing`].
+    fn set_peer_sharing(&mut self, id: DeviceId, enabled: bool) -> Result<(), NodeError> {
+        if id == self.me || !self.membership.is_active(&id) {
+            return Err(MembershipError::NotMember.into());
+        }
+        let mut new = self.config.clone();
+        let hex = id.to_hex();
+        new.disabled_peers.retain(|p| !p.eq_ignore_ascii_case(&hex));
+        if !enabled {
+            // First: kept even when the list is at its cap (`normalized`).
+            new.disabled_peers.insert(0, hex);
+        }
+        self.commit_config(new.normalized())?;
+        tracing::info!(peer = %id.short(), enabled, "peer sharing changed");
+        Ok(())
     }
 
     /// Saves `new` (nothing changes if that fails), then applies it: the sync engine
@@ -1712,7 +1781,7 @@ impl State {
         // No longer announced as received.
         self.received.retain(|(o, _)| *o != offer);
         if self.last_placed == Some(offer) {
-            let _ = self.clip_tx.send(ClipOp::ClearUnrendered);
+            let _ = self.clip_tx.send(ClipOp::ClearUnrendered(offer));
         }
     }
 
@@ -1796,6 +1865,8 @@ impl State {
             let guard = ServeGuard {
                 tx: self.msg_tx.clone(),
                 peer,
+                #[cfg(feature = "test-util")]
+                hold: self.serve_hold.subscribe(),
             };
             (job, guard)
         });
@@ -2141,15 +2212,15 @@ impl State {
     /// ([`offer_for_minor`]; nothing when no part is left for it). Peers sharing is
     /// switched off for get nothing.
     fn broadcast_offer(&mut self, offer: Offer) {
-        let disabled = self.disabled.clone();
-        self.send_to_peers(None, |conn| {
-            if disabled.contains(&conn.peer) {
+        let slow = self.queue_to_peers(None, |conn| {
+            if self.disabled.contains(&conn.peer) {
                 return None;
             }
             offer_for_minor(&offer, conn.proto_minor).map(|o| Envelope {
                 body: Some(Body::Offer(o)),
             })
         });
+        self.drop_all_slow(slow);
     }
 
     /// Queues `make(conn)` (when `Some`) on every established peer but `except`; a
@@ -2159,14 +2230,27 @@ impl State {
         except: Option<DeviceId>,
         make: impl Fn(&ConnInfo) -> Option<Envelope>,
     ) {
-        let slow: Vec<DeviceId> = self
-            .peers
+        let slow = self.queue_to_peers(except, make);
+        self.drop_all_slow(slow);
+    }
+
+    /// Queues `make(conn)` (when `Some`) on every established peer but `except`;
+    /// returns the peers whose queue was full.
+    fn queue_to_peers(
+        &self,
+        except: Option<DeviceId>,
+        make: impl Fn(&ConnInfo) -> Option<Envelope>,
+    ) -> Vec<DeviceId> {
+        self.peers
             .iter()
             .filter(|(id, conn)| {
                 Some(**id) != except && make(conn).is_some_and(|env| !conn.queue(env))
             })
             .map(|(id, _)| *id)
-            .collect();
+            .collect()
+    }
+
+    fn drop_all_slow(&mut self, slow: Vec<DeviceId>) {
         for id in slow {
             self.drop_slow(id);
         }
@@ -2201,7 +2285,7 @@ impl State {
     }
 
     fn open_pairing(&mut self) -> Result<PairingCode, NodeError> {
-        self.check_identity_current()?;
+        self.check_can_pair()?;
         if self.membership.group_id().is_none() {
             let name = sanitize_name(&self.device_name);
             let m = Membership::create_group(&self.identity, &name, now_ms());
@@ -2265,7 +2349,7 @@ impl State {
         code: PairingCode,
         reply: oneshot::Sender<Result<(), NodeError>>,
     ) {
-        if let Err(e) = self.check_identity_current() {
+        if let Err(e) = self.check_can_pair() {
             let _ = reply.send(Err(e));
             return;
         }
@@ -2372,6 +2456,16 @@ impl State {
             return Err(NodeError::Io(io::Error::other(
                 "identité réinitialisée : relancez smg avant d'appairer cette machine",
             )));
+        }
+        Ok(())
+    }
+
+    /// `open_pairing` and `join` need the identity in use and no rename waiting for a
+    /// restart (the running name would be announced instead of the new one).
+    fn check_can_pair(&self) -> Result<(), NodeError> {
+        self.check_identity_current()?;
+        if self.config.device_name != self.device_name {
+            return Err(NodeError::Io(io::Error::other(RenamePending)));
         }
         Ok(())
     }
@@ -3286,8 +3380,10 @@ async fn clipboard_worker(
                     Err(e) => tracing::warn!(error = %e, "clipboard text expiry task failed"),
                 }
             }
-            ClipOp::ClearUnrendered => {
-                match tokio::task::spawn_blocking(move || cb.clear_unrendered()).await {
+            ClipOp::ClearUnrendered(offer) => {
+                match tokio::task::spawn_blocking(move || cb.clear_unrendered_if_origin(offer))
+                    .await
+                {
                     Ok(Ok(cleared)) => tracing::debug!(cleared, "withdrawn formats handled"),
                     Ok(Err(e)) => {
                         tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear withdrawn formats")
@@ -3469,10 +3565,15 @@ async fn serve_fetch(
         return;
     }
     match answer.await {
-        Ok(Ok((job, _guard))) => {
+        Ok(Ok((job, guard))) => {
+            #[cfg(feature = "test-util")]
+            let mut guard = guard;
+            #[cfg(feature = "test-util")]
+            let _ = guard.hold.wait_for(|held| !*held).await;
             if let Err(e) = serve_stream(send, job, IMMEDIATE_DEADLINE).await {
                 tracing::debug!(peer = %peer.short(), kind = ?e.kind(), "serve ended early");
             }
+            drop(guard); // the serve slot is held until here
         }
         Ok(Err(status)) => {
             let _ = tokio::time::timeout(REQUEST_TIMEOUT, refuse(&mut send, status)).await;

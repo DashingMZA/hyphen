@@ -511,8 +511,9 @@ mod imp {
             offer: Option<OfferId>,
             reply: mpsc::Sender<io::Result<bool>>,
         },
-        /// `clear_unrendered`.
+        /// `clear_unrendered` (`offer: None`) and `clear_unrendered_if_origin`.
         ClearUnrendered {
+            offer: Option<OfferId>,
             reply: mpsc::Sender<io::Result<bool>>,
         },
     }
@@ -925,7 +926,15 @@ mod imp {
         /// Empties the clipboard if it holds our offer with a declared delayed format
         /// not rendered yet (and we still own it); never renders.
         fn clear_unrendered(&self) -> io::Result<bool> {
-            self.call(|reply| Request::ClearUnrendered { reply })
+            self.call(|reply| Request::ClearUnrendered { offer: None, reply })
+        }
+
+        /// Same, only if the delayed formats are those of `offer`.
+        fn clear_unrendered_if_origin(&self, offer: OfferId) -> io::Result<bool> {
+            self.call(|reply| Request::ClearUnrendered {
+                offer: Some(offer),
+                reply,
+            })
         }
 
         /// Held from the copy of an image block until the node releases that raw
@@ -1078,7 +1087,7 @@ mod imp {
             WM_RENDERALLFORMATS => {
                 let _ = STATE.try_with(|s| {
                     if let Some(state) = s.get() {
-                        if let Err(e) = empty_if_unrendered(state) {
+                        if let Err(e) = empty_if_unrendered(state, None) {
                             tracing::warn!(error = %e, "unrendered offer could not be cleared");
                         }
                         *state.deferred() = None;
@@ -1428,8 +1437,8 @@ mod imp {
             Request::Clear { offer, reply } => {
                 let _ = reply.send(expire_if_origin(state, offer));
             }
-            Request::ClearUnrendered { reply } => {
-                let _ = reply.send(empty_if_unrendered(state));
+            Request::ClearUnrendered { offer, reply } => {
+                let _ = reply.send(empty_if_unrendered(state, offer));
             }
         }
     }
@@ -1707,9 +1716,16 @@ mod imp {
 
     /// `WM_RENDERALLFORMATS` / `clear_unrendered`: if a declared format of our offer is
     /// still unrendered and we still own the clipboard, empties it (never renders).
-    /// Returns whether it did.
-    fn empty_if_unrendered(state: &ThreadState) -> io::Result<bool> {
-        let unrendered = must_empty(state.deferred().as_ref(), &state.formats);
+    /// With `offer`, only if the delayed formats are that offer's (they are dropped
+    /// whenever the clipboard content is replaced). Returns whether it did.
+    fn empty_if_unrendered(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
+        let unrendered = must_empty(
+            state
+                .deferred()
+                .as_ref()
+                .filter(|d| offer.is_none_or(|o| d.offer == o)),
+            &state.formats,
+        );
         if !unrendered {
             return Ok(false);
         }

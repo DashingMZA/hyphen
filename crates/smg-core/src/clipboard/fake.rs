@@ -2,7 +2,7 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -69,6 +69,8 @@ struct State {
 pub struct FakeClipboard {
     state: Mutex<State>,
     gate: Arc<ImageGate>,
+    /// See `hold_writes`.
+    write_hold: (Mutex<WriteHold>, Condvar),
 }
 
 impl FakeClipboard {
@@ -96,6 +98,7 @@ impl FakeClipboard {
                         me.reread();
                     }
                 })),
+                write_hold: (Mutex::new(WriteHold::default()), Condvar::new()),
             }
         })
     }
@@ -311,6 +314,35 @@ impl FakeClipboard {
     pub fn remote_writes(&self) -> usize {
         self.state.lock().unwrap().remote_writes
     }
+
+    /// While `held`, every remote write blocks (on its caller's thread) before touching
+    /// anything: a write "in flight". Releasing lets the waiting ones go on.
+    pub fn hold_writes(&self, held: bool) {
+        let (lock, cv) = &self.write_hold;
+        lock.lock().unwrap().held = held;
+        cv.notify_all();
+    }
+
+    /// Remote writes currently blocked by `hold_writes`.
+    pub fn writes_waiting(&self) -> usize {
+        self.write_hold.0.lock().unwrap().waiting
+    }
+
+    fn wait_while_held(&self) {
+        let (lock, cv) = &self.write_hold;
+        let mut hold = lock.lock().unwrap();
+        hold.waiting += 1;
+        while hold.held {
+            hold = cv.wait(hold).unwrap();
+        }
+        hold.waiting -= 1;
+    }
+}
+
+#[derive(Default)]
+struct WriteHold {
+    held: bool,
+    waiting: usize,
 }
 
 impl Clipboard for FakeClipboard {
@@ -353,20 +385,11 @@ impl Clipboard for FakeClipboard {
     /// Empties the clipboard when it holds one of our offers with a declared delayed
     /// kind not rendered yet (an emptying is a change: watchers get an empty snapshot).
     fn clear_unrendered(&self) -> io::Result<bool> {
-        let mut st = self.state.lock().unwrap();
-        if st.origin.is_none() || !st.on_demand.as_ref().is_some_and(Stored::unrendered) {
-            return Ok(false);
-        }
-        st.seq += 1;
-        st.content = ClipboardContent::default();
-        st.origin = None;
-        set_on_demand(&mut st, None);
-        let snapshot = ClipboardSnapshot {
-            seq: st.seq,
-            ..Default::default()
-        };
-        let _ = st.tx.send(snapshot);
-        Ok(true)
+        self.clear_unrendered_of(None)
+    }
+
+    fn clear_unrendered_if_origin(&self, offer: OfferId) -> io::Result<bool> {
+        self.clear_unrendered_of(Some(offer))
     }
 
     fn expire_text_if_origin(&self, offer: OfferId) -> io::Result<bool> {
@@ -379,6 +402,31 @@ impl Clipboard for FakeClipboard {
 
     fn image_gate(&self) -> Option<Arc<ImageGate>> {
         Some(self.gate.clone())
+    }
+}
+
+impl FakeClipboard {
+    /// `clear_unrendered` (`offer: None`: whatever our offer is) and
+    /// `clear_unrendered_if_origin`.
+    fn clear_unrendered_of(&self, offer: Option<OfferId>) -> io::Result<bool> {
+        let mut st = self.state.lock().unwrap();
+        let ours = match offer {
+            Some(offer) => st.origin == Some(offer),
+            None => st.origin.is_some(),
+        };
+        if !ours || !st.on_demand.as_ref().is_some_and(Stored::unrendered) {
+            return Ok(false);
+        }
+        st.seq += 1;
+        st.content = ClipboardContent::default();
+        st.origin = None;
+        set_on_demand(&mut st, None);
+        let snapshot = ClipboardSnapshot {
+            seq: st.seq,
+            ..Default::default()
+        };
+        let _ = st.tx.send(snapshot);
+        Ok(true)
     }
 }
 
@@ -397,6 +445,7 @@ impl FakeClipboard {
         content: &ClipboardContent,
         on_demand: Option<Stored>,
     ) -> io::Result<u32> {
+        self.wait_while_held();
         let mut st = self.state.lock().unwrap();
         if let Some(kind) = st.write_error {
             return Err(io::Error::new(kind, "fake write failure"));
@@ -741,6 +790,45 @@ mod tests {
         assert!(!fake.clear_unrendered().unwrap());
         assert_eq!(fake.paste(RenderKind::Files), Err(FetchFailure::SourceGone));
         assert_eq!(calls(&render2), 1);
+    }
+
+    #[test]
+    fn clear_unrendered_if_origin_touches_only_that_offer() {
+        let fake = FakeClipboard::new();
+        let (o, other) = (OfferId([4; 16]), OfferId([5; 16]));
+        fake.write_remote_on_demand(
+            o,
+            &ClipboardContent::default(),
+            OnDemand::Deferred {
+                files: true,
+                image: false,
+                render: counting("x"),
+            },
+        )
+        .unwrap();
+        assert!(!fake.clear_unrendered_if_origin(other).unwrap());
+        assert_eq!(fake.origin(), Some(o));
+        assert!(fake.clear_unrendered_if_origin(o).unwrap());
+        assert_eq!((fake.origin(), fake.on_demand_kind()), (None, None));
+    }
+
+    #[test]
+    fn held_writes_wait_until_released() {
+        let fake = FakeClipboard::new();
+        fake.hold_writes(true);
+        let writer = {
+            let fake = fake.clone();
+            std::thread::spawn(move || {
+                fake.write_remote(OfferId([6; 16]), &ClipboardContent::from_text("t"))
+            })
+        };
+        while fake.writes_waiting() == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(fake.remote_writes(), 0);
+        fake.hold_writes(false);
+        writer.join().unwrap().unwrap();
+        assert_eq!(fake.current_text().as_deref(), Some("t"));
     }
 
     #[test]

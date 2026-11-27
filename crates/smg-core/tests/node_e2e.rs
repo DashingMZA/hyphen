@@ -2314,6 +2314,24 @@ async fn apply_config_is_live_and_saved() {
     assert_eq!(b.local_addr(), addr);
     assert_eq!(Config::load(db.path()).port, 47_601);
     assert_eq!(b.config().await.port, 47_601);
+    // Compared with the port in use since start: still pending on a later change...
+    let applied = b
+        .apply_config(Config {
+            text_only: false,
+            ..b.config().await
+        })
+        .await
+        .unwrap();
+    assert!(applied.restart_required);
+    // ...and no longer once undone.
+    let applied = b
+        .apply_config(Config {
+            port: 47_600,
+            ..b.config().await
+        })
+        .await
+        .unwrap();
+    assert!(!applied.restart_required);
 }
 
 #[tokio::test]
@@ -2406,6 +2424,40 @@ async fn rename_refused_inside_a_group() {
         .unwrap();
     assert!(applied.restart_required);
     assert_eq!(Config::load(dc.path()).device_name, "autre");
+    // Pairing waits for the restart that applies the new name.
+    let r = c.open_pairing().await;
+    assert!(r.as_ref().is_err_and(NodeError::is_rename_pending), "{r:?}");
+    let code = a.open_pairing().await.unwrap();
+    let r = c.join(a.local_addr(), code.as_str()).await;
+    assert!(r.as_ref().is_err_and(NodeError::is_rename_pending), "{r:?}");
+    assert!(c.members().await.is_empty());
+    // Renamed back: nothing pending any more.
+    let applied = c
+        .apply_config(Config {
+            device_name: "c".into(),
+            ..c.config().await
+        })
+        .await
+        .unwrap();
+    assert!(!applied.restart_required);
+    c.open_pairing().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_sharing_is_only_for_other_members() {
+    let ((a, _ca, da), (_b, _cb, _db)) = paired(config("b")).await;
+    let stranger = Identity::generate("x").device_id();
+    for id in [a.device_id(), stranger] {
+        for enabled in [false, true] {
+            let r = a.set_peer_sharing(id, enabled).await;
+            assert!(
+                matches!(r, Err(NodeError::Membership(MembershipError::NotMember))),
+                "{r:?}"
+            );
+        }
+    }
+    assert!(a.config().await.disabled_peers.is_empty());
+    assert!(Config::load(da.path()).disabled_peers.is_empty());
 }
 
 #[tokio::test]
@@ -2588,14 +2640,44 @@ async fn disabling_the_source_withdraws_its_unpasted_files() {
 }
 
 #[tokio::test]
-async fn text_only_withdraws_an_immediate_download() {
-    let ((_a, ca, _da), (b, cb, db)) = paired(immediat("b")).await;
+async fn a_paste_in_progress_fails_when_its_source_is_disabled() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    a.hold_serves(true).await;
     let src = tempfile::tempdir().unwrap();
-    let file = src.path().join("big.bin");
-    std::fs::write(&file, noise_bytes(40 * 1024 * 1024, 31)).unwrap();
-    ca.copy_files(vec![file]);
-    eventually(Duration::from_secs(10), || async {
-        offer_folders(&db) == 1
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, Duration::from_secs(2), None).await;
+    let mut events = b.events();
+    let pasting = {
+        let cb = Arc::clone(&cb);
+        tokio::spawn(async move { paste(&cb, RenderKind::Files).await })
+    };
+    // The source granted the serve and holds it: the paste is waiting.
+    eventually(Duration::from_secs(3), || async {
+        a.serves_started().await == 1
+    })
+    .await;
+    b.set_peer_sharing(a.device_id(), false).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), pasting)
+        .await
+        .expect("the paste kept waiting")
+        .unwrap();
+    assert_eq!(got, Err(FetchFailure::SourceGone));
+    expect_event(&mut events, Duration::from_secs(1), |e| {
+        *e == NodeEvent::TransferFailed(FetchFailure::SourceGone)
+    })
+    .await;
+    a.hold_serves(false).await;
+}
+
+#[tokio::test]
+async fn a_withdrawn_write_in_flight_is_still_reported() {
+    let ((_a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let mut events = b.events();
+    cb.hold_writes(true);
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 1
     })
     .await;
     b.apply_config(Config {
@@ -2604,7 +2686,41 @@ async fn text_only_withdraws_an_immediate_download() {
     })
     .await
     .unwrap();
-    eventually(Duration::from_secs(3), || async { offer_folders(&db) == 0 }).await;
+    cb.hold_writes(false);
+    // The write lands, then its delayed formats (never pasted) are cleared.
+    eventually(Duration::from_secs(2), || async {
+        cb.remote_writes() == 1 && cb.on_demand_kind().is_none()
+    })
+    .await;
+    // Its report reached the engine: a local copy is not held behind it.
+    cb.copy_text("local");
+    eventually(Duration::from_secs(2), || async {
+        ca.current_text().as_deref() == Some("local")
+    })
+    .await;
+    // Withdrawn: not announced as received.
+    let is_received = |e: &NodeEvent| matches!(e, NodeEvent::Received { .. });
+    assert!(!saw_event(&mut events, Duration::from_millis(10), is_received).await);
+}
+
+#[tokio::test]
+async fn text_only_withdraws_an_immediate_download() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(immediat("b")).await;
+    // The source holds the serve: the download is running when the setting changes.
+    a.hold_serves(true).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    eventually(Duration::from_secs(3), || async {
+        a.serves_started().await == 1
+    })
+    .await;
+    b.apply_config(Config {
+        text_only: true,
+        ..b.config().await
+    })
+    .await
+    .unwrap();
+    a.hold_serves(false).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(b.downloads_done().await, 0, "the download went on");
     assert_eq!(cb.remote_writes(), 0, "the withdrawn offer was written");
