@@ -28,6 +28,7 @@ x509-parser = "0.18.1"
 zeroize = { workspace = true }
 
 [dev-dependencies]
+junction = "2.1.0"
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "io-util"] }
 
