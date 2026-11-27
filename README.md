@@ -2,6 +2,15 @@
 
 Share My Glue partage le presse-papiers entre plusieurs PC Windows d'un même réseau local : on copie sur un PC, on colle sur l'autre. Les échanges sont chiffrés et authentifiés (QUIC avec TLS mutuel) ; les machines se font confiance par appairage avec un code à 6 chiffres.
 
+L'application **Share My Glue** (`smg-app.exe`, icône dans la zone de notification, fenêtre de réglages) est la manière normale de s'en servir. L'outil en ligne de commande `smg` décrit plus bas reste un outil de diagnostic et de développement ; il n'est pas installé.
+
+## Documentation
+
+- [`docs/installation.md`](docs/installation.md) : installer (par utilisateur, sans droits administrateur), règle de pare-feu, profil réseau Privé, démarrage automatique, désinstallation ;
+- [`docs/deskflow.md`](docs/deskflow.md) : partager aussi le clavier et la souris avec Deskflow ;
+- [`docs/publication.md`](docs/publication.md) : publier une version signée, mises à jour, clé de stratégie pour Intune / GPO ;
+- [`docs/tests-manuels.md`](docs/tests-manuels.md) : toutes les vérifications manuelles (deux PC, installeur, presse-papiers réel).
+
 ## Limites actuelles
 
 Cette première version est volontairement réduite :
@@ -10,21 +19,26 @@ Cette première version est volontairement réduite :
 - **Windows 11 uniquement** ;
 - **réseau local uniquement** (pas de passage par Internet) ;
 - **10 machines au maximum** par groupe ;
-- interface en ligne de commande (`smg`), pas d'interface graphique ni d'installateur.
+- pas de fichiers virtuels (pièces jointes copiées depuis Outlook, par exemple) : prévus pour une version ultérieure.
 
-Le contenu du presse-papiers n'apparaît jamais dans les journaux. Les copies provenant de gestionnaires de mots de passe connus (KeePass, KeePassXC, 1Password, Bitwarden, liste modifiable dans `config.toml`) ne sont pas partagées.
+Le contenu du presse-papiers n'apparaît jamais dans les journaux. Les copies provenant de gestionnaires de mots de passe connus (KeePass, KeePassXC, 1Password, Bitwarden, liste modifiable dans les réglages ou dans `config.toml`) ne sont pas partagées.
 
 ## Compilation
 
 Il faut la chaîne Rust stable (cible MSVC) :
 
 ```
+cargo build --release -p smg-app
 cargo build --release -p smg-cli
 ```
 
-Le programme est produit dans `target\release\smg.exe`.
+Les programmes sont produits dans `target\release\smg-app.exe` (l'application) et `target\release\smg.exe` (l'outil de diagnostic). L'installeur se construit avec `cargo tauri build` (voir [`docs/installation.md`](docs/installation.md)).
 
-## Première utilisation
+## Outil de diagnostic `smg`
+
+Les sections suivantes, jusqu'à « Où sont les données », décrivent l'outil en ligne de commande. Avec l'application installée, suivre plutôt [`docs/installation.md`](docs/installation.md) : la règle de pare-feu y vise `smg-app.exe`, et l'appairage se fait par le menu de l'icône (« Ajouter une machine… », « Rejoindre un groupe… »). `smg` et l'application ne peuvent pas tourner en même temps sur le même dossier de données : lancer `smg` avec `--data-dir <autre dossier> --port <autre port>` à côté de l'application.
+
+## Première utilisation (`smg`)
 
 Lancer `smg.exe` dans un terminal sur chaque PC, avec les mêmes droits qu'un utilisateur normal (aucun droit administrateur n'est nécessaire à l'exécution).
 
@@ -83,7 +97,7 @@ Une machine exclue par `revoke` ne peut plus jamais revenir dans le groupe avec 
 
 Tout est stocké en local dans `%LOCALAPPDATA%\ShareMyGlue` (jamais dans le profil itinérant) : identité de la machine (clé privée protégée par Windows DPAPI, liée à votre compte), journal du groupe et `config.toml`.
 
-`config.toml` se modifie à la main, `smg` arrêté. Il contient notamment le nom de la machine, le port, la liste des applications exclues et les adresses ajoutées par `connect`.
+`config.toml` se modifie par les Réglages de l'application, ou à la main, l'application et `smg` arrêtés. Il contient notamment le nom de la machine, le port, la liste des applications exclues et les adresses ajoutées par `connect`.
 
 ## Fichiers et dossiers
 
@@ -120,61 +134,16 @@ Une machine encore en version précédente reçoit ce que sa version comprend :
 - version sans formats riches (protocole 1.1) : le texte des copies seulement (sans mise en forme ni image) ; une copie d'image seule ne lui est pas envoyée ;
 - version avec formats riches mais sans fichiers (protocole 1.2) : texte, HTML, RTF et images jusqu'à 2 Mio ; elle ne reçoit ni fichiers ni dossiers, ni grandes images (une copie de fichiers ne lui est pas envoyée ; d'une copie texte + grande image, elle ne reçoit que le texte).
 
+## Tests
+
+Les tests automatiques se lancent avec :
+
+```
+cargo test --workspace --all-features
+```
+
+**Écart à la spécification (M7)** : la spécification demande un « fuzzing du décodeur de messages dans la CI ». Le projet n'a pas de CI ; à la place, des tests de propriétés (`proptest`) sur le décodage des messages, des listes de fichiers, des formats du presse-papiers et du journal du groupe tournent à chaque `cargo test --workspace`. Des cibles `cargo-fuzz` facultatives, pour des campagnes longues avec la chaîne nightly, sont décrites dans [`fuzz/README.md`](fuzz/README.md).
+
 ## Tests manuels à faire
 
-Certaines vérifications ne peuvent pas être automatisées (presse-papiers réel, plusieurs PC).
-
-1. **Matrice du spike** : les essais décrits dans `docs/superpowers/specs/2026-11-26-spike-results.md`.
-2. **Tests du presse-papiers Windows**, à lancer depuis un terminal normal (une session de bureau interactive est nécessaire) :
-
-   ```
-   cargo test -p smg-core --test clipboard_windows -- --ignored --test-threads=1
-   ```
-
-3. **Essai sur deux PC** :
-
-   | Vérification | Résultat attendu |
-   |---|---|
-   | `add` sur A, `nearby` sur B | A apparaît dans la liste de B |
-   | `join 1 <code>` sur B | « pc-b a rejoint le groupe » sur A ; `peers` montre l'autre machine connectée des deux côtés |
-   | Copier du texte dans Notepad sur A, coller sur B | Le texte est collé, accents compris |
-   | Même essai de B vers A | Idem |
-   | Attendre 60 s sur la machine réceptrice | Son presse-papiers est vide ; celui de la source est intact |
-   | Capture d'écran (outil Capture d'écran) sur A, coller dans Paint sur B | L'image est collée |
-   | Copier des cellules Excel sur A, coller dans Word sur B | Le tableau est collé avec sa mise en forme |
-   | Copier une grande plage Excel (plusieurs milliers de cellules) sur A, coller dans Word sur B ; noter le délai | Le texte et la mise en forme arrivent ; l'image de la plage peut manquer (notification si elle dépasse 2 Mo). Le délai peut être de quelques secondes : Office ne produit ses formats différés (PNG, DIB) qu'au moment où on les lit, et Excel reste occupé pendant ce temps |
-   | Copier une image dans Edge (clic droit > Copier l'image) sur A, coller dans Paint sur B | L'image est collée |
-   | Sur A, copier du texte (Notepad) puis une image ; sur B, attendre 60 s après chaque réception | Le texte reçu disparaît, l'image reçue reste |
-   | Une machine encore en version précédente dans le groupe, copier du texte mis en forme sur A | Elle reçoit le texte (sans mise en forme) |
-   | Copier un mot de passe depuis KeePass sur A | Rien n'arrive sur B |
-   | Ouvrir Win+V sur la machine réceptrice | Le texte reçu n'est pas dans l'historique |
-   | `pause` sur B, copier sur A | Rien n'arrive sur B ; `resume` rétablit |
-   | Débrancher le réseau de B 30 s, rebrancher | La connexion revient seule en moins de 60 s |
-   | Fermer `smg` sur B, relancer | Reconnexion sans nouvel appairage |
-   | Copier sur A, puis fermer `smg` sur B avant 60 s | Le texte reçu disparaît du presse-papiers de B |
-   | B éteint, C rejoint le groupe via A, A éteint, B relancé, `connect <B>` sur C | B et C se connectent ; une copie sur C arrive sur B |
-   | `join` avec un mauvais code, trois fois | Refus ; le quatrième essai, même avec le bon code, est refusé |
-
-4. **Fichiers et grandes images, sur deux PC.** Faire chaque essai dans les deux modes (`file_transfer = "differe"` puis `"immediat"`), et avec l'historique Win+V activé puis désactivé (Paramètres > Système > Presse-papiers). Lancer `smg --verbose` sur B pour suivre le journal debug.
-
-   | Vérification | Résultat attendu |
-   |---|---|
-   | Copier un dossier (sous-dossiers compris) dans l'Explorateur sur A, coller dans l'Explorateur sur B | Le dossier est collé à l'identique ; les fichiers portent le Mark-of-the-Web (Propriétés > « Débloquer ») |
-   | Copier un fichier sur A, le coller comme pièce jointe dans un message Outlook sur B | La pièce jointe est ajoutée |
-   | Même essai dans une conversation Teams, puis dans un document Word | Le fichier est joint (Teams) ou inséré (Word) |
-   | Copier un fichier sur A, le coller dans un champ d'envoi de fichier sur B (Chrome, puis Edge) | Le fichier est sélectionné pour l'envoi |
-   | Mode différé : copier un fichier sur A, puis sur B ouvrir Win+V, ou faire un clic droit dans un dossier sans coller | Aucun téléchargement : pas de ligne « render » dans le journal debug de B, `recus` ne contient pas la copie |
-   | Copier un fichier sur A, fermer `smg` sur B sans avoir collé | Le presse-papiers de B est vide |
-   | Copier un fichier sur A, puis copier autre chose sur A (ou éteindre A), coller sur B | Notification « Collage impossible… » sur B en moins de 10 s |
-   | Capture d'écran 4K (PNG de plus de 2 Mio) sur A, coller dans Paint sur B | L'image est collée |
-   | Deux grandes captures d'écran coup sur coup sur A, coller sur B | La seconde capture est collée |
-   | Un fichier OneDrive présent sur le disque, puis un fichier OneDrive « uniquement en ligne », copiés sur A | Le premier se colle sur B ; le second est refusé avec un message sur A, sans être téléchargé |
-   | Copier un dossier contenant un lien symbolique ou une jonction sur A | Copie refusée avec un message ; rien n'arrive sur B |
-   | Copier un fichier de 50 Mio sur A, le coller sur B en filaire puis en Wi-Fi ; noter le temps de collage | Le fichier est collé ; noter les deux temps |
-   | Même transfert de 50 Mio comparé à `quic-echo` entre les deux PC | Débit d'au moins 80 % de celui de `quic-echo` |
-   | Copier plus de 50 Mio, ou plus de 10 000 éléments, sur A | Copie refusée avec un message sur A ; rien n'arrive sur B |
-   | Sur A, compresser un fichier avec WOF (`compact /c /exe:xpress4k <fichier>`, sans droits administrateur sur ses propres fichiers), le copier, le coller sur B ; comparer `certutil -hashfile <fichier> SHA256` des deux côtés. Même essai avec un fichier dédupliqué si un volume avec la déduplication est disponible | Mêmes empreintes : le contenu réel est transféré, pas des zéros |
-   | Avec `text_expiry_secs = 10` sur B : copier sur A un texte et une capture 4K ensemble (par exemple depuis Word), attendre 15 s, coller dans Notepad puis dans Paint sur B ; faire l'essai dans les deux modes (en `"immediat"`, sur un réseau lent si possible, pour que le transfert dure plus que l'expiration) | Le texte n'est plus là ; l'image se colle |
-   | Mode `"immediat"` : copier un fichier de 50 Mio sur A, taper `pause` sur B pendant le transfert, puis `resume` | Rien n'est posé sur B pendant la pause ; aucun message d'erreur parasite ; une nouvelle copie après `resume` arrive normalement |
-   | Mode `"immediat"` : copier un fichier de 50 Mio sur A, puis copier du texte sur B pendant le transfert | Le texte copié sur B reste dans son presse-papiers (et arrive sur A) ; les fichiers ne sont pas posés par-dessus |
-   | Sur un compte au nom long (profil `C:\Users\<nom de 20 caractères ou plus>`), copier sur A un dossier dont le chemin relatif le plus long fait 160 caractères, le coller sur B dans un dossier lui-même profond | Le dossier est collé entier depuis `recus` (aucun fichier manquant, pas d'erreur de chemin trop long) |
+Les vérifications qui ne peuvent pas être automatisées (spike, presse-papiers réel, matrice sur deux PC, installeur, démarrage automatique, ressources au repos, mises à jour, Deskflow, validation DLP avec l'informatique) sont regroupées, avec leurs commandes et leurs résultats attendus, dans [`docs/tests-manuels.md`](docs/tests-manuels.md).

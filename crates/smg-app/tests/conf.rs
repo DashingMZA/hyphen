@@ -51,6 +51,42 @@ fn product_identity() {
 }
 
 #[test]
+fn installer_is_per_user_nsis() {
+    let c = conf();
+    let b = &c["bundle"];
+    assert_eq!(b["active"], json!(true));
+    assert_eq!(b["targets"], json!(["nsis"]));
+    assert_eq!(b["publisher"], json!("Share My Glue"));
+    assert!(b["shortDescription"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    let nsis = &b["windows"]["nsis"];
+    assert_eq!(nsis["installMode"], json!("currentUser"));
+    assert_eq!(nsis["languages"], json!(["French"]));
+    assert_eq!(nsis["displayLanguageSelector"], json!(false));
+    assert_eq!(nsis["startMenuFolder"], json!("Share My Glue"));
+    assert_eq!(
+        b["windows"]["webviewInstallMode"],
+        json!({ "type": "downloadBootstrapper", "silent": true })
+    );
+    // Release builds override it (docs/publication.md, release.conf.json).
+    assert_eq!(b["createUpdaterArtifacts"], json!(false));
+    // The install folder (%LOCALAPPDATA%\<productName>) must not be the data folder.
+    assert!(c["productName"].as_str().unwrap() != "ShareMyGlue");
+    // The installed exe keeps the name the firewall rule and the Run value use.
+    assert_eq!(c["mainBinaryName"], json!("smg-app"));
+}
+
+#[test]
+fn updater_installs_passively() {
+    let u = &conf()["plugins"]["updater"];
+    assert_eq!(u["windows"]["installMode"], json!("passive"));
+    // Placeholders only (F6): the real key and endpoint come from the release build.
+    assert_eq!(u["pubkey"], json!(""));
+    assert_eq!(u["endpoints"], json!([]));
+}
+
+#[test]
 fn capability_is_limited_to_the_main_window() {
     let cap = read_json("capabilities/principale.json");
     assert_eq!(cap["windows"], json!(["principale"]));
