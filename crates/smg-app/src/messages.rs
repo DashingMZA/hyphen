@@ -2,7 +2,6 @@
 //! command names) and the texts of the Windows notifications ([`toast_for`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::io;
 use std::time::{Duration, Instant};
 
 use smg_core::identity::{is_unreadable_identity, DeviceId};
@@ -45,10 +44,9 @@ pub const NEARBY_GONE: &str = "Cette machine n'est plus visible sur le réseau :
 /// The window sent arguments that could not be read.
 pub const BAD_REQUEST: &str = "Demande invalide : rouvrez la fenêtre et réessayez.";
 
-/// The per-user Run value could not be reconciled with the setting.
-pub fn autostart_not_changed(error: &io::Error) -> String {
-    format!("Démarrage automatique non modifié : {error}")
-}
+/// The per-user Run value could not be reconciled with the setting (the error
+/// itself goes to the logs, by kind only).
+pub const AUTOSTART_NOT_CHANGED: &str = "Démarrage automatique non modifié.";
 
 const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut pas y revenir avec \
      son identité actuelle. Pour la rajouter, créez une nouvelle identité (page Machines), \
@@ -336,6 +334,7 @@ impl ToastBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
 
     #[test]
     fn gui_wording() {

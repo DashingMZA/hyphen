@@ -40,27 +40,36 @@ impl Notifier {
         name: impl Fn(&DeviceId) -> String,
         now: Instant,
     ) -> Option<Toast> {
-        match event {
-            NodeEvent::Received { from } => {
-                if !notify_received || !self.received.allow(*from, now) {
-                    return None;
-                }
-            }
+        let held_back = match event {
+            NodeEvent::Received { from } => !notify_received || !self.received.allow(*from, now),
             NodeEvent::IncompatiblePeer(id) => {
-                if self.incompatible.contains(id) || self.incompatible.len() >= MAX_TRACKED {
-                    return None;
-                }
-                self.incompatible.insert(*id);
+                self.incompatible.contains(id) || self.incompatible.len() >= MAX_TRACKED
             }
-            _ => {}
+            _ => false,
+        };
+        if held_back {
+            return None;
         }
         let toast = toast_for(event, me, name)?;
-        if !self.budget.allow(now) {
+        if !is_security(event) && !self.budget.allow(now) {
             tracing::info!(event = kind(event), "notification dropped (too many)");
             return None;
         }
+        // Only once actually shown: a dropped one is shown on the next attempt.
+        if let NodeEvent::IncompatiblePeer(id) = event {
+            self.incompatible.insert(*id);
+        }
         Some(toast)
     }
+}
+
+/// Membership changes: always shown, never held back by the budget (rare, and
+/// the user must see them).
+fn is_security(event: &NodeEvent) -> bool {
+    matches!(
+        event,
+        NodeEvent::SelfRevoked | NodeEvent::MemberRevoked(_) | NodeEvent::MemberJoined { .. }
+    )
 }
 
 /// The event's kind for the logs (metadata only).
@@ -99,11 +108,15 @@ impl Names {
     }
 }
 
-/// Events after which the member list may name someone new.
+/// Events after which the names cache is refreshed (the member list may name
+/// someone new, or the toast names a member).
 pub fn names_may_change(event: &NodeEvent) -> bool {
     matches!(
         event,
-        NodeEvent::MemberJoined { .. } | NodeEvent::PeerConnected(_)
+        NodeEvent::MemberJoined { .. }
+            | NodeEvent::PeerConnected(_)
+            | NodeEvent::MemberRevoked(_)
+            | NodeEvent::Received { .. }
     )
 }
 
@@ -144,7 +157,7 @@ pub async fn notify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::TOAST_BURST;
+    use crate::messages::{TOAST_BURST, TOAST_WINDOW};
     use smg_core::sync::SkipReason;
     use smg_core::transfer::FetchFailure;
     use std::time::Duration;
@@ -228,5 +241,86 @@ mod tests {
         assert!(n
             .decide(&NodeEvent::SelfRevoked, false, &id(1), name, t0)
             .is_some());
+    }
+
+    /// Exhausts the budget with failed pastes at `t0`.
+    fn exhausted(t0: Instant) -> Notifier {
+        let mut n = Notifier::new();
+        for _ in 0..TOAST_BURST {
+            assert!(n
+                .decide(
+                    &NodeEvent::TransferFailed(FetchFailure::Timeout),
+                    false,
+                    &id(1),
+                    name,
+                    t0
+                )
+                .is_some());
+        }
+        assert!(n
+            .decide(
+                &NodeEvent::TransferFailed(FetchFailure::Timeout),
+                false,
+                &id(1),
+                name,
+                t0
+            )
+            .is_none());
+        n
+    }
+
+    #[test]
+    fn security_toasts_bypass_the_budget() {
+        let t0 = Instant::now();
+        let mut n = exhausted(t0);
+        let security = [
+            NodeEvent::SelfRevoked,
+            NodeEvent::MemberRevoked(id(2)),
+            NodeEvent::MemberJoined {
+                member: id(4),
+                name: "Bureau".to_string(),
+                via: id(3),
+                sharing_enabled: false,
+            },
+            NodeEvent::MemberJoined {
+                member: id(5),
+                name: "Salon".to_string(),
+                via: id(1),
+                sharing_enabled: true,
+            },
+        ];
+        for _ in 0..3 {
+            for ev in &security {
+                assert!(n.decide(ev, false, &id(1), name, t0).is_some(), "{ev:?}");
+            }
+        }
+        // Others still held back.
+        assert!(n
+            .decide(
+                &NodeEvent::Skipped(SkipReason::TooLarge),
+                false,
+                &id(1),
+                name,
+                t0
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn a_dropped_incompatible_toast_is_shown_later() {
+        let t0 = Instant::now();
+        let mut n = exhausted(t0);
+        let ev = NodeEvent::IncompatiblePeer(id(2));
+        assert!(n.decide(&ev, false, &id(1), name, t0).is_none());
+        let later = t0 + TOAST_WINDOW + Duration::from_secs(1);
+        assert!(n.decide(&ev, false, &id(1), name, later).is_some());
+        assert!(n.decide(&ev, false, &id(1), name, later).is_none());
+    }
+
+    #[test]
+    fn names_are_refreshed_for_named_events() {
+        assert!(names_may_change(&NodeEvent::MemberRevoked(id(2))));
+        assert!(names_may_change(&NodeEvent::Received { from: id(2) }));
+        assert!(!names_may_change(&NodeEvent::SelfRevoked));
     }
 }

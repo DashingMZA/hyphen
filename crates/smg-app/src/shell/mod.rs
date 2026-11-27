@@ -25,7 +25,7 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 use crate::app_core::{AppCore, AppOptions};
 use crate::autostart::{reconcile, RunKey};
-use crate::messages::{autostart_not_changed, describe_error};
+use crate::messages::{describe_error, AUTOSTART_NOT_CHANGED};
 use notify::{names_may_change, Names, Notifier};
 use window::{open_page, Page};
 
@@ -202,7 +202,7 @@ fn restart_failed_text(error: &io::Error) -> String {
 pub struct OwnsAutostart(pub bool);
 
 /// Reconciles `HKCU\…\Run` with `wanted` (`Config::autostart`) for this exe.
-/// `Err`: the banner text « Démarrage automatique non modifié : … ».
+/// `Err`: the banner text « Démarrage automatique non modifié. ».
 pub fn apply_autostart(app: &AppHandle, wanted: bool) -> Result<(), String> {
     if !app.try_state::<OwnsAutostart>().is_some_and(|o| o.0) {
         tracing::info!("autostart left as is (test instance)");
@@ -212,8 +212,8 @@ pub fn apply_autostart(app: &AppHandle, wanted: bool) -> Result<(), String> {
         .and_then(|exe| reconcile(&RunKey::user_run(), wanted, &exe))
         .map(|()| tracing::info!(wanted, "autostart reconciled"))
         .map_err(|e| {
-            tracing::warn!(error = %e, wanted, "autostart not changed");
-            autostart_not_changed(&e)
+            tracing::warn!(kind = ?e.kind(), wanted, "autostart not changed");
+            AUTOSTART_NOT_CHANGED.to_string()
         })
 }
 
