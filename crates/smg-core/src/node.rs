@@ -1836,6 +1836,16 @@ impl Drop for ImagePermit {
     }
 }
 
+/// Sets the flag when dropped: a preparation job is cancelled when it is superseded
+/// and when the forwarder stops or is aborted.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The forwarder's snapshot receiver. However the forwarder ends (channel closed,
 /// central task gone, task aborted at shutdown), it is closed and drained when
 /// dropped, releasing the gate once per raw image still queued: the adapter would
@@ -1859,7 +1869,8 @@ impl Drop for Snapshots {
 /// first prepared on the blocking pool (image normalized to PNG, files scanned and
 /// hashed). Only the newest change matters (last copy wins): before a snapshot is
 /// prepared, snapshots already queued behind it replace it, and one arriving during
-/// its preparation cancels it (a scan already running finishes first). A deferred
+/// its preparation cancels it and is handled at once (the cancelled job is not
+/// awaited: it stops soon and releases its image permit itself). A deferred
 /// snapshot (its image was not copied, see `ImageGate`) is dropped: the adapter
 /// reports that change again once the gate is released. Content with privacy markers
 /// or from our own writes is not normalized (the engine drops it).
@@ -1898,11 +1909,13 @@ async fn forward_clipboard(
             continue;
         }
         if snapshot.needs_preparation() {
-            let cancel = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&cancel);
+            // Set when this job is superseded, or when the forwarder stops (abort).
+            let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+            let flag = Arc::clone(&cancel.0);
             let mut job = tokio::task::spawn_blocking(move || {
-                let result = snapshot.prepare_with(&flag);
-                drop(permit); // the raw image is gone
+                let result = snapshot.normalize_image_with(&flag);
+                drop(permit); // the raw image is gone: the gate is not held while scanning
+                snapshot.scan_files_with(&flag);
                 (snapshot, result)
             });
             let mut open = true;
@@ -1911,12 +1924,11 @@ async fn forward_clipboard(
                     done = &mut job => break Some(done),
                     newer = snapshots.rx.recv(), if open => match newer {
                         Some(newer) => {
-                            // Permit taken before the await: an abort while the
-                            // cancelled job finishes still releases it.
                             let permit = ImagePermit::of(&gate, &newer);
                             next = Some((newer, permit));
-                            cancel.store(true, Ordering::Relaxed);
-                            let _ = (&mut job).await; // soon; the image goes with it
+                            // Not awaited: the job stops soon and frees its own image,
+                            // permit and file list; the newer change goes on at once.
+                            drop(job);
                             break None;
                         }
                         // No more changes: this one is still forwarded.
@@ -1936,7 +1948,7 @@ async fn forward_clipboard(
                 }
                 Err(e) => {
                     // The snapshot went with the task: this copy is not shared.
-                    tracing::warn!(error = %e, "image normalization task failed");
+                    tracing::warn!(error = %e, "clipboard preparation task failed");
                     continue;
                 }
             }
@@ -2379,11 +2391,66 @@ mod tests {
         let lag = sent.elapsed();
         assert_eq!(first.seq, 2, "the image was not cancelled");
         assert!(lag < Duration::from_secs(1), "{lag:?}");
-        // The cancelled image released the gate.
-        assert!(gate.acquire_or_defer());
+        // The cancelled image releases the gate soon (the job is not awaited).
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !gate.acquire_or_defer() {
+            assert!(Instant::now() < deadline, "gate not released");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         drop(snaps_tx);
         forward.await.unwrap();
         assert!(forwarded(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_copied_during_a_slow_file_scan_is_forwarded_promptly() {
+        use crate::clipboard::FileDrop;
+        use crate::transfer::source::BLOCKING_NAME;
+        let tmp = tempfile::tempdir().unwrap();
+        let blocked = tmp.path().join(BLOCKING_NAME);
+        std::fs::create_dir(&blocked).unwrap();
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None));
+        // The scan of this folder blocks until it is cancelled (test hook).
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 1,
+                file_drop: Some(FileDrop {
+                    paths: vec![blocked],
+                    truncated: false,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sent = Instant::now();
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 2,
+                content: ClipboardContent::from_text("next"),
+                ..Default::default()
+            })
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match rx.recv().await {
+                    Some(Msg::Clip(s)) => break s,
+                    Some(_) => {}
+                    None => panic!("forwarder stopped"),
+                }
+            }
+        })
+        .await
+        .expect("text held behind the file scan");
+        assert_eq!(first.seq, 2);
+        assert!(sent.elapsed() < Duration::from_secs(1));
+        drop(snaps_tx);
+        forward.await.unwrap();
+        assert!(
+            forwarded(&mut rx).is_empty(),
+            "the cancelled scan is not sent"
+        );
     }
 
     #[tokio::test]

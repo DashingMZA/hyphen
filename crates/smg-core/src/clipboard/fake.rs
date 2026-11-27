@@ -120,8 +120,17 @@ impl FakeClipboard {
     /// Simulates an arbitrary local copy (markers, owner, ...). The snapshot is delivered
     /// as given (but see the image gate) and its `content` becomes the current clipboard
     /// state; a raw `image` is kept apart, for re-reads.
-    pub fn copy(&self, mut snapshot: ClipboardSnapshot) {
-        let mut st = self.state.lock().unwrap();
+    pub fn copy(&self, snapshot: ClipboardSnapshot) {
+        let st = self.state.lock().unwrap();
+        self.copy_locked(st, snapshot);
+    }
+
+    /// `copy` with the state lock already held.
+    fn copy_locked(
+        &self,
+        mut st: std::sync::MutexGuard<'_, State>,
+        mut snapshot: ClipboardSnapshot,
+    ) {
         st.seq = snapshot.seq;
         st.content = snapshot.content.clone();
         st.origin = snapshot.origin;
@@ -135,15 +144,19 @@ impl FakeClipboard {
     /// Simulates the user copying files in Explorer: a local snapshot whose
     /// `file_drop` lists `paths` (fresh sequence number, no content, no markers).
     pub fn copy_files(&self, paths: Vec<PathBuf>) {
-        let seq = self.seq() + 1;
-        self.copy(ClipboardSnapshot {
-            seq,
-            file_drop: Some(FileDrop {
-                paths,
-                truncated: false,
-            }),
-            ..Default::default()
-        });
+        let st = self.state.lock().unwrap();
+        let seq = st.seq + 1;
+        self.copy_locked(
+            st,
+            ClipboardSnapshot {
+                seq,
+                file_drop: Some(FileDrop {
+                    paths,
+                    truncated: false,
+                }),
+                ..Default::default()
+            },
+        );
     }
 
     /// Simulates a paste of `kind` by another application. A delayed format is
@@ -420,10 +433,14 @@ impl FakeClipboard {
             Some(o) => st.origin == Some(o),
             None => st.origin.is_some(),
         };
-        if !origin_ok
-            || !st.content.has_text_like()
-            || matches!(st.on_demand, Some(Stored::Files(_)))
-        {
+        if matches!(st.on_demand, Some(Stored::Files(_))) {
+            debug_assert!(
+                !st.content.has_text_like(),
+                "an offer with files carries nothing else"
+            );
+            return Ok(false);
+        }
+        if !origin_ok || !st.content.has_text_like() {
             return Ok(false);
         }
         st.seq += 1;

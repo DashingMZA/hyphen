@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use zeroize::Zeroize;
 
 use crate::config::MAX_INLINE_BYTES;
-use crate::transfer::source::{scan, FilesRefusal, LocalFiles};
+use crate::transfer::source::{scan_cancellable, FilesRefusal, LocalFiles};
 use crate::transfer::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
 
 #[cfg(any(test, feature = "test-util"))]
@@ -244,6 +244,11 @@ impl fmt::Debug for FileDrop {
 
 /// Normalized PNG over the inline budget (at most `MAX_TRANSFER_BYTES`), sent on demand.
 /// Its bytes are wiped when the last clone is dropped. Manual Debug: the `ImageRef`.
+///
+/// Memory: one buffer of at most `MAX_TRANSFER_BYTES` (50 MiB), shared by every clone
+/// (`Bytes`), kept in memory for as long as the offer may be served. While it is
+/// produced, the raw image (up to `MAX_DIB_BYTES`, one at a time, see [`ImageGate`])
+/// and its decoded pixels are alive too.
 #[derive(Clone, PartialEq)]
 pub struct LargePng {
     pub png: Bytes,
@@ -376,31 +381,33 @@ impl ClipboardSnapshot {
     }
 
     /// [`prepare`](Self::prepare) that stops soon after `cancel` is set: the image
-    /// normalization ends with `Cancelled`, and no scan starts once it is set (a scan
-    /// already running finishes).
+    /// normalization ends with `Cancelled` and the scan stops (`files` left `None`).
     pub fn prepare_with(&mut self, cancel: &AtomicBool) -> Result<(), image::ImageError> {
         let result = self.normalize_image_with(cancel);
-        self.scan_files(cancel);
+        self.scan_files_with(cancel);
         result
     }
 
-    fn scan_files(&mut self, cancel: &AtomicBool) {
+    /// The file part of [`prepare_with`](Self::prepare_with): `file_drop` -> `files`.
+    /// Stops soon after `cancel` is set, leaving `files` at `None`.
+    pub fn scan_files_with(&mut self, cancel: &AtomicBool) {
         let shareable = self.origin.is_none() && !self.markers.any();
         let Some(drop) = self.file_drop.take() else {
             return;
         };
-        if !shareable || cancel.load(Ordering::Relaxed) {
+        if !shareable {
             return;
         }
-        let scanned = if drop.truncated {
-            Err(FilesRefusal::TooLarge)
+        self.files = if drop.truncated {
+            Some(Err(FilesRefusal::TooLarge))
         } else {
-            std::panic::catch_unwind(|| scan(&drop.paths)).unwrap_or_else(|_| {
-                tracing::error!("local file scan panicked; files not shared");
-                Err(FilesRefusal::Unsupported)
-            })
+            std::panic::catch_unwind(|| scan_cancellable(&drop.paths, cancel)).unwrap_or_else(
+                |_| {
+                    tracing::error!("local file scan panicked; files not shared");
+                    Some(Err(FilesRefusal::Unsupported))
+                },
+            )
         };
-        self.files = Some(scanned);
     }
 
     /// Normalizes `image` (bounded by `MAX_TRANSFER_BYTES`): up to `MAX_INLINE_BYTES`

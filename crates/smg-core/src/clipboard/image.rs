@@ -233,6 +233,32 @@ impl<'c> BoundedWriter<'c> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Growths of a `BoundedWriter` buffer on this thread (tests only).
+    static GROWTHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl BoundedWriter<'_> {
+    /// Moves the bytes to a buffer of at least `needed` bytes (doubling, capped at
+    /// `max`) and wipes the old one before it is freed: no unwiped copy is left
+    /// behind, unlike a `Vec` reallocation.
+    fn grow(&mut self, needed: usize) {
+        #[cfg(test)]
+        GROWTHS.with(|g| g.set(g.get() + 1));
+        let capacity = self
+            .buf
+            .capacity()
+            .saturating_mul(2)
+            .max(needed)
+            .min(self.max);
+        let mut bigger = Vec::with_capacity(capacity);
+        bigger.extend_from_slice(&self.buf);
+        let mut old = std::mem::replace(&mut self.buf, bigger);
+        old.zeroize();
+    }
+}
+
 fn is_set(flag: Option<&AtomicBool>) -> bool {
     flag.is_some_and(|f| f.load(Ordering::Relaxed))
 }
@@ -255,7 +281,11 @@ impl Write for BoundedWriter<'_> {
             self.overflowed = true;
             return Err(io::Error::other("png output limit"));
         }
-        self.buf.extend_from_slice(data);
+        let needed = self.buf.len() + data.len(); // <= max, checked above
+        if needed > self.buf.capacity() {
+            self.grow(needed);
+        }
+        self.buf.extend_from_slice(data); // within capacity: never reallocates
         Ok(data.len())
     }
 
@@ -1085,6 +1115,41 @@ mod tests {
             normalize(RawImage::Png(png_with_ihdr(8_192, 8_192)), MAX_INLINE_BYTES),
             Err(ImageError::TooLarge)
         );
+    }
+
+    #[test]
+    fn bounded_writer_grows_through_the_wiping_path() {
+        let growths = || GROWTHS.with(std::cell::Cell::get);
+        let max = 3 * MAX_INLINE_BYTES;
+        let mut out = BoundedWriter::new(max, None);
+        assert_eq!(out.buf.capacity(), MAX_INLINE_BYTES);
+        let before = growths();
+        let chunk = vec![0x5a; 64 * 1024];
+        let mut written = 0;
+        while written + chunk.len() <= MAX_INLINE_BYTES {
+            written += out.write(&chunk).unwrap();
+        }
+        assert_eq!(growths(), before, "no growth within the initial capacity");
+        written += out.write(&chunk).unwrap();
+        assert_eq!(growths(), before + 1);
+        assert!(out.buf.capacity() >= 2 * MAX_INLINE_BYTES && out.buf.capacity() <= max);
+        while written + chunk.len() <= max {
+            written += out.write(&chunk).unwrap();
+        }
+        assert_eq!(out.buf.len(), written);
+        assert!(out.buf.iter().all(|&b| b == 0x5a));
+        assert!(out.buf.capacity() <= max, "capped at max");
+        assert!(out.write(&chunk).is_err());
+
+        // A large image is encoded through it.
+        let before = growths();
+        let big = normalize(
+            RawImage::Dib(rgba_to_dibv5(&noise(1024, 9))),
+            MAX_TRANSFER_BYTES as usize,
+        )
+        .unwrap();
+        assert!(big.len() > MAX_INLINE_BYTES);
+        assert!(growths() > before);
     }
 
     #[test]

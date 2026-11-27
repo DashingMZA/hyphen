@@ -12,6 +12,7 @@ use std::io::{self, Read};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use ::windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE};
@@ -96,17 +97,79 @@ impl fmt::Debug for LocalFiles {
 /// hashing. Empty folders, hidden and system files are kept, as Explorer
 /// copies them.
 pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
-    let mut walk = Walk::default();
+    scan_cancellable(paths, &AtomicBool::new(false))
+        .expect("a scan without a set cancel flag always ends")
+}
+
+/// [`scan`] that stops soon after `cancel` is set (checked before each listed
+/// entry and each hashed chunk): `None`, nothing kept.
+pub fn scan_cancellable(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Option<Result<LocalFiles, FilesRefusal>> {
+    match scan_with(paths, cancel) {
+        Ok(files) => Some(Ok(files)),
+        Err(Halt::Refused(r)) => Some(Err(r)),
+        Err(Halt::Cancelled) => None,
+    }
+}
+
+/// Why a scan stopped early.
+#[derive(Debug, PartialEq)]
+enum Halt {
+    Refused(FilesRefusal),
+    Cancelled,
+}
+
+impl From<FilesRefusal> for Halt {
+    fn from(r: FilesRefusal) -> Self {
+        Halt::Refused(r)
+    }
+}
+
+fn check(cancel: &AtomicBool) -> Result<(), Halt> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(Halt::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Test hook: a scan reaching an entry with this name waits until it is
+/// cancelled (at most 10 s, then goes on).
+#[cfg(test)]
+pub(crate) const BLOCKING_NAME: &str = "__smg_scan_blocks_until_cancelled__";
+
+#[cfg(test)]
+fn test_block(name: &str, cancel: &AtomicBool) {
+    if name != BLOCKING_NAME {
+        return;
+    }
+    let start = std::time::Instant::now();
+    while !cancel.load(Ordering::Relaxed) && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt> {
+    let mut walk = Walk {
+        cancel,
+        entries: Vec::new(),
+        files: Vec::new(),
+        listed: 0,
+        total: 0,
+    };
     let mut top_names = HashSet::with_capacity(paths.len());
     let mut top = Vec::with_capacity(paths.len());
     for path in paths {
+        check(cancel)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or(FilesRefusal::Unsupported)?
             .to_owned();
         if !top_names.insert(name.to_uppercase()) {
-            return Err(FilesRefusal::Unsupported);
+            return Err(FilesRefusal::Unsupported.into());
         }
         let meta = fs::symlink_metadata(path).map_err(|_| FilesRefusal::Unsupported)?;
         walk.admit(&meta)?;
@@ -123,7 +186,7 @@ pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
     let mut total = 0u64;
     for path in walk.files {
         // `total <= MAX_TRANSFER_BYTES` always holds here.
-        let (hash, opened) = hash_file(&path, MAX_TRANSFER_BYTES - total, &mut buf)?;
+        let (hash, opened) = hash_file(&path, MAX_TRANSFER_BYTES - total, &mut buf, cancel)?;
         total += opened.size;
         hashes.push(hash);
         sources.push(SourceFile {
@@ -190,15 +253,15 @@ thread_local! {
 
 /// Entries in manifest order (`Some(i)`: file `i` of `files`), the files,
 /// and the walk-wide count of listed entries and sum of listed file sizes.
-#[derive(Default)]
-struct Walk {
+struct Walk<'c> {
+    cancel: &'c AtomicBool,
     entries: Vec<(Vec<String>, Option<usize>)>,
     files: Vec<PathBuf>,
     listed: usize,
     total: u64,
 }
 
-impl Walk {
+impl Walk<'_> {
     /// Counts one listed entry (and its size for a file) against the caps.
     fn admit(&mut self, meta: &Metadata) -> Result<(), FilesRefusal> {
         self.listed += 1;
@@ -224,11 +287,14 @@ impl Walk {
         parent: &[String],
         parent_units: usize,
         name: String,
-    ) -> Result<(), FilesRefusal> {
+    ) -> Result<(), Halt> {
+        #[cfg(test)]
+        test_block(&name, self.cancel);
+        check(self.cancel)?;
         let ft = meta.file_type();
         // Rust reports symbolic links and junctions both as `is_symlink`.
         if ft.is_symlink() || !name_allowed(&name) {
-            return Err(FilesRefusal::Unsupported);
+            return Err(FilesRefusal::Unsupported.into());
         }
         let units = if parent.is_empty() {
             name.encode_utf16().count()
@@ -236,7 +302,7 @@ impl Walk {
             parent_units + 1 + name.encode_utf16().count()
         };
         if parent.len() + 1 > MAX_DEPTH || units > MAX_REL_PATH_UNITS {
-            return Err(FilesRefusal::Unsupported);
+            return Err(FilesRefusal::Unsupported.into());
         }
         let mut path = Vec::with_capacity(parent.len() + 1);
         path.extend_from_slice(parent);
@@ -244,11 +310,12 @@ impl Walk {
 
         if ft.is_dir() {
             if not_on_disk(meta) || (is_reparse_point(meta) && !dir_handle_ok(&abs)) {
-                return Err(FilesRefusal::Unsupported);
+                return Err(FilesRefusal::Unsupported.into());
             }
             self.entries.push((path.clone(), None));
             let mut children = Vec::new();
             for e in fs::read_dir(&abs).map_err(|_| FilesRefusal::Unsupported)? {
+                check(self.cancel)?;
                 #[cfg(test)]
                 LISTED.with(|c| c.set(c.get() + 1));
                 let e = e.map_err(|_| FilesRefusal::Unsupported)?;
@@ -269,13 +336,13 @@ impl Walk {
             Ok(())
         } else if ft.is_file() {
             if not_on_disk(meta) {
-                return Err(FilesRefusal::Unsupported);
+                return Err(FilesRefusal::Unsupported.into());
             }
             self.entries.push((path, Some(self.files.len())));
             self.files.push(abs);
             Ok(())
         } else {
-            Err(FilesRefusal::Unsupported)
+            Err(FilesRefusal::Unsupported.into())
         }
     }
 }
@@ -288,25 +355,27 @@ fn hash_file(
     path: &Path,
     budget: u64,
     buf: &mut [u8],
-) -> Result<([u8; blake3::OUT_LEN], Opened), FilesRefusal> {
+    cancel: &AtomicBool,
+) -> Result<([u8; blake3::OUT_LEN], Opened), Halt> {
     let unsupported = |_| FilesRefusal::Unsupported;
     let opened = open_plain(path)
         .map_err(unsupported)?
         .ok_or(FilesRefusal::Unsupported)?;
     let size = opened.size;
     if size > budget {
-        return Err(FilesRefusal::TooLarge);
+        return Err(FilesRefusal::TooLarge.into());
     }
     let mut hasher = blake3::Hasher::new();
     // One byte more than expected is enough to see that the file grew.
     let mut reader = (&opened.file).take(size.saturating_add(1));
     let mut count = 0u64;
     loop {
+        check(cancel)?;
         let n = match reader.read(buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(FilesRefusal::Unsupported),
+            Err(_) => return Err(FilesRefusal::Unsupported.into()),
         };
         hasher.update(&buf[..n]);
         count += n as u64;
@@ -316,7 +385,7 @@ fn hash_file(
         || after.len() != size
         || after.modified().map_err(unsupported)? != opened.modified
     {
-        return Err(FilesRefusal::Unsupported);
+        return Err(FilesRefusal::Unsupported.into());
     }
     Ok((*hasher.finalize().as_bytes(), opened))
 }
@@ -914,12 +983,13 @@ mod tests {
         fs::write(&f, [7u8; 10]).unwrap();
         // An empty buffer reads nothing: had the read come first, the short
         // count would give `Unsupported`, not `TooLarge`.
+        let go = AtomicBool::new(false);
         assert_eq!(
-            hash_file(&f, 9, &mut []).err(),
-            Some(FilesRefusal::TooLarge)
+            hash_file(&f, 9, &mut [], &go).err(),
+            Some(Halt::Refused(FilesRefusal::TooLarge))
         );
         let mut buf = vec![0u8; HASH_BUF];
-        let (hash, opened) = hash_file(&f, 10, &mut buf).unwrap();
+        let (hash, opened) = hash_file(&f, 10, &mut buf, &go).unwrap();
         assert_eq!(&hash, blake3::hash(&[7u8; 10]).as_bytes());
         assert_eq!(opened.size, 10);
     }
@@ -959,5 +1029,38 @@ mod tests {
         assert!(!dbg.contains(tmp_name), "{dbg}");
         assert!(!dbg.contains("f.txt"), "{dbg}");
         assert!(dbg.contains('3'), "{dbg}");
+    }
+
+    #[test]
+    fn a_cancelled_scan_stops_promptly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("f.txt");
+        fs::write(&f, vec![7u8; 3 * HASH_BUF]).unwrap();
+        let set = AtomicBool::new(true);
+        assert!(scan_cancellable(std::slice::from_ref(&f), &set).is_none());
+        let clear = AtomicBool::new(false);
+        assert_eq!(
+            scan_cancellable(std::slice::from_ref(&f), &clear),
+            Some(scan(std::slice::from_ref(&f)))
+        );
+
+        // Cancelled while it runs (blocked in the test hook).
+        let blocked = tmp.path().join(BLOCKING_NAME);
+        fs::create_dir(&blocked).unwrap();
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                flag.store(true, Ordering::SeqCst);
+                std::time::Instant::now()
+            })
+        };
+        let result = scan_cancellable(&[blocked], &flag);
+        let stopped = std::time::Instant::now();
+        let set_at = setter.join().unwrap();
+        assert!(result.is_none());
+        let lag = stopped.saturating_duration_since(set_at);
+        assert!(lag < Duration::from_millis(300), "{lag:?}");
     }
 }
