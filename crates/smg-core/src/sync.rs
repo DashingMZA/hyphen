@@ -1,7 +1,8 @@
 //! Sans-I/O synchronization engine: pure decisions from inputs to effects.
 //!
 //! The engine performs no I/O and never reads the clock: time only comes from the
-//! `now` argument. The single side effect is drawing random offer ids.
+//! `now` argument. The single side effect is drawing random offer ids (if the OS
+//! generator fails, the local copy is not shared and a warning is logged).
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -19,6 +20,9 @@ pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 /// clock is refused, so one faulty peer cannot push the clock to the end of time. The
 /// bound is against wall time only: accepting a value at the bound never raises it.
 pub const MAX_CLOCK_SKEW_MS: u64 = 30 * 24 * 3600 * 1000;
+/// Most peers tracked by the rate limit; past it the least recently active is
+/// forgotten (only group members reach the engine, at most 10 at a time).
+pub const MAX_TRACKED_PEERS: usize = 64;
 
 pub struct SyncConfig {
     pub me: DeviceId,
@@ -201,8 +205,15 @@ impl SyncEngine {
             return vec![SyncEffect::Notify(SkipReason::TooLarge)];
         }
 
+        let id = match new_offer_id() {
+            Ok(id) => id,
+            Err(e) => {
+                // Only the local user's copy is lost; a peer cannot trigger this.
+                tracing::warn!(error = %e, "OS random generator unavailable: copy not shared");
+                return vec![];
+            }
+        };
         self.clock = self.clock.saturating_add(1).max(wall_ms);
-        let id = new_offer_id();
         self.current = Some(Current {
             clock: self.clock,
             author: self.cfg.me,
@@ -226,9 +237,14 @@ impl SyncEngine {
     ) -> Vec<SyncEffect> {
         let (id, text) = match self.validate_remote(from, &mut offer, wall_ms) {
             Ok(valid) => valid,
-            // Pause produces no effects at all, not even notifications.
-            Err(_) if self.paused => return vec![],
-            Err(reason) => return vec![SyncEffect::Notify(reason)],
+            Err(reason) => {
+                wipe_text(&mut offer);
+                // Pause produces no effects at all, not even notifications.
+                if self.paused {
+                    return vec![];
+                }
+                return vec![SyncEffect::Notify(reason)];
+            }
         };
         // Every well-formed, in-bound offer advances the logical clock, even when it is
         // then ignored (paused, rate limited, stale): our next copy must order after it.
@@ -296,6 +312,17 @@ impl SyncEngine {
 
     /// Sliding-window rate limit. Returns `Some(effects)` when the offer must be dropped.
     fn rate_limit(&mut self, from: DeviceId, now: Instant) -> Option<Vec<SyncEffect>> {
+        if self.peers.len() >= MAX_TRACKED_PEERS && !self.peers.contains_key(&from) {
+            // Forget the least recently active peer (an empty window counts as oldest).
+            let stalest = self
+                .peers
+                .iter()
+                .min_by_key(|(_, w)| w.accepted.back().copied())
+                .map(|(id, _)| *id);
+            if let Some(id) = stalest {
+                self.peers.remove(&id);
+            }
+        }
         let window = self.peers.entry(from).or_default();
         while window
             .accepted
@@ -322,10 +349,27 @@ fn clock_too_far(clock: u64, wall_ms: u64) -> bool {
     clock > wall_ms.saturating_add(MAX_CLOCK_SKEW_MS)
 }
 
-fn new_offer_id() -> OfferId {
+#[cfg(test)]
+thread_local! {
+    /// Test hook: makes [`new_offer_id`] fail as if the OS generator were unavailable.
+    static FAIL_RNG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn new_offer_id() -> Result<OfferId, getrandom::Error> {
+    #[cfg(test)]
+    if FAIL_RNG.with(std::cell::Cell::get) {
+        return Err(getrandom::Error::UNSUPPORTED);
+    }
     let mut id = [0u8; 16];
-    getrandom::fill(&mut id).expect("OS random number generator unavailable");
-    OfferId(id)
+    getrandom::fill(&mut id)?;
+    Ok(OfferId(id))
+}
+
+/// Drops the text of a refused offer after wiping its bytes.
+fn wipe_text(offer: &mut Offer) {
+    if let Some(mut text) = offer.text.take() {
+        zeroize::Zeroize::zeroize(&mut text);
+    }
 }
 
 #[cfg(test)]
@@ -449,6 +493,51 @@ mod tests {
             &engine().handle(SyncInput::Local(local(1, &ok)), t0(), WALL)[..],
             [SyncEffect::Broadcast(_)]
         ));
+    }
+
+    #[test]
+    fn rate_limit_table_is_bounded() {
+        let mut e = engine();
+        for i in 0..200u32 {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let later = t0() + Duration::from_millis(u64::from(i));
+            e.handle(
+                SyncInput::Remote {
+                    from: DeviceId(id),
+                    offer: remote(u64::from(i) + 1, "x"),
+                },
+                later,
+                WALL,
+            );
+            assert!(e.peers.len() <= MAX_TRACKED_PEERS);
+        }
+        // The most recent senders are the ones kept.
+        let mut last = [0u8; 32];
+        last[..4].copy_from_slice(&199u32.to_be_bytes());
+        assert!(e.peers.contains_key(&DeviceId(last)));
+        let mut first = [0u8; 32];
+        first[..4].copy_from_slice(&0u32.to_be_bytes());
+        assert!(!e.peers.contains_key(&DeviceId(first)));
+    }
+
+    #[test]
+    fn unavailable_rng_drops_the_local_copy_without_panicking() {
+        FAIL_RNG.with(|f| f.set(true));
+        let fx = engine().handle(SyncInput::Local(local(1, "hi")), t0(), WALL);
+        FAIL_RNG.with(|f| f.set(false));
+        assert_eq!(fx, vec![]);
+        assert!(matches!(
+            &engine().handle(SyncInput::Local(local(1, "hi")), t0(), WALL)[..],
+            [SyncEffect::Broadcast(_)]
+        ));
+    }
+
+    #[test]
+    fn rejected_offer_text_is_wiped() {
+        let mut offer = remote(1, "s3cret");
+        wipe_text(&mut offer);
+        assert_eq!(offer.text, None);
     }
 
     #[test]
