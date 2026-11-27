@@ -91,8 +91,9 @@ Décocher la case et enregistrer supprime la valeur.
 ## 8. Désinstaller
 
 1. Quitter Share My Glue (menu de l'icône > « Quitter »).
-2. Pour ne plus démarrer à l'ouverture de session, décocher d'abord « Lancer Share My Glue à l'ouverture de session » (ou supprimer la valeur : `Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name ShareMyGlue`).
-3. Paramètres > Applications > Applications installées > Share My Glue > Désinstaller (aucun droit administrateur n'est demandé).
+2. Paramètres > Applications > Applications installées > Share My Glue > Désinstaller (aucun droit administrateur n'est demandé).
+
+Le désinstalleur retire aussi la valeur de démarrage automatique `ShareMyGlue` de `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (crochet NSIS `crates/smg-app/windows/hooks.nsh`) : Windows n'essaie plus de lancer un programme supprimé. Vérifier : `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name ShareMyGlue` répond que la propriété n'existe pas. Si une mise à jour passe par ce même désinstalleur, l'application relancée réécrit la valeur au démarrage, tant que la case « Lancer Share My Glue à l'ouverture de session » est cochée.
 
 La case « supprimer les données de l'application » du désinstalleur ne retire que les dossiers propres à WebView2 et à Tauri (`%LOCALAPPDATA%\fr.sharemyglue.desktop`, `%APPDATA%\fr.sharemyglue.desktop`). Elle **ne touche jamais** `%LOCALAPPDATA%\ShareMyGlue\` : l'identité, le groupe et les réglages restent, et une réinstallation retrouve le groupe.
 

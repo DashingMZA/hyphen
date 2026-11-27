@@ -4,8 +4,9 @@
 use smg_core::discovery::clean_name_chars;
 
 use crate::app_core::Status;
+use crate::settings::display_name;
 
-/// Longest device name shown in the menu, in characters.
+/// Longest version text shown in the menu, in characters.
 const MAX_LABEL_CHARS: usize = 64;
 
 pub const MENU_ADD: &str = "Ajouter une machine…";
@@ -60,12 +61,24 @@ pub struct MenuModel {
     pub update: Option<String>,
 }
 
-/// A peer-supplied name as shown: no control or bidi characters, at most 64 chars.
-fn display_name(raw: &str) -> String {
-    clean_name_chars(raw)
+/// A native menu label shows `&` as a mnemonic marker: `&&` shows one `&`.
+fn menu_text(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+/// A peer-supplied name as the menu shows it: the same cleaning, length cap and
+/// « Machine <id court> » fallback as the settings window and the toasts.
+fn member_label(raw: &str, short_id: &str) -> String {
+    menu_text(&display_name(raw, &format!("Machine {short_id}")))
+}
+
+/// The update version as shown: no control or bidi characters, at most 64 chars.
+fn version_label(raw: &str) -> String {
+    let clean: String = clean_name_chars(raw)
         .chars()
         .take(MAX_LABEL_CHARS)
-        .collect()
+        .collect();
+    menu_text(&clean)
 }
 
 pub fn menu_model(status: &Status, update_version: Option<&str>) -> MenuModel {
@@ -76,7 +89,7 @@ pub fn menu_model(status: &Status, update_version: Option<&str>) -> MenuModel {
         .map(|m| MachineLine {
             label: format!(
                 "{} — {}",
-                display_name(&m.info.name),
+                member_label(&m.info.name, &m.info.id.short()),
                 if m.connected {
                     "connectée"
                 } else {
@@ -93,7 +106,7 @@ pub fn menu_model(status: &Status, update_version: Option<&str>) -> MenuModel {
     MenuModel {
         pause_label: if status.paused { RESUME } else { PAUSE },
         machines,
-        update: update_version.map(|v| format!("Installer la mise à jour {}", display_name(v))),
+        update: update_version.map(|v| format!("Installer la mise à jour {}", version_label(v))),
     }
 }
 
@@ -180,12 +193,34 @@ mod tests {
     }
 
     #[test]
-    fn long_names_are_cut_to_64_chars() {
+    fn long_names_are_cut_like_everywhere_else() {
+        // settings::display_name: at most 64 bytes, on a character boundary.
         let long = "é".repeat(100);
         let model = menu_model(&status(false, vec![member(2, &long, true, false)]), None);
         assert_eq!(
             model.machines[0].label,
-            format!("{} — connectée", "é".repeat(64))
+            format!("{} — connectée", "é".repeat(32))
         );
+    }
+
+    #[test]
+    fn ampersands_are_escaped_for_the_native_menu() {
+        let model = menu_model(
+            &status(false, vec![member(2, "R&D", true, false)]),
+            Some("1.2.0&x"),
+        );
+        assert_eq!(labels(&model), ["R&&D — connectée"]);
+        assert_eq!(
+            model.update.as_deref(),
+            Some("Installer la mise à jour 1.2.0&&x")
+        );
+    }
+
+    #[test]
+    fn an_invisible_name_falls_back_to_the_short_id() {
+        let invisible = "\u{200b}\u{202e}\u{feff} \u{2066}";
+        let s = status(false, vec![member(0xab, invisible, false, false)]);
+        let model = menu_model(&s, None);
+        assert_eq!(labels(&model), ["Machine abababab — non connectée"]);
     }
 }

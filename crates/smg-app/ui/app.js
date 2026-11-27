@@ -211,7 +211,7 @@
       } else if (result.message) {
         banner("reglages-banniere", result.message, "info");
       } else if (result.restart) {
-        banner("reglages-banniere", "Redémarrez share-my-glue pour appliquer les changements.", "info");
+        banner("reglages-banniere", "Redémarrez Share My Glue pour appliquer les changements.", "info");
       } else {
         banner("reglages-banniere", "Réglages enregistrés.", "ok");
       }

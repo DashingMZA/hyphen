@@ -31,7 +31,8 @@
           "French"
         ],
         "displayLanguageSelector": false,
-        "startMenuFolder": "Share My Glue"
+        "startMenuFolder": "Share My Glue",
+        "installerHooks": "windows/hooks.nsh"
       },
       "webviewInstallMode": {
         "type": "downloadBootstrapper",

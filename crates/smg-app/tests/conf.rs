@@ -78,6 +78,28 @@ fn installer_is_per_user_nsis() {
 }
 
 #[test]
+fn uninstaller_removes_the_run_value() {
+    use smg_app::autostart::{RUN_SUBKEY, RUN_VALUE};
+
+    let hooks = conf()["bundle"]["windows"]["nsis"]["installerHooks"]
+        .as_str()
+        .expect("installerHooks is wired")
+        .to_string();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(&hooks);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} not found: {e}", path.display()));
+    let start = text
+        .find("!macro NSIS_HOOK_PREUNINSTALL")
+        .expect("pre-uninstall hook");
+    let body = &text[start..];
+    let body = &body[..body.find("!macroend").expect("macro end")];
+    let expected = format!(r#"DeleteRegValue HKCU "{RUN_SUBKEY}" "{RUN_VALUE}""#);
+    assert!(body.contains(&expected), "{body}");
+    // Never the machine-wide key.
+    assert!(!text.contains("HKLM"), "{text}");
+}
+
+#[test]
 fn updater_installs_passively() {
     let u = &conf()["plugins"]["updater"];
     assert_eq!(u["windows"]["installMode"], json!("passive"));
@@ -98,7 +120,9 @@ fn capability_is_limited_to_the_main_window() {
         .iter()
         .map(|p| p.as_str().unwrap())
         .collect();
-    assert_eq!(perms, ["core:default", "core:event:default"]);
+    // Least privilege: app commands need no permission (no app manifest); the page only
+    // listens to events. core:default would add window/webview/app APIs it never uses.
+    assert_eq!(perms, ["core:event:default"]);
     assert!(!cap.to_string().contains('*'));
 }
 

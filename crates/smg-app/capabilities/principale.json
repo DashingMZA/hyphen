@@ -1,6 +1,6 @@
 {
   "identifier": "principale",
-  "description": "Fenêtre des réglages : événements et API de base seulement.",
+  "description": "Fenêtre des réglages : événements seulement (les commandes de l'application n'ont pas besoin de permission).",
   "windows": ["principale"],
-  "permissions": ["core:default", "core:event:default"]
+  "permissions": ["core:event:default"]
 }
