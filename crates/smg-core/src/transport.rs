@@ -54,6 +54,8 @@ pub const CLOSE_PAIRING_CLOSED: u32 = 4;
 pub const CLOSE_REVOKED: u32 = 5;
 /// The peer does not read fast enough: its outgoing queue is full or a write stalled.
 pub const CLOSE_SLOW: u32 = 6;
+/// The receiver is busy: its queue of accepted connections is full (retry later).
+pub const CLOSE_BUSY: u32 = 7;
 
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -101,6 +103,13 @@ impl std::error::Error for TransportError {
     }
 }
 
+/// A bound QUIC endpoint.
+///
+/// Dropping it (or calling [`Transport::close`]) closes the endpoint and with it
+/// every connection it produced, including those already handed out by
+/// [`Transport::accept`] and [`Transport::connect`]: keep the `Transport` alive as
+/// long as its connections are in use. [`Transport::bind`] spawns the accept task
+/// and must run inside a Tokio runtime.
 pub struct Transport {
     endpoint: quinn::Endpoint,
     key: Arc<CertifiedKey>,
@@ -218,7 +227,18 @@ async fn accept_loop(endpoint: quinn::Endpoint, tx: mpsc::Sender<Incoming>) {
             match handshake(incoming).await {
                 Ok(inc) => {
                     tracing::debug!(%remote, peer = %inc.peer.short(), alpn = ?inc.alpn, "incoming connection");
-                    let _ = tx.send(inc).await;
+                    // Never wait for room: a slow consumer must not pin an unbounded
+                    // number of handshaked connections in these tasks.
+                    match tx.try_send(inc) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(inc)) => {
+                            tracing::warn!(%remote, peer = %inc.peer.short(), "accept queue full; connection closed");
+                            inc.conn.close(CLOSE_BUSY.into(), b"busy");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(inc)) => {
+                            inc.conn.close(0u32.into(), b"");
+                        }
+                    }
                 }
                 Err(e) => tracing::warn!(%remote, error = %e, "incoming handshake failed"),
             }
@@ -375,6 +395,78 @@ mod tests {
         let ta = Transport::bind(&Identity::generate("pc-a"), localhost()).unwrap();
         let r = ta.connect(addr, Alpn::Sync, None).await;
         assert!(matches!(r, Err(TransportError::Connect(_))), "{r:?}");
+    }
+
+    /// Connects to `addr` as a raw client using `crypto`; returns true once the
+    /// server has refused the connection (handshake error or immediate close).
+    async fn raw_client_is_refused(addr: SocketAddr, crypto: rustls::ClientConfig) -> bool {
+        let mut endpoint = quinn::Endpoint::client(localhost()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            QuicClientConfig::try_from(crypto).unwrap(),
+        )));
+        let outcome = match endpoint.connect(addr, SERVER_NAME).unwrap().await {
+            Err(_) => true,
+            // TLS 1.3: the client may finish before the server checks its
+            // certificate; the refusal then arrives as a close.
+            Ok(conn) => matches!(
+                tokio::time::timeout(Duration::from_secs(5), conn.closed()).await,
+                Ok(ConnectionError::TransportError(_) | ConnectionError::ConnectionClosed(_))
+            ),
+        };
+        endpoint.close(0u32.into(), b"");
+        outcome
+    }
+
+    #[tokio::test]
+    async fn server_refuses_clients_without_or_with_a_forged_certificate() {
+        let (ta, ia, tb, _ib) = pair().await;
+        let addr = tb.local_addr();
+        // No client certificate at all.
+        assert!(raw_client_is_refused(addr, crate::tls::tests::raw_client_config(None)).await);
+        // A certificate carrying a key it was not signed with.
+        let (der, key) = crate::tls::tests::foreign_signed_cert();
+        let forged = crate::tls::certified_key(&der, &key).unwrap();
+        assert!(
+            raw_client_is_refused(addr, crate::tls::tests::raw_client_config(Some(forged))).await
+        );
+        // Neither reached `accept`: the next incoming connection is the real one.
+        let accept = tokio::spawn(async move { tb.accept().await });
+        let (_conn, _) = ta.connect(addr, Alpn::Sync, None).await.unwrap();
+        let inc = tokio::time::timeout(Duration::from_secs(5), accept)
+            .await
+            .expect("accept answered")
+            .unwrap()
+            .expect("accept still running");
+        assert_eq!(inc.peer, ia.device_id());
+    }
+
+    #[tokio::test]
+    async fn excess_incoming_connections_are_closed_when_accept_lags() {
+        let (ta, _ia, tb, _ib) = pair().await;
+        let addr = tb.local_addr();
+        // Nobody calls `accept`: the queue fills, the excess must not pile up.
+        let mut conns = Vec::new();
+        for _ in 0..ACCEPT_QUEUE + 2 {
+            conns.push(ta.connect(addr, Alpn::Sync, None).await.unwrap().0);
+        }
+        let mut waits = tokio::task::JoinSet::new();
+        for conn in conns.clone() {
+            waits.spawn(async move {
+                tokio::time::timeout(Duration::from_secs(1), conn.closed()).await
+            });
+        }
+        let mut busy = 0;
+        while let Some(res) = waits.join_next().await {
+            if let Ok(ConnectionError::ApplicationClosed(close)) = res.unwrap() {
+                assert_eq!(close.error_code, quinn::VarInt::from_u32(CLOSE_BUSY));
+                busy += 1;
+            }
+        }
+        assert_eq!(busy, 2);
+        // The queued ones are still delivered.
+        for _ in 0..ACCEPT_QUEUE {
+            assert!(tb.accept().await.is_some());
+        }
     }
 
     #[tokio::test]

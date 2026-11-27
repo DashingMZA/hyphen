@@ -4,6 +4,11 @@
 //! verifiers accept any well-formed self-signed Ed25519 certificate, check the
 //! handshake signature, and (client side) optionally require a given device id.
 //! Group membership is checked by the caller, not here.
+//!
+//! Certificate validity dates (`notBefore` / `notAfter`) are deliberately not
+//! checked: the certificates are self-signed carriers of a pinned key (the device
+//! id), valid 2020-2120, and trust comes from group membership, not from dates. A
+//! revoked key is refused by membership whatever its dates.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -254,6 +259,28 @@ pub(crate) mod tests {
         );
         let cert = params.signed_by(&subject, &issuer).unwrap();
         (cert.der().to_vec(), subject.serialize_der())
+    }
+
+    /// Client configuration (ALPN `smg/1`, any valid server) that presents `key`,
+    /// or no certificate at all when `None`: lets tests play a misbehaving client.
+    pub(crate) fn raw_client_config(key: Option<Arc<CertifiedKey>>) -> rustls::ClientConfig {
+        let provider = provider();
+        let verifier = Arc::new(PeerServerVerifier {
+            algs: provider.signature_verification_algorithms,
+            expected: None,
+            mismatch: Arc::default(),
+        });
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
+        let mut config = match key {
+            Some(key) => builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(key))),
+            None => builder.with_no_client_auth(),
+        };
+        config.alpn_protocols = vec![b"smg/1".to_vec()];
+        config
     }
 
     #[test]

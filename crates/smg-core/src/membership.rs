@@ -21,10 +21,16 @@
 //!
 //! There is no iteration to a fixed point: each step uses only the previous ones.
 //!
-//! Bounds: at most [`MAX_ENTRIES`] entries are stored (Genesis and every Revoke
-//! are always kept; surplus Adds are dropped, largest entry key first), and at most
+//! Bounds: at most [`MAX_ENTRIES`] entries are stored, Revokes included (the Genesis
+//! is always kept; surplus Adds are dropped first, largest entry key first, then
+//! Revokes, see `enforce_entry_cap`), and at most
 //! [`MAX_MEMBERS`] are active: the founder, then the members whose earliest valid
-//! Add has the smallest entry key. Both bounds are order independent.
+//! Add has the smallest entry key. Both bounds are order independent (the entry
+//! cap as long as fewer than `MAX_ENTRIES - 1` Revokes are stored).
+//!
+//! A merge into a log without a group keeps nothing unless the batch itself holds
+//! a Genesis: entries received before any Genesis are dropped, not buffered. Peers
+//! always send their full log, so the next exchange brings them back.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -38,7 +44,8 @@ use crate::store::{quarantine, write_atomic};
 
 pub type GroupId = [u8; 16];
 pub const MAX_MEMBERS: usize = 10;
-/// Most entries stored (Genesis included); surplus `Add`s are dropped, largest key first.
+/// Most entries stored (Genesis and Revokes included); surplus `Add`s are dropped
+/// first, largest key first, then Revokes (see `Membership::enforce_entry_cap`).
 pub const MAX_ENTRIES: usize = 1000;
 
 const SIGN_CONTEXT: &[u8] = b"smg-entry/1";
@@ -421,23 +428,55 @@ impl Membership {
         Ok(())
     }
 
-    /// Keeps at most `MAX_ENTRIES` stored entries (Genesis included). Genesis and
-    /// every `Revoke` are always kept; surplus `Add`s go, largest key first. The
-    /// number of `Add`s kept can only shrink as revokes accumulate, so the result is
-    /// the same whatever the merge order.
+    /// Keeps at most `MAX_ENTRIES` stored entries (Genesis included), Revokes
+    /// counted. Surplus goes in this order:
+    /// 1. `Add`s, largest key first (the Genesis is always kept);
+    /// 2. once no `Add` is left to drop, `Revoke`s whose subject is not the subject
+    ///    of any `Add` stored before the cap (they target no known machine),
+    ///    smallest (oldest) key first;
+    /// 3. as a last resort, the remaining `Revoke`s, smallest key first.
+    ///
+    /// Below `MAX_ENTRIES - 1` revokes, only step 1 runs: the number of `Add`s kept
+    /// can only shrink as revokes accumulate, so the result does not depend on the
+    /// merge order. Steps 2 and 3 only bound a revoke flood.
     fn enforce_entry_cap(&mut self) {
-        let excess = (self.entries.len() + 1).saturating_sub(MAX_ENTRIES);
+        let mut excess = (self.entries.len() + 1).saturating_sub(MAX_ENTRIES);
         if excess == 0 {
             return;
         }
-        let surplus: Vec<EntryKey> = self
+        let added: BTreeSet<DeviceId> = self
+            .entries
+            .values()
+            .filter_map(|parsed| match parsed {
+                Parsed::Add { subject, .. } => Some(*subject),
+                _ => None,
+            })
+            .collect();
+        let adds_largest_first = self
             .entries
             .iter()
             .rev()
-            .filter(|(_, parsed)| matches!(parsed, Parsed::Add { .. }))
-            .take(excess)
-            .map(|(key, _)| key.clone())
-            .collect();
+            .filter(|(_, parsed)| matches!(parsed, Parsed::Add { .. }));
+        let unknown_revokes_oldest_first = self.entries.iter().filter(
+            |(_, parsed)| matches!(parsed, Parsed::Revoke { subject, .. } if !added.contains(subject)),
+        );
+        let known_revokes_oldest_first = self.entries.iter().filter(
+            |(_, parsed)| matches!(parsed, Parsed::Revoke { subject, .. } if added.contains(subject)),
+        );
+        let mut surplus: Vec<EntryKey> = Vec::with_capacity(excess);
+        for (key, _) in adds_largest_first
+            .chain(unknown_revokes_oldest_first)
+            .chain(known_revokes_oldest_first)
+        {
+            if excess == 0 {
+                break;
+            }
+            surplus.push(key.clone());
+            excess -= 1;
+        }
+        if !surplus.is_empty() {
+            tracing::warn!(dropped = surplus.len(), "membership log over its entry cap");
+        }
         for key in surplus {
             self.entries.remove(&key);
         }
@@ -1143,6 +1182,92 @@ mod tests {
         };
         assert!(has_add_at(last_kept));
         assert!(!has_add_at(last_kept + 1));
+    }
+
+    fn revoke_of_raw(signer: &Identity, gid: &GroupId, ms: u64, subject: [u8; 32]) -> SignedEntry {
+        sign_entry(
+            signer,
+            &Entry {
+                group_id: gid.to_vec(),
+                created_ms: ms,
+                kind: Some(Kind::Revoke(Revoke {
+                    subject: subject.to_vec(),
+                    keeps: vec![],
+                })),
+            },
+        )
+    }
+
+    #[test]
+    fn revokes_count_in_the_entry_cap() {
+        let (a, b, c, _) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let add_b = add_e(&a, &g, 2, &b);
+        let add_c = add_e(&a, &g, 3, &c);
+        let revoke_b = revoke_e(&a, &g, 4, &b, &[]);
+        let mut all = base.entries();
+        all.extend([add_b, add_c, revoke_b.clone()]);
+        // A flood of revokes of machines that were never added.
+        let flood = MAX_ENTRIES as u64 + 50;
+        for i in 0..flood {
+            let mut subject = [0xEE; 32];
+            subject[..8].copy_from_slice(&i.to_be_bytes());
+            all.push(revoke_of_raw(&a, &g, 10 + i, subject));
+        }
+        let forward = Membership::from_entries(all.clone());
+        let backward = Membership::from_entries(all.iter().rev().cloned().collect());
+        for m in [&forward, &backward] {
+            let kept = m.entries();
+            assert_eq!(kept.len(), MAX_ENTRIES);
+            assert_eq!(kept, forward.entries());
+            assert!(kept.contains(&base.entries()[0]), "genesis dropped");
+            assert!(
+                kept.contains(&revoke_b),
+                "revoke of a known machine dropped"
+            );
+        }
+        // Both adds went first, then the oldest revokes of unknown machines.
+        let total = 1 + 3 + flood as usize;
+        let unknown_dropped = total - MAX_ENTRIES - 2;
+        let kept_ms: BTreeSet<u64> = forward
+            .entries()
+            .iter()
+            .map(|e| Entry::decode(e.payload.as_slice()).unwrap().created_ms)
+            .collect();
+        assert!(!kept_ms.contains(&2) && !kept_ms.contains(&3));
+        assert!(!kept_ms.contains(&(10 + unknown_dropped as u64 - 1)));
+        assert!(kept_ms.contains(&(10 + unknown_dropped as u64)));
+        assert_eq!(active_set(&forward), BTreeSet::from([a.device_id()]));
+    }
+
+    #[test]
+    fn entries_before_any_genesis_are_dropped_deterministically() {
+        let (a, b, ..) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let add_b = add_e(&a, &g, 2, &b);
+        let genesis = base.entries();
+        // In one batch, the position of the Genesis does not matter.
+        let mut before = genesis.clone();
+        before.insert(0, add_b.clone());
+        let mut after = genesis.clone();
+        after.push(add_b.clone());
+        let x = Membership::from_entries(before);
+        let y = Membership::from_entries(after);
+        assert_eq!(x.entries(), y.entries());
+        assert!(x.is_active(&b.device_id()));
+        // An earlier batch without any Genesis is dropped, not buffered...
+        let mut m = Membership::empty();
+        assert_eq!(m.merge(vec![add_b.clone()]), MergeOutcome::default());
+        assert_eq!(m.group_id(), None);
+        assert!(m.entries().is_empty());
+        m.merge(genesis.clone());
+        assert!(!m.is_active(&b.device_id()));
+        assert_eq!(m.entries(), genesis);
+        // ...and the full log sent at the next exchange brings it back.
+        m.merge(x.entries());
+        assert_eq!(m.entries(), x.entries());
     }
 
     #[test]
