@@ -31,7 +31,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use smg_proto::v1::envelope::Body;
 use smg_proto::v1::{Envelope, PairConfirm, PairReply, PairResult, PairStart, SignedEntry};
-use smg_proto::{read_frame, write_frame, FrameError};
+use smg_proto::{write_frame, FrameError};
 use spake2::{Ed25519Group, Identity as SpakeId, Password, Spake2};
 use tokio::io::{AsyncRead, AsyncWrite};
 use zeroize::{Zeroize, Zeroizing};
@@ -480,9 +480,15 @@ async fn send<W: AsyncWrite + Unpin>(
     }
 }
 
+/// Reads one pairing message; its wire is pre-scanned before decoding (a
+/// `PairResult` of more than `MAX_LOG_ENTRIES` entries, or anything the scan
+/// cannot parse, is a protocol error: see [`crate::wire::frame_within_caps`]).
 async fn recv<R: AsyncRead + Unpin>(r: &mut R, step: Duration) -> Result<Body, PairError> {
-    match tokio::time::timeout(step, read_frame(r)).await {
-        Ok(res) => res?.body.ok_or(PairError::Protocol),
+    let read = crate::wire::read_checked_frame(r, |_| smg_proto::MAX_FRAME_LEN);
+    match tokio::time::timeout(step, read).await {
+        Ok(Ok(Some(env))) => env.body.ok_or(PairError::Protocol),
+        Ok(Ok(None)) => Err(PairError::Protocol),
+        Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(PairError::Io),
     }
 }
@@ -621,6 +627,27 @@ mod tests {
             .unwrap();
         assert_eq!(entries[0].payload, vec![9]);
         host.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_pair_result_is_refused_before_decoding() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let result = |n| Envelope {
+            body: Some(Body::PairResult(PairResult {
+                ok: true,
+                confirm: vec![1; 32],
+                entries: vec![SignedEntry::default(); n],
+                reason: 0,
+            })),
+        };
+        let max = crate::wire::MAX_LOG_ENTRIES;
+        write_frame(&mut a, &result(max + 1)).await.unwrap();
+        write_frame(&mut a, &result(max)).await.unwrap();
+        let step = Duration::from_secs(2);
+        assert_eq!(recv(&mut b, step).await, Err(PairError::Protocol));
+        assert!(
+            matches!(recv(&mut b, step).await, Ok(Body::PairResult(r)) if r.entries.len() == max)
+        );
     }
 
     #[tokio::test]

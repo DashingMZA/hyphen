@@ -49,12 +49,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use prost::Message as _;
 use quinn::{Connection, SendStream};
 use smg_proto::v1::envelope::Body;
 use smg_proto::v1::{Envelope, FetchRequest, Hello, MembershipSync, Offer, SignedEntry};
 use smg_proto::{versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR};
-use tokio::io::AsyncRead;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
@@ -77,13 +75,14 @@ use crate::transfer::fetch::{
 };
 use crate::transfer::receive::{purge_except, purge_older_than, PURGE_AGE, RECEIVED_DIR};
 use crate::transfer::{
-    FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_DEPTH, MAX_ENTRIES, MAX_SERVES,
-    MAX_SERVES_PER_PEER, PURGE_INTERVAL, RENDER_TIMEOUT,
+    FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_SERVES, MAX_SERVES_PER_PEER,
+    PURGE_INTERVAL, RENDER_TIMEOUT,
 };
 use crate::transport::{
     Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE, CLOSE_INCOMPATIBLE,
     CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SLOW,
 };
+use crate::wire::read_checked_frame;
 
 /// First wait between two dial attempts to the same target.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -2911,124 +2910,6 @@ async fn serve_fetch(
     }
 }
 
-/// Wire pre-scan of a control frame before it is decoded (decode amplification):
-/// an `Offer` whose `files` list holds more than `MAX_ENTRIES` entries, or an entry
-/// of more than `MAX_DEPTH` path components, is refused (`false`) without
-/// allocating them (each 2-byte wire entry would cost a decoded struct).
-///
-/// Fails closed: whatever it cannot parse on the path it inspects (the envelope,
-/// the offer, its file list and entries) is refused too: groups (wire types 3/4,
-/// which the decoder would skip, hiding what follows), a truncated field, a bad or
-/// overlong varint, field number 0, or a known field with the wrong wire type.
-fn file_list_within_caps(payload: &[u8]) -> bool {
-    /// Calls `f(field, wire_type, value)` for each field of `msg`, `value` being the
-    /// bytes of a length-delimited field (else empty). `false` on a parse error or
-    /// as soon as `f` says so.
-    fn fields(msg: &[u8], mut f: impl FnMut(u64, u8, &[u8]) -> bool) -> bool {
-        let mut pos = 0;
-        while pos < msg.len() {
-            let Some(key) = varint(msg, &mut pos) else {
-                return false;
-            };
-            let (field, wire) = (key >> 3, (key & 7) as u8);
-            if field == 0 || field > u64::from(u32::MAX >> 3) {
-                return false;
-            }
-            let value: &[u8] = match wire {
-                0 => {
-                    if varint(msg, &mut pos).is_none() {
-                        return false;
-                    }
-                    &[]
-                }
-                1 | 5 => {
-                    let width = if wire == 1 { 8 } else { 4 };
-                    match pos.checked_add(width).filter(|p| *p <= msg.len()) {
-                        Some(p) => pos = p,
-                        None => return false,
-                    }
-                    &[]
-                }
-                2 => {
-                    let Some(len) = varint(msg, &mut pos).and_then(|l| usize::try_from(l).ok())
-                    else {
-                        return false;
-                    };
-                    let Some(end) = pos.checked_add(len).filter(|e| *e <= msg.len()) else {
-                        return false;
-                    };
-                    let v = &msg[pos..end];
-                    pos = end;
-                    v
-                }
-                // Groups (3, 4) and undefined wire types.
-                _ => return false,
-            };
-            if !f(field, wire, value) {
-                return false;
-            }
-        }
-        true
-    }
-    /// At most 10 bytes, the 10th carrying at most the top bit, as the decoder requires.
-    fn varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-        let mut value = 0u64;
-        for i in 0..10 {
-            let b = *buf.get(*pos)?;
-            *pos += 1;
-            if i == 9 && b > 1 {
-                return None;
-            }
-            value |= u64::from(b & 0x7f) << (7 * i);
-            if b & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
-    // Envelope.offer = 3, Offer.files = 7, FileList.entries = 1, FileEntry.path = 1,
-    // all length-delimited; repeated message occurrences merge, so they add up.
-    let mut entries = 0usize;
-    fields(payload, |field, wire, offer| {
-        field != 3
-            || (wire == 2
-                && fields(offer, |field, wire, list| {
-                    field != 7
-                        || (wire == 2
-                            && fields(list, |field, wire, entry| {
-                                if field != 1 {
-                                    return true;
-                                }
-                                entries += 1;
-                                let mut depth = 0usize;
-                                wire == 2
-                                    && entries <= MAX_ENTRIES
-                                    && fields(entry, |field, wire, _| {
-                                        if field != 1 {
-                                            return true;
-                                        }
-                                        depth += 1;
-                                        wire == 2 && depth <= MAX_DEPTH
-                                    })
-                            }))
-                }))
-    })
-}
-
-/// Reads one control frame whose size limit is `limit(announced length)`, then
-/// pre-scans it ([`file_list_within_caps`]) before decoding: `Ok(None)` for a
-/// frame refused by the pre-scan (the stream stays in step).
-async fn read_control_frame<R: AsyncRead + Unpin>(
-    r: &mut R,
-    limit: impl FnOnce(usize) -> usize,
-) -> Result<Option<Envelope>, FrameError> {
-    let payload = smg_proto::read_frame_payload_with(r, limit).await?;
-    if !file_list_within_caps(&payload) {
-        return Ok(None);
-    }
-    Ok(Some(Envelope::decode(payload.as_slice())?))
-}
-
 /// I/O of one connection. Each side writes on a stream it opens itself, lazily on
 /// its first frame (so nothing at all reaches a peer we have not accepted), and
 /// reads the one stream the peer opens; streams the peer opens after it are fetch
@@ -3086,7 +2967,7 @@ async fn read_frames(
     let first = tokio::time::timeout(first_wait, async {
         // The send half of the peer's stream is unused: we answer on our own stream.
         let (_unused, mut recv) = conn.accept_bi().await.ok()?;
-        let frame = read_control_frame(&mut recv, |_| first_max).await;
+        let frame = read_checked_frame(&mut recv, |_| first_max).await;
         Some((recv, frame))
     })
     .await;
@@ -3169,13 +3050,13 @@ async fn control_frames(
 /// Reads one frame whose size limit is decided when its length prefix has
 /// arrived, from `admitted` at that moment: a large frame sent right after
 /// the peer was accepted is not refused because the limit was read earlier.
-/// `Ok(None)`: an offer refused by the pre-scan (see [`read_control_frame`]).
+/// `Ok(None)`: an offer refused by the pre-scan (see [`read_checked_frame`]).
 async fn read_frame_admitted<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
     presentation: bool,
     admitted: &AtomicBool,
 ) -> Result<Option<Envelope>, FrameError> {
-    read_control_frame(r, |_| {
+    read_checked_frame(r, |_| {
         next_frame_limit(presentation, admitted.load(Ordering::SeqCst))
     })
     .await
@@ -3325,6 +3206,9 @@ async fn join_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transfer::{MAX_DEPTH, MAX_ENTRIES};
+    use crate::wire::frame_within_caps;
+    use prost::Message as _;
 
     fn hello_of(name_len: usize) -> Envelope {
         Envelope {
@@ -3703,22 +3587,19 @@ mod tests {
 
     #[test]
     fn offers_over_the_file_caps_are_refused_before_decoding() {
-        assert!(file_list_within_caps(&file_offer_frame(MAX_ENTRIES, 1)));
-        assert!(!file_list_within_caps(&file_offer_frame(
-            MAX_ENTRIES + 1,
-            1
-        )));
-        assert!(file_list_within_caps(&file_offer_frame(1, MAX_DEPTH)));
-        assert!(!file_list_within_caps(&file_offer_frame(1, MAX_DEPTH + 1)));
+        assert!(frame_within_caps(&file_offer_frame(MAX_ENTRIES, 1)));
+        assert!(!frame_within_caps(&file_offer_frame(MAX_ENTRIES + 1, 1)));
+        assert!(frame_within_caps(&file_offer_frame(1, MAX_DEPTH)));
+        assert!(!frame_within_caps(&file_offer_frame(1, MAX_DEPTH + 1)));
         // Two `files` occurrences merge: their entries add up.
         let mut twice = file_offer_frame(MAX_ENTRIES / 2 + 1, 1);
         let half = file_offer_frame(MAX_ENTRIES / 2 + 1, 1);
         // Append the second offer's body as another Envelope.offer field.
         twice.extend_from_slice(&half);
-        assert!(!file_list_within_caps(&twice));
+        assert!(!frame_within_caps(&twice));
         // Other frames pass.
-        assert!(file_list_within_caps(&hello_of(10).encode_to_vec()));
-        assert!(file_list_within_caps(&[]));
+        assert!(frame_within_caps(&hello_of(10).encode_to_vec()));
+        assert!(frame_within_caps(&[]));
     }
 
     /// Key then length-delimited `body`.
@@ -3748,23 +3629,19 @@ mod tests {
     fn the_pre_scan_fails_closed() {
         // Sanity: the hand-built frames decode, and pass within the caps.
         assert!(Envelope::decode(hand_offer(&[], 2, &[]).as_slice()).is_ok());
-        assert!(file_list_within_caps(&hand_offer(&[], 2, &[])));
-        assert!(!file_list_within_caps(&hand_offer(
-            &[],
-            MAX_ENTRIES + 1,
-            &[]
-        )));
+        assert!(frame_within_caps(&hand_offer(&[], 2, &[])));
+        assert!(!frame_within_caps(&hand_offer(&[], MAX_ENTRIES + 1, &[])));
 
         // A leading empty group, which the decoder would skip, at each level.
         let mut env_group = GROUP.to_vec();
         env_group.extend(hand_offer(&[], 2, &[]));
-        assert!(!file_list_within_caps(&env_group), "envelope group");
+        assert!(!frame_within_caps(&env_group), "envelope group");
         assert!(
-            !file_list_within_caps(&hand_offer(&GROUP, 2, &[])),
+            !frame_within_caps(&hand_offer(&GROUP, 2, &[])),
             "offer group"
         );
         assert!(
-            !file_list_within_caps(&hand_offer(&[], 2, &GROUP)),
+            !frame_within_caps(&hand_offer(&[], 2, &GROUP)),
             "entry group"
         );
 
@@ -3777,13 +3654,13 @@ mod tests {
         unknown.extend(ld(15, &[0x01, 0x96, 0x01, 0xff, 0x7f]));
         // A two-byte key (field 99).
         unknown.extend([0x98, 0x06, 0x01]);
-        assert!(file_list_within_caps(&hand_offer(&unknown, 2, &[])));
-        assert!(!file_list_within_caps(&hand_offer(
+        assert!(frame_within_caps(&hand_offer(&unknown, 2, &[])));
+        assert!(!frame_within_caps(&hand_offer(
             &unknown,
             MAX_ENTRIES + 1,
             &[]
         )));
-        assert!(!file_list_within_caps(&hand_offer(
+        assert!(!frame_within_caps(&hand_offer(
             &[],
             1,
             &ld(1, b"a").repeat(MAX_DEPTH)
@@ -3805,12 +3682,12 @@ mod tests {
             ("entry as a varint", ld(3, &ld(7, &[1 << 3, 0x01]))),
             ("path as a varint", ld(3, &ld(7, &ld(1, &[1 << 3, 0x01])))),
         ] {
-            assert!(!file_list_within_caps(&bad), "{name}");
+            assert!(!frame_within_caps(&bad), "{name}");
         }
         // The largest 10-byte varint is fine (as a key it names a field past the
         // limit, so it is used as a value here).
         let max = [vec![1 << 3], vec![0xff; 9], vec![0x01]].concat();
-        assert!(file_list_within_caps(&max));
+        assert!(frame_within_caps(&max));
     }
 
     #[tokio::test]
