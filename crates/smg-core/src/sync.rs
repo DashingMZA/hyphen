@@ -210,6 +210,8 @@ struct Current {
     live: bool,
     /// A received offer with on-demand parts (files or image reference).
     on_demand: bool,
+    /// A received offer with text-like parts (its text expiry, if any, was armed).
+    text_like: bool,
 }
 
 #[derive(Default)]
@@ -380,6 +382,8 @@ impl SyncEngine {
     /// Panics in debug if `cfg.me` differs.
     pub fn reconfigure(&mut self, cfg: SyncConfig) -> Vec<SyncEffect> {
         debug_assert!(cfg.me == self.cfg.me, "reconfigure cannot change identity");
+        // Expiries already armed were armed under the old settings.
+        let expiry_was_on = self.cfg.text_expiry.is_some();
         self.cfg = checked(cfg);
         let mut effects = Vec::new();
         if self.serving.is_some()
@@ -389,9 +393,10 @@ impl SyncEngine {
         }
         let withdraw = self.current.as_ref().and_then(|c| {
             let refused = self.cfg.text_only || self.cfg.disabled_peers.contains(&c.author);
-            (c.live && c.on_demand && c.author != self.cfg.me && refused).then_some(OfferId(c.id))
+            (c.live && c.on_demand && c.author != self.cfg.me && refused)
+                .then_some((OfferId(c.id), c.text_like))
         });
-        if let Some(offer) = withdraw {
+        if let Some((offer, text_like)) = withdraw {
             // No longer current: a later `WriteStarting` for it is ignored and its
             // expiry is not cleared by the current-offer path. A write already in
             // flight stays awaited (its report still comes).
@@ -400,7 +405,8 @@ impl SyncEngine {
                 // `immediat`, not written yet: the download is aborted, nothing of
                 // it reaches the clipboard, so nothing is to expire.
                 self.expiry_on_write = None;
-            } else {
+            } else if text_like && expiry_was_on {
+                // Its expiry is outstanding: still honoured (once).
                 self.withdrawn = Some(offer);
             }
             effects.push(SyncEffect::WithdrawRemote { offer });
@@ -644,6 +650,7 @@ impl SyncEngine {
             id: id.0,
             live: true,
             on_demand: false,
+            text_like: false,
         });
         Some(id)
     }
@@ -731,6 +738,7 @@ impl SyncEngine {
             id,
             live: true,
             on_demand,
+            text_like,
         });
         self.pending_before = self.pending_write.replace(offer_id);
         // Our served offer is replaced on the clipboard.
@@ -3339,6 +3347,50 @@ mod tests {
         assert!(!e.has_held_local());
         let fx = e.handle(SyncInput::Local(local(2, "mine")), t0(), WALL);
         assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+
+        // immediat, WriteStarting already fired (expiry armed then): withdrawn with
+        // its expiry outstanding, exactly one ExpireText.
+        let mut e = immediate_engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, text_and_image()));
+        e.handle(SyncInput::WriteDeferred(o), t0(), WALL);
+        assert_eq!(
+            e.handle(SyncInput::WriteStarting(o), t0(), WALL),
+            vec![SyncEffect::ArmExpiry {
+                offer: o,
+                after: Duration::from_secs(60)
+            }]
+        );
+        assert_eq!(
+            e.reconfigure(config_with(|c| {
+                c.immediate_transfers = true;
+                c.text_only = true;
+            })),
+            vec![SyncEffect::WithdrawRemote { offer: o }]
+        );
+        assert_eq!(e.withdrawn, Some(o));
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(o), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: o }]
+        );
+        assert_eq!(e.handle(SyncInput::ExpiryDue(o), t0(), WALL), vec![]);
+        assert_eq!(e.withdrawn, None);
+
+        // No expiry outstanding, no bookkeeping: files alone (nothing text-like),
+        // or expiry disabled.
+        let mut e = engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, files()));
+        assert_eq!(
+            e.reconfigure(disable_lo()),
+            vec![SyncEffect::WithdrawRemote { offer: o }]
+        );
+        assert_eq!(e.withdrawn, None);
+        let mut e = engine_with(|c| c.text_expiry = None);
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, text_and_image()));
+        assert_eq!(
+            e.reconfigure(config_with(|c| c.text_only = true)),
+            vec![SyncEffect::WithdrawRemote { offer: o }]
+        );
+        assert_eq!(e.withdrawn, None);
 
         // Not withdrawn: an inline offer, another author, or a local copy since.
         let mut e = engine();
