@@ -15,7 +15,6 @@ use smg_core::discovery::DiscoveredPeer;
 use smg_core::identity::DeviceId;
 use smg_core::node::{Node, NodeEvent, NodeHandle, NodeOptions};
 use smg_core::store::{default_data_dir, DpapiProtector};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use zeroize::Zeroize;
@@ -27,6 +26,7 @@ use crate::display::{
     connect_message, describe_error, describe_event, format_code, format_peers, join_hint,
     nearby_empty_message, safe_name, stdin_error, HELP, INVALID_CONFIG, RESET_WARNING,
 };
+use crate::input::ZeroizingLines;
 
 /// Presse-papiers partagé entre PC Windows du réseau local (texte seul).
 #[derive(Parser, Debug)]
@@ -157,7 +157,10 @@ async fn main_async(args: Args) -> ExitCode {
 /// Reads commands until `quit`, end of input or Ctrl+C. A console read error is
 /// returned (the caller reports it and exits with a failure code).
 async fn command_loop(node: &NodeHandle, mdns: bool) -> std::io::Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    // Our line buffers are wiped (a line may hold a pairing code), see
+    // `ZeroizingLines`; copies in Tokio's stdin buffer and the console are out
+    // of our reach.
+    let mut lines = ZeroizingLines::new(tokio::io::stdin());
     let mut ctrl_c = pin!(tokio::signal::ctrl_c());
     let mut session = Session {
         node: node.clone(),
@@ -170,7 +173,7 @@ async fn command_loop(node: &NodeHandle, mdns: bool) -> std::io::Result<()> {
             line = lines.next_line() => line,
             _ = &mut ctrl_c => return Ok(()),
         };
-        let Some(mut line) = line? else {
+        let Some(line) = line? else {
             return Ok(());
         };
         // An empty answer to a confirmation cancels it.
@@ -181,8 +184,6 @@ async fn command_loop(node: &NodeHandle, mdns: bool) -> std::io::Result<()> {
             keep = session.handle_line(&line) => keep,
             _ = &mut ctrl_c => false,
         };
-        // The line may hold a pairing code.
-        line.zeroize();
         if !keep_going {
             return Ok(());
         }

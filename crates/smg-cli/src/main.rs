@@ -8,6 +8,8 @@
 mod command;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod display;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod input;
 
 #[cfg(windows)]
 mod app;
