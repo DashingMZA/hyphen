@@ -5,6 +5,9 @@ fn main() {
         .skip_debug([
             "smg.v1.Offer",
             "smg.v1.Html",
+            "smg.v1.FileList",
+            "smg.v1.FileEntry",
+            "smg.v1.ImageRef",
             "smg.v1.PairStart",
             "smg.v1.PairReply",
             "smg.v1.PairConfirm",

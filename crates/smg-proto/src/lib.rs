@@ -12,9 +12,11 @@ pub mod v1 {
 }
 
 pub const PROTO_MAJOR: u32 = 1;
-pub const PROTO_MINOR: u32 = 2;
+pub const PROTO_MINOR: u32 = 3;
 /// First minor version whose peers understand `Offer.html`, `rtf`, `png`.
 pub const RICH_FORMATS_MINOR: u32 = 2;
+/// First minor version whose peers understand `Offer.files`, `Offer.image` and fetch streams.
+pub const FILE_TRANSFER_MINOR: u32 = 3;
 /// Maximum size of one framed control message (16 MiB), checked before any allocation.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -147,6 +149,47 @@ impl fmt::Debug for v1::Offer {
             )
             .field("rtf_len", &self.rtf.as_ref().map_or(0, |r| r.len()))
             .field("png_len", &self.png.as_ref().map_or(0, |p| p.len()))
+            .field("files", &self.files.as_ref().map_or(0, |l| l.entries.len()))
+            .field("image_size", &self.image.as_ref().map_or(0, |i| i.size))
+            .finish()
+    }
+}
+
+/// Hand-written `Debug`: only the number of entries and the total of their sizes,
+/// never a name or a hash.
+impl fmt::Debug for v1::FileList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileList")
+            .field("entries", &self.entries.len())
+            .field(
+                "total_size",
+                &self
+                    .entries
+                    .iter()
+                    .fold(0u64, |acc, e| acc.saturating_add(e.size)),
+            )
+            .finish()
+    }
+}
+
+/// Hand-written `Debug`: depth, kind and size; never a path component or the hash.
+impl fmt::Debug for v1::FileEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileEntry")
+            .field("depth", &self.path.len())
+            .field("dir", &self.dir)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+/// Hand-written `Debug`: size and dimensions; never the hash.
+impl fmt::Debug for v1::ImageRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageRef")
+            .field("size", &self.size)
+            .field("width", &self.width)
+            .field("height", &self.height)
             .finish()
     }
 }
@@ -388,6 +431,7 @@ mod tests {
             }),
             rtf: Some(b"{\\rtf1 r1ch}".to_vec()),
             png: Some(Bytes::from_static(b"\x89PNGpix3ls")),
+            ..Default::default()
         };
         let secrets = ["s3cret", "m4rkup", "intra", "r1ch", "pix3ls"];
         let d = format!("{o:?}");
@@ -434,6 +478,7 @@ mod tests {
             }),
             rtf: Some(b"{\rtf1}".to_vec()),
             png: Some(Bytes::from_static(b"png")),
+            ..Default::default()
         };
         // Every rich part survives a wire round-trip.
         let rt = Offer::decode(new.encode_to_vec().as_slice()).unwrap();
@@ -457,8 +502,153 @@ mod tests {
         assert!(back.html.is_none() && back.rtf.is_none() && back.png.is_none());
     }
     #[test]
-    fn minor_version_is_2() {
-        assert_eq!((PROTO_MAJOR, PROTO_MINOR, RICH_FORMATS_MINOR), (1, 2, 2));
+    fn minor_version_is_3() {
+        assert_eq!(
+            (
+                PROTO_MAJOR,
+                PROTO_MINOR,
+                RICH_FORMATS_MINOR,
+                FILE_TRANSFER_MINOR
+            ),
+            (1, 3, 2, 3)
+        );
+    }
+    #[test]
+    fn file_offer_debug_redacts_names_and_hashes() {
+        use v1::{FileEntry, FileList, ImageRef};
+        let o = Offer {
+            id: vec![1; 16],
+            clock: 3,
+            files: Some(FileList {
+                entries: vec![
+                    FileEntry {
+                        path: vec!["s3cret-dir".into()],
+                        dir: true,
+                        ..Default::default()
+                    },
+                    FileEntry {
+                        path: vec!["s3cret-dir".into(), "p4yroll.xlsx".into()],
+                        dir: false,
+                        size: 42,
+                        blake3: vec![0xab; 32],
+                    },
+                ],
+            }),
+            image: Some(ImageRef {
+                size: 9_000_000,
+                width: 4000,
+                height: 3000,
+                blake3: vec![0xcd; 32],
+            }),
+            ..Default::default()
+        };
+        let d = format!("{o:?}");
+        for s in ["s3cret", "p4yroll", "abab", "cdcd"] {
+            assert!(!d.contains(s), "{s} leaked: {d}");
+        }
+        assert!(
+            d.contains("files: 2") && d.contains("image_size: 9000000"),
+            "{d}"
+        );
+        // Through the envelope and through each message's own Debug as well.
+        let env = Envelope {
+            body: Some(Body::Offer(o.clone())),
+        };
+        let files = o.files.as_ref().unwrap();
+        let d = format!(
+            "{env:?} {files:?} {:?} {:?} {:?}",
+            files.entries[0],
+            files.entries[1],
+            o.image.as_ref().unwrap()
+        );
+        for s in ["s3cret", "p4yroll", "abab", "cdcd", "xlsx"] {
+            assert!(!d.contains(s), "{s} leaked: {d}");
+        }
+    }
+    #[test]
+    fn plan_2_reader_skips_file_fields_and_keeps_text() {
+        use v1::{FileEntry, FileList, ImageRef};
+        // A plan-2 reader knows tags 1..=6 only.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyOffer {
+            #[prost(bytes = "vec", tag = "1")]
+            id: Vec<u8>,
+            #[prost(uint64, tag = "2")]
+            clock: u64,
+            #[prost(string, optional, tag = "3")]
+            text: Option<String>,
+            #[prost(bytes = "vec", optional, tag = "6")]
+            png: Option<Vec<u8>>,
+        }
+        let new = Offer {
+            id: vec![4; 16],
+            clock: 11,
+            text: Some("t".into()),
+            files: Some(FileList {
+                entries: vec![FileEntry {
+                    path: vec!["a".into(), "b.txt".into()],
+                    dir: false,
+                    size: 5,
+                    blake3: vec![9; 32],
+                }],
+            }),
+            image: Some(ImageRef {
+                size: 7,
+                width: 2,
+                height: 3,
+                blake3: vec![8; 32],
+            }),
+            ..Default::default()
+        };
+        // The new fields survive a wire round-trip.
+        let rt = Offer::decode(new.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(rt, new);
+        // A plan-2 reader skips them and keeps id, clock and text.
+        let old = LegacyOffer::decode(new.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            (old.id.clone(), old.clock, old.text.as_deref(), old.png),
+            (vec![4; 16], 11, Some("t"), None)
+        );
+        let old = LegacyOffer::decode(new.encode_to_vec().as_slice()).unwrap();
+        let back = Offer::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            (back.id.clone(), back.clock, back.text.as_deref()),
+            (vec![4; 16], 11, Some("t"))
+        );
+        assert!(back.files.is_none() && back.image.is_none());
+    }
+    #[test]
+    fn fetch_messages_roundtrip_in_an_envelope() {
+        use v1::fetch_request::Item;
+        use v1::{FetchRequest, FetchResponse};
+        let request = Envelope {
+            body: Some(Body::FetchRequest(FetchRequest {
+                offer_id: vec![7; 16],
+                item: Some(Item::FileIndex(3)),
+            })),
+        };
+        let response = Envelope {
+            body: Some(Body::FetchResponse(FetchResponse { status: 2 })),
+        };
+        for env in [request, response] {
+            assert_eq!(
+                Envelope::decode(env.encode_to_vec().as_slice()).unwrap(),
+                env
+            );
+        }
+        // The other two items too.
+        for item in [Item::AllFiles(true), Item::Image(true)] {
+            let env = Envelope {
+                body: Some(Body::FetchRequest(FetchRequest {
+                    offer_id: vec![7; 16],
+                    item: Some(item),
+                })),
+            };
+            assert_eq!(
+                Envelope::decode(env.encode_to_vec().as_slice()).unwrap(),
+                env
+            );
+        }
     }
     #[tokio::test]
     async fn read_frame_with_decides_the_limit_after_the_prefix() {

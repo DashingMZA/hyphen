@@ -6,6 +6,8 @@ message Envelope {
     Hello hello = 1;
     MembershipSync membership = 2;
     Offer offer = 3;
+    FetchRequest fetch_request = 4;
+    FetchResponse fetch_response = 5;
     PairStart pair_start = 10;
     PairReply pair_reply = 11;
     PairConfirm pair_confirm = 12;
@@ -17,7 +19,18 @@ message Hello { uint32 proto_major = 1; uint32 proto_minor = 2; string device_na
 // Fragment offsets are UTF-8 byte offsets into `markup`.
 message Html { string markup = 1; uint32 fragment_start = 2; uint32 fragment_end = 3; optional string source_url = 4; }
 message Offer { bytes id = 1; uint64 clock = 2; optional string text = 3;
-                optional Html html = 4; optional bytes rtf = 5; optional bytes png = 6; }
+                optional Html html = 4; optional bytes rtf = 5; optional bytes png = 6;
+                optional FileList files = 7; optional ImageRef image = 8; }
+// Path components from the copied root, e.g. ["Photos", "2026", "a.jpg"]; entries in pre-order
+// (a folder before its content). Folders: dir = true, size 0, no hash.
+message FileEntry { repeated string path = 1; bool dir = 2; uint64 size = 3; bytes blake3 = 4; }
+message FileList { repeated FileEntry entries = 1; }
+message ImageRef { uint64 size = 1; uint32 width = 2; uint32 height = 3; bytes blake3 = 4; }
+// First frame of a fetch stream (client -> source). `file_index` counts files only, in manifest order.
+message FetchRequest { bytes offer_id = 1; oneof item { bool all_files = 2; uint32 file_index = 3; bool image = 4; } }
+// First frame of the answer; with status 0 the raw bytes follow, then the stream finishes.
+// 0 ok, 1 gone (not the current offer / not allowed), 2 changed, 3 busy, 4 bad request, 5 failed.
+message FetchResponse { uint32 status = 1; }
 
 message SignedEntry { bytes payload = 1; bytes signer = 2; bytes signature = 3; }
 message Entry {

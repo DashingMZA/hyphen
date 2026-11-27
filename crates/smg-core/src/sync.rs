@@ -284,6 +284,7 @@ impl SyncEngine {
             html,
             rtf,
             png,
+            ..Default::default()
         })];
         effects.extend(image_notice);
         effects
@@ -1651,6 +1652,7 @@ mod tests {
             html,
             rtf: rtf.map(<[u8]>::to_vec),
             png: png.map(Bytes::from),
+            ..Default::default()
         }
     }
 
@@ -1935,6 +1937,7 @@ mod tests {
                 html: None,
                 rtf: None,
                 png: None,
+                ..Default::default()
             })
         );
         assert_eq!(
