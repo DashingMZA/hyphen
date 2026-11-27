@@ -2615,6 +2615,80 @@ mod tests {
         assert!(!exact.truncated && exact.paths.len() == MAX_ENTRIES);
     }
 
+    mod properties {
+        use super::super::{encode_dropfiles, parse_dropfiles};
+        use crate::transfer::MAX_ENTRIES;
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        fn config() -> proptest::test_runner::Config {
+            proptest::test_runner::Config {
+                cases: 256,
+                failure_persistence: None,
+                ..Default::default()
+            }
+        }
+
+        /// A valid list of 1–4 paths, then overwrites, a cut and appended bytes.
+        fn mutated_block() -> impl Strategy<Value = Vec<u8>> {
+            (
+                prop::collection::vec("[A-Za-z]:\\\\[a-z\u{e9}]{0,6}", 1..=4),
+                prop::collection::vec((any::<usize>(), any::<u8>()), 0..=8),
+                prop::option::of(any::<usize>()),
+                prop::collection::vec(any::<u8>(), 0..8),
+            )
+                .prop_map(|(paths, overwrites, cut, tail)| {
+                    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+                    let mut b = encode_dropfiles(&paths).unwrap();
+                    for (at, v) in overwrites {
+                        let i = at % b.len();
+                        b[i] = v;
+                    }
+                    if let Some(at) = cut {
+                        b.truncate(at % (b.len() + 1));
+                    }
+                    b.extend_from_slice(&tail);
+                    b
+                })
+        }
+
+        /// A well-formed header and up to 12 000 one-unit paths: past `MAX_ENTRIES`.
+        fn many_paths() -> impl Strategy<Value = Vec<u8>> {
+            (9_990usize..12_000, any::<bool>()).prop_map(|(n, terminated)| {
+                let mut b = encode_dropfiles(&[PathBuf::from("x")]).unwrap();
+                b.truncate(20);
+                for _ in 0..n {
+                    b.extend_from_slice(&[b'x', 0, 0, 0]);
+                }
+                if terminated {
+                    b.extend_from_slice(&[0, 0]);
+                }
+                b
+            })
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            /// 8. No panic; a parsed list holds 1..=MAX_ENTRIES paths, none empty.
+            #[test]
+            fn parsed_drop_lists_are_bounded_and_have_no_empty_path(
+                block in prop_oneof![
+                    2 => prop::collection::vec(any::<u8>(), 0..256),
+                    4 => mutated_block(),
+                    1 => many_paths(),
+                ],
+            ) {
+                if let Some(drop) = parse_dropfiles(&block) {
+                    prop_assert!(!drop.paths.is_empty() && drop.paths.len() <= MAX_ENTRIES);
+                    prop_assert!(drop.paths.iter().all(|p| !p.as_os_str().is_empty()));
+                    // Truncation only ever drops paths beyond the cap.
+                    prop_assert!(!drop.truncated || drop.paths.len() == MAX_ENTRIES);
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_a_zero_dword_disables() {
         assert!(dword_is_zero(&0u32.to_ne_bytes()));

@@ -229,6 +229,180 @@ mod tests {
         assert!(frame_within_caps(&ld(2, &good_entry)));
     }
 
+    /// Property tests of the pre-scan (plan 4, Task 11).
+    mod properties {
+        use super::*;
+        use crate::transfer::{MAX_DEPTH, MAX_ENTRIES};
+        use proptest::prelude::*;
+        use smg_proto::v1::{FileEntry, FileList, Offer};
+
+        fn config() -> proptest::test_runner::Config {
+            proptest::test_runner::Config {
+                cases: 256,
+                failure_persistence: None,
+                ..Default::default()
+            }
+        }
+
+        /// A count that is either small or right around `cap`.
+        fn count(cap: usize) -> impl Strategy<Value = usize> {
+            prop_oneof![3 => 0..5usize, 1 => cap - 2..=cap + 2]
+        }
+
+        fn files_offer(n: usize, depth: usize) -> Vec<u8> {
+            let entry = FileEntry {
+                path: vec!["a".into(); depth],
+                dir: false,
+                size: 1,
+                blake3: vec![],
+            };
+            Envelope {
+                body: Some(Body::Offer(Offer {
+                    id: vec![1; 16],
+                    files: Some(FileList {
+                        entries: vec![entry; n],
+                    }),
+                    ..Default::default()
+                })),
+            }
+            .encode_to_vec()
+        }
+
+        /// Canonical encodings of the inspected bodies, sized around the caps.
+        fn shaped() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                count(MAX_LOG_ENTRIES).prop_map(sync),
+                count(MAX_LOG_ENTRIES).prop_map(pair_result),
+                (
+                    count(MAX_ENTRIES),
+                    prop_oneof![1..4usize, MAX_DEPTH - 1..=MAX_DEPTH + 1]
+                )
+                    .prop_map(|(n, d)| files_offer(n, d)),
+            ]
+        }
+
+        /// Decoded, the frame holds no more than the caps.
+        fn within_caps(env: &Envelope) -> bool {
+            match &env.body {
+                Some(Body::Membership(m)) => m.entries.len() <= MAX_LOG_ENTRIES,
+                Some(Body::PairResult(p)) => p.entries.len() <= MAX_LOG_ENTRIES,
+                Some(Body::Offer(o)) => o.files.as_ref().is_none_or(|l| {
+                    l.entries.len() <= MAX_ENTRIES
+                        && l.entries.iter().all(|e| e.path.len() <= MAX_DEPTH)
+                }),
+                _ => true,
+            }
+        }
+
+        /// Overwrites, a cut and an insertion (positions modulo the length).
+        fn mutate(
+            mut b: Vec<u8>,
+            overwrites: Vec<(usize, u8)>,
+            cut: Option<usize>,
+            insert: Option<(usize, Vec<u8>)>,
+        ) -> Vec<u8> {
+            for (at, v) in overwrites {
+                if !b.is_empty() {
+                    let i = at % b.len();
+                    b[i] = v;
+                }
+            }
+            if let Some(at) = cut {
+                b.truncate(at % (b.len() + 1));
+            }
+            if let Some((at, bytes)) = insert {
+                let i = at % (b.len() + 1);
+                b.splice(i..i, bytes);
+            }
+            b
+        }
+
+        fn mutated_shape() -> impl Strategy<Value = Vec<u8>> {
+            (
+                shaped(),
+                prop::collection::vec((any::<usize>(), any::<u8>()), 0..4),
+                prop::option::of(any::<usize>()),
+                prop::option::of((any::<usize>(), prop::collection::vec(any::<u8>(), 1..6))),
+            )
+                .prop_map(|(b, o, c, i)| mutate(b, o, c, i))
+        }
+
+        /// A group key (wire type 3 or 4) or a malformed varint key.
+        fn poison() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                (1u32..2000, 3u32..=4).prop_map(|(f, w)| {
+                    let mut out = Vec::new();
+                    prost::encoding::encode_varint(u64::from(f << 3 | w), &mut out);
+                    out
+                }),
+                // An overlong varint (11 continuation bytes), and a 10th byte > 1.
+                Just(vec![0xFF; 11]),
+                Just([vec![0x80; 9], vec![0x02]].concat()),
+                // Field number 0.
+                Just(vec![0x00, 0x00]),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            /// Never panics; when it accepts, a successful decode stays within
+            /// the caps (decode amplification is bounded by `MAX_ENTRIES`).
+            #[test]
+            fn accepted_frames_decode_within_caps(
+                bytes in prop_oneof![
+                    1 => prop::collection::vec(any::<u8>(), 0..256),
+                    2 => shaped(),
+                    3 => mutated_shape(),
+                    1 => (shaped(), shaped()).prop_map(|(a, b)| [a, b].concat()),
+                ],
+            ) {
+                if frame_within_caps(&bytes) {
+                    if let Ok(env) = Envelope::decode(bytes.as_slice()) {
+                        prop_assert!(within_caps(&env));
+                    }
+                }
+            }
+
+            /// No false refusal: a canonical encoding within the caps passes, and
+            /// one past them is refused.
+            #[test]
+            fn canonical_frames_pass_exactly_when_within_caps(bytes in shaped()) {
+                let env = Envelope::decode(bytes.as_slice()).unwrap();
+                prop_assert_eq!(frame_within_caps(&bytes), within_caps(&env));
+            }
+
+            /// A group or a bad varint key, at the top level or inside the
+            /// inspected messages, is refused (fail closed).
+            #[test]
+            fn groups_and_bad_varints_are_refused(
+                bytes in shaped(),
+                poison in poison(),
+                at_top in any::<bool>(),
+            ) {
+                let poisoned = if at_top {
+                    [bytes, poison].concat()
+                } else {
+                    // Inside the body: re-wrap `body ++ poison` as the same field.
+                    let env = Envelope::decode(bytes.as_slice()).unwrap();
+                    let (field, inner) = match env.body.unwrap() {
+                        Body::Membership(m) => (2u32, m.encode_to_vec()),
+                        Body::PairResult(p) => (13, p.encode_to_vec()),
+                        Body::Offer(o) => (3, o.encode_to_vec()),
+                        _ => unreachable!(),
+                    };
+                    let inner = [inner, poison].concat();
+                    let mut out = Vec::new();
+                    prost::encoding::encode_key(field, prost::encoding::WireType::LengthDelimited, &mut out);
+                    prost::encoding::encode_varint(inner.len() as u64, &mut out);
+                    out.extend_from_slice(&inner);
+                    out
+                };
+                prop_assert!(!frame_within_caps(&poisoned));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_frame_leaves_the_stream_in_step() {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);

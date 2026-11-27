@@ -1,0 +1,60 @@
+[package]
+name = "smg-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+prost = "0.14.6"
+smg-core = { path = "../crates/smg-core" }
+smg-proto = { path = "../crates/smg-proto" }
+tokio = { version = "1.54.1", features = ["rt", "io-util"] }
+
+# Standalone: not a member of the share-my-glue workspace (which excludes `fuzz`).
+[workspace]
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cf_html"
+path = "fuzz_targets/cf_html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "png"
+path = "fuzz_targets/png.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dib"
+path = "fuzz_targets/dib.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "membership"
+path = "fuzz_targets/membership.rs"
+test = false
+doc = false
+bench = false

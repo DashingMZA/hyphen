@@ -30,6 +30,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 junction = "2.1.0"
+proptest = { workspace = true }
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "io-util"] }
 

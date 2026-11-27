@@ -743,4 +743,129 @@ mod tests {
         assert!(versions_compatible(1, 1));
         assert!(!versions_compatible(1, 2));
     }
+
+    /// Property tests of the framing (plan 4, Task 11). No file is written and no
+    /// case forks: each one is bounded by the data it is given.
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::ReadBuf;
+
+        fn config() -> Config {
+            Config {
+                cases: 256,
+                failure_persistence: None,
+                ..Config::default()
+            }
+        }
+
+        /// Serves `data`, then (if `endless`) zeros forever, else end of stream;
+        /// records how many bytes were handed out and the largest single request.
+        struct Counting {
+            data: Vec<u8>,
+            pos: usize,
+            endless: bool,
+            delivered: usize,
+            largest_request: usize,
+        }
+
+        impl AsyncRead for Counting {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let me = &mut *self;
+                me.largest_request = me.largest_request.max(buf.remaining());
+                let left = &me.data[me.pos.min(me.data.len())..];
+                let n = if !left.is_empty() {
+                    let n = left.len().min(buf.remaining());
+                    buf.put_slice(&left[..n]);
+                    n
+                } else if me.endless {
+                    let n = buf.remaining();
+                    buf.put_slice(&vec![0; n]);
+                    n
+                } else {
+                    0
+                };
+                me.pos += n;
+                me.delivered += n;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(f)
+        }
+
+        fn declared_len() -> impl Strategy<Value = u32> {
+            prop_oneof![
+                any::<u32>(),
+                0u32..4096,
+                (MAX_FRAME_LEN as u32 - 8)..=(MAX_FRAME_LEN as u32 + 8),
+                Just(u32::MAX),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            /// 1. A frame is read without ever being handed more than its
+            ///    (capped) announced length, and a length over `MAX_FRAME_LEN` is
+            ///    `TooLarge` with nothing read past the prefix.
+            #[test]
+            fn read_frame_is_bounded_by_the_announced_length(
+                declared in declared_len(),
+                body in prop::collection::vec(any::<u8>(), 0..1024),
+                endless in any::<bool>(),
+            ) {
+                // An endless supply only for small frames (a 16 MiB read per
+                // case would be slow, not more telling).
+                let endless = endless && declared < 64 * 1024;
+                let mut data = declared.to_be_bytes().to_vec();
+                data.extend_from_slice(&body);
+                let mut r = Counting { data, pos: 0, endless, delivered: 0, largest_request: 0 };
+                let result = run(read_frame(&mut r));
+                let declared = declared as usize;
+                prop_assert!(r.delivered <= 4 + declared.min(MAX_FRAME_LEN));
+                prop_assert!(r.largest_request <= MAX_FRAME_LEN);
+                if declared > MAX_FRAME_LEN {
+                    prop_assert!(matches!(result, Err(FrameError::TooLarge(n)) if n == declared));
+                    prop_assert_eq!(r.delivered, 4);
+                } else {
+                    prop_assert!(!matches!(result, Err(FrameError::TooLarge(_))));
+                    if body.len() < declared && !endless {
+                        prop_assert!(matches!(&result, Err(FrameError::Io(e))
+                            if e.kind() == std::io::ErrorKind::UnexpectedEof));
+                    }
+                }
+            }
+
+            /// 1. Arbitrary bytes (any prefix) never panic and never hang.
+            #[test]
+            fn read_frame_returns_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+                let mut r = Counting { data: bytes, pos: 0, endless: false, delivered: 0, largest_request: 0 };
+                let _ = run(read_frame(&mut r));
+                prop_assert!(r.delivered <= 64);
+            }
+
+            /// 2. Arbitrary bytes: `Envelope::decode` never panics, and what it
+            ///    accepts re-encodes and decodes to an equal value (mutated valid
+            ///    envelopes: `smg-core/tests/robustness.rs`).
+            #[test]
+            fn envelope_decode_roundtrips_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+                if let Ok(env) = v1::Envelope::decode(bytes.as_slice()) {
+                    let again = v1::Envelope::decode(env.encode_to_vec().as_slice());
+                    prop_assert_eq!(again.ok(), Some(env));
+                }
+            }
+        }
+    }
 }
