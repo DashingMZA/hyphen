@@ -74,7 +74,10 @@ async fn idle_cpu_time_is_negligible() {
     let before = cpu_time();
     tokio::time::sleep(Duration::from_secs(10)).await;
     let used = cpu_time() - before;
-    // 1 % of one core.
+    eprintln!("idle CPU over 10 s: {used:?}");
+    // 1 % of one core. Not tighter: process times tick in 15.625 ms steps and three
+    // runs measured 0, 15.6 and 62.5 ms (QUIC keep-alives, test harness), so 50 ms
+    // would be flaky.
     assert!(
         used <= Duration::from_millis(100),
         "{used:?} of CPU in 10 s"

@@ -849,6 +849,9 @@ enum ClipOp {
     ExpireText(OfferId),
 }
 
+/// A target `schedule_dials` may dial, its addresses and expected identity.
+type DialCandidate = (DialTarget, Vec<SocketAddr>, Option<DeviceId>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DialTarget {
     /// A member, at its discovered addresses.
@@ -1116,7 +1119,10 @@ impl State {
         let mut found = self.discovery.as_ref().map(Discovery::subscribe);
         loop {
             self.loop_turns += 1;
-            let due = self.next_dial_due();
+            // One candidate list per turn: nothing changes it before the deadline
+            // fires (any other wake ends this turn and recomputes it).
+            let candidates = self.dial_candidates();
+            let due = self.next_dial_due(&candidates);
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(Msg::Cmd(Cmd::Shutdown(reply))) => {
@@ -1130,7 +1136,7 @@ impl State {
                         return;
                     }
                 },
-                () = sleep_until_due(due) => self.schedule_dials(),
+                () = sleep_until_due(due) => self.start_due_dials(candidates),
                 changed = discovery_changed(&mut found) => {
                     if !changed {
                         found = None; // the daemon stopped
@@ -2552,8 +2558,15 @@ impl State {
     /// Starts the dial attempts that are due: members not connected at their
     /// discovered addresses, and manual addresses not known to be connected.
     fn schedule_dials(&mut self) {
+        let candidates = self.dial_candidates();
+        self.start_due_dials(candidates);
+    }
+
+    /// Starts the due dials among `candidates` (from `dial_candidates`, with no
+    /// state change since).
+    fn start_due_dials(&mut self, candidates: Vec<DialCandidate>) {
         let now = Instant::now();
-        for (target, addrs, expected) in self.dial_candidates() {
+        for (target, addrs, expected) in candidates {
             // A dial started earlier in this pass may now reach the same identity.
             if !self.target_busy(target) && self.take_due(target, now) {
                 self.spawn_dial(target, addrs, expected);
@@ -2563,13 +2576,13 @@ impl State {
 
     /// Earliest instant at which `schedule_dials` has something to do (a backoff
     /// expiring, a manual or discovered peer due); None when nothing is pending.
-    /// Built on the same candidates as `schedule_dials`, so a due instant in the
-    /// past is always taken there (the loop cannot spin on it).
-    fn next_dial_due(&self) -> Option<Instant> {
+    /// Computed over the same `candidates` that `start_due_dials` then gets, so a
+    /// due instant in the past is always taken there (the loop cannot spin on it).
+    fn next_dial_due(&self, candidates: &[DialCandidate]) -> Option<Instant> {
         let now = Instant::now();
-        self.dial_candidates()
-            .into_iter()
-            .filter_map(|(target, _, _)| match self.dials.get(&target) {
+        candidates
+            .iter()
+            .filter_map(|(target, _, _)| match self.dials.get(target) {
                 None => Some(now),
                 Some(st) if st.in_flight => None,
                 Some(st) => Some(st.next),
@@ -2580,7 +2593,7 @@ impl State {
     /// The targets `schedule_dials` may dial, with their addresses and expected
     /// identity: members not connected at their discovered addresses, and manual
     /// addresses not known to be connected (whether due or not).
-    fn dial_candidates(&self) -> Vec<(DialTarget, Vec<SocketAddr>, Option<DeviceId>)> {
+    fn dial_candidates(&self) -> Vec<DialCandidate> {
         let mut out = Vec::new();
         if !self.membership.is_active(&self.me) {
             return out;

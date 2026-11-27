@@ -836,7 +836,8 @@ async fn redial_after_failed_attempts_needs_no_tick() {
     })
     .await
     .expect("two dial attempts expected");
-    // The second attempt times out (5 s); the third is then due 2 s later.
+    // Assumes CONNECT_TIMEOUT 5 s and backoff 1 s doubling (reset at disconnect):
+    // attempt 2 fails 5 s after its first packet, attempt 3 is due 2 s after that.
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     drop(sock);
     // Restarted with no manual peer and no mDNS: b never dials a itself.
