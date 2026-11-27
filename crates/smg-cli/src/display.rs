@@ -29,6 +29,11 @@ const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut 
 
 const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
 
+/// Shown at start-up when another node (the application or another `smg`) holds
+/// the instance lock.
+pub const ALREADY_RUNNING: &str = "Share My Glue est déjà lancé sur cette machine \
+     (application ou autre smg). Utilisez --data-dir pour une seconde instance de test.";
+
 /// Shown at start-up when `config.toml` exists but cannot be read.
 pub const INVALID_CONFIG: &str = "Attention : config.toml est illisible ou mal formé. Les \
      réglages par défaut sont utilisés et le fichier ne sera pas modifié (les adresses ajoutées \
@@ -270,6 +275,15 @@ mod tests {
             connected,
             is_self,
         }
+    }
+
+    #[test]
+    fn already_running_message_is_exact() {
+        assert_eq!(
+            ALREADY_RUNNING,
+            "Share My Glue est déjà lancé sur cette machine (application ou autre smg). \
+             Utilisez --data-dir pour une seconde instance de test."
+        );
     }
 
     #[test]

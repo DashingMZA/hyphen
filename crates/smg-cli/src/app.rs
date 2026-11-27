@@ -13,6 +13,7 @@ use smg_core::clipboard::Clipboard;
 use smg_core::config::Config;
 use smg_core::discovery::DiscoveredPeer;
 use smg_core::identity::DeviceId;
+use smg_core::instance::{InstanceLock, INSTANCE_LOCK_NAME};
 use smg_core::node::{Node, NodeEvent, NodeHandle, NodeOptions};
 use smg_core::store::{default_data_dir, DpapiProtector};
 use tokio::sync::broadcast;
@@ -24,7 +25,8 @@ use crate::command::{
 };
 use crate::display::{
     connect_message, describe_error, describe_event, format_code, format_peers, join_hint,
-    nearby_empty_message, safe_name, stdin_error, HELP, INVALID_CONFIG, RESET_WARNING,
+    nearby_empty_message, safe_name, stdin_error, ALREADY_RUNNING, HELP, INVALID_CONFIG,
+    RESET_WARNING,
 };
 use crate::input::ZeroizingLines;
 
@@ -88,6 +90,24 @@ pub fn run() -> ExitCode {
 }
 
 async fn main_async(args: Args) -> ExitCode {
+    // One node per machine on the default data folder (shared with the tray
+    // application); an explicit --data-dir is a test instance and skips the lock.
+    // Held until the end of this function.
+    let _instance = if args.data_dir.is_none() {
+        match InstanceLock::acquire(INSTANCE_LOCK_NAME) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                eprintln!("{ALREADY_RUNNING}");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("Démarrage impossible : verrou d'instance indisponible ({e}).");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let data_dir = match args.data_dir.map_or_else(default_data_dir, Ok) {
         Ok(d) => d,
         Err(e) => {

@@ -6,6 +6,8 @@ pub mod clipboard;
 pub mod config;
 pub mod discovery;
 pub mod identity;
+#[cfg(windows)]
+pub mod instance;
 pub mod membership;
 pub mod node;
 pub mod pairing;

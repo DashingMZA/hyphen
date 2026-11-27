@@ -1,0 +1,14 @@
+[package]
+name = "smg-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+smg-core = { version = "0.1.0", path = "../smg-core" }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+smg-core = { version = "0.1.0", path = "../smg-core", features = ["test-util"] }
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
