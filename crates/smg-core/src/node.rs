@@ -1873,14 +1873,18 @@ async fn forward_clipboard(
     };
     let mut next = None;
     loop {
-        let mut snapshot = match next.take() {
-            Some(s) => s,
+        // Each snapshot gets its permit as soon as it leaves the channel (no await in
+        // between), so an abort at any point still releases the gate.
+        let (mut snapshot, mut permit) = match next.take() {
+            Some(held) => held,
             None => match snapshots.rx.recv().await {
-                Some(s) => s,
+                Some(s) => {
+                    let permit = ImagePermit::of(&gate, &s);
+                    (s, permit)
+                }
                 None => break,
             },
         };
-        let mut permit = ImagePermit::of(&gate, &snapshot);
         if snapshot.needs_image_normalization() || snapshot.image_deferred {
             while let Ok(newer) = snapshots.rx.try_recv() {
                 // Superseded: its raw image is freed, then the gate.
@@ -1906,9 +1910,12 @@ async fn forward_clipboard(
                     done = &mut job => break Some(done),
                     newer = snapshots.rx.recv(), if open => match newer {
                         Some(newer) => {
+                            // Permit taken before the await: an abort while the
+                            // cancelled job finishes still releases it.
+                            let permit = ImagePermit::of(&gate, &newer);
+                            next = Some((newer, permit));
                             cancel.store(true, Ordering::Relaxed);
                             let _ = (&mut job).await; // soon; the image goes with it
-                            next = Some(newer);
                             break None;
                         }
                         // No more changes: this one is still forwarded.
