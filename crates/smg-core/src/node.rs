@@ -1787,7 +1787,7 @@ async fn forward_clipboard(
     tx: mpsc::UnboundedSender<Msg>,
 ) {
     while let Some(mut snapshot) = snapshots.recv().await {
-        if snapshot.image.is_some() && snapshot.origin.is_none() && !snapshot.markers.any() {
+        if snapshot.needs_image_normalization() {
             let job = tokio::task::spawn_blocking(move || {
                 let result = snapshot.normalize_image();
                 (snapshot, result)

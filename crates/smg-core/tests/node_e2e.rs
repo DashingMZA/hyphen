@@ -1143,6 +1143,11 @@ async fn received_image_survives_text_expiry_and_shutdown() {
 
     // Text and image: the text expires on b, the image stays.
     ca.copy(dib_snapshot(100, Some("t"), &noise_image(4, 4, 1)));
+    eventually(Duration::from_secs(2), || async {
+        let c = cb.current();
+        c.text.as_deref() == Some("t") && c.png.is_some()
+    })
+    .await;
     eventually(Duration::from_secs(1), || async {
         let c = cb.current();
         c.text.is_none() && c.html.is_none() && c.png.is_some()

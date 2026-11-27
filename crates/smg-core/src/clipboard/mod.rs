@@ -220,21 +220,50 @@ pub struct ClipboardSnapshot {
     pub image_oversized: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: makes the next normalizations on this thread panic.
+    static PANIC_IN_NORMALIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl ClipboardSnapshot {
+    /// A raw local image that may be shared (no origin tag, no privacy marker): it
+    /// must be normalized to PNG. Other raw images are only dropped.
+    pub fn needs_image_normalization(&self) -> bool {
+        self.image.is_some() && self.origin.is_none() && !self.markers.any()
+    }
+
     /// Moves `image` into `content.png` via `normalize`. Content tagged with an origin or
     /// carrying privacy markers is never normalized (the raw image is just dropped).
     /// `TooLarge` sets `image_oversized`; other errors drop the image and are returned
-    /// for logging.
+    /// for logging. A panic while normalizing drops only the image (`Invalid`): the
+    /// other parts are still shared.
     pub fn normalize_image(&mut self) -> Result<(), image::ImageError> {
+        let needed = self.needs_image_normalization();
         let Some(raw) = self.image.take() else {
             return Ok(());
         };
-        if self.origin.is_some() || self.markers.any() {
+        if !needed {
             return Ok(());
         }
-        match image::normalize(raw) {
+        // `raw` moves into the closure: a panic drops (and wipes) it while unwinding.
+        let normalized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            #[cfg(test)]
+            if PANIC_IN_NORMALIZE.with(std::cell::Cell::get) {
+                panic!("normalization panic (test hook)");
+            }
+            image::normalize(raw)
+        }))
+        .unwrap_or_else(|_| {
+            tracing::error!("local image normalization panicked; image dropped");
+            Err(image::ImageError::Invalid)
+        });
+        match normalized {
             Ok(png) => {
-                self.content.png = Some(png);
+                // A PNG already there (not expected from the adapter) is wiped first.
+                if let Some(mut old) = self.content.png.replace(png) {
+                    old.zeroize();
+                }
                 Ok(())
             }
             Err(image::ImageError::TooLarge) => {
@@ -362,6 +391,37 @@ mod tests {
         assert!(!is_rtf(b""));
         assert!(!is_rtf(b"{\\rtf1 a\0b}"));
         assert!(!is_rtf(b"{\\rtf1 a}\0"));
+    }
+
+    #[test]
+    fn needs_image_normalization_only_for_unmarked_local_images() {
+        let with_image = || ClipboardSnapshot {
+            image: Some(RawImage::Dib(vec![1, 2, 3])),
+            ..Default::default()
+        };
+        assert!(with_image().needs_image_normalization());
+        assert!(!ClipboardSnapshot::default().needs_image_normalization());
+        let mut tagged = with_image();
+        tagged.origin = Some(OfferId([1; 16]));
+        assert!(!tagged.needs_image_normalization());
+        let mut marked = with_image();
+        marked.markers.cloud_disabled = true;
+        assert!(!marked.needs_image_normalization());
+    }
+
+    #[test]
+    fn panic_during_normalization_drops_only_the_image() {
+        let mut snap = ClipboardSnapshot {
+            content: ClipboardContent::from_text("t"),
+            image: Some(RawImage::Dib(vec![1, 2, 3])),
+            ..Default::default()
+        };
+        PANIC_IN_NORMALIZE.with(|p| p.set(true));
+        let result = snap.normalize_image();
+        PANIC_IN_NORMALIZE.with(|p| p.set(false));
+        assert_eq!(result, Err(image::ImageError::Invalid));
+        assert!(snap.image.is_none() && snap.content.png.is_none());
+        assert_eq!(snap.content.text.as_deref(), Some("t"));
     }
 
     #[test]
