@@ -1,13 +1,15 @@
 //! The commands the settings window invokes: one per `AppCore` method plus
 //! `app_info`. Each returns `Result<T, String>` whose error is a French message.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
+use zeroize::Zeroizing;
 
 use crate::app_core::AppCore;
-use crate::messages::BAD_REQUEST;
+use crate::messages::{BAD_REQUEST, RESTARTING};
 use crate::settings::{
     JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm, SettingsView,
 };
@@ -39,16 +41,51 @@ fn updates_locked() -> bool {
 }
 
 /// Arguments the window sent, read here so that a malformed one is a French
-/// message rather than Tauri's own text.
+/// message rather than Tauri's own text. Only the kind and position of the error
+/// are logged (never the value, which may be a pairing code).
 fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| {
-        tracing::warn!(error = %e, "malformed command arguments");
+        tracing::warn!(
+            category = ?e.classify(),
+            line = e.line(),
+            column = e.column(),
+            "malformed command arguments"
+        );
         BAD_REQUEST.to_string()
     })
 }
 
-/// Restarts the application shortly (it reopens the settings).
+/// Set once a restart is scheduled (managed state): the restart happens once, and
+/// later restart-triggering commands are refused.
+#[derive(Debug, Default)]
+pub struct RestartGuard(AtomicBool);
+
+impl RestartGuard {
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// `true` for the first call only.
+    pub fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// `Err(RESTARTING)` once a restart is scheduled.
+fn refuse_if_restarting(app: &AppHandle) -> Result<(), String> {
+    match app.try_state::<RestartGuard>() {
+        Some(guard) if guard.is_set() => Err(RESTARTING.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Restarts the application shortly (it reopens the settings), once.
 fn restart_soon(app: &AppHandle, core: &AppCore) {
+    if let Some(guard) = app.try_state::<RestartGuard>() {
+        if !guard.claim() {
+            return;
+        }
+    }
     let (app, core) = (app.clone(), core.clone());
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(RESTART_DELAY).await;
@@ -67,6 +104,7 @@ pub async fn save_settings(
     core: State<'_, AppCore>,
     form: serde_json::Value,
 ) -> Result<SaveResult, String> {
+    refuse_if_restarting(&app)?;
     let mut form: SettingsForm = parse(form)?;
     if updates_locked() {
         form.keep_stored_updates(&core.node().config().await);
@@ -98,16 +136,23 @@ pub async fn list_members(core: State<'_, AppCore>) -> Result<Vec<MemberView>, S
 pub async fn set_sharing(
     app: AppHandle,
     core: State<'_, AppCore>,
-    id: String,
-    enabled: bool,
+    id: serde_json::Value,
+    enabled: serde_json::Value,
 ) -> Result<(), String> {
+    let id: String = parse(id)?;
+    let enabled: bool = parse(enabled)?;
     core.set_sharing(&id, enabled).await?;
     tray::refresh(&app, &core).await;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn revoke(app: AppHandle, core: State<'_, AppCore>, id: String) -> Result<(), String> {
+pub async fn revoke(
+    app: AppHandle,
+    core: State<'_, AppCore>,
+    id: serde_json::Value,
+) -> Result<(), String> {
+    let id: String = parse(id)?;
     core.revoke(&id).await?;
     tray::refresh(&app, &core).await;
     Ok(())
@@ -131,9 +176,10 @@ pub async fn join(
     app: AppHandle,
     core: State<'_, AppCore>,
     target: serde_json::Value,
-    code: String,
+    code: serde_json::Value,
 ) -> Result<(), String> {
     let target: JoinTarget = parse(target)?;
+    let code: Zeroizing<String> = Zeroizing::new(parse(code)?);
     core.join(target, &code).await?;
     tray::refresh(&app, &core).await;
     Ok(())
@@ -148,6 +194,7 @@ pub async fn leave_group(app: AppHandle, core: State<'_, AppCore>) -> Result<(),
 
 #[tauri::command]
 pub async fn reset_identity(app: AppHandle, core: State<'_, AppCore>) -> Result<(), String> {
+    refuse_if_restarting(&app)?;
     core.reset_identity().await?;
     tracing::info!("identity reset from the window: restarting");
     restart_soon(&app, &core);
@@ -199,6 +246,15 @@ mod tests {
         assert_eq!(e, BAD_REQUEST);
         let e = parse::<JoinTarget>(serde_json::json!({ "kind": "autre" })).unwrap_err();
         assert_eq!(e, BAD_REQUEST);
+    }
+
+    #[test]
+    fn restart_is_claimed_once() {
+        let g = RestartGuard::default();
+        assert!(!g.is_set());
+        assert!(g.claim());
+        assert!(g.is_set());
+        assert!(!g.claim());
     }
 
     #[test]

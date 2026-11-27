@@ -17,7 +17,7 @@
     revoke: (id) => invoke("revoke", { id }),
     openPairing: () => invoke("open_pairing"),
     nearby: () => invoke("nearby"),
-    // target: { kind: "nearby", index } | { kind: "address", text }
+    // target: { kind: "nearby", index, id } | { kind: "address", text }
     join: (target, code) => invoke("join", { target, code }),
     leaveGroup: () => invoke("leave_group"),
     resetIdentity: () => invoke("reset_identity"),
@@ -428,13 +428,13 @@
       return { kind: "address", text: $("adresse").value.trim() };
     }
     const radio = document.querySelector('input[name="cible"][data-index]:checked');
-    if (radio) return { kind: "nearby", index: Number(radio.dataset.index) };
+    if (radio) return { kind: "nearby", index: Number(radio.dataset.index), id: radio.dataset.machine };
     return null;
   }
 
   function renderNearby(list) {
     // Unchanged list: leave the radios alone (selection and keyboard focus stay).
-    const signature = JSON.stringify(list.map((p) => [p.index, p.name, p.addr]));
+    const signature = JSON.stringify(list.map((p) => [p.index, p.id, p.name, p.addr]));
     if (signature === nearbyShown) return;
     nearbyShown = signature;
     const focused = document.activeElement;
@@ -444,6 +444,7 @@
       const key = JSON.stringify([p.name, p.addr]);
       const radio = el("input", { type: "radio", name: "cible", id, value: "proche" });
       radio.dataset.index = String(p.index);
+      radio.dataset.machine = p.id;
       radio.dataset.key = key;
       radio.checked = key === nearbyKey;
       radio.addEventListener("change", () => { nearbyKey = key; });

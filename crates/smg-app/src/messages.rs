@@ -17,7 +17,9 @@ use crate::settings::display_name;
 
 /// `open_pairing` / `join` refused: a new device name waits for a restart.
 pub const RENAME_PENDING: &str =
-    "Redémarrez share-my-glue pour appliquer le nouveau nom avant d'appairer.";
+    "Redémarrez Share My Glue pour appliquer le nouveau nom avant d'appairer.";
+/// A restart is already under way: later restart-triggering commands are refused.
+pub const RESTARTING: &str = "Share My Glue redémarre…";
 /// A device id that is not (or no longer) another member of the group.
 pub const UNKNOWN_MACHINE: &str = "Machine inconnue.";
 /// `config.toml` was unreadable at start and is still there: never overwritten.
@@ -54,12 +56,6 @@ const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut 
 const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
 const NEW_CODE: &str = "Sur l'autre machine, cliquez sur « Ajouter une machine » pour obtenir \
      un nouveau code.";
-
-/// The save of `config.toml` was refused because the file was invalid at start.
-pub fn is_config_unreadable(error: &NodeError) -> bool {
-    matches!(error, NodeError::Io(e) if e.kind() == io::ErrorKind::InvalidData
-        && e.to_string().contains("config.toml"))
-}
 
 /// `s` with its first character in upper case.
 fn sentence(s: &str) -> String {
@@ -112,34 +108,38 @@ pub fn describe_error(error: &NodeError) -> String {
             TransportError::TimedOut => "Aucune réponse de l'autre machine : vérifiez la règle \
                  de pare-feu et le profil réseau Privé (voir la documentation d'installation)."
                 .to_string(),
-            TransportError::Bind(e) => format!(
-                "Le port réseau est indisponible : une autre application l'utilise peut-être \
-                 ({e})."
-            ),
+            TransportError::Bind(e) => {
+                tracing::warn!(kind = ?e.kind(), "UDP port unavailable");
+                "Le port réseau est indisponible : une autre application l'utilise peut-être."
+                    .to_string()
+            }
             TransportError::UnexpectedPeer | TransportError::NoPeerCertificate => {
                 "Connexion refusée : l'autre machine n'a pas présenté l'identité attendue."
                     .to_string()
             }
-            TransportError::Connect(e) => format!("Connexion impossible ({e})."),
+            TransportError::Connect(_) => {
+                tracing::warn!("connection failed");
+                "Connexion impossible avec l'autre machine.".to_string()
+            }
         },
-        e @ NodeError::Io(_) if e.is_rename_pending() => RENAME_PENDING.to_string(),
-        e if is_config_unreadable(e) => CONFIG_UNREADABLE.to_string(),
-        // Already a complete French message.
+        e if e.is_rename_pending() => RENAME_PENDING.to_string(),
+        e if e.is_config_unreadable() => CONFIG_UNREADABLE.to_string(),
+        e if e.is_stopped() => "Share My Glue est en cours d'arrêt.".to_string(),
+        e if e.is_identity_reset() => "Nouvelle identité créée : Share My Glue doit redémarrer \
+             avant d'appairer cette machine."
+            .to_string(),
+        // A complete French message written for the user.
         NodeError::Io(e) if is_unreadable_identity(e) => sentence(&e.to_string()),
         NodeError::Io(e) => {
-            let text = e.to_string();
-            if text == "node stopped" {
-                "Share My Glue est en cours d'arrêt.".to_string()
-            } else if text.starts_with("identité réinitialisée") {
-                "Nouvelle identité créée : Share My Glue doit redémarrer avant d'appairer cette \
-                 machine."
-                    .to_string()
-            } else {
-                format!("Erreur : {text}")
-            }
+            tracing::warn!(kind = ?e.kind(), "unexpected node error");
+            UNEXPECTED.to_string()
         }
     }
 }
+
+/// Any other failure: details only in the logs.
+pub const UNEXPECTED: &str =
+    "Une erreur inattendue est survenue (le détail est dans les journaux de Share My Glue).";
 
 // ---------------------------------------------------------------------------
 // Notifications (spec §6.7): machine names only, never any clipboard content.
@@ -544,12 +544,37 @@ mod tests {
     }
 
     #[test]
-    fn config_refusal_is_recognized() {
-        let e = NodeError::Io(io::Error::new(
+    fn typed_node_errors_and_fixed_fallbacks() {
+        use smg_core::node::{ConfigUnreadable, IdentityReset, NodeStopped};
+        let io_of = |e: io::Error| NodeError::Io(e);
+        assert_eq!(
+            describe_error(&io_of(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ConfigUnreadable
+            ))),
+            CONFIG_UNREADABLE
+        );
+        // The same English text without the marker is not recognized.
+        let lookalike = io_of(io::Error::new(
             io::ErrorKind::InvalidData,
             "config.toml was invalid when loaded; not overwritten",
         ));
-        assert_eq!(describe_error(&e), CONFIG_UNREADABLE);
-        assert!(!is_config_unreadable(&NodeError::Io(io::Error::other("x"))));
+        assert_eq!(describe_error(&lookalike), UNEXPECTED);
+        assert_eq!(
+            describe_error(&io_of(io::Error::other(NodeStopped))),
+            "Share My Glue est en cours d'arrêt."
+        );
+        assert!(describe_error(&io_of(io::Error::other(IdentityReset)))
+            .starts_with("Nouvelle identité créée"));
+        // Raw texts never reach the window.
+        let secret = "détail-interne";
+        for e in [
+            io_of(io::Error::other(secret)),
+            NodeError::Transport(TransportError::Connect(secret.into())),
+            NodeError::Transport(TransportError::Bind(io::Error::other(secret))),
+        ] {
+            assert!(!describe_error(&e).contains(secret), "{e:?}");
+        }
+        assert!(RENAME_PENDING.contains("Share My Glue"));
     }
 }

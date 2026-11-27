@@ -265,15 +265,75 @@ impl fmt::Display for RenamePending {
 
 impl std::error::Error for RenamePending {}
 
+/// A command reached a node that has stopped. Carried as `NodeError::Io`; see
+/// [`NodeError::is_stopped`].
+#[derive(Debug)]
+pub struct NodeStopped;
+
+impl fmt::Display for NodeStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("node stopped")
+    }
+}
+
+impl std::error::Error for NodeStopped {}
+
+/// `open_pairing` / `join` refused after `reset_identity`: the identity in use is
+/// no longer the stored one until a restart. Carried as `NodeError::Io`; see
+/// [`NodeError::is_identity_reset`].
+#[derive(Debug)]
+pub struct IdentityReset;
+
+impl fmt::Display for IdentityReset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("identité réinitialisée : relancez smg avant d'appairer cette machine")
+    }
+}
+
+impl std::error::Error for IdentityReset {}
+
+/// Settings not saved: `config.toml` was invalid at start and is still there (it is
+/// never overwritten). Carried as `NodeError::Io` (`InvalidData`); see
+/// [`NodeError::is_config_unreadable`].
+#[derive(Debug)]
+pub struct ConfigUnreadable;
+
+impl fmt::Display for ConfigUnreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("config.toml was invalid when loaded; not overwritten")
+    }
+}
+
+impl std::error::Error for ConfigUnreadable {}
+
 impl NodeError {
+    fn io_is<T: std::error::Error + 'static>(&self) -> bool {
+        matches!(self, NodeError::Io(e) if e.get_ref().is_some_and(|r| r.is::<T>()))
+    }
+
     /// Pairing refused until a restart applies the new device name.
     pub fn is_rename_pending(&self) -> bool {
-        matches!(self, NodeError::Io(e) if e.get_ref().is_some_and(|r| r.is::<RenamePending>()))
+        self.io_is::<RenamePending>()
+    }
+
+    /// The node has stopped (shutdown, or its task ended).
+    pub fn is_stopped(&self) -> bool {
+        self.io_is::<NodeStopped>()
+    }
+
+    /// Pairing refused until a restart puts the new identity in use.
+    pub fn is_identity_reset(&self) -> bool {
+        self.io_is::<IdentityReset>()
+    }
+
+    /// Settings refused because `config.toml` was invalid at start.
+    pub fn is_config_unreadable(&self) -> bool {
+        self.io_is::<ConfigUnreadable>()
     }
 }
 
 fn stopped() -> NodeError {
-    NodeError::Io(io::Error::other("node stopped"))
+    NodeError::Io(io::Error::other(NodeStopped))
 }
 
 fn now_ms() -> u64 {
@@ -1586,6 +1646,13 @@ impl State {
     fn commit_config(&mut self, new: Config) -> Result<(), NodeError> {
         if let Err(e) = new.save(&self.data_dir) {
             tracing::warn!(kind = ?e.kind(), "cannot save config.toml: settings not applied");
+            // `save` refuses (InvalidData) only to keep a file that was invalid at load.
+            if new.invalid_on_disk && e.kind() == io::ErrorKind::InvalidData {
+                return Err(NodeError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    ConfigUnreadable,
+                )));
+            }
             return Err(e.into());
         }
         self.use_config(new);
@@ -2453,9 +2520,7 @@ impl State {
     /// After `reset_identity`, the identity in use is no longer the stored one.
     fn check_identity_current(&self) -> Result<(), NodeError> {
         if self.identity_reset {
-            return Err(NodeError::Io(io::Error::other(
-                "identité réinitialisée : relancez smg avant d'appairer cette machine",
-            )));
+            return Err(NodeError::Io(io::Error::other(IdentityReset)));
         }
         Ok(())
     }

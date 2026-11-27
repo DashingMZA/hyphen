@@ -4314,6 +4314,7 @@ dependencies = [
  "tracing-subscriber",
  "windows",
  "windows-registry",
+ "zeroize",
 ]
 
 [[package]]

@@ -164,8 +164,10 @@ fn start_failed_node(message: &str) -> String {
     format!("Share My Glue n'a pas pu démarrer.\n\n{message}")
 }
 
+/// Logs `text` (metadata only: error kinds and messages, never clipboard content)
+/// and shows it.
 fn fail_with(text: &str) -> ExitCode {
-    tracing::error!("start-up failed");
+    tracing::error!(reason = text, "start-up failed");
     message_box(text, true);
     ExitCode::FAILURE
 }
@@ -286,6 +288,7 @@ pub fn run(args: Args) -> ExitCode {
         .manage(args)
         .manage(DataDir(data_dir.clone()))
         .manage(owns_autostart)
+        .manage(commands::RestartGuard::default())
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(commands::handler())
         .setup(move |app| {
@@ -339,7 +342,11 @@ fn setup(
         bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         port_override: None,
     }))
-    .map_err(|e| start_failed_node(&describe_error(&e)))?;
+    .map_err(|e| {
+        // The window wording hides details: the cause goes to the logs.
+        tracing::error!(error = %e, "node start failed");
+        start_failed_node(&describe_error(&e))
+    })?;
     app.manage(core.clone());
     let autostart = tauri::async_runtime::block_on(core.node().config()).autostart;
     // Never fatal: a failure is logged.

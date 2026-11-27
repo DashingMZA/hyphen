@@ -196,19 +196,21 @@ pub fn apply_form(
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
         .collect();
-    for (i, app) in apps.iter().enumerate() {
-        if !valid_app(app) {
-            errors.push(field_error(
-                "excludedApps",
-                format!(
-                    "Exclusion n° {} : nom de programme attendu, par exemple KeePass.exe.",
-                    i + 1
-                ),
-            ));
-        }
-    }
+    // The cap first: an oversized list is one error, never one per entry.
     if apps.len() > MAX_EXCLUDED_APPS {
         errors.push(field_error("excludedApps", TOO_MANY_APPS));
+    } else {
+        for (i, app) in apps.iter().enumerate() {
+            if !valid_app(app) {
+                errors.push(field_error(
+                    "excludedApps",
+                    format!(
+                        "Exclusion n° {} : nom de programme attendu, par exemple KeePass.exe.",
+                        i + 1
+                    ),
+                ));
+            }
+        }
     }
     new.excluded_apps = apps;
 
@@ -314,6 +316,8 @@ pub fn spaced_code(code: &str) -> String {
 pub struct NearbyView {
     /// Position in the node's `discovered()` list.
     pub index: usize,
+    /// Lowercase hex device id it announces (sent back with `index` to join).
+    pub id: String,
     pub name: String,
     pub addr: String,
 }
@@ -321,8 +325,14 @@ pub struct NearbyView {
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum JoinTarget {
-    Nearby { index: usize },
-    Address { text: String },
+    /// `id` must still be the machine at `index` in the current list.
+    Nearby {
+        index: usize,
+        id: String,
+    },
+    Address {
+        text: String,
+    },
 }
 
 fn valid_host(host: &str) -> bool {
@@ -610,8 +620,17 @@ mod tests {
 
     #[test]
     fn wire_shapes() {
-        let t: JoinTarget = serde_json::from_str(r#"{"kind":"nearby","index":2}"#).unwrap();
-        assert_eq!(t, JoinTarget::Nearby { index: 2 });
+        let t: JoinTarget =
+            serde_json::from_str(r#"{"kind":"nearby","index":2,"id":"ab"}"#).unwrap();
+        assert_eq!(
+            t,
+            JoinTarget::Nearby {
+                index: 2,
+                id: "ab".into()
+            }
+        );
+        // The id is required.
+        assert!(serde_json::from_str::<JoinTarget>(r#"{"kind":"nearby","index":2}"#).is_err());
         let t: JoinTarget = serde_json::from_str(r#"{"kind":"address","text":"pc"}"#).unwrap();
         assert_eq!(t, JoinTarget::Address { text: "pc".into() });
         let v = settings_view(&Config::default(), true, false);

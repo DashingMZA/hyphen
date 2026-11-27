@@ -327,3 +327,30 @@ fn every_input_has_a_label() {
         );
     }
 }
+
+/// The identifiers in `generate_handler![…]` of `shell/commands.rs`, in order.
+fn handler_identifiers(src: &str) -> Vec<String> {
+    let start = src
+        .find("generate_handler![")
+        .expect("generate_handler! not found")
+        + "generate_handler![".len();
+    let end = start
+        + src[start..]
+            .find(']')
+            .expect("unterminated generate_handler!");
+    src[start..end]
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[test]
+fn registered_handler_is_the_command_list() {
+    let src = read("src/shell/commands.rs");
+    assert_eq!(handler_identifiers(&src), COMMANDS);
+    assert_eq!(
+        handler_identifiers("x generate_handler![a,\n b , c,\n] y"),
+        ["a", "b", "c"]
+    );
+}

@@ -16,8 +16,8 @@ use smg_core::store::Protector;
 use tokio::sync::Mutex;
 
 use crate::messages::{
-    describe_error, is_config_unreadable, BAD_ADDRESS, NEARBY_GONE, RENAME_IN_GROUP,
-    RESTART_FOR_NAME, RESTART_FOR_PORT, UNKNOWN_HOST, UNKNOWN_MACHINE,
+    describe_error, BAD_ADDRESS, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME, RESTART_FOR_PORT,
+    UNKNOWN_HOST, UNKNOWN_MACHINE,
 };
 use crate::settings::{
     apply_form, display_name, member_views, parse_address, settings_view, spaced_code, FieldError,
@@ -190,8 +190,8 @@ impl AppCore {
                 message: None,
             },
             Err(e) => {
-                tracing::warn!(error = %e, "settings not saved");
-                let message = if is_config_unreadable(&e) {
+                tracing::warn!("settings not saved");
+                let message = if e.is_config_unreadable() {
                     describe_error(&e)
                 } else {
                     format!("Réglages non enregistrés. {}", describe_error(&e))
@@ -257,6 +257,7 @@ impl AppCore {
                 let addr = preferred(&peer.addrs)?;
                 Some(NearbyView {
                     index,
+                    id: peer.id.to_hex(),
                     name: display_name(&peer.name, &peer.id.short()),
                     addr: addr.to_string(),
                 })
@@ -267,10 +268,13 @@ impl AppCore {
     /// Joins the group of `target` with `code` (six digits, spaces allowed).
     pub async fn join(&self, target: JoinTarget, code: &str) -> Result<(), String> {
         let addr = match target {
-            JoinTarget::Nearby { index } => {
+            // The list may have changed since it was shown: the machine at `index`
+            // must still be the one chosen.
+            JoinTarget::Nearby { index, id } => {
                 let peers = self.shared.node.discovered().await;
                 peers
                     .get(index)
+                    .filter(|p| p.id.to_hex().eq_ignore_ascii_case(id.trim()))
                     .and_then(|p| preferred(&p.addrs))
                     .ok_or_else(|| NEARBY_GONE.to_string())?
             }

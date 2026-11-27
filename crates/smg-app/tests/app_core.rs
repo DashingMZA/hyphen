@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smg_app::app_core::{AppCore, AppOptions};
+use smg_app::messages::NEARBY_GONE;
 use smg_app::settings::{JoinTarget, SettingsForm};
 use smg_core::clipboard::fake::FakeClipboard;
 use smg_core::config::Config;
@@ -172,10 +173,17 @@ async fn pairing_and_join_through_app_core() {
         .unwrap_err()
         .starts_with("Adresse invalide"));
     assert!(c.nearby().await.is_empty());
-    assert!(c
-        .join(JoinTarget::Nearby { index: 0 }, "123456")
-        .await
-        .is_err());
+    assert_eq!(
+        c.join(
+            JoinTarget::Nearby {
+                index: 0,
+                id: a.node().device_id().to_hex()
+            },
+            "123456"
+        )
+        .await,
+        Err(NEARBY_GONE.to_string())
+    );
 
     for core in [a, b, c] {
         core.shutdown().await;
@@ -241,7 +249,7 @@ async fn rename_is_refused_in_a_group_and_blocks_pairing_until_restart() {
     assert!(r.restart);
     assert_eq!(
         b.open_pairing().await.unwrap_err(),
-        "Redémarrez share-my-glue pour appliquer le nouveau nom avant d'appairer."
+        "Redémarrez Share My Glue pour appliquer le nouveau nom avant d'appairer."
     );
 
     // In a group: the name is read-only and a change is a field error.
