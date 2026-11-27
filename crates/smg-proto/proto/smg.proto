@@ -31,5 +31,6 @@ message PairStart { bytes spake = 1; string device_name = 2; }
 message PairReply { bytes spake = 1; }
 message PairConfirm { bytes confirm = 1; }
 // `reason` (when `ok` is false): 0 = wrong code or generic, 1 = revoked, 2 = group full,
-// 3 = window closed or expired, 4 = too many attempts.
+// 3 = window closed or expired, 4 = too many attempts, 5 = internal error on the member
+// (additive: older joiners read an unknown value as a wrong code).
 message PairResult { bool ok = 1; bytes confirm = 2; repeated SignedEntry entries = 3; uint32 reason = 4; }

@@ -287,7 +287,41 @@ impl Membership {
     }
 
     pub fn merge(&mut self, entries: Vec<SignedEntry>) -> MergeOutcome {
-        let checked: Vec<Checked> = entries.iter().filter_map(check).collect();
+        // Entries already stored (identical payload, signer and signature) are
+        // skipped before their signature check: peers resend their full log on
+        // every connection, so only new entries cost a verification.
+        let checked: Vec<Checked> = {
+            let mut known: BTreeSet<(&[u8], &[u8], &[u8])> = self
+                .entries
+                .keys()
+                .map(|k| {
+                    (
+                        k.signature.as_slice(),
+                        k.payload.as_slice(),
+                        &k.signer.0[..],
+                    )
+                })
+                .collect();
+            if let Some(g) = &self.group {
+                let k = &g.genesis;
+                known.insert((
+                    k.signature.as_slice(),
+                    k.payload.as_slice(),
+                    &k.signer.0[..],
+                ));
+            }
+            entries
+                .iter()
+                .filter(|e| {
+                    !known.contains(&(
+                        e.signature.as_slice(),
+                        e.payload.as_slice(),
+                        e.signer.as_slice(),
+                    ))
+                })
+                .filter_map(check)
+                .collect()
+        };
         if self.group.is_none() {
             // The group is defined by the smallest valid Genesis by full entry key
             // (created_ms, payload, signer, signature): a total order, so the choice
@@ -1239,6 +1273,22 @@ mod tests {
         assert!(!kept_ms.contains(&(10 + unknown_dropped as u64 - 1)));
         assert!(kept_ms.contains(&(10 + unknown_dropped as u64)));
         assert_eq!(active_set(&forward), BTreeSet::from([a.device_id()]));
+    }
+
+    #[test]
+    fn known_entries_are_skipped_but_forged_copies_still_refused() {
+        let (a, b, ..) = ids();
+        let mut m = Membership::create_group(&a, "pc-a", 1);
+        let g = m.group_id().unwrap();
+        m.merge(vec![add_e(&a, &g, 2, &b)]);
+        let log = m.entries();
+        assert_eq!(m.merge(log.clone()), MergeOutcome::default());
+        assert_eq!(m.entries(), log);
+        // Same payload and signer, another (invalid) signature: not "known".
+        let mut forged = log[1].clone();
+        forged.signature[0] ^= 1;
+        m.merge(vec![forged]);
+        assert_eq!(m.entries(), log);
     }
 
     #[test]

@@ -18,6 +18,15 @@
 //! connections to the same peer are established, the one dialed by the smaller
 //! device id is kept on both sides.
 //!
+//! Cost on the central task: the log presented by a peer we do not know (up to
+//! 1 MiB of entries to verify) is merged on the blocking pool, at most
+//! `MAX_PRESENTING` at a time. A member's log is merged here: entries we already
+//! store are skipped before any signature check, so only new entries (a join, a
+//! revocation) are verified. Saving the log (a few KiB, one `fsync`) stays here
+//! too, deliberately: it happens only when a merge changed the log, and doing it
+//! in order on this task means a stale save can never land after a newer one,
+//! and user commands (pairing, revoke) can report a failed save.
+//!
 //! Logs carry metadata only (peer ids, sizes, error kinds), never clipboard text,
 //! pairing material or `Debug` of `Pair*` messages.
 
@@ -68,6 +77,12 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest presented log accepted from a peer we do not know, checked before reading.
 const MAX_PRESENTATION_BYTES: usize = 1024 * 1024;
+/// Most connections of peers we do not know (yet) at once: awaiting their
+/// presentation or having it verified. Past it, new ones are closed at once with
+/// `CLOSE_NOT_MEMBER` (they retry later).
+const MAX_PRESENTING: usize = 4;
+/// Frames buffered per connection while its presentation is verified.
+const MAX_EARLY_FRAMES: usize = 8;
 /// How long the final frame may take to reach a peer before a deliberate close;
 /// past it the connection is force-closed whatever the writer is doing.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -329,6 +344,8 @@ impl Node {
             tasks,
             next_gen: 0,
             pending: HashMap::new(),
+            verifying: HashMap::new(),
+            early_frames: HashMap::new(),
             peers: HashMap::new(),
             standby: HashMap::new(),
             window: None,
@@ -362,10 +379,19 @@ struct Inner {
     central: Mutex<Option<JoinHandle<()>>>,
 }
 
+impl Drop for Inner {
+    /// The last handle is gone: ask the central task to stop (without waiting).
+    /// After [`NodeHandle::shutdown`] the channel is closed and this does nothing.
+    fn drop(&mut self) {
+        let (reply, _) = oneshot::channel();
+        let _ = self.tx.send(Msg::Cmd(Cmd::Shutdown(reply)));
+    }
+}
+
 /// Handle on a running node. Cheap to clone.
 ///
-/// Call [`NodeHandle::shutdown`] to stop the node: dropping every handle does
-/// not stop it (its tasks keep running until the Tokio runtime ends).
+/// Call [`NodeHandle::shutdown`] to stop the node and wait for it. Dropping the
+/// last handle also stops it, in the background (the same shutdown, not awaited).
 #[derive(Clone)]
 pub struct NodeHandle {
     inner: Arc<Inner>,
@@ -526,6 +552,12 @@ enum Msg {
         window_gen: u64,
         paired: bool,
     },
+    /// A presented log merged off the central task (`None` if that task failed):
+    /// the base entries it was merged into, and the result.
+    Presented {
+        gen: u64,
+        checked: Option<(Vec<SignedEntry>, Membership)>,
+    },
     JoinDone {
         addr: SocketAddr,
         result: Result<Vec<SignedEntry>, NodeError>,
@@ -638,6 +670,12 @@ struct State {
     next_gen: u64,
     /// Authenticated member connections waiting for the peer's `Hello`, by generation.
     pending: HashMap<u64, ConnInfo>,
+    /// Unknown peers whose presented log is being verified off this task, by
+    /// generation (see [`State::on_presentation`]).
+    verifying: HashMap<u64, ConnInfo>,
+    /// Frames that arrived on a connection while its presentation was verified,
+    /// replayed once it is accepted (bounded by `MAX_EARLY_FRAMES`).
+    early_frames: HashMap<u64, Vec<Envelope>>,
     /// Established connections in use, one per peer.
     peers: HashMap<DeviceId, ConnInfo>,
     /// Older established connections the peer dialed as well, kept open until
@@ -746,6 +784,7 @@ impl State {
                 window_gen,
                 paired,
             } => self.on_pair_done(window, window_gen, paired),
+            Msg::Presented { gen, checked } => self.on_presented(gen, checked),
             Msg::JoinDone {
                 addr,
                 result,
@@ -794,7 +833,8 @@ impl State {
             Cmd::ConnectionCount(peer, reply) => {
                 let count = self.peers.get(&peer).map_or(0, |_| 1)
                     + self.standby.values().filter(|c| c.peer == peer).count()
-                    + self.pending.values().filter(|c| c.peer == peer).count();
+                    + self.pending.values().filter(|c| c.peer == peer).count()
+                    + self.verifying.values().filter(|c| c.peer == peer).count();
                 let _ = reply.send(count);
             }
             // Handled by `run`.
@@ -1076,11 +1116,44 @@ impl State {
     /// group, makes the peer active and keeps every member active today. Nothing
     /// has been sent to the peer before this check; on success our log and
     /// `Hello` are queued.
-    fn on_presentation(&mut self, mut info: ConnInfo, entries: Vec<SignedEntry>) {
-        let peer = info.peer;
+    ///
+    /// The merge (one signature check per unknown entry, up to 1 MiB of them) runs
+    /// on the blocking pool, not on this task; [`State::on_presented`] decides.
+    fn on_presentation(&mut self, info: ConnInfo, entries: Vec<SignedEntry>) {
+        let gen = info.gen;
+        self.verifying.insert(gen, info);
         let mut candidate = self.membership.clone();
-        let before = candidate.entries().len();
-        let outcome = candidate.merge(entries);
+        let tx = self.msg_tx.clone();
+        self.tasks.spawn(async move {
+            let checked = tokio::task::spawn_blocking(move || {
+                let base = candidate.entries();
+                candidate.merge(entries);
+                (base, candidate)
+            })
+            .await
+            .ok();
+            let _ = tx.send(Msg::Presented { gen, checked });
+        });
+    }
+
+    /// Verdict on a presented log merged off this task into a copy of the log as
+    /// it was (`base`). If our log changed meanwhile, its current entries are
+    /// merged into the candidate too (only the new ones need a signature check).
+    fn on_presented(&mut self, gen: u64, checked: Option<(Vec<SignedEntry>, Membership)>) {
+        let Some(mut info) = self.verifying.remove(&gen) else {
+            return; // Closed meanwhile.
+        };
+        let early = self.early_frames.remove(&gen).unwrap_or_default();
+        let peer = info.peer;
+        let Some((base, mut candidate)) = checked else {
+            tracing::warn!(peer = %peer.short(), "presentation check failed");
+            info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        };
+        let current = self.membership.entries();
+        if base != current {
+            candidate.merge(current.clone());
+        }
         let accepted = candidate.group_id().is_some()
             && candidate.group_id() == self.membership.group_id()
             && candidate.is_active(&peer)
@@ -1095,7 +1168,16 @@ impl State {
             return;
         }
         tracing::info!(peer = %peer.short(), "peer presented a log admitting it");
-        let changed = candidate.entries().len() != before;
+        let changed = candidate.entries() != current;
+        // Every current member stays active: only joins can result.
+        let outcome = MergeOutcome {
+            joined: candidate
+                .active_members()
+                .into_iter()
+                .filter(|m| !self.membership.is_active(&m.id))
+                .collect(),
+            revoked: Vec::new(),
+        };
         self.membership = candidate;
         if changed {
             self.after_merge(peer, outcome);
@@ -1107,6 +1189,10 @@ impl State {
             return;
         }
         self.pending.insert(info.gen, info);
+        // Frames the peer sent meanwhile (typically its `Hello`), in order.
+        for env in early {
+            self.on_frame(peer, gen, env);
+        }
     }
 
     /// Saves the log and reacts to a merge that changed it: events, revocations,
@@ -1208,6 +1294,11 @@ impl State {
         });
     }
 
+    /// Connections of unknown peers awaiting their presentation or its verdict.
+    fn presenting(&self) -> usize {
+        self.pending.values().filter(|c| !c.authorized).count() + self.verifying.len()
+    }
+
     /// Registers an authenticated connection and starts its I/O task. A member
     /// gets our log then our `Hello` at once; a peer we do not know gets nothing
     /// until its presented log is accepted (see [`State::on_presentation`]).
@@ -1218,11 +1309,18 @@ impl State {
         initiator: DeviceId,
         dial: Option<DialTarget>,
     ) {
+        let authorized = self.membership.is_active(&peer);
+        // Incoming connections of unknown peers cost a verification each: bounded.
+        // (Our own dials are bounded by the dial schedule.)
+        if !authorized && dial.is_none() && self.presenting() >= MAX_PRESENTING {
+            tracing::debug!(peer = %peer.short(), "too many unknown peers presenting; refused");
+            conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
         let gen = self.next_gen;
         self.next_gen += 1;
         let (tx, rx) = mpsc::channel(OUT_CAPACITY);
         let (close_tx, close_rx) = oneshot::channel();
-        let authorized = self.membership.is_active(&peer);
         if authorized {
             let _ = tx.try_send(self.sync_envelope());
             let _ = tx.try_send(self.hello());
@@ -1251,6 +1349,17 @@ impl State {
     }
 
     fn on_frame(&mut self, peer: DeviceId, gen: u64, env: Envelope) {
+        if self.verifying.contains_key(&gen) {
+            let early = self.early_frames.entry(gen).or_default();
+            if early.len() < MAX_EARLY_FRAMES {
+                early.push(env);
+            } else if let Some(info) = self.verifying.remove(&gen) {
+                tracing::debug!(peer = %peer.short(), "too many frames before acceptance");
+                self.early_frames.remove(&gen);
+                info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            }
+            return;
+        }
         if let Some(info) = self.pending.get(&gen) {
             if !info.authorized {
                 let Some(info) = self.pending.remove(&gen) else {
@@ -1353,7 +1462,11 @@ impl State {
     }
 
     fn on_conn_closed(&mut self, peer: DeviceId, gen: u64) {
-        if self.pending.remove(&gen).is_some() || self.standby.remove(&gen).is_some() {
+        self.early_frames.remove(&gen);
+        if self.pending.remove(&gen).is_some()
+            || self.standby.remove(&gen).is_some()
+            || self.verifying.remove(&gen).is_some()
+        {
             return;
         }
         if self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
@@ -1368,7 +1481,7 @@ impl State {
     /// before closing with `code` (queued offers are dropped, and the close is
     /// forced after `FLUSH_TIMEOUT`); the others are closed at once.
     fn drop_peer_flushed(&mut self, peer: DeviceId, last: &Envelope, code: u32) {
-        for map in [&mut self.pending, &mut self.standby] {
+        for map in [&mut self.pending, &mut self.standby, &mut self.verifying] {
             map.retain(|_, c| {
                 if c.peer == peer {
                     c.conn.close(code.into(), b"");
@@ -1383,9 +1496,15 @@ impl State {
     }
 
     fn close_all(&mut self, code: u32) {
-        for (_, c) in self.pending.drain().chain(self.standby.drain()) {
+        for (_, c) in self
+            .pending
+            .drain()
+            .chain(self.standby.drain())
+            .chain(self.verifying.drain())
+        {
             c.conn.close(code.into(), b"");
         }
+        self.early_frames.clear();
         let peers: Vec<_> = self.peers.drain().collect();
         for (id, c) in peers {
             c.conn.close(code.into(), b"");
@@ -1457,6 +1576,7 @@ impl State {
             |t: &DialTarget| *t != target && self.dials.get(t).is_some_and(|st| st.in_flight);
         self.peers.contains_key(&id)
             || self.pending.values().any(|c| c.peer == id)
+            || self.verifying.values().any(|c| c.peer == id)
             || in_flight(&DialTarget::Member(id))
             || self
                 .manual_ids
@@ -1809,7 +1929,8 @@ async fn host_pairing(
             let reason = match e {
                 NodeError::Membership(MembershipError::Revoked) => PairError::Revoked,
                 NodeError::Membership(MembershipError::GroupFull) => PairError::GroupFull,
-                _ => PairError::Protocol,
+                // The code was right: anything else (disk error...) is ours.
+                _ => PairError::Internal,
             };
             let _ = pairing::host_refuse(&mut send, reason).await;
             Err(reason)

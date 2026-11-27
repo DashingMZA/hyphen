@@ -274,6 +274,35 @@ async fn stranger_is_rejected_before_any_data() {
 }
 
 #[tokio::test]
+async fn excess_unauthorized_connections_are_closed_at_once() {
+    let (a, _ca, _da) = spawn("a").await;
+    a.open_pairing().await.unwrap(); // a group: unknown peers may present
+    let stranger = Transport::bind(&Identity::generate("x"), localhost()).unwrap();
+    // Four strangers that never present hold every presentation slot...
+    let mut silent = Vec::new();
+    for _ in 0..4 {
+        let (conn, _) = stranger
+            .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
+            .await
+            .unwrap();
+        silent.push(conn);
+    }
+    // ...so a fifth is closed right away, not after the 5 s presentation delay.
+    let started = Instant::now();
+    let (conn, _) = stranger
+        .connect(a.local_addr(), Alpn::Sync, Some(a.device_id()))
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("fifth unauthorized connection kept open");
+    assert_eq!(close_code(err), CLOSE_NOT_MEMBER);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    // The four silent ones are still open (until their own delay ends).
+    assert!(silent.iter().all(|c| c.close_reason().is_none()));
+}
+
+#[tokio::test]
 async fn stranger_presenting_foreign_log_is_rejected() {
     let (a, _ca, _da) = spawn("a").await;
     let (b, _cb, _db) = spawn("b").await;
@@ -469,13 +498,15 @@ async fn revocation_closes_a_peer_that_stops_reading() {
     smg_proto::write_frame(&mut send, &hello).await.unwrap();
     eventually(Duration::from_secs(3), || connected_to(&a, c_id)).await;
     // 20 MiB of offers exceed what QUIC buffers for a peer that does not read:
-    // a's writer to c stalls (b, which reads, gets them all).
-    let last = "t".repeat(1024 * 1024);
+    // a's writer to c stalls (b, which reads, receives them).
     for i in 0..20u8 {
         ca.copy_text(&char::from(b'a' + i).to_string().repeat(1024 * 1024));
     }
+    // Revoke as soon as the offers are flowing (b has a few), not once b has all
+    // of them: on a slow machine that could take longer than the 5 s write
+    // timeout, and c would then be closed as slow before being revoked.
     eventually(Duration::from_secs(10), || async {
-        cb.current_text().as_deref() == Some(last.as_str())
+        cb.remote_writes() >= 3
     })
     .await;
     a.revoke(c_id).await.unwrap();
@@ -722,6 +753,28 @@ async fn unreadable_identity_of_a_group_member_fails_start() {
 }
 
 #[tokio::test]
+async fn dropping_every_handle_stops_the_node() {
+    let (a, _ca, _da) = spawn("a").await;
+    let mut events = a.events();
+    let b = a.clone();
+    drop(a);
+    drop(b);
+    // The central task ends and drops the last event sender.
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Err(broadcast::error::RecvError::Closed) = events.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "node still running after its handles were dropped"
+    );
+}
+
+#[tokio::test]
 async fn deleted_identity_of_a_group_member_fails_start() {
     let (a, _ca, da) = spawn("a").await;
     a.open_pairing().await.unwrap(); // creates the group: membership.pb exists
@@ -774,6 +827,24 @@ async fn pairing_a_revoked_machine_reports_revoked_then_reset_identity_rejoins()
     assert_eq!(c.device_id(), new_id);
     pair(&a, &c).await;
     eventually(Duration::from_secs(3), || connected_to(&a, new_id)).await;
+}
+
+#[tokio::test]
+async fn disk_error_on_the_host_is_reported_as_internal_not_wrong_code() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    let code = a.open_pairing().await.unwrap();
+    // The host can no longer save its log: a directory now sits where it goes.
+    let log = da.path().join("membership.pb");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let r = b.join(a.local_addr(), code.as_str()).await;
+    assert!(
+        matches!(r, Err(NodeError::Pair(PairError::Internal))),
+        "{r:?}"
+    );
+    assert!(b.members().await.is_empty());
+    assert_eq!(a.members().await.len(), 1, "b was not added on the host");
 }
 
 #[tokio::test]

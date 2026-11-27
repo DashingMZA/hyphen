@@ -9,7 +9,7 @@
 //! 3. N → M: `PairConfirm { confirm = HMAC-SHA256(K, "smg-pair/1 confirm A") }`
 //! 4. M → N: `PairResult { ok, confirm = HMAC-SHA256(K, "smg-pair/1 confirm B"), entries }`
 //!    (a refusal is `ok: false` with a `reason`: wrong code, revoked, group full,
-//!    window closed or expired, too many attempts)
+//!    window closed or expired, too many attempts, internal error on the member)
 //!
 //! The member never sends anything keyed with K before it has verified N's
 //! confirmation, so a wrong guess gives an attacker no offline oracle; each wrong
@@ -137,6 +137,9 @@ pub enum PairError {
     Revoked,
     /// The member refused: the group already has its maximum number of machines.
     GroupFull,
+    /// The member accepted the code but failed on its side (e.g. cannot save its
+    /// log): not a wrong code.
+    Internal,
 }
 
 impl fmt::Display for PairError {
@@ -149,6 +152,7 @@ impl fmt::Display for PairError {
             PairError::Io => "pairing connection error",
             PairError::Revoked => "this machine was revoked from the group",
             PairError::GroupFull => "the group is full",
+            PairError::Internal => "internal error on the host machine",
         })
     }
 }
@@ -159,6 +163,9 @@ pub const REASON_REVOKED: u32 = 1;
 pub const REASON_GROUP_FULL: u32 = 2;
 pub const REASON_WINDOW_CLOSED: u32 = 3;
 pub const REASON_TOO_MANY_ATTEMPTS: u32 = 4;
+/// The member failed on its side after a correct code (additive value: older
+/// joiners read it as a wrong code).
+pub const REASON_INTERNAL: u32 = 5;
 
 /// Reason code sent for a refusal caused by `e` (wrong code and anything else: generic).
 pub fn reason_of(e: PairError) -> u32 {
@@ -167,6 +174,7 @@ pub fn reason_of(e: PairError) -> u32 {
         PairError::GroupFull => REASON_GROUP_FULL,
         PairError::Expired => REASON_WINDOW_CLOSED,
         PairError::TooManyAttempts => REASON_TOO_MANY_ATTEMPTS,
+        PairError::Internal => REASON_INTERNAL,
         PairError::WrongCode | PairError::Protocol | PairError::Io => REASON_GENERIC,
     }
 }
@@ -180,6 +188,7 @@ pub fn error_of_reason(reason: u32) -> PairError {
         REASON_GROUP_FULL => PairError::GroupFull,
         REASON_WINDOW_CLOSED => PairError::Expired,
         REASON_TOO_MANY_ATTEMPTS => PairError::TooManyAttempts,
+        REASON_INTERNAL => PairError::Internal,
         _ => PairError::WrongCode,
     }
 }
@@ -677,11 +686,13 @@ mod tests {
             PairError::GroupFull,
             PairError::Expired,
             PairError::TooManyAttempts,
+            PairError::Internal,
         ] {
             assert_eq!(error_of_reason(reason_of(e)), e);
         }
         assert_eq!(reason_of(PairError::Io), REASON_GENERIC);
         assert_eq!(error_of_reason(999), PairError::WrongCode);
+        assert_eq!(reason_of(PairError::Internal), 5);
     }
 
     #[tokio::test]

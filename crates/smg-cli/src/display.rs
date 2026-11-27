@@ -116,6 +116,11 @@ pub fn describe_error(error: &NodeError) -> String {
             }
             PairError::Protocol => "Appairage échoué : réponse inattendue.".to_string(),
             PairError::Io => "Appairage échoué : connexion impossible ou interrompue.".to_string(),
+            PairError::Internal => {
+                "Appairage échoué : erreur interne sur la machine hôte (le code était correct). \
+                 Consultez ses journaux, puis demandez un nouveau code avec `add`."
+                    .to_string()
+            }
         },
         NodeError::Transport(e) => format!("Erreur réseau : {e}"),
         // Already a complete French message.
@@ -208,6 +213,12 @@ mod tests {
         assert!(full.contains("complet"));
         assert_eq!(describe_error(&NodeError::Pair(PairError::GroupFull)), full);
         assert!(describe_error(&NodeError::Pair(PairError::Expired)).contains("`add`"));
+        let internal = describe_error(&NodeError::Pair(PairError::Internal));
+        assert!(
+            internal.contains("erreur interne sur la machine hôte"),
+            "{internal}"
+        );
+        assert!(!internal.contains("code incorrect"), "{internal}");
     }
 
     #[test]
