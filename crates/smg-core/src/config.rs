@@ -27,6 +27,8 @@ pub const MAX_FILE_CAP_MIB: u32 = 50;
 pub const MAX_EXCLUDED_APPS: usize = 100;
 /// Longest excluded-application entry kept, in characters.
 pub const MAX_EXCLUDED_APP_LEN: usize = 260;
+/// Most `disabled_peers` entries kept.
+pub const MAX_DISABLED_PEERS: usize = 1000;
 
 /// The host name (`COMPUTERNAME`), or `"machine"` if it is unset or blank.
 pub fn default_device_name() -> String {
@@ -121,8 +123,9 @@ impl Default for Config {
 impl Config {
     /// Loads `config.toml` from `dir`. A missing, unreadable or invalid file yields the
     /// defaults; the file is never modified. An existing but unusable file sets
-    /// [`Config::invalid_on_disk`]. Out-of-range expiry is clamped to 10..=600 s; a
-    /// blank `device_name` becomes [`default_device_name`] and port 0 the default port.
+    /// [`Config::invalid_on_disk`]. The result always goes through
+    /// [`Config::normalized`], which lists the rules applied (clamps, blank name, port 0,
+    /// excluded apps, disabled peers).
     pub fn load(dir: &Path) -> Self {
         let config = match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
@@ -170,6 +173,7 @@ impl Config {
             .filter_map(|p| DeviceId::from_hex(p.trim()))
             .map(|id| id.to_hex())
             .filter(|h| seen.insert(h.clone()))
+            .take(MAX_DISABLED_PEERS)
             .collect();
         self
     }
@@ -184,14 +188,14 @@ impl Config {
         let hex = id.to_hex();
         self.disabled_peers
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(&hex))
+            .any(|p| p.trim().eq_ignore_ascii_case(&hex))
     }
 
     /// The valid ids in `disabled_peers`.
     pub fn disabled_peer_ids(&self) -> HashSet<DeviceId> {
         self.disabled_peers
             .iter()
-            .filter_map(|p| DeviceId::from_hex(p))
+            .filter_map(|p| DeviceId::from_hex(p.trim()))
             .collect()
     }
 
@@ -504,6 +508,77 @@ mod tests {
         assert!(c.sharing_disabled(&a));
         assert!(!c.sharing_disabled(&b));
         assert_eq!(c.disabled_peer_ids(), HashSet::from([a]));
+    }
+
+    #[test]
+    fn disabled_peers_are_capped_after_dedup() {
+        let ids = |n: usize| -> Vec<String> {
+            (0..n)
+                .map(|i| {
+                    let mut b = [0u8; 32];
+                    b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    DeviceId(b).to_hex()
+                })
+                .collect()
+        };
+        let mut peers = ids(1500);
+        // Duplicates of the first entries do not eat into the cap.
+        peers.splice(0..0, ids(10));
+        let c = Config {
+            disabled_peers: peers,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(c.disabled_peers.len(), MAX_DISABLED_PEERS);
+        assert_eq!(c.disabled_peers, ids(MAX_DISABLED_PEERS));
+    }
+
+    #[test]
+    fn disabled_peer_ids_trims_like_normalized() {
+        let a = id(7);
+        let c = Config {
+            disabled_peers: vec![format!(" {} ", a.to_hex().to_uppercase())],
+            ..Config::default()
+        };
+        assert_eq!(c.disabled_peer_ids(), HashSet::from([a]));
+        assert!(c.sharing_disabled(&a));
+    }
+
+    #[test]
+    fn normalized_is_idempotent() {
+        let mut apps = vec![" A.exe ".to_string(), "a.EXE".to_string(), String::new()];
+        apps.extend((0..150).map(|i| format!("app{i}.exe")));
+        let messy = Config {
+            device_name: "  ".into(),
+            port: 0,
+            text_expiry_secs: 5,
+            file_cap_mib: 0,
+            excluded_apps: apps,
+            disabled_peers: vec![
+                id(1).to_hex().to_uppercase(),
+                format!(" {} ", id(1).to_hex()),
+                "zz".into(),
+                id(2).to_hex(),
+            ],
+            ..Config::default()
+        };
+        let once = messy.normalized();
+        assert_eq!(once.clone().normalized(), once);
+    }
+
+    #[test]
+    fn invalid_file_loads_normalized_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "port = \"abc\"").unwrap();
+        let c = Config::load(dir.path());
+        assert!(c.invalid_on_disk);
+        assert_eq!(
+            c,
+            Config {
+                invalid_on_disk: true,
+                ..Config::default().normalized()
+            }
+        );
     }
 
     #[test]
