@@ -416,16 +416,34 @@ mod tests {
             id: vec![2; 16],
             clock: 9,
             text: Some("t".into()),
-            rtf: Some(b"{\\rtf1}".to_vec()),
+            html: Some(Html {
+                markup: "<p>é</p>".into(),
+                fragment_start: 3,
+                fragment_end: 7,
+                source_url: Some("https://example.org/p".into()),
+            }),
+            rtf: Some(b"{\rtf1}".to_vec()),
             png: Some(Bytes::from_static(b"png")),
-            ..Default::default()
         };
+        // Every rich part survives a wire round-trip.
+        let rt = Offer::decode(new.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(rt, new);
+        let h = rt.html.as_ref().unwrap();
+        assert_eq!(
+            (h.markup.as_str(), h.fragment_start, h.fragment_end),
+            ("<p>é</p>", 3, 7)
+        );
+        assert_eq!(h.source_url.as_deref(), Some("https://example.org/p"));
+        assert_eq!(rt.rtf.as_deref(), Some(&b"{\rtf1}"[..]));
+        assert_eq!(rt.png.as_deref(), Some(&b"png"[..]));
+        // A plan-1 reader skips them all and keeps the text.
         let old = LegacyOffer::decode(new.encode_to_vec().as_slice()).unwrap();
         assert_eq!(
             (old.id.clone(), old.clock, old.text.as_deref()),
             (vec![2; 16], 9, Some("t"))
         );
         let back = Offer::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.text.as_deref(), Some("t"));
         assert!(back.html.is_none() && back.rtf.is_none() && back.png.is_none());
     }
     #[test]
