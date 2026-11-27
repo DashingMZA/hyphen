@@ -246,7 +246,12 @@ impl SyncEngine {
             }
             SyncInput::SetPaused(paused) => {
                 self.paused = paused;
-                vec![]
+                // Pausing stops sharing, including serving our current offer.
+                if paused {
+                    self.stop_serving().into_iter().collect()
+                } else {
+                    vec![]
+                }
             }
             SyncInput::ObserveClock(clock) => {
                 if !clock_too_far(clock, wall_ms) {
@@ -2398,7 +2403,6 @@ mod tests {
 
     #[test]
     fn file_copy_is_broadcast_alone_and_served() {
-        WIPED.with(|w| w.set(None));
         let fx = local_fx(files_snapshot(1, Ok(local_files())));
         let [SyncEffect::Broadcast(o), SyncEffect::Serve(s)] = &fx[..] else {
             panic!("expected Broadcast + Serve: {fx:?}")
@@ -2468,6 +2472,21 @@ mod tests {
         assert_eq!(image.size, 100);
         assert_eq!(s.png.as_deref(), Some(&png[..]));
         assert_eq!(s.image, Some(image_ref_of(&png)));
+
+        // A pushed-out PNG over MAX_TRANSFER_BYTES (not produced by `prepare`, which
+        // sets `image_oversized` instead): dropped with a notification, text still sent.
+        let fx = local_fx(rich(
+            1,
+            Some("t"),
+            None,
+            None,
+            Some(png_of(MAX_TRANSFER_BYTES as usize + 1)),
+        ));
+        assert!(
+            matches!(&fx[..], [SyncEffect::Broadcast(o), SyncEffect::Notify(SkipReason::ImageTooLarge)]
+                if parts(o) == (true, false, false, false) && o.image.is_none()),
+            "{fx:?}"
+        );
 
         // Over MAX_TRANSFER_BYTES: still a notification.
         let fx = local_fx(ClipboardSnapshot {
@@ -2542,6 +2561,27 @@ mod tests {
             ),
             "{fx:?}"
         );
+
+        // Pausing stops serving, once; resuming serves nothing again by itself.
+        let mut e = engine();
+        e.handle(SyncInput::Local(large(1, 3 * MIB)), t0(), WALL);
+        assert_eq!(
+            e.handle(SyncInput::SetPaused(true), t0(), WALL),
+            vec![SyncEffect::StopServing]
+        );
+        assert_eq!(e.handle(SyncInput::SetPaused(true), t0(), WALL), vec![]);
+        assert_eq!(e.handle(SyncInput::SetPaused(false), t0(), WALL), vec![]);
+        // A paused local copy then has nothing left to stop.
+        e.handle(SyncInput::SetPaused(true), t0(), WALL);
+        assert_eq!(
+            e.handle(SyncInput::Local(local(2, "x")), t0(), WALL),
+            vec![]
+        );
+        // Pausing with nothing served emits nothing.
+        assert_eq!(
+            engine().handle(SyncInput::SetPaused(true), t0(), WALL),
+            vec![]
+        );
     }
 
     #[test]
@@ -2583,6 +2623,27 @@ mod tests {
         assert_eq!(content.text.as_deref(), Some("t"));
         assert_eq!(parts.files, None);
         assert_eq!(parts.image.map(|i| i.size), Some(3 * MIB as u64));
+
+        // An image reference alone (no text, no PNG): placed, never expired.
+        let mut image_only = remote_rich(2, None, None, None, None);
+        image_only.image = Some(wire_image(3 * MIB as u64, 1));
+        let mut e = engine();
+        let fx = remote_from(&mut e, PEER_LO, image_only);
+        let [SyncEffect::WriteOnDemand {
+            offer,
+            content,
+            parts,
+            ..
+        }] = &fx[..]
+        else {
+            panic!("expected a lone WriteOnDemand: {fx:?}")
+        };
+        assert!(content.is_empty());
+        assert_eq!(
+            (parts.files.as_ref(), parts.image.map(|i| i.size)),
+            (None, Some(3 * MIB as u64))
+        );
+        assert_eq!(e.live_remote_offer(), Some(*offer));
 
         let malformed = vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))];
         let mut files_and_text = remote_files(3, vec![wire_file(&["a"], 1, 32)]);
