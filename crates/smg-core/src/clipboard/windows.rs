@@ -247,21 +247,29 @@ fn path_from_units(units: &[u16]) -> std::path::PathBuf {
 }
 
 /// DROPFILES (20-byte header, pFiles offset, fWide = 1) + NUL-separated UTF-16 paths +
-/// final NUL.
+/// final NUL. `None` when there is no path, or a path is empty or holds a NUL (it would
+/// end the list early or split it).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn encode_dropfiles(paths: &[std::path::PathBuf]) -> Vec<u8> {
+fn encode_dropfiles(paths: &[std::path::PathBuf]) -> Option<Vec<u8>> {
+    if paths.is_empty() {
+        return None;
+    }
     let mut out = Vec::with_capacity(DROPFILES_HEADER + 2);
     out.extend_from_slice(&(DROPFILES_HEADER as u32).to_le_bytes()); // pFiles
     out.extend_from_slice(&[0; 8]); // pt
     out.extend_from_slice(&0u32.to_le_bytes()); // fNC
     out.extend_from_slice(&1u32.to_le_bytes()); // fWide
     for path in paths {
-        for unit in path_units(path).into_iter().chain([0]) {
+        let units = path_units(path);
+        if units.is_empty() || units.contains(&0) {
+            return None;
+        }
+        for unit in units.into_iter().chain([0]) {
             out.extend_from_slice(&unit.to_le_bytes());
         }
     }
     out.extend_from_slice(&[0, 0]);
-    out
+    Some(out)
 }
 
 /// Reverse of `encode_dropfiles`; `None` for ANSI lists (fWide = 0), a bad or misaligned
@@ -460,6 +468,7 @@ mod imp {
         WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_QUIT,
         WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
     };
+    use bytes::Bytes;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
     use super::{
@@ -527,6 +536,24 @@ mod imp {
         /// Declared formats already rendered (their data is on the clipboard).
         rendered: Vec<u32>,
         render: Arc<dyn Render>,
+        /// The rendered PNG while one image format is still unrendered: the other one
+        /// is derived from it instead of rendering again.
+        png: Option<Bytes>,
+    }
+
+    impl Deferred {
+        /// Keeps `png` (just rendered) only while an image format remains unrendered.
+        fn remember_png(&mut self, png: Option<Bytes>, f: &Formats) {
+            let image_pending = self.image
+                && [f.png, CF_DIBV5.0 as u32]
+                    .iter()
+                    .any(|fmt| !self.rendered.contains(fmt));
+            if !image_pending {
+                self.png = None;
+            } else if png.is_some() {
+                self.png = png;
+            }
+        }
     }
 
     /// Formats to declare with NULL data, in order: CF_HDROP; PNG then CF_DIBV5.
@@ -565,8 +592,14 @@ mod imp {
         let delayed = match on_demand {
             OnDemand::Files(paths) => {
                 if !paths.is_empty() {
+                    let Some(block) = encode_dropfiles(&paths) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "a received path cannot be put in a file list",
+                        ));
+                    };
                     payloads.0.push(drop_effect());
-                    payloads.0.push((Slot::Hdrop, encode_dropfiles(&paths)));
+                    payloads.0.push((Slot::Hdrop, block));
                 }
                 None
             }
@@ -1496,6 +1529,7 @@ mod imp {
                     image: d.image,
                     rendered: Vec::new(),
                     render: d.render,
+                    png: None,
                 });
             }
         }
@@ -1526,36 +1560,26 @@ mod imp {
             .filter(|d| {
                 deferred_formats(d.files, d.image, &f).contains(&fmt) && !d.rendered.contains(&fmt)
             })
-            .map(|d| (d.offer, d.render.clone()));
-        let Some((offer, render)) = job else {
+            .map(|d| (d.offer, render_source(d, kind)));
+        let Some((offer, source)) = job else {
             tracing::debug!(?kind, "render asked for a format we do not hold; ignored");
             return;
         };
         let started = std::time::Instant::now();
-        tracing::debug!(?kind, "render");
-        let result = render_bounded(render, offer, kind);
-        let set = match (&result, kind) {
-            (Ok(Rendered::Files(paths)), RenderKind::Files) if !paths.is_empty() => {
-                put(fmt, &encode_dropfiles(paths))
-            }
-            (Ok(Rendered::Png(png)), RenderKind::Image) if fmt == f.png => put(fmt, png),
-            (Ok(Rendered::Png(png)), RenderKind::Image) => {
-                match crate::clipboard::image::png_to_dibv5(png) {
-                    Ok(dib) if !dib.is_empty() => put(fmt, &dib),
-                    _ => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "rendered PNG could not be converted",
-                    )),
-                }
-            }
-            (Ok(_), _) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "render answered with another kind",
-            )),
-            (Err(failure), _) => {
+        tracing::debug!(
+            ?kind,
+            cached = matches!(source, Source::Cached(_)),
+            "render"
+        );
+        let (block, png) = produce_bounded(source, offer, kind, fmt, f.png);
+        let set = match block {
+            Ok(bytes) => put(fmt, &bytes).map_err(|e| e.to_string()),
+            Err(BlockError::Failed(failure)) => {
+                // The node has notified the user.
                 tracing::debug!(?kind, ?failure, "render failed; format left empty");
                 return;
             }
+            Err(e) => Err(e.to_string()),
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match set {
@@ -1564,41 +1588,121 @@ mod imp {
                     if !d.rendered.contains(&fmt) {
                         d.rendered.push(fmt);
                     }
+                    d.remember_png(png, &f);
                 }
                 tracing::debug!(?kind, elapsed_ms, "rendered");
             }
-            Err(e) => {
-                tracing::warn!(?kind, elapsed_ms, error = %e, "render not set; format left empty");
+            Err(reason) => {
+                tracing::warn!(?kind, elapsed_ms, %reason, "render not set; format left empty");
             }
         }
     }
 
-    /// Runs `render` on a helper thread and waits at most `RENDER_TIMEOUT` plus a grace:
-    /// the window thread is never held longer, even by a render that ignores its own
-    /// bound (it then finishes, unheard, on its thread), and a panic in it cannot cross
-    /// the window procedure.
-    fn render_bounded(
-        render: Arc<dyn Render>,
+    /// Where the data of a delayed format comes from.
+    enum Source {
+        /// The offer's PNG, already rendered for the other image format.
+        Cached(Bytes),
+        Render(Arc<dyn Render>),
+    }
+
+    /// An image format whose sibling already rendered reuses that PNG: one paste asking
+    /// for PNG then CF_DIBV5 renders (downloads) once.
+    fn render_source(d: &Deferred, kind: RenderKind) -> Source {
+        match (&d.png, kind) {
+            (Some(png), RenderKind::Image) => Source::Cached(png.clone()),
+            _ => Source::Render(d.render.clone()),
+        }
+    }
+
+    /// Why a delayed format was left empty.
+    #[derive(Debug, PartialEq)]
+    enum BlockError {
+        Failed(FetchFailure),
+        /// `Rendered::Files` with no path.
+        NoFiles,
+        /// A path that cannot go into a DROPFILES list (empty, or with a NUL).
+        BadPath,
+        WrongKind,
+        Conversion,
+    }
+
+    impl std::fmt::Display for BlockError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                BlockError::Failed(failure) => write!(f, "render failed: {failure:?}"),
+                BlockError::NoFiles => f.write_str("render answered with an empty file list"),
+                BlockError::BadPath => f.write_str("render answered with an unusable path"),
+                BlockError::WrongKind => f.write_str("render answered with another kind"),
+                BlockError::Conversion => f.write_str("rendered PNG could not be converted"),
+            }
+        }
+    }
+
+    /// The clipboard block of `fmt` from a render answer; `png_fmt` is the registered
+    /// PNG format (anything else of kind Image is CF_DIBV5, converted here).
+    fn block_for(
+        fmt: u32,
+        png_fmt: u32,
+        kind: RenderKind,
+        rendered: Result<Rendered, FetchFailure>,
+    ) -> Result<Bytes, BlockError> {
+        match (rendered.map_err(BlockError::Failed)?, kind) {
+            (Rendered::Files(paths), RenderKind::Files) if paths.is_empty() => {
+                Err(BlockError::NoFiles)
+            }
+            (Rendered::Files(paths), RenderKind::Files) => encode_dropfiles(&paths)
+                .map(Bytes::from)
+                .ok_or(BlockError::BadPath),
+            (Rendered::Png(png), RenderKind::Image) if fmt == png_fmt => Ok(png),
+            (Rendered::Png(png), RenderKind::Image) => {
+                match crate::clipboard::image::png_to_dibv5(&png) {
+                    Ok(dib) if !dib.is_empty() => Ok(Bytes::from(dib)),
+                    _ => Err(BlockError::Conversion),
+                }
+            }
+            _ => Err(BlockError::WrongKind),
+        }
+    }
+
+    /// Runs the render (unless cached) and the block encoding (`png_to_dibv5` included)
+    /// on a helper thread and waits at most `RENDER_TIMEOUT` plus a grace: the window
+    /// thread is never held longer, even by a render or a conversion that overruns (it
+    /// then finishes, unheard, on its thread), and a panic cannot cross the window
+    /// procedure. Also returns the rendered PNG, to be cached for the other image format.
+    fn produce_bounded(
+        source: Source,
         offer: OfferId,
         kind: RenderKind,
-    ) -> Result<Rendered, FetchFailure> {
+        fmt: u32,
+        png_fmt: u32,
+    ) -> (Result<Bytes, BlockError>, Option<Bytes>) {
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("smg-render".into())
             .spawn(move || {
-                let _ = tx.send(render.render(offer, kind));
+                let rendered = match source {
+                    Source::Cached(png) => Ok(Rendered::Png(png)),
+                    Source::Render(render) => render.render(offer, kind),
+                };
+                let png = match &rendered {
+                    Ok(Rendered::Png(png)) => Some(png.clone()),
+                    _ => None,
+                };
+                let _ = tx.send((block_for(fmt, png_fmt, kind, rendered), png));
             });
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "render thread could not start");
-            return Err(FetchFailure::Io);
+            return (Err(BlockError::Failed(FetchFailure::Io)), None);
         }
         match rx.recv_timeout(RENDER_TIMEOUT + RENDER_GRACE) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 tracing::warn!(?kind, "render did not answer in time");
-                Err(FetchFailure::Timeout)
+                (Err(BlockError::Failed(FetchFailure::Timeout)), None)
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(FetchFailure::SourceGone),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                (Err(BlockError::Failed(FetchFailure::SourceGone)), None)
+            }
         }
     }
 
@@ -1686,7 +1790,9 @@ mod imp {
                             .map(|(slot, _)| f.of(*slot))
                             .filter(|fmt| declared.contains(fmt))
                             .collect();
-                        *state.deferred() = Some(Deferred { rendered, ..d });
+                        let mut restored = Deferred { rendered, ..d };
+                        restored.remember_png(None, &f);
+                        *state.deferred() = Some(restored);
                     }
                 }
                 tracing::debug!(
@@ -1723,9 +1829,12 @@ mod imp {
                 out.push((Slot::Hdrop, hdrop));
             }
         }
-        let keep_png = {
+        // A malformed origin cannot be re-applied: the PNG block is not even copied.
+        let keep_png = if origin_parsed {
             let block = data(f.png);
-            kept_png(origin_parsed, block.as_ref().map(Locked::bytes))
+            kept_png(true, block.as_ref().map(Locked::bytes))
+        } else {
+            None
         };
         if let Some(png) = keep_png {
             out.push((Slot::Png, png));
@@ -1806,6 +1915,7 @@ mod imp {
                 image,
                 rendered,
                 render: Arc::new(Never),
+                png: None,
             }
         }
 
@@ -1859,10 +1969,109 @@ mod imp {
             assert_eq!(slots(&p), [Slot::Text]);
             assert!(d.is_some_and(|d| d.image && !d.files));
 
-            for nothing in [OnDemand::Files(vec![]), deferred(false, false)] {
+            for nothing in [
+                OnDemand::Files(vec![]),
+                deferred(false, false),
+                OnDemand::Files(vec![std::path::PathBuf::from("C:\\a\0b")]),
+            ] {
                 let err = on_demand_parts(&empty, nothing).err().unwrap();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             }
+        }
+
+        fn tiny_png() -> Bytes {
+            use crate::clipboard::image::{encode_png, Rgba};
+            let img = Rgba {
+                width: 1,
+                height: 1,
+                pixels: vec![1, 2, 3, 255],
+            };
+            Bytes::from(encode_png(&img, 1 << 20).unwrap())
+        }
+
+        #[test]
+        fn one_render_per_offer_image() {
+            let f = formats();
+            let dib = CF_DIBV5.0 as u32;
+            let png = tiny_png();
+            let mut d = deferred(false, true, vec![]);
+            assert!(matches!(
+                render_source(&d, RenderKind::Image),
+                Source::Render(_)
+            ));
+            // PNG rendered first: cached for CF_DIBV5, which then needs no render.
+            d.rendered.push(f.png);
+            d.remember_png(Some(png.clone()), &f);
+            match render_source(&d, RenderKind::Image) {
+                Source::Cached(p) => assert_eq!(p, png),
+                Source::Render(_) => panic!("the second image format must not render"),
+            }
+            // A file render never uses the image cache.
+            assert!(matches!(
+                render_source(&d, RenderKind::Files),
+                Source::Render(_)
+            ));
+            // Both rendered: the cache is dropped.
+            d.rendered.push(dib);
+            d.remember_png(None, &f);
+            assert!(d.png.is_none());
+            // Without a declared image nothing is cached.
+            let mut files = deferred(true, false, vec![CF_HDROP.0 as u32]);
+            files.remember_png(Some(png), &f);
+            assert!(files.png.is_none());
+        }
+
+        #[test]
+        fn render_answers_become_blocks() {
+            use std::path::PathBuf;
+            let f = formats();
+            let (hdrop, dib) = (CF_HDROP.0 as u32, CF_DIBV5.0 as u32);
+            let png = tiny_png();
+            let files = |p: Vec<PathBuf>| Ok(Rendered::Files(p));
+            let block = block_for(hdrop, f.png, RenderKind::Files, files(vec![r"C:\a".into()]));
+            assert_eq!(
+                super::super::parse_dropfiles(&block.unwrap())
+                    .unwrap()
+                    .paths,
+                [PathBuf::from(r"C:\a")]
+            );
+            assert_eq!(
+                block_for(hdrop, f.png, RenderKind::Files, files(vec![])),
+                Err(BlockError::NoFiles)
+            );
+            assert_eq!(
+                block_for(hdrop, f.png, RenderKind::Files, files(vec![PathBuf::new()])),
+                Err(BlockError::BadPath)
+            );
+            assert_ne!(
+                BlockError::NoFiles.to_string(),
+                BlockError::WrongKind.to_string()
+            );
+            let as_png = Ok(Rendered::Png(png.clone()));
+            assert_eq!(
+                block_for(f.png, f.png, RenderKind::Image, as_png.clone()),
+                Ok(png.clone())
+            );
+            let dib_block = block_for(dib, f.png, RenderKind::Image, as_png.clone()).unwrap();
+            let rgba = crate::clipboard::image::dib_to_rgba(&dib_block).unwrap();
+            assert_eq!(rgba.pixels, [1, 2, 3, 255]);
+            assert_eq!(
+                block_for(
+                    dib,
+                    f.png,
+                    RenderKind::Image,
+                    Ok(Rendered::Png(Bytes::from_static(b"junk")))
+                ),
+                Err(BlockError::Conversion)
+            );
+            assert_eq!(
+                block_for(hdrop, f.png, RenderKind::Files, as_png),
+                Err(BlockError::WrongKind)
+            );
+            assert_eq!(
+                block_for(f.png, f.png, RenderKind::Image, Err(FetchFailure::Timeout)),
+                Err(BlockError::Failed(FetchFailure::Timeout))
+            );
         }
 
         #[test]
@@ -2277,7 +2486,7 @@ mod tests {
     fn dropfiles_roundtrip_and_layout() {
         use std::path::PathBuf;
         let paths = vec![PathBuf::from(r"C:\a\é.txt"), PathBuf::from(r"D:\b")];
-        let bytes = encode_dropfiles(&paths);
+        let bytes = encode_dropfiles(&paths).unwrap();
         assert_eq!(u32_at(&bytes, 0), 20, "pFiles");
         assert_eq!(u32_at(&bytes, 8), 0, "pt.y");
         assert_eq!(u32_at(&bytes, 12), 0, "fNC");
@@ -2299,9 +2508,25 @@ mod tests {
     }
 
     #[test]
+    fn dropfiles_refuse_unlistable_paths() {
+        use std::path::PathBuf;
+        assert_eq!(encode_dropfiles(&[]), None, "no path");
+        assert_eq!(
+            encode_dropfiles(&[PathBuf::from(r"C:\a"), PathBuf::new()]),
+            None,
+            "empty path"
+        );
+        assert_eq!(
+            encode_dropfiles(&[PathBuf::from("C:\\a\0b")]),
+            None,
+            "interior NUL"
+        );
+    }
+
+    #[test]
     fn hostile_dropfiles_are_none() {
         use std::path::PathBuf;
-        let valid = encode_dropfiles(&[PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]);
+        let valid = encode_dropfiles(&[PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]).unwrap();
         let with = |at: usize, v: u32| {
             let mut b = valid.clone();
             b[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -2327,11 +2552,23 @@ mod tests {
         assert_eq!(
             parse_dropfiles(&valid[..valid.len() - 1]),
             None,
-            "odd length"
+            "odd length cutting the final terminator"
+        );
+        // An odd length whose extra byte follows a complete terminator is GlobalSize
+        // rounding: the list is read, the stray byte ignored.
+        let mut odd = valid.clone();
+        odd.push(0x5A);
+        assert_eq!(odd.len() % 2, 1);
+        assert_eq!(
+            parse_dropfiles(&odd).map(|d| d.paths),
+            Some(vec![PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]),
+            "odd length with its terminator"
         );
         assert_eq!(parse_dropfiles(&[]), None, "empty");
         assert_eq!(parse_dropfiles(&valid[..19]), None, "short header");
-        assert_eq!(parse_dropfiles(&encode_dropfiles(&[])), None, "no path");
+        let mut no_path = valid[..20].to_vec();
+        no_path.extend_from_slice(&[0, 0]);
+        assert_eq!(parse_dropfiles(&no_path), None, "no path");
         // Never panics on mutations of a valid block (bytes flipped, cut or extended).
         let mut x = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
@@ -2371,11 +2608,11 @@ mod tests {
         let paths: Vec<PathBuf> = (0..MAX_ENTRIES + 1)
             .map(|i| PathBuf::from(format!(r"C:\{i}")))
             .collect();
-        let drop = parse_dropfiles(&encode_dropfiles(&paths)).unwrap();
+        let drop = parse_dropfiles(&encode_dropfiles(&paths).unwrap()).unwrap();
         assert!(drop.truncated);
         assert_eq!(drop.paths.len(), MAX_ENTRIES);
         assert_eq!(drop.paths[..], paths[..MAX_ENTRIES]);
-        let exact = parse_dropfiles(&encode_dropfiles(&paths[..MAX_ENTRIES])).unwrap();
+        let exact = parse_dropfiles(&encode_dropfiles(&paths[..MAX_ENTRIES]).unwrap()).unwrap();
         assert!(!exact.truncated && exact.paths.len() == MAX_ENTRIES);
     }
 

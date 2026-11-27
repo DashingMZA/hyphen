@@ -846,7 +846,11 @@ async fn deferred_image_renders_png_and_dibv5() {
         dib_to_rgba(&dib).unwrap().pixels,
         decode_png(&png).unwrap().pixels
     );
-    assert_eq!(render.calls(), 2, "one render per format");
+    assert_eq!(
+        render.calls(),
+        1,
+        "one render per offer image: CF_DIBV5 reuses the PNG"
+    );
     assert!(read_raw(hdrop()).is_none(), "no files declared");
 }
 
