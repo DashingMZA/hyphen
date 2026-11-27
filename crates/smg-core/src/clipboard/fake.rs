@@ -62,6 +62,17 @@ impl FakeClipboard {
         let _ = st.tx.send(snapshot);
     }
 
+    /// Delivers `snapshot` to the watcher without touching the clipboard state: a late
+    /// adapter report (e.g. a snapshot read before a write, delivered after it).
+    pub fn emit(&self, snapshot: ClipboardSnapshot) {
+        let _ = self.state.lock().unwrap().tx.send(snapshot);
+    }
+
+    /// Current sequence number.
+    pub fn seq(&self) -> u32 {
+        self.state.lock().unwrap().seq
+    }
+
     pub fn current_text(&self) -> Option<String> {
         self.state.lock().unwrap().content.text.clone()
     }

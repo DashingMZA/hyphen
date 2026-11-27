@@ -783,6 +783,36 @@ async fn received_text_expires_only_on_receiver() {
 }
 
 #[tokio::test]
+async fn stale_local_snapshot_after_a_remote_write_neither_shares_nor_stops_expiry() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn_with(
+        "b",
+        config("b").with_text_expiry(Duration::from_millis(300)),
+    )
+    .await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    ca.copy_text("x");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("x")
+    })
+    .await;
+    // A snapshot b read before that write, reported only now (older sequence number).
+    let written = cb.seq();
+    cb.emit(ClipboardSnapshot {
+        seq: written - 1,
+        content: ClipboardContent::from_text("old"),
+        ..Default::default()
+    });
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ca.current_text().as_deref(), Some("x"), "stale copy shared");
+}
+
+#[tokio::test]
 async fn shutdown_clears_live_received_text_only() {
     let (a, ca, _da) = spawn("a").await;
     let (b, cb, _db) = spawn("b").await;

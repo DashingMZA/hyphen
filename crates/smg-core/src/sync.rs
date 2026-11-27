@@ -182,7 +182,13 @@ impl SyncEngine {
 
     fn on_local(&mut self, mut snapshot: ClipboardSnapshot, wall_ms: u64) -> Vec<SyncEffect> {
         // Echo of our own write: neither broadcast nor a change of current content.
-        if snapshot.origin.is_some() || self.last_write_seq == Some(snapshot.seq) {
+        // A snapshot older than our last write (Windows sequence numbers only grow
+        // within a session) was read before it and handled late (e.g. after a long
+        // image normalization): stale, it must not cancel the live offer's expiry.
+        // A snapshot handled while a write is still in flight (before `WriteDone`)
+        // cannot be told from a real copy made meanwhile: the engine does not know
+        // that write's sequence number yet, so it is processed as a local copy.
+        if snapshot.origin.is_some() || self.last_write_seq.is_some_and(|w| snapshot.seq <= w) {
             return vec![];
         }
         // From here on the user changed the clipboard: a pending expiry must not clear it.
@@ -858,6 +864,31 @@ mod tests {
             e.handle(SyncInput::Local(local(42, "yo")), t0(), WALL),
             vec![]
         );
+    }
+
+    #[test]
+    fn local_snapshot_older_than_our_last_write_is_stale() {
+        // Read before a remote write (e.g. delayed by an image normalization), handled
+        // after it: it is not what sits on the clipboard and must not cancel expiry.
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        e.handle(SyncInput::WriteDone { offer, seq: 11 }, t0(), WALL);
+        assert_eq!(
+            e.handle(SyncInput::Local(local(10, "old")), t0(), WALL),
+            vec![]
+        );
+        assert_eq!(e.live_remote_offer(), Some(offer));
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer }]
+        );
+        // A later local copy is still shared.
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        e.handle(SyncInput::WriteDone { offer, seq: 11 }, t0(), WALL);
+        let fx = e.handle(SyncInput::Local(local(12, "new")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+        assert_eq!(e.live_remote_offer(), None);
     }
 
     #[test]
