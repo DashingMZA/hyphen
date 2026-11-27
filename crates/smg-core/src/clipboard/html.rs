@@ -83,6 +83,8 @@ pub fn parse_cf_html(block: &[u8]) -> Option<Html> {
 }
 
 /// Fragment from the header offsets (absolute in the block), if consistent with the markup.
+/// An empty range (`start == end`) is deliberately rejected: apps write it when they lost
+/// the selection, and the comments or the whole markup are then more useful.
 fn offsets_fragment(
     markup: &str,
     start_html: usize,
@@ -151,10 +153,11 @@ pub fn encode_cf_html(html: &Html) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// "Rich Text Format" block -> pivot: cut at the first NUL, `None` unless `is_rtf`.
+/// "Rich Text Format" block -> pivot: cut at the first NUL, `None` unless `is_rtf` and at
+/// most `MAX_INLINE_BYTES` long.
 pub fn parse_rtf_block(block: &[u8]) -> Option<Vec<u8>> {
     let rtf = &block[..block.iter().position(|&b| b == 0).unwrap_or(block.len())];
-    is_rtf(rtf).then(|| rtf.to_vec())
+    (rtf.len() <= MAX_INLINE_BYTES && is_rtf(rtf)).then(|| rtf.to_vec())
 }
 
 /// Pivot -> block: the bytes plus a terminating NUL.
@@ -377,8 +380,26 @@ mod tests {
     }
 
     #[test]
-    fn rtf_block_cap_has_rounding_headroom() {
-        assert_eq!(MAX_RTF_BLOCK_BYTES, MAX_INLINE_BYTES + 4096);
+    fn rtf_block_enforces_the_inline_limit() {
+        let rtf = |len: usize| {
+            let mut v = b"{\\rtf1 ".to_vec();
+            v.resize(len, b'a');
+            v
+        };
+        // Exactly 2 MiB is accepted, with or without padding up to the block cap.
+        let exact = rtf(MAX_INLINE_BYTES);
+        assert_eq!(parse_rtf_block(&exact), Some(exact.clone()));
+        let mut padded = exact.clone();
+        padded.resize(MAX_RTF_BLOCK_BYTES, 0);
+        assert_eq!(parse_rtf_block(&padded), Some(exact));
+        // One byte more is rejected, even though the block would fit the cap.
+        let over = rtf(MAX_INLINE_BYTES + 1);
+        assert_eq!(parse_rtf_block(&over), None);
+        assert_eq!(parse_rtf_block(&encode_rtf_block(&over)), None);
+        let mut big = rtf(MAX_INLINE_BYTES + 4000);
+        big.push(0);
+        assert!(big.len() <= MAX_RTF_BLOCK_BYTES);
+        assert_eq!(parse_rtf_block(&big), None);
     }
 
     fn header_number(block: &[u8], key: &str) -> usize {
