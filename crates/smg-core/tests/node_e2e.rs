@@ -426,6 +426,11 @@ async fn presenting_peer_cannot_send_a_large_frame_before_hello() {
 async fn small_hello_does_not_lift_the_limit_before_admission() {
     let (a, _ca, da) = spawn("a").await;
     a.open_pairing().await.unwrap();
+    // Control: the same padded presentation with a small Hello alone connects.
+    let ok = Identity::generate("ok");
+    let (_raw_ok, _conn_ok, _send_ok) =
+        present_then(&a, da.path(), &ok, vec![hello_named("ok".into())], 900).await;
+    eventually(Duration::from_secs(10), || connected_to(&a, ok.device_id())).await;
     // A small Hello first, then a large frame, all sent before the node could
     // have admitted the log: the Hello alone must not lift the small limit.
     let d = Identity::generate("d");

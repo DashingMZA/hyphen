@@ -86,9 +86,10 @@ const MAX_PRESENTING: usize = 4;
 const MAX_EARLY_FRAMES: usize = 8;
 /// Total bytes of those buffered frames, per connection.
 const MAX_EARLY_BYTES: usize = 256 * 1024;
-/// Largest frame accepted from a presenting peer before its `Hello` (its
-/// presentation itself is bounded by `MAX_PRESENTATION_BYTES`).
-const MAX_PRE_HELLO_FRAME_BYTES: usize = 64 * 1024;
+/// Largest frame accepted from a presenting peer until its log is accepted
+/// (whatever it sent meanwhile, `Hello` included); the presentation itself is
+/// bounded by `MAX_PRESENTATION_BYTES`.
+const MAX_PRE_ADMISSION_FRAME_BYTES: usize = 64 * 1024;
 /// How long the final frame may take to reach a peer before a deliberate close;
 /// past it the connection is force-closed whatever the writer is doing.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -621,7 +622,7 @@ impl EarlyFrames {
 /// limit until its log is accepted (`admitted`), whatever it sent meanwhile.
 fn next_frame_limit(presentation: bool, admitted: bool) -> usize {
     if presentation && !admitted {
-        MAX_PRE_HELLO_FRAME_BYTES
+        MAX_PRE_ADMISSION_FRAME_BYTES
     } else {
         smg_proto::MAX_FRAME_LEN
     }
@@ -1865,7 +1866,8 @@ async fn read_frames(
                     return 0;
                 }
             }
-            Err(FrameError::TooLarge(len)) if presentation && !admitted.load(Ordering::SeqCst) => {
+            // Only the pre-admission limit is below MAX_FRAME_LEN.
+            Err(FrameError::TooLarge(len)) if presentation && len <= smg_proto::MAX_FRAME_LEN => {
                 tracing::debug!(peer = %peer.short(), len, "frame too large before admission");
                 return refused;
             }
@@ -1874,11 +1876,11 @@ async fn read_frames(
                 return 0;
             }
         }
-        let limit = next_frame_limit(presentation, admitted.load(Ordering::SeqCst));
         frame = if hello_seen {
-            read_frame_max(&mut recv, limit).await
+            read_frame_admitted(&mut recv, presentation, admitted).await
         } else {
-            match tokio::time::timeout_at(hello_deadline, read_frame_max(&mut recv, limit)).await {
+            let next = read_frame_admitted(&mut recv, presentation, admitted);
+            match tokio::time::timeout_at(hello_deadline, next).await {
                 Ok(frame) => frame,
                 Err(_) => {
                     tracing::debug!(peer = %peer.short(), "no Hello in time");
@@ -1887,6 +1889,42 @@ async fn read_frames(
             }
         };
     }
+}
+
+/// Reads one frame whose size limit is decided when its length prefix has
+/// arrived, from `admitted` at that moment: a large frame sent right after
+/// the peer was accepted is not refused because the limit was read earlier.
+async fn read_frame_admitted<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    presentation: bool,
+    admitted: &AtomicBool,
+) -> Result<Envelope, FrameError> {
+    use prost::Message;
+    use tokio::io::AsyncReadExt;
+    let mut len_buf = [0u8; 4];
+    let mut got = 0;
+    while got < len_buf.len() {
+        let n = r.read(&mut len_buf[got..]).await?;
+        if n == 0 {
+            return Err(if got == 0 {
+                FrameError::Closed
+            } else {
+                FrameError::Io(io::ErrorKind::UnexpectedEof.into())
+            });
+        }
+        got += n;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > next_frame_limit(presentation, admitted.load(Ordering::SeqCst)) {
+        return Err(FrameError::TooLarge(len));
+    }
+    // As in `smg_proto::read_frame_max`: no allocation ahead of the data.
+    let mut payload = Vec::new();
+    let read = r.take(len as u64).read_to_end(&mut payload).await?;
+    if read < len {
+        return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
+    }
+    Ok(Envelope::decode(payload.as_slice())?)
 }
 
 /// Our sending stream, opened on first use.
@@ -2064,9 +2102,39 @@ mod tests {
 
     #[test]
     fn presenting_peers_read_small_frames_until_admitted() {
-        assert_eq!(next_frame_limit(true, false), MAX_PRE_HELLO_FRAME_BYTES);
+        assert_eq!(next_frame_limit(true, false), MAX_PRE_ADMISSION_FRAME_BYTES);
         assert_eq!(next_frame_limit(true, true), smg_proto::MAX_FRAME_LEN);
         assert_eq!(next_frame_limit(false, false), smg_proto::MAX_FRAME_LEN);
+    }
+
+    #[tokio::test]
+    async fn frame_limit_is_decided_when_the_length_prefix_arrives() {
+        let big = hello_of(100 * 1024);
+        // Not admitted: refused before its payload is read.
+        let admitted = AtomicBool::new(false);
+        let (mut a, mut b) = tokio::io::duplex(256 * 1024);
+        write_frame(&mut a, &big).await.unwrap();
+        assert!(matches!(
+            read_frame_admitted(&mut b, true, &admitted).await,
+            Err(FrameError::TooLarge(_))
+        ));
+        // The read starts before admission; the peer is admitted before the
+        // frame arrives: the frame is accepted.
+        let admitted = std::sync::Arc::new(AtomicBool::new(false));
+        let (mut a, mut b) = tokio::io::duplex(256 * 1024);
+        let flag = std::sync::Arc::clone(&admitted);
+        let reader = tokio::spawn(async move { read_frame_admitted(&mut b, true, &flag).await });
+        tokio::task::yield_now().await;
+        admitted.store(true, Ordering::SeqCst);
+        write_frame(&mut a, &big).await.unwrap();
+        assert_eq!(reader.await.unwrap().unwrap(), big);
+        // Clean EOF at a frame boundary.
+        let (a, mut b) = tokio::io::duplex(64);
+        drop(a);
+        assert!(matches!(
+            read_frame_admitted(&mut b, false, &AtomicBool::new(true)).await,
+            Err(FrameError::Closed)
+        ));
     }
 
     #[test]
