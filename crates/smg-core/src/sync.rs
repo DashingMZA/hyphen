@@ -57,6 +57,14 @@ pub enum SyncInput {
         offer: OfferId,
         outcome_unknown: bool,
     },
+    /// The `WriteOnDemand` of `offer` is not written now (`immediat`: its parts are
+    /// downloaded first). The engine stops waiting for it: the write emitted before
+    /// it, if still unreported, is the one awaited again; else a snapshot held
+    /// meanwhile is judged now. Ignored unless `offer` is the awaited write.
+    WriteDeferred(OfferId),
+    /// The deferred write of `offer` is about to be sent: awaited again (snapshots
+    /// are held until it is reported), if `offer` is still the live remote offer.
+    WriteStarting(OfferId),
     ExpiryDue(OfferId),
     SetPaused(bool),
     /// A peer's logical clock (from its `Hello`): our next copy must order after it.
@@ -175,6 +183,9 @@ pub struct SyncEngine {
     last_write_seq: Option<u32>,
     /// The last `Write` effect not yet reported done or failed.
     pending_write: Option<OfferId>,
+    /// `pending_write` as it was when the last remote write was emitted: awaited
+    /// again if that write is deferred (`WriteDeferred`).
+    pending_before: Option<OfferId>,
     /// Newest local snapshot handled while `pending_write` was set: judged once that
     /// write is reported (last change wins, older ones are dropped and wiped).
     held_local: Option<ClipboardSnapshot>,
@@ -198,6 +209,7 @@ impl SyncEngine {
             current: None,
             last_write_seq: None,
             pending_write: None,
+            pending_before: None,
             held_local: None,
             unsettled: None,
             serving: None,
@@ -223,6 +235,25 @@ impl SyncEngine {
                     self.unsettled = Some(offer);
                 }
                 self.write_settled(offer, wall_ms)
+            }
+            SyncInput::WriteDeferred(offer) => {
+                if self.pending_write != Some(offer) {
+                    return vec![];
+                }
+                // An earlier write still in flight: its report judges the held
+                // snapshot (it may be older than that write, hence stale).
+                if let Some(before) = self.pending_before.take() {
+                    self.pending_write = Some(before);
+                    return vec![];
+                }
+                self.write_settled(offer, wall_ms)
+            }
+            SyncInput::WriteStarting(offer) => {
+                if self.live_remote_offer() == Some(offer) {
+                    self.pending_write = Some(offer);
+                    self.pending_before = None;
+                }
+                vec![]
             }
             SyncInput::ExpiryDue(offer) => {
                 let still_current = self
@@ -300,6 +331,7 @@ impl SyncEngine {
             return vec![];
         }
         self.pending_write = None;
+        self.pending_before = None;
         match self.held_local.take() {
             Some(snapshot) => self.on_local(snapshot, wall_ms),
             None => vec![],
@@ -529,7 +561,7 @@ impl SyncEngine {
             id,
             live: true,
         });
-        self.pending_write = Some(offer_id);
+        self.pending_before = self.pending_write.replace(offer_id);
         // Our served offer is replaced on the clipboard.
         let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
         effects.push(if parts.is_empty() {
@@ -2582,6 +2614,89 @@ mod tests {
             engine().handle(SyncInput::SetPaused(true), t0(), WALL),
             vec![]
         );
+    }
+
+    fn on_demand_offer(fx: &[SyncEffect]) -> OfferId {
+        match fx {
+            [SyncEffect::WriteOnDemand { offer, .. }, ..] => *offer,
+            _ => panic!("expected a WriteOnDemand: {fx:?}"),
+        }
+    }
+
+    #[test]
+    fn a_copy_during_a_late_immediate_write_is_held_and_judged_by_seq() {
+        for (copy_seq, shared) in [(5, true), (3, false)] {
+            let mut e = engine();
+            let o = on_demand_offer(&remote_from(
+                &mut e,
+                PEER_LO,
+                remote_files(WALL + 10, vec![wire_file(&["a"], 1, 32)]),
+            ));
+            // Downloading: nothing is written, local copies are not held.
+            assert_eq!(e.handle(SyncInput::WriteDeferred(o), t0(), WALL), vec![]);
+            // Downloaded: the write is about to be sent.
+            assert_eq!(e.handle(SyncInput::WriteStarting(o), t0(), WALL), vec![]);
+            assert_eq!(
+                e.handle(SyncInput::Local(local(copy_seq, "mine")), t0(), WALL),
+                vec![],
+                "not held during the write"
+            );
+            let fx = e.handle(SyncInput::WriteDone { offer: o, seq: 4 }, t0(), WALL);
+            assert_eq!(
+                matches!(&fx[..], [SyncEffect::Broadcast(b)] if b.text.as_deref() == Some("mine")),
+                shared,
+                "seq {copy_seq}: {fx:?}"
+            );
+            assert_eq!(e.live_remote_offer().is_some(), !shared);
+        }
+
+        // A copy made while downloading replaces the offer at once; the write is
+        // then no longer awaited.
+        let mut e = engine();
+        let o = on_demand_offer(&remote_from(
+            &mut e,
+            PEER_LO,
+            remote_files(WALL + 10, vec![wire_file(&["a"], 1, 32)]),
+        ));
+        e.handle(SyncInput::WriteDeferred(o), t0(), WALL);
+        let fx = e.handle(SyncInput::Local(local(2, "mine")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+        e.handle(SyncInput::WriteStarting(o), t0(), WALL);
+        let fx = e.handle(SyncInput::Local(local(3, "again")), t0(), WALL);
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+    }
+
+    #[test]
+    fn a_deferred_write_does_not_release_a_snapshot_held_for_an_earlier_write() {
+        for (copy_seq, shared) in [(3, false), (6, true)] {
+            let mut e = engine();
+            // W1, a plain write, is in flight; a local snapshot waits for it.
+            let w1 = written_offer(&remote_from(&mut e, PEER_LO, remote(WALL + 10, "w1")));
+            assert_eq!(
+                e.handle(SyncInput::Local(local(copy_seq, "mine")), t0(), WALL),
+                vec![]
+            );
+            // W2 (immediat) is deferred: the snapshot still waits for W1's report.
+            let w2 = on_demand_offer(&remote_from(
+                &mut e,
+                PEER_LO,
+                remote_files(WALL + 20, vec![wire_file(&["a"], 1, 32)]),
+            ));
+            assert_eq!(e.handle(SyncInput::WriteDeferred(w2), t0(), WALL), vec![]);
+            // A failure of another offer releases nothing either.
+            let other = SyncInput::WriteFailed {
+                offer: OfferId([0xEE; 16]),
+                outcome_unknown: false,
+            };
+            assert_eq!(e.handle(other, t0(), WALL), vec![]);
+            // W1 lands with seq 5: the snapshot is judged against it.
+            let fx = e.handle(SyncInput::WriteDone { offer: w1, seq: 5 }, t0(), WALL);
+            assert_eq!(
+                matches!(&fx[..], [SyncEffect::Broadcast(b)] if b.text.as_deref() == Some("mine")),
+                shared,
+                "seq {copy_seq}: {fx:?}"
+            );
+        }
     }
 
     #[test]

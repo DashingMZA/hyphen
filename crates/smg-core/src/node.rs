@@ -54,7 +54,7 @@ use quinn::{Connection, SendStream};
 use smg_proto::v1::envelope::Body;
 use smg_proto::v1::{Envelope, FetchRequest, Hello, MembershipSync, Offer, SignedEntry};
 use smg_proto::{versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
@@ -411,6 +411,7 @@ impl Node {
             serving_by_peer: HashMap::new(),
             serves_started: 0,
             remote: None,
+            stopping: Arc::new(AtomicBool::new(false)),
         };
         let central = tokio::spawn(state.run(msg_rx));
         tracing::info!(id = %me.short(), %local_addr, "node started");
@@ -678,21 +679,42 @@ impl Drop for ServeGuard {
 }
 
 /// The node's [`Render`]: asks the central task for a delayed format and waits for
-/// it on the clipboard thread, at most `RENDER_TIMEOUT`.
+/// it on the clipboard thread, at most `RENDER_TIMEOUT`. Once the node is shutting
+/// down (`stopping`), a render is answered `SourceGone` at once, even one already
+/// waiting: the central task no longer answers, and the final clear must not wait
+/// behind a blocked clipboard thread.
 struct NodeRender {
     tx: mpsc::UnboundedSender<Msg>,
+    stopping: Arc<AtomicBool>,
 }
+
+/// How often a waiting render looks at the shutdown flag.
+const RENDER_POLL: Duration = Duration::from_millis(50);
 
 impl Render for NodeRender {
     fn render(&self, offer: OfferId, kind: RenderKind) -> Result<Rendered, FetchFailure> {
+        use std::sync::mpsc::RecvTimeoutError;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(FetchFailure::SourceGone);
+        }
         let (reply, rx) = std::sync::mpsc::channel();
         if self.tx.send(Msg::Render { offer, kind, reply }).is_err() {
             return Err(FetchFailure::SourceGone); // the node is gone
         }
-        match rx.recv_timeout(RENDER_TIMEOUT) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FetchFailure::Timeout),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(FetchFailure::SourceGone),
+        let deadline = Instant::now() + RENDER_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(FetchFailure::Timeout);
+            }
+            match rx.recv_timeout(left.min(RENDER_POLL)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) if self.stopping.load(Ordering::SeqCst) => {
+                    return Err(FetchFailure::SourceGone);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(FetchFailure::SourceGone),
+            }
         }
     }
 }
@@ -719,9 +741,23 @@ struct RemoteOffer {
     content: Option<ClipboardContent>,
     files: Slot,
     image: Slot,
+    /// No longer on the clipboard: kept only for the pastes still waiting on it,
+    /// released once they are answered.
+    replaced: bool,
 }
 
 impl RemoteOffer {
+    /// Renders waiting on a running download (pastes in progress).
+    fn waiting(&self) -> usize {
+        [&self.files, &self.image]
+            .into_iter()
+            .map(|s| match s {
+                Slot::Running { waiters, .. } => waiters.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     fn offers(&self, kind: RenderKind) -> bool {
         match kind {
             RenderKind::Files => self.parts.files.is_some(),
@@ -944,6 +980,8 @@ struct State {
     serves_started: usize,
     /// The received offer with on-demand parts last placed (see [`RemoteOffer`]).
     remote: Option<RemoteOffer>,
+    /// Set when shutdown starts; shared with every [`NodeRender`].
+    stopping: Arc<AtomicBool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -981,8 +1019,10 @@ impl State {
     }
 
     async fn shutdown(&mut self) {
-        // Downloads stop and pastes waiting for them fail at once (a render blocked
-        // on the clipboard thread would otherwise hold up the final clear).
+        // Downloads stop and pastes waiting for them fail at once, as does any render
+        // from now on (a render blocked on the clipboard thread would otherwise hold
+        // up the final clear).
+        self.stopping.store(true, Ordering::SeqCst);
         self.remote = None;
         self.served = None;
         self.close_all(0);
@@ -1185,17 +1225,48 @@ impl State {
         let effects = self.engine.handle(input, Instant::now(), now_ms());
         if let Some(keep) = self.purge_for(&effects) {
             self.spawn_purge(keep);
-            // The clipboard no longer holds the remote offer: what was downloaded for
-            // it is let go (a download still running serves a paste in progress).
-            let running = |s: &Slot| matches!(s, Slot::Running { .. });
-            if self
-                .remote
-                .as_ref()
-                .is_some_and(|r| !running(&r.files) && !running(&r.image))
-            {
-                self.remote = None;
-            }
+            self.remote_replaced();
         }
+        self.apply(effects);
+        // `immediat`: an offer that is no longer live (replaced, or its text expired
+        // before its image arrived) is never written, so its download is abandoned
+        // now rather than finishing for nothing. Nobody waits on it: no notice.
+        let stale = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.immediate && self.engine.live_remote_offer() != Some(r.offer));
+        if stale {
+            tracing::debug!("immediate download abandoned: its offer is no longer live");
+            self.remote = None;
+        }
+    }
+
+    /// The clipboard no longer holds the remote offer (plan decision 6): an
+    /// immediate download stops; in `differe` the offer is kept only while pastes
+    /// wait on a running download (then released, see `on_download_done`), so
+    /// nothing is downloaded for content that was replaced.
+    fn remote_replaced(&mut self) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        if !remote.immediate && remote.waiting() > 0 {
+            remote.replaced = true;
+        } else {
+            self.remote = None;
+        }
+    }
+
+    /// Replaces the remote offer. Pastes still waiting on the old one fail
+    /// (`SourceGone`, see `RemoteOffer::drop`), and the user is told.
+    fn set_remote(&mut self, remote: Option<RemoteOffer>) {
+        let failed = self.remote.as_ref().is_some_and(|r| r.waiting() > 0);
+        self.remote = remote;
+        if failed {
+            self.transfer_failed(FetchFailure::SourceGone);
+        }
+    }
+
+    fn apply(&mut self, effects: Vec<SyncEffect>) {
         for effect in effects {
             match effect {
                 SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
@@ -1334,7 +1405,7 @@ impl State {
         let immediate = self.config.file_transfer == FileTransfer::Immediat;
         let (files, image) = (parts.files.is_some(), parts.image.is_some());
         // The previous remote offer's downloads stop here (see `RemoteOffer::drop`).
-        self.remote = Some(RemoteOffer {
+        self.set_remote(Some(RemoteOffer {
             offer,
             from,
             parts,
@@ -1342,10 +1413,12 @@ impl State {
             content: None,
             files: Slot::Idle,
             image: Slot::Idle,
-        });
+            replaced: false,
+        }));
         if !immediate {
             let render = Arc::new(NodeRender {
                 tx: self.msg_tx.clone(),
+                stopping: Arc::clone(&self.stopping),
             });
             let op = ClipOp::WriteOnDemand(
                 offer,
@@ -1379,11 +1452,9 @@ impl State {
         }
         // Nothing is written until the downloads end: the engine must not hold local
         // copies meanwhile (a copy made now replaces this offer, which then is not
-        // written at all, see `finish_immediate`).
-        self.feed(SyncInput::WriteFailed {
-            offer,
-            outcome_unknown: false,
-        });
+        // written at all). A write emitted before this one and still in flight stays
+        // awaited. `finish_immediate` makes the write awaited again (`WriteStarting`).
+        self.feed(SyncInput::WriteDeferred(offer));
     }
 
     /// Starts downloading `kind` of the remote offer from its source (which must be
@@ -1450,7 +1521,7 @@ impl State {
         let Some(remote) = self
             .remote
             .as_mut()
-            .filter(|r| r.offer == offer && !r.immediate && r.offers(kind))
+            .filter(|r| r.offer == offer && !r.immediate && !r.replaced && r.offers(kind))
         else {
             let _ = reply.send(Err(FetchFailure::SourceGone));
             return;
@@ -1496,6 +1567,8 @@ impl State {
             let _ = w.send(result.clone());
         }
         let immediate = remote.immediate;
+        // Kept only for the pastes just answered: its data is let go now.
+        let release = remote.replaced && remote.waiting() == 0;
         match result {
             Err(failure) => {
                 // Back to `Idle` (differe: the next paste tries again); immediat
@@ -1507,6 +1580,9 @@ impl State {
             }
             Ok(_) if immediate => self.finish_immediate(),
             Ok(_) => {}
+        }
+        if release {
+            self.remote = None;
         }
     }
 
@@ -1535,7 +1611,15 @@ impl State {
             tracing::debug!("downloaded offer replaced meanwhile: not written");
             return;
         }
-        let _ = self.clip_tx.send(op);
+        // From here on local copies wait for this write's report again, so one
+        // read before it lands cannot pass for a new copy.
+        self.feed(SyncInput::WriteStarting(offer));
+        if self.clip_tx.send(op).is_err() {
+            self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            });
+        }
     }
 
     // --- Membership ---
@@ -2829,112 +2913,115 @@ async fn serve_fetch(
 /// Wire pre-scan of a control frame before it is decoded (decode amplification):
 /// an `Offer` whose `files` list holds more than `MAX_ENTRIES` entries, or an entry
 /// of more than `MAX_DEPTH` path components, is refused (`false`) without
-/// allocating them (each 2-byte wire entry would cost a decoded struct). Anything
-/// it cannot parse is left to the decoder (`true`).
+/// allocating them (each 2-byte wire entry would cost a decoded struct).
+///
+/// Fails closed: whatever it cannot parse on the path it inspects (the envelope,
+/// the offer, its file list and entries) is refused too: groups (wire types 3/4,
+/// which the decoder would skip, hiding what follows), a truncated field, a bad or
+/// overlong varint, field number 0, or a known field with the wrong wire type.
 fn file_list_within_caps(payload: &[u8]) -> bool {
     /// Calls `f(field, wire_type, value)` for each field of `msg`, `value` being the
-    /// bytes of a length-delimited field (else empty). `None` on a parse error.
-    fn fields(msg: &[u8], mut f: impl FnMut(u64, u8, &[u8]) -> bool) -> Option<bool> {
+    /// bytes of a length-delimited field (else empty). `false` on a parse error or
+    /// as soon as `f` says so.
+    fn fields(msg: &[u8], mut f: impl FnMut(u64, u8, &[u8]) -> bool) -> bool {
         let mut pos = 0;
         while pos < msg.len() {
-            let key = varint(msg, &mut pos)?;
+            let Some(key) = varint(msg, &mut pos) else {
+                return false;
+            };
             let (field, wire) = (key >> 3, (key & 7) as u8);
+            if field == 0 || field > u64::from(u32::MAX >> 3) {
+                return false;
+            }
             let value: &[u8] = match wire {
                 0 => {
-                    varint(msg, &mut pos)?;
+                    if varint(msg, &mut pos).is_none() {
+                        return false;
+                    }
                     &[]
                 }
-                1 => {
-                    pos = pos.checked_add(8).filter(|p| *p <= msg.len())?;
+                1 | 5 => {
+                    let width = if wire == 1 { 8 } else { 4 };
+                    match pos.checked_add(width).filter(|p| *p <= msg.len()) {
+                        Some(p) => pos = p,
+                        None => return false,
+                    }
                     &[]
                 }
                 2 => {
-                    let len = usize::try_from(varint(msg, &mut pos)?).ok()?;
-                    let end = pos.checked_add(len).filter(|e| *e <= msg.len())?;
+                    let Some(len) = varint(msg, &mut pos).and_then(|l| usize::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    let Some(end) = pos.checked_add(len).filter(|e| *e <= msg.len()) else {
+                        return false;
+                    };
                     let v = &msg[pos..end];
                     pos = end;
                     v
                 }
-                5 => {
-                    pos = pos.checked_add(4).filter(|p| *p <= msg.len())?;
-                    &[]
-                }
-                _ => return None,
+                // Groups (3, 4) and undefined wire types.
+                _ => return false,
             };
             if !f(field, wire, value) {
-                return Some(false);
+                return false;
             }
         }
-        Some(true)
+        true
     }
+    /// At most 10 bytes, the 10th carrying at most the top bit, as the decoder requires.
     fn varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
         let mut value = 0u64;
-        for shift in (0..64).step_by(7) {
+        for i in 0..10 {
             let b = *buf.get(*pos)?;
             *pos += 1;
-            value |= u64::from(b & 0x7f) << shift;
+            if i == 9 && b > 1 {
+                return None;
+            }
+            value |= u64::from(b & 0x7f) << (7 * i);
             if b & 0x80 == 0 {
                 return Some(value);
             }
         }
         None
     }
-    // Envelope.offer = 3, Offer.files = 7, FileList.entries = 1, FileEntry.path = 1
-    // (length-delimited; repeated message occurrences merge, so they add up).
+    // Envelope.offer = 3, Offer.files = 7, FileList.entries = 1, FileEntry.path = 1,
+    // all length-delimited; repeated message occurrences merge, so they add up.
     let mut entries = 0usize;
-    fields(payload, |field, wire, envelope_field| {
+    fields(payload, |field, wire, offer| {
         field != 3
-            || wire != 2
-            || fields(envelope_field, |field, wire, offer_field| {
-                field != 7
-                    || wire != 2
-                    || fields(offer_field, |field, wire, entry| {
-                        if field != 1 || wire != 2 {
-                            return true;
-                        }
-                        entries += 1;
-                        let mut depth = 0usize;
-                        let ok = fields(entry, |field, _, _| {
-                            depth += usize::from(field == 1);
-                            depth <= MAX_DEPTH
-                        });
-                        entries <= MAX_ENTRIES && ok != Some(false)
-                    }) != Some(false)
-            }) != Some(false)
-    }) != Some(false)
+            || (wire == 2
+                && fields(offer, |field, wire, list| {
+                    field != 7
+                        || (wire == 2
+                            && fields(list, |field, wire, entry| {
+                                if field != 1 {
+                                    return true;
+                                }
+                                entries += 1;
+                                let mut depth = 0usize;
+                                wire == 2
+                                    && entries <= MAX_ENTRIES
+                                    && fields(entry, |field, wire, _| {
+                                        if field != 1 {
+                                            return true;
+                                        }
+                                        depth += 1;
+                                        wire == 2 && depth <= MAX_DEPTH
+                                    })
+                            }))
+                }))
+    })
 }
 
 /// Reads one control frame whose size limit is `limit(announced length)`, then
-/// pre-scans it ([`file_list_within_caps`]) before decoding: `Ok(None)` for an
-/// offer refused by the pre-scan (the stream stays in step).
+/// pre-scans it ([`file_list_within_caps`]) before decoding: `Ok(None)` for a
+/// frame refused by the pre-scan (the stream stays in step).
 async fn read_control_frame<R: AsyncRead + Unpin>(
     r: &mut R,
     limit: impl FnOnce(usize) -> usize,
 ) -> Result<Option<Envelope>, FrameError> {
-    let mut len_buf = [0u8; 4];
-    let mut got = 0;
-    while got < len_buf.len() {
-        let n = r.read(&mut len_buf[got..]).await?;
-        if n == 0 {
-            // A clean EOF only at a frame boundary; a cut length prefix is an error.
-            return Err(if got == 0 {
-                FrameError::Closed
-            } else {
-                FrameError::Io(io::ErrorKind::UnexpectedEof.into())
-            });
-        }
-        got += n;
-    }
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > limit(len).min(smg_proto::MAX_FRAME_LEN) {
-        return Err(FrameError::TooLarge(len));
-    }
-    // Grows as data arrives: a large announced length allocates nothing up front.
-    let mut payload = Vec::new();
-    let read = r.take(len as u64).read_to_end(&mut payload).await?;
-    if read < len {
-        return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
-    }
+    let payload = smg_proto::read_frame_payload_with(r, limit).await?;
     if !file_list_within_caps(&payload) {
         return Ok(None);
     }
@@ -3628,10 +3715,101 @@ mod tests {
         // Append the second offer's body as another Envelope.offer field.
         twice.extend_from_slice(&half);
         assert!(!file_list_within_caps(&twice));
-        // Anything else, or what cannot be parsed, is left to the decoder.
+        // Other frames pass.
         assert!(file_list_within_caps(&hello_of(10).encode_to_vec()));
-        assert!(file_list_within_caps(&[0xff, 0xff, 0xff]));
         assert!(file_list_within_caps(&[]));
+    }
+
+    /// Key then length-delimited `body`.
+    fn ld(field: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        prost::encoding::encode_varint(field << 3 | 2, &mut out);
+        prost::encoding::encode_varint(body.len() as u64, &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// An empty group (field 9): start, end.
+    const GROUP: [u8; 2] = [9 << 3 | 3, 9 << 3 | 4];
+
+    /// Envelope { offer { <offer_prefix> files { <entries> } } }, by hand.
+    fn hand_offer(offer_prefix: &[u8], entries: usize, entry_prefix: &[u8]) -> Vec<u8> {
+        let mut entry = entry_prefix.to_vec();
+        entry.extend(ld(1, b"a"));
+        let list: Vec<u8> = (0..entries).flat_map(|_| ld(1, &entry)).collect();
+        let mut offer = offer_prefix.to_vec();
+        offer.extend(ld(1, &[1; 16]));
+        offer.extend(ld(7, &list));
+        ld(3, &offer)
+    }
+
+    #[test]
+    fn the_pre_scan_fails_closed() {
+        // Sanity: the hand-built frames decode, and pass within the caps.
+        assert!(Envelope::decode(hand_offer(&[], 2, &[]).as_slice()).is_ok());
+        assert!(file_list_within_caps(&hand_offer(&[], 2, &[])));
+        assert!(!file_list_within_caps(&hand_offer(
+            &[],
+            MAX_ENTRIES + 1,
+            &[]
+        )));
+
+        // A leading empty group, which the decoder would skip, at each level.
+        let mut env_group = GROUP.to_vec();
+        env_group.extend(hand_offer(&[], 2, &[]));
+        assert!(!file_list_within_caps(&env_group), "envelope group");
+        assert!(
+            !file_list_within_caps(&hand_offer(&GROUP, 2, &[])),
+            "offer group"
+        );
+        assert!(
+            !file_list_within_caps(&hand_offer(&[], 2, &GROUP)),
+            "entry group"
+        );
+
+        // Unknown fields before `files` are skipped, and the count still holds.
+        let mut unknown = ld(99, b"zz");
+        // A varint, a fixed32, a fixed64 and a packed repeated varint field.
+        unknown.extend([12 << 3, 0x96, 0x01]);
+        unknown.extend([13 << 3 | 5, 1, 2, 3, 4]);
+        unknown.extend([14 << 3 | 1, 1, 2, 3, 4, 5, 6, 7, 8]);
+        unknown.extend(ld(15, &[0x01, 0x96, 0x01, 0xff, 0x7f]));
+        // A two-byte key (field 99).
+        unknown.extend([0x98, 0x06, 0x01]);
+        assert!(file_list_within_caps(&hand_offer(&unknown, 2, &[])));
+        assert!(!file_list_within_caps(&hand_offer(
+            &unknown,
+            MAX_ENTRIES + 1,
+            &[]
+        )));
+        assert!(!file_list_within_caps(&hand_offer(
+            &[],
+            1,
+            &ld(1, b"a").repeat(MAX_DEPTH)
+        )));
+
+        // Varints and lengths.
+        let good = hand_offer(&[], 2, &[]);
+        for (name, bad) in [
+            ("truncated", good[..good.len() - 1].to_vec()),
+            ("cut varint", vec![0x1a, 0x80]),
+            ("overlong varint", [vec![0x80; 10], vec![0x00]].concat()),
+            ("10th byte over 1", [vec![0xff; 9], vec![0x02]].concat()),
+            ("field 0", vec![0x00, 0x00]),
+            ("wire type 6", vec![1 << 3 | 6]),
+            ("wire type 7", vec![1 << 3 | 7]),
+            ("length past the end", vec![0x1a, 0x05, 0x00]),
+            ("offer as a varint", vec![3 << 3, 0x01]),
+            ("files as a varint", ld(3, &[7 << 3, 0x01])),
+            ("entry as a varint", ld(3, &ld(7, &[1 << 3, 0x01]))),
+            ("path as a varint", ld(3, &ld(7, &ld(1, &[1 << 3, 0x01])))),
+        ] {
+            assert!(!file_list_within_caps(&bad), "{name}");
+        }
+        // The largest 10-byte varint is fine (as a key it names a field past the
+        // limit, so it is used as a value here).
+        let max = [vec![1 << 3], vec![0xff; 9], vec![0x01]].concat();
+        assert!(file_list_within_caps(&max));
     }
 
     #[tokio::test]

@@ -211,10 +211,9 @@ const MAX_HDROP_BYTES: usize = 16 * 1024 * 1024;
 /// Size of the `DROPFILES` header.
 const DROPFILES_HEADER: usize = 20;
 
-/// Longest a paste waits for a delayed format (spec §6.4: 10 s). Same value as the
-/// node's `transfer::RENDER_TIMEOUT`, which `Render` implementations enforce themselves;
-/// kept here so the adapter's own bounds do not depend on the node.
-const RENDER_TIMEOUT: Duration = Duration::from_secs(10);
+// Longest a paste waits for a delayed format (spec §6.4: 10 s): the one value shared
+// with the node's `Render`, which enforces it itself (`CALL_TIMEOUT` derives from it).
+use crate::transfer::RENDER_TIMEOUT;
 /// Extra time the clipboard thread grants a `Render` past `RENDER_TIMEOUT` before it
 /// gives up on it (a render that does not honour its own bound).
 #[cfg_attr(not(windows), allow(dead_code))]

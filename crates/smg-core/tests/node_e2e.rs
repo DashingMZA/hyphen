@@ -1705,11 +1705,16 @@ async fn replacement_purges_received_files_and_shutdown_clears_unrendered() {
     eventually(Duration::from_secs(2), || async { !folder.exists() }).await;
 
     ca.copy_files(paths);
-    deferred_write(&cb, Duration::from_secs(2), Some(offer)).await;
+    let second = deferred_write(&cb, Duration::from_secs(2), Some(offer)).await;
+    let before = cb.seq();
     b.shutdown().await;
+    // Emptied by the final clear (a files offer has no text to expire): the clipboard
+    // changed, and nothing of the unrendered offer is left.
+    assert!(cb.seq() > before, "the clipboard was not cleared");
     assert!(cb.current().is_empty());
     assert_eq!(cb.on_demand_kind(), None);
     assert_eq!(cb.origin(), None);
+    assert_ne!(cb.origin(), Some(second));
 }
 
 #[tokio::test]
@@ -1934,4 +1939,47 @@ async fn revoking_a_peer_stops_its_running_transfer() {
         .unwrap();
     assert!(got.is_err(), "a revoked peer got the files: {got:?}");
     assert!(revoked.elapsed() < Duration::from_secs(3));
+}
+
+/// Received offer folders (32 hex characters) in `dir`'s receive folder.
+fn offer_folders(dir: &TempDir) -> usize {
+    std::fs::read_dir(dir.path().join("recus")).map_or(0, |list| {
+        list.flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.len() == 32))
+            .count()
+    })
+}
+
+#[tokio::test]
+async fn replaced_content_is_not_downloaded_and_raises_no_notice() {
+    // Plan decision 6: an immediate download stops when the content is replaced,
+    // silently (nobody pasted anything).
+    let ((_a, ca, _da), (b, cb, db)) = paired(immediat("b")).await;
+    let mut events = b.events();
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("big.bin");
+    std::fs::write(&file, noise_bytes(40 * 1024 * 1024, 17)).unwrap();
+    ca.copy_files(vec![file]);
+    // The download has started on b (its folder exists).
+    eventually(Duration::from_secs(10), || async {
+        offer_folders(&db) == 1
+    })
+    .await;
+    ca.copy_text("vite");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("vite")
+    })
+    .await;
+    // The partial folder goes, the files are never written, no failure is shown.
+    eventually(Duration::from_secs(3), || async { offer_folders(&db) == 0 }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cb.on_demand_kind(), None);
+    assert_eq!(cb.current_text().as_deref(), Some("vite"));
+    loop {
+        match events.try_recv() {
+            Ok(NodeEvent::TransferFailed(f)) => panic!("spurious failure notice: {f:?}"),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
 }

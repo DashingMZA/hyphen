@@ -102,6 +102,16 @@ pub async fn read_frame_with<R: AsyncRead + Unpin>(
     r: &mut R,
     limit: impl FnOnce(usize) -> usize,
 ) -> Result<v1::Envelope, FrameError> {
+    let payload = read_frame_payload_with(r, limit).await?;
+    Ok(v1::Envelope::decode(payload.as_slice())?)
+}
+
+/// [`read_frame_with`] without the decoding: returns the frame's raw payload, so a
+/// caller can inspect the wire before decoding it. Same length rules.
+pub async fn read_frame_payload_with<R: AsyncRead + Unpin>(
+    r: &mut R,
+    limit: impl FnOnce(usize) -> usize,
+) -> Result<Vec<u8>, FrameError> {
     let mut len_buf = [0u8; 4];
     let mut got = 0;
     while got < len_buf.len() {
@@ -127,7 +137,7 @@ pub async fn read_frame_with<R: AsyncRead + Unpin>(
     if read < len {
         return Err(FrameError::Io(std::io::ErrorKind::UnexpectedEof.into()));
     }
-    Ok(v1::Envelope::decode(payload.as_slice())?)
+    Ok(payload)
 }
 
 /// Two peers are compatible when their major versions are equal.
@@ -268,6 +278,29 @@ mod tests {
         write_frame(&mut a, &hello()).await.unwrap();
         assert_eq!(read_frame(&mut b).await.unwrap(), hello());
     }
+    #[tokio::test]
+    async fn payload_reader_returns_the_raw_encoded_frame() {
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        write_frame(&mut a, &hello()).await.unwrap();
+        write_frame(&mut a, &hello()).await.unwrap();
+        let payload = read_frame_payload_with(&mut b, |_| MAX_FRAME_LEN)
+            .await
+            .unwrap();
+        assert_eq!(payload, hello().encode_to_vec());
+        // Same limit rule as the decoding reader; the stream stays in step.
+        assert!(matches!(
+            read_frame_payload_with(&mut b, |_| 1).await,
+            Err(FrameError::TooLarge(_))
+        ));
+        drop(a);
+        let (a, mut b) = tokio::io::duplex(64);
+        drop(a);
+        assert!(matches!(
+            read_frame_payload_with(&mut b, |_| MAX_FRAME_LEN).await,
+            Err(FrameError::Closed)
+        ));
+    }
+
     #[tokio::test]
     async fn oversized_frame_is_rejected_before_allocation() {
         let (mut a, mut b) = tokio::io::duplex(64);
