@@ -907,7 +907,7 @@ impl State {
                         let _ = tx.send(Msg::Expired(offer));
                     });
                 }
-                SyncEffect::Clear { offer } => {
+                SyncEffect::ExpireText { offer } => {
                     let _ = self.clip_tx.send(ClipOp::Clear(offer));
                 }
                 SyncEffect::Notify(reason) => self.emit(NodeEvent::Skipped(reason)),

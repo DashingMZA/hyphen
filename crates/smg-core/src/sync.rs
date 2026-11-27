@@ -62,8 +62,7 @@ pub enum SyncEffect {
     },
     /// Removes the text-like parts of the offer (the node calls
     /// `Clipboard::expire_text_if_origin`; an image part is kept).
-    // TODO(plan 2, Task 5): rename to `ExpireText` together with node.rs (`feed`).
-    Clear {
+    ExpireText {
         offer: OfferId,
     },
     Notify(SkipReason),
@@ -134,7 +133,7 @@ impl SyncEngine {
                     // The text-like parts are about to be removed: this offer can no
                     // longer be expired (an image of the offer may remain).
                     self.forget_current_offer();
-                    vec![SyncEffect::Clear { offer }]
+                    vec![SyncEffect::ExpireText { offer }]
                 } else {
                     vec![]
                 }
@@ -881,7 +880,7 @@ mod tests {
         assert_eq!(e.handle(SyncInput::Local(echo), t0(), WALL), vec![]);
         assert_eq!(
             e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
-            vec![SyncEffect::Clear { offer }]
+            vec![SyncEffect::ExpireText { offer }]
         );
     }
 
@@ -954,7 +953,7 @@ mod tests {
         let offer = written_offer(&fx);
         assert_eq!(
             e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
-            vec![SyncEffect::Clear { offer }]
+            vec![SyncEffect::ExpireText { offer }]
         );
     }
 
@@ -1638,7 +1637,7 @@ mod tests {
         let offer = *offer;
         assert_eq!(
             e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
-            vec![SyncEffect::Clear { offer }]
+            vec![SyncEffect::ExpireText { offer }]
         );
 
         let fx = remote_from(
