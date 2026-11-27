@@ -42,9 +42,12 @@ pub enum SyncInput {
         offer: OfferId,
         seq: u32,
     },
-    /// The clipboard write of `offer` failed or its outcome is unknown (timed out).
+    /// The clipboard write of `offer` failed. `outcome_unknown` (timed out, task
+    /// failed): it may still land later, so its expiry stays armed (see
+    /// `SyncEngine::unsettled_remote_offer`).
     WriteFailed {
         offer: OfferId,
+        outcome_unknown: bool,
     },
     ExpiryDue(OfferId),
     SetPaused(bool),
@@ -108,6 +111,11 @@ pub struct SyncEngine {
     /// Newest local snapshot handled while `pending_write` was set: judged once that
     /// write is reported (last change wins, older ones are dropped and wiped).
     held_local: Option<ClipboardSnapshot>,
+    /// A received offer whose write timed out (it may land later) and whose expiry
+    /// is still due, even if a local copy replaced it meanwhile: `ExpireText` only
+    /// removes that offer's own content (the adapter checks the origin), so the
+    /// local copy is never touched. One slot: a later timeout replaces it.
+    unsettled: Option<OfferId>,
     peers: HashMap<DeviceId, PeerWindow>,
 }
 
@@ -121,6 +129,7 @@ impl SyncEngine {
             last_write_seq: None,
             pending_write: None,
             held_local: None,
+            unsettled: None,
             peers: HashMap::new(),
         }
     }
@@ -135,16 +144,30 @@ impl SyncEngine {
                 self.last_write_seq = Some(seq);
                 self.write_settled(offer, wall_ms)
             }
-            SyncInput::WriteFailed { offer } => self.write_settled(offer, wall_ms),
+            SyncInput::WriteFailed {
+                offer,
+                outcome_unknown,
+            } => {
+                if outcome_unknown {
+                    self.unsettled = Some(offer);
+                }
+                self.write_settled(offer, wall_ms)
+            }
             SyncInput::ExpiryDue(offer) => {
                 let still_current = self
                     .current
                     .as_ref()
                     .is_some_and(|c| c.live && c.id == offer.0);
-                if still_current {
+                let unsettled = self.unsettled == Some(offer);
+                if unsettled {
+                    self.unsettled = None;
+                }
+                if still_current || unsettled {
                     // The text-like parts are about to be removed: this offer can no
                     // longer be expired (an image of the offer may remain).
-                    self.forget_current_offer();
+                    if still_current {
+                        self.forget_current_offer();
+                    }
                     vec![SyncEffect::ExpireText { offer }]
                 } else {
                     vec![]
@@ -175,6 +198,12 @@ impl SyncEngine {
             .as_ref()
             .filter(|c| c.live && c.author != self.cfg.me)
             .map(|c| OfferId(c.id))
+    }
+
+    /// A received offer whose write timed out and whose text expiry is still due (it
+    /// may sit on the clipboard although a local copy replaced it logically).
+    pub fn unsettled_remote_offer(&self) -> Option<OfferId> {
+        self.unsettled
     }
 
     /// The clipboard no longer holds the current offer (the user copied something else).
@@ -966,7 +995,14 @@ mod tests {
             e.handle(SyncInput::Local(local(10, "mine")), t0(), WALL),
             vec![]
         );
-        let fx = e.handle(SyncInput::WriteFailed { offer }, t0(), WALL);
+        let fx = e.handle(
+            SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            },
+            t0(),
+            WALL,
+        );
         assert!(
             matches!(&fx[..], [SyncEffect::Broadcast(o)] if o.text.as_deref() == Some("mine")),
             "{fx:?}"
@@ -977,6 +1013,48 @@ mod tests {
             &e.handle(SyncInput::Local(local(11, "x")), t0(), WALL)[..],
             [SyncEffect::Broadcast(_)]
         ));
+    }
+
+    #[test]
+    fn a_timed_out_write_keeps_its_expiry_armed() {
+        // Outcome unknown: the write may still land after the local copy. The local
+        // copy is shared (last copy wins) and the offer's expiry still runs; it only
+        // removes the offer's own content (the adapter checks the origin).
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        e.handle(SyncInput::Local(local(10, "mine")), t0(), WALL);
+        let fx = e.handle(
+            SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: true,
+            },
+            t0(),
+            WALL,
+        );
+        assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
+        assert_eq!(e.live_remote_offer(), None);
+        assert_eq!(e.unsettled_remote_offer(), Some(offer));
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer }]
+        );
+        assert_eq!(e.unsettled_remote_offer(), None);
+        assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0(), WALL), vec![]);
+
+        // A write that surely failed leaves nothing to expire once replaced.
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        e.handle(SyncInput::Local(local(10, "mine")), t0(), WALL);
+        e.handle(
+            SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            },
+            t0(),
+            WALL,
+        );
+        assert_eq!(e.unsettled_remote_offer(), None);
+        assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0(), WALL), vec![]);
     }
 
     #[test]
@@ -1013,7 +1091,14 @@ mod tests {
         let last = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
         e.handle(SyncInput::Local(local(20, "mine")), t0(), WALL);
         assert_eq!(
-            e.handle(SyncInput::WriteFailed { offer: first }, t0(), WALL),
+            e.handle(
+                SyncInput::WriteFailed {
+                    offer: first,
+                    outcome_unknown: false,
+                },
+                t0(),
+                WALL
+            ),
             vec![]
         );
         assert_eq!(e.live_remote_offer(), Some(last));

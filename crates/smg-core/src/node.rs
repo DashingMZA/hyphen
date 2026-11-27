@@ -541,9 +541,10 @@ enum Msg {
         offer: OfferId,
         seq: u32,
     },
-    /// The write failed or its outcome is unknown (timed out, task failed).
+    /// The write failed; `outcome_unknown`: timed out or task failed (it may land).
     WriteFailed {
         offer: OfferId,
+        outcome_unknown: bool,
     },
     Expired(OfferId),
     Dialed {
@@ -801,11 +802,27 @@ impl State {
         if self.config.text_expiry().is_none() {
             return;
         }
-        let Some(offer) = self.engine.live_remote_offer() else {
+        // The live offer, and one whose write timed out (it may have landed): each is
+        // removed only if it is what the clipboard holds.
+        let mut offers: Vec<OfferId> = [
+            self.engine.live_remote_offer(),
+            self.engine.unsettled_remote_offer(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        offers.dedup();
+        if offers.is_empty() {
             return;
-        };
+        }
         let cb = Arc::clone(&self.clipboard);
-        let clear = tokio::task::spawn_blocking(move || cb.expire_text_if_origin(offer));
+        let clear = tokio::task::spawn_blocking(move || {
+            let mut expired = false;
+            for offer in offers {
+                expired |= cb.expire_text_if_origin(offer)?;
+            }
+            Ok::<_, io::Error>(expired)
+        });
         match tokio::time::timeout(FINAL_CLEAR_TIMEOUT, clear).await {
             Ok(Ok(Ok(expired))) => tracing::debug!(expired, "received text expired at shutdown"),
             Ok(Ok(Err(e))) => {
@@ -827,7 +844,13 @@ impl State {
             Msg::Incoming(inc) => self.on_incoming(inc),
             Msg::Clip(snapshot) => self.feed(SyncInput::Local(snapshot)),
             Msg::WriteDone { offer, seq } => self.feed(SyncInput::WriteDone { offer, seq }),
-            Msg::WriteFailed { offer } => self.feed(SyncInput::WriteFailed { offer }),
+            Msg::WriteFailed {
+                offer,
+                outcome_unknown,
+            } => self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown,
+            }),
             Msg::Expired(offer) => self.feed(SyncInput::ExpiryDue(offer)),
             Msg::Dialed { target, result } => self.on_dialed(target, result),
             Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
@@ -910,7 +933,14 @@ impl State {
             match effect {
                 SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
                 SyncEffect::Write { offer, content } => {
-                    let _ = self.clip_tx.send(ClipOp::Write(offer, content));
+                    // No worker (it stopped): the write surely never happens; the
+                    // engine must not keep holding local copies for it.
+                    if self.clip_tx.send(ClipOp::Write(offer, content)).is_err() {
+                        self.feed(SyncInput::WriteFailed {
+                            offer,
+                            outcome_unknown: false,
+                        });
+                    }
                 }
                 SyncEffect::ArmExpiry { offer, after } => {
                     let tx = self.msg_tx.clone();
@@ -1948,11 +1978,17 @@ async fn clipboard_worker(
                     // holding local snapshots for this write.
                     Ok(Err(e)) => {
                         tracing::warn!(kind = ?e.kind(), error = %e, "clipboard write failed");
-                        let _ = tx.send(Msg::WriteFailed { offer });
+                        let _ = tx.send(Msg::WriteFailed {
+                            offer,
+                            outcome_unknown: e.kind() == io::ErrorKind::TimedOut,
+                        });
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "clipboard write task failed");
-                        let _ = tx.send(Msg::WriteFailed { offer });
+                        let _ = tx.send(Msg::WriteFailed {
+                            offer,
+                            outcome_unknown: true,
+                        });
                     }
                 }
             }
@@ -2377,7 +2413,8 @@ mod tests {
             drop(ops_tx);
             clipboard_worker(fake.clone(), ops_rx, tx).await;
             assert!(
-                matches!(rx.try_recv(), Ok(Msg::WriteFailed { offer: o }) if o == offer),
+                matches!(rx.try_recv(), Ok(Msg::WriteFailed { offer: o, outcome_unknown }) if o == offer
+                    && outcome_unknown == (kind == io::ErrorKind::TimedOut)),
                 "{kind:?}"
             );
         }
