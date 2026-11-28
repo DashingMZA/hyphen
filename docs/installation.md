@@ -32,6 +32,11 @@ Les deux dossiers sont distincts : **`Share My Glue`** (avec des espaces) contie
 
 ## 3. Règle de pare-feu (une seule fois par PC)
 
+**L'installeur s'en charge.** À la fin de l'installation, s'il ne trouve aucune règle entrante pour ce programme, il demande une seule fois l'autorisation administrateur (UAC) et crée la règle décrite ci-dessous. Les mises à jour ne redemandent rien, car la règle existe déjà. Une installation silencieuse (`/S`, déploiement géré) ne crée pas la règle : l'informatique la déploie par GPO ou Intune. Si l'utilisateur refuse l'invite, ou n'a pas de compte administrateur, la commande manuelle ci-dessous reste valable.
+
+Commande manuelle :
+Ouvrir **PowerShell en administrateur depuis la session de l'utilisateur concerné**, pour que `$env:LOCALAPPDATA` désigne son profil, puis lancer :
+
 Ouvrir **PowerShell en administrateur depuis la session de l'utilisateur concerné**, pour que `$env:LOCALAPPDATA` désigne son profil, puis lancer :
 
 ```powershell

@@ -100,6 +100,43 @@ fn uninstaller_removes_the_run_value() {
 }
 
 #[test]
+fn installer_adds_a_narrow_firewall_rule_once() {
+    let hooks = conf()["bundle"]["windows"]["nsis"]["installerHooks"]
+        .as_str()
+        .expect("installerHooks is wired")
+        .to_string();
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(&hooks))
+        .expect("hooks file");
+    let start = text
+        .find("!macro NSIS_HOOK_POSTINSTALL")
+        .expect("post-install hook");
+    let body = &text[start..];
+    let body = &body[..body.find("!macroend").expect("macro end")];
+    // Never prompts in silent (managed) installs, and only when no rule names this program.
+    assert!(body.contains("${IfNot} ${Silent}"), "{body}");
+    assert!(
+        body.contains("Get-NetFirewallApplicationFilter -Program ''$INSTDIR\\smg-app.exe''"),
+        "{body}"
+    );
+    // Same rule as docs/installation.md §3: this program, UDP, Private+Domain, local subnet.
+    for part in [
+        r#"name="ShareMyGlue""#,
+        "dir=in",
+        "action=allow",
+        "protocol=UDP",
+        r#"program="$INSTDIR\smg-app.exe""#,
+        "profile=private,domain",
+        "remoteip=localsubnet",
+    ] {
+        assert!(body.contains(part), "missing {part}: {body}");
+    }
+    assert!(
+        !body.contains("profile=any") && !body.contains("public"),
+        "{body}"
+    );
+}
+
+#[test]
 fn updater_installs_passively() {
     let u = &conf()["plugins"]["updater"];
     assert_eq!(u["windows"]["installMode"], json!("passive"));
