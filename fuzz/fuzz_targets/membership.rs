@@ -4,8 +4,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
-use smg_core::membership::Membership;
-use smg_proto::v1::MembershipSync;
+use hyphen_core::membership::Membership;
+use hyphen_proto::v1::MembershipSync;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(sync) = MembershipSync::decode(data) {

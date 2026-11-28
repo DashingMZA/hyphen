@@ -1,7 +1,7 @@
 # Fuzzing (facultatif)
 
 Facultatif, non exécuté par la CI. Les tests de propriétés (`proptest`) de
-`crates/smg-core/tests/robustness.rs`, `crates/smg-proto` et des modules
+`crates/hyphen-core/tests/robustness.rs`, `crates/hyphen-proto` et des modules
 `wire` et `clipboard::windows` tournent eux sous `cargo test --workspace` : ce
 sont eux qui couvrent l'exigence « fuzzing du décodeur de messages ». Ce
 dossier ajoute des cibles `cargo-fuzz` (libFuzzer) pour des campagnes longues.
@@ -52,7 +52,7 @@ cargo +nightly fuzz tmin envelope fuzz/artifacts/envelope/crash-<hash>
    fn regression_offer_with_huge_varint() {
        use prost::Message as _;
        let input: &[u8] = &[0x1a, 0xff, 0xff, 0xff, 0x7f];
-       let _ = smg_proto::v1::Envelope::decode(input); // ne doit pas paniquer
+       let _ = hyphen_proto::v1::Envelope::decode(input); // ne doit pas paniquer
    }
    ```
 

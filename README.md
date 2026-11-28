@@ -1,8 +1,10 @@
-# Share My Glue
+# Hyphen
 
-Share My Glue partage le presse-papiers entre plusieurs PC Windows d'un même réseau local : on copie sur un PC, on colle sur l'autre. Les échanges sont chiffrés et authentifiés (QUIC avec TLS mutuel) ; les machines se font confiance par appairage avec un code à 6 chiffres.
+*Stay hyphenated.*
 
-L'application **Share My Glue** (`smg-app.exe`, icône dans la zone de notification, fenêtre de réglages) est la manière normale de s'en servir. L'outil en ligne de commande `smg` décrit plus bas reste un outil de diagnostic et de développement ; il n'est pas installé.
+Hyphen partage le presse-papiers entre plusieurs PC Windows d'un même réseau local : on copie sur un PC, on colle sur l'autre. Les échanges sont chiffrés et authentifiés (QUIC avec TLS mutuel) ; les machines se font confiance par appairage avec un code à 6 chiffres.
+
+L'application **Hyphen** (`hyphen-app.exe`, icône dans la zone de notification, fenêtre de réglages) est la manière normale de s'en servir. L'outil en ligne de commande `hyphen` décrit plus bas reste un outil de diagnostic et de développement ; il n'est pas installé.
 
 ## Documentation
 
@@ -28,29 +30,29 @@ Le contenu du presse-papiers n'apparaît jamais dans les journaux. Les copies pr
 Il faut la chaîne Rust stable (cible MSVC) :
 
 ```
-cargo build --release -p smg-app
-cargo build --release -p smg-cli
+cargo build --release -p hyphen-app
+cargo build --release -p hyphen-cli
 ```
 
-Les programmes sont produits dans `target\release\smg-app.exe` (l'application) et `target\release\smg.exe` (l'outil de diagnostic). L'installeur se construit avec `cargo tauri build` (voir [`docs/installation.md`](docs/installation.md)).
+Les programmes sont produits dans `target\release\hyphen-app.exe` (l'application) et `target\release\hyphen.exe` (l'outil de diagnostic). L'installeur se construit avec `cargo tauri build` (voir [`docs/installation.md`](docs/installation.md)).
 
-## Outil de diagnostic `smg`
+## Outil de diagnostic `hyphen`
 
-Les sections suivantes, jusqu'à « Où sont les données », décrivent l'outil en ligne de commande. Avec l'application installée, suivre plutôt [`docs/installation.md`](docs/installation.md) : la règle de pare-feu y vise `smg-app.exe`, et l'appairage se fait par le menu de l'icône (« Ajouter une machine… », « Rejoindre un groupe… »). `smg` et l'application ne peuvent pas tourner en même temps sur le même dossier de données : lancer `smg` avec `--data-dir <autre dossier> --port <autre port>` à côté de l'application.
+Les sections suivantes, jusqu'à « Où sont les données », décrivent l'outil en ligne de commande. Avec l'application installée, suivre plutôt [`docs/installation.md`](docs/installation.md) : la règle de pare-feu y vise `hyphen-app.exe`, et l'appairage se fait par le menu de l'icône (« Ajouter une machine… », « Rejoindre un groupe… »). `hyphen` et l'application ne peuvent pas tourner en même temps sur le même dossier de données : lancer `hyphen` avec `--data-dir <autre dossier> --port <autre port>` à côté de l'application.
 
-## Première utilisation (`smg`)
+## Première utilisation (`hyphen`)
 
-Lancer `smg.exe` dans un terminal sur chaque PC, avec les mêmes droits qu'un utilisateur normal (aucun droit administrateur n'est nécessaire à l'exécution).
+Lancer `hyphen.exe` dans un terminal sur chaque PC, avec les mêmes droits qu'un utilisateur normal (aucun droit administrateur n'est nécessaire à l'exécution).
 
-1. **Pare-feu (une seule fois par PC).** Dans un terminal ouvert **en administrateur**, autoriser le programme (remplacer `<chemin>` par le dossier de `smg.exe`) :
+1. **Pare-feu (une seule fois par PC).** Dans un terminal ouvert **en administrateur**, autoriser le programme (remplacer `<chemin>` par le dossier de `hyphen.exe`) :
 
    ```
-   netsh advfirewall firewall add rule name="ShareMyGlue" dir=in action=allow program="<chemin>\smg.exe" profile=private,domain remoteip=localsubnet
+   netsh advfirewall firewall add rule name="Hyphen" dir=in action=allow program="<chemin>\hyphen.exe" profile=private,domain remoteip=localsubnet
    ```
 
 2. **Vérifier que le réseau est en profil Privé (sur chaque PC).** Paramètres > Réseau et Internet > Wi-Fi (ou Ethernet) > réseau connecté > Type de profil réseau : **Privé**. La règle de pare-feu ci-dessus ne s'applique qu'aux profils Privé et Domaine : sur un réseau en profil Public, Windows bloque les connexions entrantes et les machines ne se trouvent pas (`join` échoue alors faute de réponse). Ne choisir Privé que sur un réseau de confiance (maison, bureau), jamais sur un Wi-Fi public.
-3. **PC A** : lancer `smg`, puis taper `add`. Le programme affiche un code, par exemple `Code : 123 456 (valable 2 minutes)`.
-4. **PC B** : lancer `smg`, taper `nearby` pour lister les machines détectées, puis `join 1 123456` (1 = numéro de PC A dans la liste, suivi du code ; le code peut aussi s'écrire `123 456` ou `123-456`).
+3. **PC A** : lancer `hyphen`, puis taper `add`. Le programme affiche un code, par exemple `Code : 123 456 (valable 2 minutes)`.
+4. **PC B** : lancer `hyphen`, taper `nearby` pour lister les machines détectées, puis `join 1 123456` (1 = numéro de PC A dans la liste, suivi du code ; le code peut aussi s'écrire `123 456` ou `123-456`).
 5. Sur A s'affiche « *nom-de-B* a rejoint le groupe ». `peers` montre l'autre machine connectée des deux côtés.
 6. Copier du texte sur un PC, le coller sur l'autre.
 
@@ -58,11 +60,11 @@ Si la détection automatique ne fonctionne pas (réseau qui filtre le multicast,
 
 Aux lancements suivants, les machines se reconnectent seules : l'appairage n'est à faire qu'une fois. Le code est valable 2 minutes et n'accepte que 3 essais.
 
-Si `join` échoue parce que l'autre machine ne répond pas, `smg` le rappelle : vérifier la règle de pare-feu (étape 1) et le profil Privé (étape 2) sur les deux PC.
+Si `join` échoue parce que l'autre machine ne répond pas, `hyphen` le rappelle : vérifier la règle de pare-feu (étape 1) et le profil Privé (étape 2) sur les deux PC.
 
 ## Commandes
 
-Une commande par ligne, à taper dans la fenêtre de `smg` :
+Une commande par ligne, à taper dans la fenêtre de `hyphen` :
 
 | Commande | Effet |
 |---|---|
@@ -78,7 +80,7 @@ Une commande par ligne, à taper dans la fenêtre de `smg` :
 | `help` | affiche l'aide |
 | `quit` | quitte (Ctrl+C et la fin de l'entrée fonctionnent aussi) |
 
-Options de lancement : `smg [--data-dir <dossier>] [--port <n>] [--no-mdns] [--verbose]`.
+Options de lancement : `hyphen [--data-dir <dossier>] [--port <n>] [--no-mdns] [--verbose]`.
 
 - `--data-dir` : dossier des données (voir ci-dessous) ;
 - `--port` : port UDP d'écoute, prioritaire sur `config.toml` (47600 par défaut) ;
@@ -90,14 +92,14 @@ Options de lancement : `smg [--data-dir <dossier>] [--port <n>] [--no-mdns] [--v
 Une machine exclue par `revoke` ne peut plus jamais revenir dans le groupe avec la même identité : un nouvel appairage est refusé avec le message « Cette machine a été révoquée de ce groupe… ». Pour la rajouter quand même :
 
 1. sur la machine révoquée, taper `reset-identity`, puis `oui` pour confirmer : elle quitte son groupe, son ancienne identité est mise de côté (fichiers `identity.*.corrupt-…` dans le dossier des données) et une nouvelle est créée ;
-2. relancer `smg` (le programme s'arrête après la réinitialisation) ;
+2. relancer `hyphen` (le programme s'arrête après la réinitialisation) ;
 3. l'appairer de nouveau (`add` sur une machine du groupe, `join` sur celle-ci).
 
 ## Où sont les données
 
-Tout est stocké en local dans `%LOCALAPPDATA%\ShareMyGlue` (jamais dans le profil itinérant) : identité de la machine (clé privée protégée par Windows DPAPI, liée à votre compte), journal du groupe et `config.toml`.
+Tout est stocké en local dans `%LOCALAPPDATA%\HyphenData` (jamais dans le profil itinérant) : identité de la machine (clé privée protégée par Windows DPAPI, liée à votre compte), journal du groupe et `config.toml`.
 
-`config.toml` se modifie par les Réglages de l'application, ou à la main, l'application et `smg` arrêtés. Il contient notamment le nom de la machine, le port, la liste des applications exclues et les adresses ajoutées par `connect`.
+`config.toml` se modifie par les Réglages de l'application, ou à la main, l'application et `hyphen` arrêtés. Il contient notamment le nom de la machine, le port, la liste des applications exclues et les adresses ajoutées par `connect`.
 
 ## Fichiers et dossiers
 
@@ -108,7 +110,7 @@ Des fichiers ou dossiers copiés dans l'Explorateur sur un PC se collent sur un 
 - `"differe"` (par défaut) : rien n'est téléchargé à la copie ; Windows demande le contenu au moment où une application colle (rendu différé), et le collage attend le transfert (10 s au plus, sinon il échoue avec un message). Ouvrir Win+V ou faire un clic droit dans un dossier sans coller ne déclenche aucun téléchargement ;
 - `"immediat"` : les fichiers sont téléchargés dès la réception de la copie, puis posés dans le presse-papiers. À choisir si les essais du spike (`docs/superpowers/specs/2026-11-26-spike-results.md`) montrent des rendus sans collage ou un Explorateur figé jusqu'à 4 s pendant le collage. Rien n'est posé avant la fin du transfert (60 s au plus) ; si le transfert échoue, rien n'est posé et un message « Fichiers reçus non transférés : … » (ou « Image reçue non transférée : … ») le signale. Une copie faite entre-temps (sur ce PC ou sur un autre) l'emporte : le transfert en cours est abandonné, sans message. Le délai d'expiration du texte accompagnant une grande image ne part qu'au moment où texte et image sont posés.
 
-**Où vont les fichiers reçus.** Dans `%LOCALAPPDATA%\ShareMyGlue\recus\<identifiant de la copie>\`. Le collage dans l'Explorateur les copie de là vers le dossier choisi. Ce dossier est vidé quand une nouvelle copie remplace la précédente (sur ce PC ou sur un autre), et au plus tard 24 h après la réception. Exception : si vous copiez sur ce PC des fichiers reçus (pris dans `recus`) pour les renvoyer, le dossier dont ils viennent est conservé tant qu'ils sont proposés aux autres machines. Si cette copie mélange des fichiers de plusieurs dossiers reçus, aucun dossier n'est vidé à ce moment-là ; la purge des dossiers de plus de 24 h s'en charge ensuite.
+**Où vont les fichiers reçus.** Dans `%LOCALAPPDATA%\HyphenData\recus\<identifiant de la copie>\`. Le collage dans l'Explorateur les copie de là vers le dossier choisi. Ce dossier est vidé quand une nouvelle copie remplace la précédente (sur ce PC ou sur un autre), et au plus tard 24 h après la réception. Exception : si vous copiez sur ce PC des fichiers reçus (pris dans `recus`) pour les renvoyer, le dossier dont ils viennent est conservé tant qu'ils sont proposés aux autres machines. Si cette copie mélange des fichiers de plusieurs dossiers reçus, aucun dossier n'est vidé à ce moment-là ; la purge des dossiers de plus de 24 h s'en charge ensuite.
 
 **Sécurité.** Chaque fichier reçu porte le Mark-of-the-Web (zone Internet, comme un téléchargement) : SmartScreen et le mode protégé d'Office s'appliquent. Les noms dangereux (`..`, chemins absolus, noms réservés comme `CON`, flux alternatifs) sont refusés, jamais réécrits.
 
@@ -119,15 +121,15 @@ Des fichiers ou dossiers copiés dans l'Explorateur sur un PC se collent sur un 
 - les fichiers compressés par Windows (WOF, « compact ») et les fichiers dédupliqués sont partagés normalement ;
 - si le fichier source est modifié ou supprimé entre la copie et le collage, le collage échoue avec un message, sans laisser de fichier partiel.
 
-Si la machine source a copié autre chose ou s'est éteinte, le collage échoue avec une notification (en moins de 10 s). Fermer `smg` alors qu'une copie reçue n'a pas encore été collée vide le presse-papiers : il ne reste pas de fichier « fantôme » impossible à coller.
+Si la machine source a copié autre chose ou s'est éteinte, le collage échoue avec une notification (en moins de 10 s). Fermer `hyphen` alors qu'une copie reçue n'a pas encore été collée vide le presse-papiers : il ne reste pas de fichier « fantôme » impossible à coller.
 
 Deux grandes captures d'écran faites coup sur coup : la seconde arrive bien (la copie est relue dès que la première est traitée).
 
 ## Expiration du texte reçu
 
-Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60 secondes** (si le presse-papiers n'a pas changé entre-temps), et il n'est pas placé dans l'historique Windows (Win+V). Il est aussi effacé quand `smg` s'arrête, et au lancement suivant s'il était resté dans le presse-papiers (arrêt brutal, plantage). La durée se règle dans `config.toml` (`text_expiry_secs`, entre 10 et 600) et l'expiration se désactive avec `text_expiry_enabled = false`.
+Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60 secondes** (si le presse-papiers n'a pas changé entre-temps), et il n'est pas placé dans l'historique Windows (Win+V). Il est aussi effacé quand `hyphen` s'arrête, et au lancement suivant s'il était resté dans le presse-papiers (arrêt brutal, plantage). La durée se règle dans `config.toml` (`text_expiry_secs`, entre 10 et 600) et l'expiration se désactive avec `text_expiry_enabled = false`.
 
-La mise en forme reçue (HTML, RTF) expire avec le texte. Une image reçue n'est pas effacée : ni au bout du délai, ni à l'arrêt de `smg`, ni au lancement suivant ; elle n'est pas non plus placée dans l'historique Windows. C'est vrai aussi d'une grande image transférée à la demande : quand le texte qui l'accompagne expire, l'image reste disponible au collage. Seule exception : à l'arrêt de `smg`, une image ou des fichiers reçus à la demande et pas encore collés sont retirés du presse-papiers, puisqu'ils ne pourraient plus être transférés. Les fichiers reçus n'expirent pas (seule la purge de `recus` les retire).
+La mise en forme reçue (HTML, RTF) expire avec le texte. Une image reçue n'est pas effacée : ni au bout du délai, ni à l'arrêt de `hyphen`, ni au lancement suivant ; elle n'est pas non plus placée dans l'historique Windows. C'est vrai aussi d'une grande image transférée à la demande : quand le texte qui l'accompagne expire, l'image reste disponible au collage. Seule exception : à l'arrêt de `hyphen`, une image ou des fichiers reçus à la demande et pas encore collés sont retirés du presse-papiers, puisqu'ils ne pourraient plus être transférés. Les fichiers reçus n'expirent pas (seule la purge de `recus` les retire).
 
 Une machine encore en version précédente reçoit ce que sa version comprend :
 

@@ -2,7 +2,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use smg_core::clipboard::image::{decode_png, dimensions_allowed, png_dimensions};
+use hyphen_core::clipboard::image::{decode_png, dimensions_allowed, png_dimensions};
 
 fuzz_target!(|data: &[u8]| {
     let _ = png_dimensions(data);

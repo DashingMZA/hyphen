@@ -1,5 +1,5 @@
 [package]
-name = "smg-fuzz"
+name = "hyphen-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -10,11 +10,11 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 prost = "0.14.6"
-smg-core = { path = "../crates/smg-core" }
-smg-proto = { path = "../crates/smg-proto" }
+hyphen-core = { path = "../crates/hyphen-core" }
+hyphen-proto = { path = "../crates/hyphen-proto" }
 tokio = { version = "1.54.1", features = ["rt", "io-util"] }
 
-# Standalone: not a member of the share-my-glue workspace (which excludes `fuzz`).
+# Standalone: not a member of the Hyphen workspace (which excludes `fuzz`).
 [workspace]
 
 [[bin]]

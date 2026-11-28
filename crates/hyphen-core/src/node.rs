@@ -1,0 +1,4705 @@
+//! Node runtime: assembles identity, membership, QUIC transport, pairing,
+//! discovery, the clipboard and the sync engine.
+//!
+//! One central task owns all the state (membership log, sync engine, connection
+//! table, pairing window, manual peers, dial schedule) and never blocks: every
+//! I/O runs in its own task and reports back through a single channel.
+//! [`NodeHandle`] sends commands to that task and waits for the replies.
+//!
+//! Connections: each side writes on one stream it opens itself and reads the
+//! one stream the peer opens. Its first frame is its full `MembershipSync`, then
+//! its `Hello` (carrying its logical clock). A side that does not know the peer
+//! as an active member sends nothing at all until the peer's first frame, a log
+//! of at most 1 MiB received within 5 s, is accepted: merged into a copy of our
+//! log, it must keep our group, make the peer active and keep every member
+//! active today; otherwise the connection is closed with `CLOSE_NOT_MEMBER`.
+//! This lets a member introduced while we were offline reach us. A connection
+//! counts as established once the peer's compatible `Hello` arrives. When two
+//! connections to the same peer are established, the one dialed by the smaller
+//! device id is kept on both sides.
+//!
+//! Cost on the central task: the log presented by a peer we do not know (up to
+//! 1 MiB of entries to verify) is merged on the blocking pool, at most
+//! `MAX_PRESENTING` at a time. A member's log is merged here: entries we already
+//! store are skipped before any signature check, so only new entries (a join, a
+//! revocation) are verified. Saving the log (a few KiB, one `fsync`) stays here
+//! too, deliberately: it happens only when a merge changed the log, and doing it
+//! in order on this task means a stale save can never land after a newer one,
+//! and user commands (pairing, revoke) can report a failed save.
+//!
+//! Logs carry metadata only (peer ids, sizes, error kinds), never clipboard text,
+//! pairing material, file names or paths, or `Debug` of `Pair*` messages.
+//!
+//! Files and large images (on demand): after its control stream, a peer may open
+//! fetch streams on the same connection. Each is served only for our own current
+//! offer, to the live connection of an active member, for an item we captured
+//! (else `Gone`), within `MAX_SERVES` / `MAX_SERVES_PER_PEER` (else `Busy`); a
+//! serve runs under `IMMEDIATE_DEADLINE` and is aborted when its connection closes
+//! or its peer is revoked. Received on-demand parts are downloaded into one receive
+//! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
+//! render callback (`differe`), or at once (`immediat`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use hyphen_proto::v1::envelope::Body;
+use hyphen_proto::v1::{Envelope, FetchRequest, Hello, MembershipSync, Offer, SignedEntry};
+use hyphen_proto::{versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR};
+use quinn::{Connection, SendStream};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+
+use crate::clipboard::{
+    Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, OfferId, OnDemand, Render,
+    RenderKind, Rendered,
+};
+use crate::config::{Config, FileTransfer};
+use crate::discovery::{DiscoveredPeer, Discovery};
+use crate::identity::{DeviceId, Identity};
+use crate::membership::{MemberInfo, Membership, MembershipError, MergeOutcome};
+use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
+use crate::store::Protector;
+use crate::sync::{
+    offer_for_minor, RemoteParts, Served, SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput,
+};
+use crate::transfer::fetch::{
+    fetch_files, fetch_image, parse_request, read_request, refuse, serve_stream, FetchStatus,
+    ServeJob, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
+};
+use crate::transfer::receive::{purge_except, purge_older_than, PURGE_AGE, RECEIVED_DIR};
+use crate::transfer::{
+    FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_SERVES, MAX_SERVES_PER_PEER,
+    PURGE_INTERVAL, RENDER_TIMEOUT,
+};
+use crate::transport::{
+    Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE, CLOSE_INCOMPATIBLE,
+    CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SLOW,
+};
+use crate::wire::read_checked_frame;
+
+/// First wait between two dial attempts to the same target.
+pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// Longest wait between two dial attempts to the same target.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+const EVENT_CAPACITY: usize = 64;
+/// Bound on one QUIC connection attempt (an unreachable address would otherwise
+/// wait for the idle timeout).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The peer's stream and `Hello` must arrive within this delay.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// A peer we do not know must present its log (first frame) within this delay.
+const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest presented log accepted from a peer we do not know, checked before reading.
+const MAX_PRESENTATION_BYTES: usize = 1024 * 1024;
+/// Most incoming connections of peers we do not know (yet) at once, one per
+/// identity: awaiting their presentation or having it verified. Past it, new ones
+/// are closed at once with `CLOSE_NOT_MEMBER` (they retry later).
+const MAX_PRESENTING: usize = 4;
+/// Frames buffered per connection while its presentation is verified.
+const MAX_EARLY_FRAMES: usize = 8;
+/// Total bytes of those buffered frames, per connection.
+const MAX_EARLY_BYTES: usize = 256 * 1024;
+/// Largest frame accepted from a presenting peer until its log is accepted
+/// (whatever it sent meanwhile, `Hello` included); the presentation itself is
+/// bounded by `MAX_PRESENTATION_BYTES`.
+const MAX_PRE_ADMISSION_FRAME_BYTES: usize = 64 * 1024;
+/// How long the final frame may take to reach a peer before a deliberate close;
+/// past it the connection is force-closed whatever the writer is doing.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on writing one ordinary frame (an offer is up to 2 MiB, hence longer
+/// than `FLUSH_TIMEOUT`); a stalled write closes the connection with `CLOSE_SLOW`.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Frames queued per connection; a peer whose queue fills is closed with `CLOSE_SLOW`.
+const OUT_CAPACITY: usize = 64;
+/// Lower bound of the overall host-side pairing deadline.
+const MIN_PAIRING_DEADLINE: Duration = Duration::from_secs(5);
+/// How long the host waits for the joiner to close a finished pairing connection.
+const PAIRING_LINGER: Duration = Duration::from_secs(2);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bound on expiring received text on the clipboard at shutdown.
+const FINAL_CLEAR_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_NAME_BYTES: usize = 64;
+/// Fetch streams of one connection handled at once (awaiting their request or
+/// being served); past it a new stream is reset at once.
+const MAX_FETCH_STREAMS_PER_CONN: usize = MAX_SERVES_PER_PEER + 2;
+/// Age past which the periodic sweep removes a received folder: one interval short
+/// of `PURGE_AGE`, so none outlives it (F14).
+const SWEEP_AGE: Duration = PURGE_AGE.saturating_sub(PURGE_INTERVAL);
+
+pub struct NodeOptions {
+    pub data_dir: PathBuf,
+    pub config: Config,
+    pub bind: SocketAddr,
+    pub mdns: bool,
+    pub protector: Arc<dyn Protector>,
+    pub clipboard: Arc<dyn Clipboard>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeEvent {
+    PeerConnected(DeviceId),
+    PeerDisconnected(DeviceId),
+    MemberJoined {
+        member: DeviceId,
+        name: String,
+        via: DeviceId,
+        /// `false` when sharing with it is off (in `disabled_peers`, or switched off
+        /// just now by `require_direct_pairing`).
+        sharing_enabled: bool,
+    },
+    /// A remote offer from `from` was written to the clipboard (once per offer, when the
+    /// write is confirmed): a plain write, the placement of a `differe` offer's delayed
+    /// formats, or the final `immediat` write. Never for our own content.
+    ///
+    /// Exception: an offer withdrawn by new settings (its author disabled, or text-only
+    /// switched on) while its write was in flight raises none, although that write
+    /// still lands (its delayed formats not yet rendered are then cleared).
+    Received {
+        from: DeviceId,
+    },
+    MemberRevoked(DeviceId),
+    SelfRevoked,
+    Skipped(SkipReason),
+    IncompatiblePeer(DeviceId),
+    /// A paste of received files or of a large image failed (`differe`, once per
+    /// attempt).
+    TransferFailed(FetchFailure),
+    /// Received files (or a large image, `image`) could not be transferred at
+    /// reception (`immediat`): nothing was written.
+    ReceptionFailed {
+        image: bool,
+        failure: FetchFailure,
+    },
+}
+
+/// Outcome of [`NodeHandle::apply_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applied {
+    /// The port or the device name differs from the one in use since start: saved,
+    /// used after a restart.
+    pub restart_required: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemberStatus {
+    pub info: MemberInfo,
+    /// Always `false` for ourselves.
+    pub connected: bool,
+    pub is_self: bool,
+}
+
+#[derive(Debug)]
+pub enum NodeError {
+    Membership(MembershipError),
+    Pair(PairError),
+    Transport(TransportError),
+    Io(io::Error),
+}
+
+impl fmt::Display for NodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NodeError::Membership(e) => write!(f, "membership error: {e:?}"),
+            NodeError::Pair(e) => write!(f, "{e}"),
+            NodeError::Transport(e) => write!(f, "{e}"),
+            NodeError::Io(e) => write!(f, "i/o error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for NodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            NodeError::Pair(e) => Some(e),
+            NodeError::Transport(e) => Some(e),
+            NodeError::Io(e) => Some(e),
+            NodeError::Membership(_) => None,
+        }
+    }
+}
+
+impl From<MembershipError> for NodeError {
+    fn from(e: MembershipError) -> Self {
+        NodeError::Membership(e)
+    }
+}
+
+impl From<PairError> for NodeError {
+    fn from(e: PairError) -> Self {
+        NodeError::Pair(e)
+    }
+}
+
+impl From<TransportError> for NodeError {
+    fn from(e: TransportError) -> Self {
+        NodeError::Transport(e)
+    }
+}
+
+impl From<io::Error> for NodeError {
+    fn from(e: io::Error) -> Self {
+        NodeError::Io(e)
+    }
+}
+
+/// `open_pairing` / `join` refused: a new device name is saved and takes effect only
+/// after a restart (pairing would otherwise announce the old one). Carried as
+/// `NodeError::Io`; see [`NodeError::is_rename_pending`]. Its text is the French
+/// message shown to the user.
+#[derive(Debug)]
+pub struct RenamePending;
+
+impl fmt::Display for RenamePending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Redémarrez Hyphen pour appliquer le nouveau nom avant d'appairer.")
+    }
+}
+
+impl std::error::Error for RenamePending {}
+
+/// A command reached a node that has stopped. Carried as `NodeError::Io`; see
+/// [`NodeError::is_stopped`].
+#[derive(Debug)]
+pub struct NodeStopped;
+
+impl fmt::Display for NodeStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("node stopped")
+    }
+}
+
+impl std::error::Error for NodeStopped {}
+
+/// `open_pairing` / `join` refused after `reset_identity`: the identity in use is
+/// no longer the stored one until a restart. Carried as `NodeError::Io`; see
+/// [`NodeError::is_identity_reset`].
+#[derive(Debug)]
+pub struct IdentityReset;
+
+impl fmt::Display for IdentityReset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("identité réinitialisée : relancez hyphen avant d'appairer cette machine")
+    }
+}
+
+impl std::error::Error for IdentityReset {}
+
+/// Settings not saved: `config.toml` was invalid at start and is still there (it is
+/// never overwritten). Carried as `NodeError::Io` (`InvalidData`); see
+/// [`NodeError::is_config_unreadable`].
+#[derive(Debug)]
+pub struct ConfigUnreadable;
+
+impl fmt::Display for ConfigUnreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("config.toml was invalid when loaded; not overwritten")
+    }
+}
+
+impl std::error::Error for ConfigUnreadable {}
+
+impl NodeError {
+    fn io_is<T: std::error::Error + 'static>(&self) -> bool {
+        matches!(self, NodeError::Io(e) if e.get_ref().is_some_and(|r| r.is::<T>()))
+    }
+
+    /// Pairing refused until a restart applies the new device name.
+    pub fn is_rename_pending(&self) -> bool {
+        self.io_is::<RenamePending>()
+    }
+
+    /// The node has stopped (shutdown, or its task ended).
+    pub fn is_stopped(&self) -> bool {
+        self.io_is::<NodeStopped>()
+    }
+
+    /// Pairing refused until a restart puts the new identity in use.
+    pub fn is_identity_reset(&self) -> bool {
+        self.io_is::<IdentityReset>()
+    }
+
+    /// Settings refused because `config.toml` was invalid at start.
+    pub fn is_config_unreadable(&self) -> bool {
+        self.io_is::<ConfigUnreadable>()
+    }
+}
+
+fn stopped() -> NodeError {
+    NodeError::Io(io::Error::other(NodeStopped))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().try_into().unwrap_or(u64::MAX))
+}
+
+/// Makes a peer-supplied device name safe to store: no control or bidi format
+/// characters (see [`crate::discovery::is_unsafe_name_char`]),
+/// trimmed, at most 64 bytes (cut on a character boundary), never empty.
+fn sanitize_name(raw: &str) -> String {
+    let cleaned = crate::discovery::clean_name_chars(raw);
+    let trimmed = cleaned.trim();
+    let mut end = trimmed.len().min(MAX_NAME_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name = trimmed[..end].trim_end();
+    if name.is_empty() {
+        "machine".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// What to do when a second connection to the same peer becomes established.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dup {
+    /// Keep the established one, close the new one with `CLOSE_DUPLICATE`.
+    KeepExisting,
+    /// Use the new one, close the old one with `CLOSE_DUPLICATE`.
+    Replace,
+    /// Use the new one but keep the old one open (as standby): the peer dialed
+    /// both and is the one that decides which to close.
+    Standby,
+}
+
+/// Duplicate rule between an established connection dialed by `old` and a newly
+/// established one dialed by `new`, as seen by `me`.
+///
+/// - Dialed by different sides: the one dialed by the smaller device id survives
+///   (both sides compute the same answer whatever the arrival order).
+/// - Dialed by the same side: only that side decides (it keeps its newest and
+///   closes the older); the other side never closes either and just follows.
+fn dup_decision(me: DeviceId, peer: DeviceId, old: DeviceId, new: DeviceId) -> Dup {
+    if old != new {
+        if new == me.min(peer) {
+            Dup::Replace
+        } else {
+            Dup::KeepExisting
+        }
+    } else if new == me {
+        Dup::Replace
+    } else {
+        Dup::Standby
+    }
+}
+
+pub struct Node;
+
+impl Node {
+    /// Loads (or creates) the identity and membership in `data_dir`, binds the
+    /// transport and starts the runtime. Must be called within a Tokio runtime.
+    pub async fn start(opts: NodeOptions) -> Result<NodeHandle, NodeError> {
+        let NodeOptions {
+            data_dir,
+            config,
+            bind,
+            mdns,
+            protector,
+            clipboard,
+        } = opts;
+        std::fs::create_dir_all(&data_dir)?;
+        if config.invalid_on_disk {
+            tracing::warn!(
+                "config.toml is invalid: defaults in use, the file will not be modified"
+            );
+        }
+        let identity =
+            // A group member's identity is never silently replaced: its peers know it
+            // by this key (see `Identity::load_or_create_strict`).
+            Identity::load_or_create_strict(
+                &data_dir,
+                protector.as_ref(),
+                &config.device_name,
+                !Membership::is_stored(&data_dir),
+            )?;
+        let me = identity.device_id();
+        let membership = Membership::load(&data_dir)?;
+        let transport = Arc::new(Transport::bind(&identity, bind)?);
+        let local_addr = transport.local_addr();
+
+        let discovery = if mdns {
+            match Discovery::start(me, &config.device_name, local_addr.port()) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mDNS discovery unavailable; manual peers only");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if config.text_expiry().is_some() {
+            // Received text left by a previous run (crash, kill) never expired: expire
+            // it now (its HTML and RTF go with it; a received image stays).
+            let cb = Arc::clone(&clipboard);
+            match tokio::task::spawn_blocking(move || cb.expire_text_if_any_origin()).await {
+                Ok(Ok(expired)) => tracing::debug!(expired, "leftover received text handled"),
+                Ok(Err(e)) => {
+                    tracing::warn!(kind = ?e.kind(), error = %e, "cannot expire leftover received text")
+                }
+                Err(e) => tracing::warn!(error = %e, "clipboard expiry task failed"),
+            }
+        }
+        let watcher = Arc::clone(&clipboard);
+        let snapshots = tokio::task::spawn_blocking(move || watcher.watch())
+            .await
+            .map_err(|e| NodeError::Io(io::Error::other(e)))?;
+
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        let (clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let engine = SyncEngine::new(SyncConfig::from_config(me, &config));
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
+        let delivering = Arc::new(AtomicUsize::new(0));
+        tasks.spawn(forward_clipboard(
+            snapshots,
+            msg_tx.clone(),
+            clipboard.image_gate(),
+            Arc::clone(&delivering),
+        ));
+        tasks.spawn(clipboard_worker(
+            Arc::clone(&clipboard),
+            clip_rx,
+            msg_tx.clone(),
+        ));
+        // The one spelling of the receive folder, for downloads and purges alike (the
+        // receive registry compares paths as spelled).
+        let recus = data_dir.join(RECEIVED_DIR);
+        let recus = std::path::absolute(&recus).unwrap_or(recus);
+        tasks.spawn(sweep_received(recus.clone()));
+
+        let state = State {
+            me,
+            identity,
+            data_dir,
+            device_name: config.device_name.clone(),
+            start_port: config.port,
+            #[cfg(feature = "test-util")]
+            serve_hold: tokio::sync::watch::channel(false).0,
+            disabled: config.disabled_peer_ids(),
+            config,
+            paused: false,
+            direct: HashSet::new(),
+            received: VecDeque::new(),
+            last_placed: None,
+            local_addr,
+            membership,
+            engine,
+            transport,
+            discovery,
+            events: events.clone(),
+            msg_tx: msg_tx.clone(),
+            clip_tx,
+            clipboard,
+            tasks,
+            next_gen: 0,
+            pending: HashMap::new(),
+            verifying: HashMap::new(),
+            early_frames: HashMap::new(),
+            peers: HashMap::new(),
+            standby: HashMap::new(),
+            window: None,
+            window_gen: 0,
+            pairing_busy: false,
+            pairing_added: false,
+            dials: HashMap::new(),
+            manual_ids: HashMap::new(),
+            protector,
+            identity_reset: false,
+            recus,
+            served: None,
+            serving_total: 0,
+            serving_by_peer: HashMap::new(),
+            serves_started: 0,
+            remote: None,
+            draining: Vec::new(),
+            stopping: Arc::new(AtomicBool::new(false)),
+            delivering,
+            downloads_done: 0,
+            loop_turns: 0,
+        };
+        let central = tokio::spawn(state.run(msg_rx));
+        tracing::info!(id = %me.short(), %local_addr, "node started");
+        Ok(NodeHandle {
+            inner: Arc::new(Inner {
+                me,
+                local_addr,
+                tx: msg_tx,
+                events,
+                central: Mutex::new(Some(central)),
+            }),
+        })
+    }
+}
+
+struct Inner {
+    me: DeviceId,
+    local_addr: SocketAddr,
+    tx: mpsc::UnboundedSender<Msg>,
+    events: broadcast::Sender<NodeEvent>,
+    central: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Inner {
+    /// The last handle is gone: ask the central task to stop (without waiting).
+    /// After [`NodeHandle::shutdown`] the channel is closed and this does nothing.
+    fn drop(&mut self) {
+        let (reply, _) = oneshot::channel();
+        let _ = self.tx.send(Msg::Cmd(Cmd::Shutdown(reply)));
+    }
+}
+
+/// Handle on a running node. Cheap to clone.
+///
+/// Call [`NodeHandle::shutdown`] to stop the node and wait for it. Dropping the
+/// last handle also stops it, in the background (the same shutdown, not awaited).
+#[derive(Clone)]
+pub struct NodeHandle {
+    inner: Arc<Inner>,
+}
+
+impl NodeHandle {
+    pub fn device_id(&self) -> DeviceId {
+        self.inner.me
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.inner.local_addr
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<NodeEvent> {
+        self.inner.events.subscribe()
+    }
+
+    async fn request<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.tx.send(Msg::Cmd(make(tx))).ok()?;
+        rx.await.ok()
+    }
+
+    /// Opens a pairing window (creating the group if there is none) and returns its code.
+    pub async fn open_pairing(&self) -> Result<PairingCode, NodeError> {
+        self.request(Cmd::OpenPairing)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Joins the group of the member at `addr` with the code it shows.
+    /// Fails with `AlreadyInGroup` if this machine already belongs to a group.
+    pub async fn join(&self, addr: SocketAddr, code: &str) -> Result<(), NodeError> {
+        let code = PairingCode::parse(code).ok_or(NodeError::Pair(PairError::WrongCode))?;
+        self.request(|reply| Cmd::Join { addr, code, reply })
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Active members, ourselves included.
+    pub async fn members(&self) -> Vec<MemberStatus> {
+        self.request(Cmd::Members).await.unwrap_or_default()
+    }
+
+    pub async fn discovered(&self) -> Vec<DiscoveredPeer> {
+        self.request(Cmd::Discovered).await.unwrap_or_default()
+    }
+
+    /// Adds an address to dial (saved in `config.toml`) and dials it right away.
+    pub async fn add_manual_peer(&self, addr: SocketAddr) {
+        self.request(|reply| Cmd::AddManualPeer(addr, reply)).await;
+    }
+
+    pub async fn revoke(&self, id: DeviceId) -> Result<(), NodeError> {
+        self.request(|reply| Cmd::Revoke(id, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Closes every connection and erases the local membership log; the identity is kept.
+    pub async fn leave_group(&self) -> Result<(), NodeError> {
+        self.request(Cmd::Leave)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Leaves the group, moves the identity aside (quarantine) and creates a new
+    /// one on disk; returns the new device id. This machine then has to be paired
+    /// again (a revoked identity can never come back). The running node keeps the
+    /// old identity on the network and refuses `open_pairing` / `join`: restart it.
+    pub async fn reset_identity(&self) -> Result<DeviceId, NodeError> {
+        self.request(Cmd::ResetIdentity)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    pub async fn set_paused(&self, paused: bool) {
+        self.request(|reply| Cmd::SetPaused(paused, reply)).await;
+    }
+
+    /// Whether sharing is paused (`set_paused`).
+    pub async fn is_paused(&self) -> bool {
+        self.request(Cmd::IsPaused).await.unwrap_or_default()
+    }
+
+    /// The configuration in use (including `manual_peers` and `disabled_peers` the
+    /// node changed). Once the node has stopped, `Config::default()` (not what is
+    /// saved: read `config.toml` with `Config::load` for that).
+    pub async fn config(&self) -> Config {
+        self.request(Cmd::Config).await.unwrap_or_default()
+    }
+
+    /// Normalizes `new`, keeps the node's own `manual_peers`, `disabled_peers`,
+    /// `deskflow_reminder_shown` and `invalid_on_disk`, saves `config.toml` (an error
+    /// -> `Err(Io)`, nothing applied), then applies it live (sync engine, file
+    /// transfer mode). `restart_required`: the port or the device name differs from
+    /// the ones in use since start (both are used after a restart). A name change
+    /// while in a group -> `Err(Membership(AlreadyInGroup))`, nothing saved. While a
+    /// new name waits for the restart, `open_pairing` and `join` are refused
+    /// ([`NodeError::is_rename_pending`]).
+    pub async fn apply_config(&self, new: Config) -> Result<Applied, NodeError> {
+        self.request(|reply| Cmd::ApplyConfig(Box::new(new), reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Switches sharing with `id` on or off (`disabled_peers`, saved first: an error
+    /// -> `Err(Io)`, nothing applied). `id` must be another active member, else
+    /// `Err(Membership(NotMember))`.
+    pub async fn set_peer_sharing(&self, id: DeviceId, enabled: bool) -> Result<(), NodeError> {
+        self.request(|reply| Cmd::SetPeerSharing(id, enabled, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Records that the one-time Deskflow reminder was shown (saved).
+    pub async fn mark_deskflow_reminder_shown(&self) -> Result<(), NodeError> {
+        self.request(Cmd::MarkDeskflowReminderShown)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Test helper: while `held`, serves this node grants wait before streaming
+    /// (counted in `serves_started` already).
+    #[cfg(feature = "test-util")]
+    pub async fn hold_serves(&self, held: bool) {
+        self.request(|reply| Cmd::HoldServes(held, reply)).await;
+    }
+
+    /// Test helper: open connections to `peer` (established, standby and
+    /// awaiting `Hello`).
+    #[cfg(feature = "test-util")]
+    pub async fn connection_count(&self, peer: DeviceId) -> usize {
+        self.request(|reply| Cmd::ConnectionCount(peer, reply))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Test helper: fetch streams this node agreed to serve so far.
+    #[cfg(feature = "test-util")]
+    pub async fn serves_started(&self) -> usize {
+        self.request(Cmd::ServesStarted).await.unwrap_or_default()
+    }
+
+    /// Test helper: downloads that ended (done or failed; an aborted one never ends).
+    #[cfg(feature = "test-util")]
+    pub async fn downloads_done(&self) -> usize {
+        self.request(Cmd::DownloadsDone).await.unwrap_or_default()
+    }
+
+    /// Test helper: wakes of the central task so far (one per handled event,
+    /// due dial or finished task), this request included.
+    #[cfg(feature = "test-util")]
+    pub async fn loop_turns(&self) -> u64 {
+        self.request(Cmd::LoopTurns).await.unwrap_or_default()
+    }
+
+    /// Stops every task, closes the transport, expires received text still on the
+    /// clipboard (when expiry is enabled; a received image stays), empties it if it
+    /// holds received on-demand parts never pasted, and waits (bounded) for the
+    /// runtime to end.
+    pub async fn shutdown(self) {
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.request(Cmd::Shutdown)).await;
+        let central = self
+            .inner
+            .central
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(central) = central {
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, central).await;
+        }
+    }
+}
+
+enum Cmd {
+    OpenPairing(oneshot::Sender<Result<PairingCode, NodeError>>),
+    Join {
+        addr: SocketAddr,
+        code: PairingCode,
+        reply: oneshot::Sender<Result<(), NodeError>>,
+    },
+    Members(oneshot::Sender<Vec<MemberStatus>>),
+    Discovered(oneshot::Sender<Vec<DiscoveredPeer>>),
+    AddManualPeer(SocketAddr, oneshot::Sender<()>),
+    Revoke(DeviceId, oneshot::Sender<Result<(), NodeError>>),
+    Leave(oneshot::Sender<Result<(), NodeError>>),
+    ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
+    SetPaused(bool, oneshot::Sender<()>),
+    IsPaused(oneshot::Sender<bool>),
+    Config(oneshot::Sender<Config>),
+    ApplyConfig(Box<Config>, oneshot::Sender<Result<Applied, NodeError>>),
+    SetPeerSharing(DeviceId, bool, oneshot::Sender<Result<(), NodeError>>),
+    MarkDeskflowReminderShown(oneshot::Sender<Result<(), NodeError>>),
+    #[cfg(feature = "test-util")]
+    ConnectionCount(DeviceId, oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    ServesStarted(oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    HoldServes(bool, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    DownloadsDone(oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    LoopTurns(oneshot::Sender<u64>),
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// Everything the central task reacts to. Deliberately not `Debug`: it carries
+/// clipboard content and offers.
+enum Msg {
+    Cmd(Cmd),
+    Incoming(Incoming),
+    /// A local snapshot, with its delivery token (dropped once handled).
+    Clip(ClipboardSnapshot, Delivery),
+    /// Look again whether the held immediate write can go (see inish_immediate).
+    RetryImmediate,
+    WriteDone {
+        offer: OfferId,
+        seq: u32,
+    },
+    /// The write failed; `outcome_unknown`: timed out or task failed (it may land).
+    WriteFailed {
+        offer: OfferId,
+        outcome_unknown: bool,
+    },
+    Expired(OfferId),
+    Dialed {
+        target: DialTarget,
+        result: Result<(Connection, DeviceId), TransportError>,
+    },
+    Frame {
+        peer: DeviceId,
+        gen: u64,
+        env: Envelope,
+    },
+    ConnClosed {
+        peer: DeviceId,
+        gen: u64,
+    },
+    PairAdd {
+        peer: DeviceId,
+        name: String,
+        reply: oneshot::Sender<Result<Vec<SignedEntry>, NodeError>>,
+    },
+    /// Always sent when a host pairing task ends (even by panic or abort).
+    PairDone {
+        window: Option<PairingWindow>,
+        window_gen: u64,
+        paired: bool,
+    },
+    /// A presented log merged off the central task (`None` if that task failed):
+    /// the base entries it was merged into, and the result.
+    Presented {
+        gen: u64,
+        checked: Option<(Vec<SignedEntry>, Membership)>,
+    },
+    JoinDone {
+        addr: SocketAddr,
+        result: Result<Vec<SignedEntry>, NodeError>,
+        reply: oneshot::Sender<Result<(), NodeError>>,
+    },
+    /// A fetch stream of connection `gen` sent its request: answered with what to
+    /// stream (and the guard holding its serve slot), or a refusal status.
+    FetchRequest {
+        peer: DeviceId,
+        gen: u64,
+        request: FetchRequest,
+        reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
+    },
+    /// A serve of `peer` ended (sent by its `ServeGuard`).
+    ServeDone {
+        peer: DeviceId,
+    },
+    /// The clipboard asks for a delayed format (from `NodeRender`, clipboard thread).
+    Render {
+        offer: OfferId,
+        kind: RenderKind,
+        reply: std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>,
+    },
+    /// A download of the remote offer `offer` ended.
+    DownloadDone {
+        offer: OfferId,
+        kind: RenderKind,
+        result: Result<Rendered, FetchFailure>,
+    },
+    /// An offer frame of `gen` was dropped unread: its file list was over the caps.
+    OversizedOffer {
+        peer: DeviceId,
+        gen: u64,
+    },
+}
+
+/// Holds one serve slot of `peer`; frees it (`ServeDone`) when dropped, however the
+/// serve ends (done, failed, aborted), so the counters cannot leak.
+struct ServeGuard {
+    tx: mpsc::UnboundedSender<Msg>,
+    peer: DeviceId,
+    /// Test hook (`hold_serves`): the serve waits while it reads `true`.
+    #[cfg(feature = "test-util")]
+    hold: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::ServeDone { peer: self.peer });
+    }
+}
+
+/// The node's [`Render`]: asks the central task for a delayed format and waits for
+/// it on the clipboard thread, at most `RENDER_TIMEOUT`. Once the node is shutting
+/// down (`stopping`), a render is answered `SourceGone` at once, even one already
+/// waiting: the central task no longer answers, and the final clear must not wait
+/// behind a blocked clipboard thread.
+struct NodeRender {
+    tx: mpsc::UnboundedSender<Msg>,
+    stopping: Arc<AtomicBool>,
+}
+
+/// How often a waiting render looks at the shutdown flag.
+const RENDER_POLL: Duration = Duration::from_millis(50);
+
+impl Render for NodeRender {
+    fn render(&self, offer: OfferId, kind: RenderKind) -> Result<Rendered, FetchFailure> {
+        use std::sync::mpsc::RecvTimeoutError;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(FetchFailure::SourceGone);
+        }
+        let (reply, rx) = std::sync::mpsc::channel();
+        if self.tx.send(Msg::Render { offer, kind, reply }).is_err() {
+            return Err(FetchFailure::SourceGone); // the node is gone
+        }
+        let deadline = Instant::now() + RENDER_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(FetchFailure::Timeout);
+            }
+            match rx.recv_timeout(left.min(RENDER_POLL)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) if self.stopping.load(Ordering::SeqCst) => {
+                    return Err(FetchFailure::SourceGone);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(FetchFailure::SourceGone),
+            }
+        }
+    }
+}
+
+/// Download state of one on-demand part of the remote offer.
+enum Slot {
+    Idle,
+    Running {
+        /// Renders waiting for this download (pastes made meanwhile).
+        waiters: Vec<std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>>,
+        abort: AbortHandle,
+    },
+    /// Downloaded: a second paste gets it again, with no new transfer.
+    Done(Rendered),
+}
+
+/// The received offer with on-demand parts last placed on the clipboard.
+struct RemoteOffer {
+    offer: OfferId,
+    from: DeviceId,
+    parts: RemoteParts,
+    immediate: bool,
+    /// `immediat`: the inline parts, written together with the downloaded ones.
+    content: Option<ClipboardContent>,
+    files: Slot,
+    image: Slot,
+    /// `immediat`: when the ready write started waiting for local copies (M9).
+    held_since: Option<Instant>,
+}
+
+impl RemoteOffer {
+    /// Renders waiting on a running download (pastes in progress).
+    fn waiting(&self) -> usize {
+        [&self.files, &self.image]
+            .into_iter()
+            .map(|s| match s {
+                Slot::Running { waiters, .. } => waiters.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn offers(&self, kind: RenderKind) -> bool {
+        match kind {
+            RenderKind::Files => self.parts.files.is_some(),
+            RenderKind::Image => self.parts.image.is_some(),
+        }
+    }
+
+    fn slot(&mut self, kind: RenderKind) -> &mut Slot {
+        match kind {
+            RenderKind::Files => &mut self.files,
+            RenderKind::Image => &mut self.image,
+        }
+    }
+
+    /// A download of `kind` ended: its waiters get `result`, the slot becomes `Done`
+    /// (or `Idle` again on a failure). `false` if no download of `kind` was running.
+    fn settle(&mut self, kind: RenderKind, result: &Result<Rendered, FetchFailure>) -> bool {
+        let slot = self.slot(kind);
+        let Slot::Running { waiters, .. } = std::mem::replace(slot, Slot::Idle) else {
+            return false;
+        };
+        if let Ok(rendered) = result {
+            *slot = Slot::Done(rendered.clone());
+        }
+        for w in waiters {
+            let _ = w.send(result.clone());
+        }
+        true
+    }
+
+    /// Every part it carries is downloaded.
+    fn complete(&self) -> bool {
+        (self.parts.files.is_none() || matches!(self.files, Slot::Done(_)))
+            && (self.parts.image.is_none() || matches!(self.image, Slot::Done(_)))
+    }
+}
+
+impl Drop for RemoteOffer {
+    /// Replaced or dropped: its running downloads stop and their waiters get `SourceGone`.
+    fn drop(&mut self) {
+        for slot in [&mut self.files, &mut self.image] {
+            if let Slot::Running { waiters, abort } = std::mem::replace(slot, Slot::Idle) {
+                abort.abort();
+                for w in waiters {
+                    let _ = w.send(Err(FetchFailure::SourceGone));
+                }
+            }
+        }
+    }
+}
+
+/// Deliberate close of a connection: queued frames are discarded, `last` (if
+/// any) is written, the stream finished, then the connection closed with `code`.
+struct CloseReq {
+    last: Option<Envelope>,
+    code: u32,
+}
+
+enum ClipOp {
+    Write(OfferId, ClipboardContent),
+    /// `write_remote_on_demand`.
+    WriteOnDemand(OfferId, ClipboardContent, OnDemand),
+    /// Removes the text-like parts of a received offer (an image stays).
+    ExpireText(OfferId),
+    /// `Clipboard::clear_unrendered_if_origin` (a withdrawn offer's delayed formats).
+    ClearUnrendered(OfferId),
+}
+
+/// Remote writes awaiting their report remembered for `Received` (the worker skips a
+/// write superseded by a queued one, which is then never reported).
+const MAX_UNREPORTED_WRITES: usize = 8;
+
+/// A target `schedule_dials` may dial, its addresses and expected identity.
+type DialCandidate = (DialTarget, Vec<SocketAddr>, Option<DeviceId>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DialTarget {
+    /// A member, at its discovered addresses.
+    Member(DeviceId),
+    /// A manual address, whatever identity answers there.
+    Manual(SocketAddr),
+}
+
+struct DialState {
+    next: Instant,
+    backoff: Duration,
+    in_flight: bool,
+}
+
+/// Frames received while a presentation is verified, bounded in count and bytes.
+#[derive(Default)]
+struct EarlyFrames {
+    frames: Vec<Envelope>,
+    bytes: usize,
+}
+
+impl EarlyFrames {
+    /// Buffers `env`; `false` (nothing kept) once a bound would be exceeded.
+    fn push(&mut self, env: Envelope) -> bool {
+        let len = prost::Message::encoded_len(&env);
+        if self.frames.len() >= MAX_EARLY_FRAMES || self.bytes + len > MAX_EARLY_BYTES {
+            return false;
+        }
+        self.bytes += len;
+        self.frames.push(env);
+        true
+    }
+}
+
+/// Largest frame read next on a connection: a presenting peer is held to a small
+/// limit until its log is accepted (`admitted`), whatever it sent meanwhile.
+fn next_frame_limit(presentation: bool, admitted: bool) -> usize {
+    if presentation && !admitted {
+        MAX_PRE_ADMISSION_FRAME_BYTES
+    } else {
+        hyphen_proto::MAX_FRAME_LEN
+    }
+}
+
+struct ConnInfo {
+    conn: Connection,
+    /// Frames for the writer; bounded so a peer that stops reading is detected.
+    tx: mpsc::Sender<Envelope>,
+    /// Asks the writer for a deliberate close (taken once).
+    close: Option<oneshot::Sender<CloseReq>>,
+    peer: DeviceId,
+    /// Device that dialed this connection.
+    initiator: DeviceId,
+    gen: u64,
+    dial: Option<DialTarget>,
+    /// The peer is (or was accepted as) a member: frames may be sent to it.
+    /// `false` while an unknown peer's presentation is awaited.
+    authorized: bool,
+    /// Shared with the reader: set once the peer is accepted, which lifts the
+    /// small pre-admission frame limit.
+    admitted: Arc<AtomicBool>,
+    /// Minor protocol version from the peer's `Hello` (0 until it arrives). Below
+    /// `RICH_FORMATS_MINOR` the peer only gets text offers.
+    proto_minor: u32,
+    /// Fetch streams of this connection being handled (shared with its reader).
+    serves: Arc<Mutex<ServeTasks>>,
+}
+
+impl ConnInfo {
+    /// Stops every fetch stream of this connection (each serve resets its stream).
+    fn abort_serves(&self) {
+        lock(&self.serves).abort_all();
+    }
+
+    /// Queues a frame. `false` means the queue is full: the peer is too slow.
+    /// A closed queue (the writer already ended) is not reported: the
+    /// connection's `ConnClosed` follows.
+    fn queue(&self, env: Envelope) -> bool {
+        !matches!(
+            self.tx.try_send(env),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
+    }
+
+    /// Asks the writer to flush `last` and close with `code`; a guard task
+    /// force-closes the connection after `FLUSH_TIMEOUT` whatever the writer does.
+    fn close_flushed(mut self, last: Option<Envelope>, code: u32, tasks: &mut JoinSet<()>) {
+        if let Some(close) = self.close.take() {
+            let _ = close.send(CloseReq { last, code });
+        }
+        let conn = self.conn;
+        tasks.spawn(async move {
+            tokio::time::sleep(FLUSH_TIMEOUT).await;
+            conn.close(code.into(), b"");
+        });
+    }
+}
+
+/// Reports the end of a host pairing task to the central task when dropped,
+/// so `pairing_busy` is reset even if the task panics or is aborted.
+struct PairGuard {
+    tx: mpsc::UnboundedSender<Msg>,
+    window: Option<PairingWindow>,
+    window_gen: u64,
+    paired: bool,
+}
+
+impl Drop for PairGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::PairDone {
+            window: self.window.take(),
+            window_gen: self.window_gen,
+            paired: self.paired,
+        });
+    }
+}
+
+struct State {
+    me: DeviceId,
+    identity: Identity,
+    data_dir: PathBuf,
+    /// Settings in use (saved in `config.toml`); `manual_peers`, `disabled_peers`,
+    /// `deskflow_reminder_shown` and `invalid_on_disk` are owned here (F3).
+    config: Config,
+    /// Device name at start (Hello, pairing): a renamed one is used after a restart.
+    device_name: String,
+    /// `config.port` at start (what `restart_required` compares with).
+    start_port: u16,
+    /// Test hook: while `true`, granted serves wait before streaming.
+    #[cfg(feature = "test-util")]
+    serve_hold: tokio::sync::watch::Sender<bool>,
+    /// `config.disabled_peers` as ids: nothing is sent to them, nothing taken from them.
+    disabled: HashSet<DeviceId>,
+    /// Set through `set_paused`.
+    paused: bool,
+    /// Machines paired directly with this one during this run (host: the joiners we
+    /// added; joiner: our host). Members learned otherwise fall under
+    /// `require_direct_pairing`.
+    direct: HashSet<DeviceId>,
+    /// Remote writes sent to the clipboard worker and not yet reported, with their
+    /// author (for `Received`); bounded (a write the worker skips is never reported).
+    received: VecDeque<(OfferId, DeviceId)>,
+    /// The last remote offer whose write was sent to the clipboard worker.
+    last_placed: Option<OfferId>,
+    local_addr: SocketAddr,
+    membership: Membership,
+    engine: SyncEngine,
+    transport: Arc<Transport>,
+    discovery: Option<Discovery>,
+    events: broadcast::Sender<NodeEvent>,
+    msg_tx: mpsc::UnboundedSender<Msg>,
+    clip_tx: mpsc::UnboundedSender<ClipOp>,
+    /// For the final clear at shutdown; every other call goes through `clip_tx`.
+    clipboard: Arc<dyn Clipboard>,
+    tasks: JoinSet<()>,
+    next_gen: u64,
+    /// Authenticated member connections waiting for the peer's `Hello`, by generation.
+    pending: HashMap<u64, ConnInfo>,
+    /// Unknown peers whose presented log is being verified off this task, by
+    /// generation (see [`State::on_presentation`]).
+    verifying: HashMap<u64, ConnInfo>,
+    /// Frames that arrived on a connection while its presentation was verified,
+    /// replayed once it is accepted (bounded by `MAX_EARLY_FRAMES` and
+    /// `MAX_EARLY_BYTES`).
+    early_frames: HashMap<u64, EarlyFrames>,
+    /// Established connections in use, one per peer.
+    peers: HashMap<DeviceId, ConnInfo>,
+    /// Older established connections the peer dialed as well, kept open until
+    /// the peer closes one (see [`dup_decision`]), by generation. Frames on them
+    /// are accepted; nothing is sent on them.
+    standby: HashMap<u64, ConnInfo>,
+    window: Option<PairingWindow>,
+    window_gen: u64,
+    pairing_busy: bool,
+    /// The running host pairing added its machine to the log.
+    pairing_added: bool,
+    dials: HashMap<DialTarget, DialState>,
+    /// Identity last seen answering at each manual address.
+    manual_ids: HashMap<SocketAddr, DeviceId>,
+    protector: Arc<dyn Protector>,
+    /// `reset_identity` ran: the stored identity is no longer the one in use.
+    identity_reset: bool,
+    /// Receive folder (`<data_dir>\recus`, absolute), the one value passed to
+    /// `OfferDir::create` (through the fetches) and to the purges.
+    recus: PathBuf,
+    /// What our current offer may serve (last `Serve`, until `StopServing`).
+    served: Option<Arc<Served>>,
+    /// Serves running, in all and per peer.
+    serving_total: usize,
+    serving_by_peer: HashMap<DeviceId, usize>,
+    /// Serves granted since start (test helper).
+    serves_started: usize,
+    /// The received offer with on-demand parts last placed (see [`RemoteOffer`]).
+    remote: Option<RemoteOffer>,
+    /// Remote offers no longer on the clipboard, kept only for the pastes still
+    /// waiting on their running download (M3); each goes once they are answered.
+    draining: Vec<RemoteOffer>,
+    /// Set when shutdown starts; shared with every [`NodeRender`].
+    stopping: Arc<AtomicBool>,
+    /// Local snapshots taken from the adapter and not yet handled here (see
+    /// [`Delivery`]): an immediate write waits for them (M9).
+    delivering: Arc<AtomicUsize>,
+    /// Download results received (test helper).
+    downloads_done: usize,
+    /// Wakes of the central loop (test helper: an idle node must not spin).
+    loop_turns: u64,
+}
+
+/// What a ready immediate write does about local copies still to be judged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    /// Nothing pending: write now.
+    Go,
+    /// Wait for them (look again after `IMMEDIATE_HOLD_RETRY`).
+    Wait,
+    /// Held for `max` already: write anyway.
+    GiveUp,
+}
+
+fn hold_immediate(local_pending: bool, held_for: Duration, max: Duration) -> Hold {
+    match (local_pending, held_for < max) {
+        (false, _) => Hold::Go,
+        (true, true) => Hold::Wait,
+        (true, false) => Hold::GiveUp,
+    }
+}
+
+/// Most replaced offers kept for the pastes waiting on them (each holds a running
+/// download).
+const MAX_DRAINING: usize = MAX_SERVES_PER_PEER;
+
+/// Adds `remote` to `draining`; past `MAX_DRAINING` the oldest one is taken out
+/// and returned (dropping it answers its pastes `SourceGone`).
+fn push_draining(draining: &mut Vec<RemoteOffer>, remote: RemoteOffer) -> Option<RemoteOffer> {
+    draining.push(remote);
+    (draining.len() > MAX_DRAINING).then(|| draining.remove(0))
+}
+
+/// One local snapshot taken from the adapter by the forwarder and not yet handled
+/// by the central task (being prepared, or queued): counted while it lives.
+struct Delivery(Arc<AtomicUsize>);
+
+impl Delivery {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How long an immediate write waits before looking again for local snapshots
+/// still on their way (see `State::finish_immediate`).
+const IMMEDIATE_HOLD_RETRY: Duration = Duration::from_millis(20);
+
+/// Sleeps until `due`; never returns when there is nothing to dial.
+async fn sleep_until_due(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Waits for the next mDNS change (a lagged receiver counts as one); `false` once
+/// discovery has stopped. Never returns without discovery.
+async fn discovery_changed(found: &mut Option<broadcast::Receiver<DiscoveredPeer>>) -> bool {
+    match found {
+        Some(rx) => !matches!(rx.recv().await, Err(broadcast::error::RecvError::Closed)),
+        None => std::future::pending().await,
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl State {
+    /// The central loop. Nothing wakes it periodically: dials sleep until the next
+    /// one is due, recomputed every turn (every change that can make a dial due —
+    /// a connection closing, a dial ending, a manual peer, a membership change — is
+    /// handled here; mDNS changes arrive through `found`).
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
+        let mut found = self.discovery.as_ref().map(Discovery::subscribe);
+        loop {
+            self.loop_turns += 1;
+            // One candidate list per turn: nothing changes it before the deadline
+            // fires (any other wake ends this turn and recomputes it).
+            let candidates = self.dial_candidates();
+            let due = self.next_dial_due(&candidates);
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(Msg::Cmd(Cmd::Shutdown(reply))) => {
+                        self.shutdown().await;
+                        let _ = reply.send(());
+                        return;
+                    }
+                    Some(msg) => self.handle(msg),
+                    None => {
+                        self.shutdown().await;
+                        return;
+                    }
+                },
+                () = sleep_until_due(due) => self.start_due_dials(candidates),
+                changed = discovery_changed(&mut found) => {
+                    if !changed {
+                        found = None; // the daemon stopped
+                    }
+                    self.schedule_dials();
+                }
+                Some(res) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    if let Err(e) = res {
+                        if e.is_panic() {
+                            tracing::error!("node task panicked");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        // Downloads stop and pastes waiting for them fail at once, as does any render
+        // from now on (a render blocked on the clipboard thread would otherwise hold
+        // up the final clear).
+        self.stopping.store(true, Ordering::SeqCst);
+        self.remote = None;
+        self.draining.clear();
+        self.served = None;
+        self.close_all(0);
+        self.window = None;
+        self.transport.close();
+        // Let the close frames reach the peers so they notice at once.
+        let _ = tokio::time::timeout(FLUSH_TIMEOUT, self.transport.wait_idle()).await;
+        self.discovery = None;
+        self.tasks.shutdown().await;
+        self.expire_received_text().await;
+        self.clear_unrendered().await;
+        tracing::info!(id = %self.me.short(), "node stopped");
+    }
+
+    /// Received on-demand parts never pasted cannot be rendered once we are gone:
+    /// the clipboard is emptied if it still holds them (bounded).
+    async fn clear_unrendered(&mut self) {
+        let cb = Arc::clone(&self.clipboard);
+        let clear = tokio::task::spawn_blocking(move || cb.clear_unrendered());
+        match tokio::time::timeout(FINAL_CLEAR_TIMEOUT, clear).await {
+            Ok(Ok(Ok(cleared))) => tracing::debug!(cleared, "unrendered formats handled"),
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear unrendered formats")
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "clipboard clear task failed"),
+            Err(_) => tracing::warn!("clearing unrendered formats at shutdown timed out"),
+        }
+    }
+
+    /// Received text still on the clipboard would never expire once we are gone:
+    /// expire it now, with its HTML and RTF; a received image stays (bounded; a
+    /// clipboard write still running finishes first, the clipboard calls being
+    /// serialized). A timeout leaves the outcome unknown.
+    async fn expire_received_text(&mut self) {
+        if self.config.text_expiry().is_none() {
+            return;
+        }
+        // The live offer, and one whose write timed out (it may have landed): each is
+        // removed only if it is what the clipboard holds.
+        let mut offers: Vec<OfferId> = [
+            self.engine.live_remote_offer(),
+            self.engine.unsettled_remote_offer(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        offers.dedup();
+        if offers.is_empty() {
+            return;
+        }
+        let cb = Arc::clone(&self.clipboard);
+        let clear = tokio::task::spawn_blocking(move || {
+            let mut expired = false;
+            for offer in offers {
+                expired |= cb.expire_text_if_origin(offer)?;
+            }
+            Ok::<_, io::Error>(expired)
+        });
+        match tokio::time::timeout(FINAL_CLEAR_TIMEOUT, clear).await {
+            Ok(Ok(Ok(expired))) => tracing::debug!(expired, "received text expired at shutdown"),
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(kind = ?e.kind(), error = %e, "cannot expire received text at shutdown")
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "clipboard expiry task failed"),
+            Err(_) => tracing::warn!("expiring received text at shutdown timed out"),
+        }
+    }
+
+    fn emit(&self, event: NodeEvent) {
+        // No subscriber is not an error.
+        let _ = self.events.send(event);
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Cmd(cmd) => self.on_command(cmd),
+            Msg::Incoming(inc) => self.on_incoming(inc),
+            Msg::Clip(snapshot, delivery) => {
+                self.feed(SyncInput::Local(snapshot));
+                drop(delivery);
+            }
+            Msg::RetryImmediate => self.finish_immediate(),
+            Msg::WriteDone { offer, seq } => {
+                self.write_reported(offer, true);
+                self.feed(SyncInput::WriteDone { offer, seq });
+            }
+            Msg::WriteFailed {
+                offer,
+                outcome_unknown,
+            } => {
+                self.write_reported(offer, false);
+                self.feed(SyncInput::WriteFailed {
+                    offer,
+                    outcome_unknown,
+                });
+            }
+            Msg::Expired(offer) => self.feed(SyncInput::ExpiryDue(offer)),
+            Msg::Dialed { target, result } => self.on_dialed(target, result),
+            Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
+            Msg::ConnClosed { peer, gen } => self.on_conn_closed(peer, gen),
+            Msg::PairAdd { peer, name, reply } => {
+                let result = self.add_member(peer, &name);
+                self.pairing_added |= result.is_ok();
+                let _ = reply.send(result);
+            }
+            Msg::PairDone {
+                window,
+                window_gen,
+                paired,
+            } => self.on_pair_done(window, window_gen, paired),
+            Msg::Presented { gen, checked } => self.on_presented(gen, checked),
+            Msg::JoinDone {
+                addr,
+                result,
+                reply,
+            } => {
+                let _ = reply.send(result.and_then(|entries| self.finish_join(addr, entries)));
+            }
+            Msg::FetchRequest {
+                peer,
+                gen,
+                request,
+                reply,
+            } => self.on_fetch_request(peer, gen, &request, reply),
+            Msg::ServeDone { peer } => {
+                self.serving_total = self.serving_total.saturating_sub(1);
+                if let Some(n) = self.serving_by_peer.get_mut(&peer) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        self.serving_by_peer.remove(&peer);
+                    }
+                }
+            }
+            Msg::Render { offer, kind, reply } => self.on_render(offer, kind, reply),
+            Msg::DownloadDone {
+                offer,
+                kind,
+                result,
+            } => self.on_download_done(offer, kind, result),
+            Msg::OversizedOffer { peer, gen } => {
+                if self.is_live(peer, gen) && self.membership.is_active(&peer) {
+                    self.emit(NodeEvent::Skipped(SkipReason::Malformed(peer)));
+                }
+            }
+        }
+    }
+
+    /// `gen` is the connection in use for `peer`, or one of its standby connections.
+    fn is_live(&self, peer: DeviceId, gen: u64) -> bool {
+        self.peers.get(&peer).is_some_and(|c| c.gen == gen)
+            || self.standby.get(&gen).is_some_and(|c| c.peer == peer)
+    }
+
+    fn on_command(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::OpenPairing(reply) => {
+                let _ = reply.send(self.open_pairing());
+            }
+            Cmd::Join { addr, code, reply } => self.start_join(addr, code, reply),
+            Cmd::Members(reply) => {
+                let _ = reply.send(self.members());
+            }
+            Cmd::Discovered(reply) => {
+                let peers = self
+                    .discovery
+                    .as_ref()
+                    .map(|d| d.peers())
+                    .unwrap_or_default();
+                let _ = reply.send(peers);
+            }
+            Cmd::AddManualPeer(addr, reply) => {
+                self.add_manual_peer(addr);
+                let _ = reply.send(());
+            }
+            Cmd::Revoke(id, reply) => {
+                let _ = reply.send(self.revoke(id));
+            }
+            Cmd::Leave(reply) => {
+                let _ = reply.send(self.leave());
+            }
+            Cmd::ResetIdentity(reply) => {
+                let _ = reply.send(self.reset_identity());
+            }
+            Cmd::IsPaused(reply) => {
+                let _ = reply.send(self.paused);
+            }
+            Cmd::Config(reply) => {
+                let _ = reply.send(self.config.clone());
+            }
+            Cmd::ApplyConfig(new, reply) => {
+                let _ = reply.send(self.apply_config(*new));
+            }
+            Cmd::SetPeerSharing(id, enabled, reply) => {
+                let _ = reply.send(self.set_peer_sharing(id, enabled));
+            }
+            Cmd::MarkDeskflowReminderShown(reply) => {
+                let mut new = self.config.clone();
+                new.deskflow_reminder_shown = true;
+                let _ = reply.send(self.commit_config(new));
+            }
+            Cmd::SetPaused(paused, reply) => {
+                self.paused = paused;
+                self.feed(SyncInput::SetPaused(paused));
+                // Pausing stops sharing: an immediate download in progress is
+                // abandoned (nothing is written while paused), silently.
+                if paused && self.remote.as_ref().is_some_and(|r| r.immediate) {
+                    self.remote = None;
+                }
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::ConnectionCount(peer, reply) => {
+                let count = self.peers.get(&peer).map_or(0, |_| 1)
+                    + self.standby.values().filter(|c| c.peer == peer).count()
+                    + self.pending.values().filter(|c| c.peer == peer).count()
+                    + self.verifying.values().filter(|c| c.peer == peer).count();
+                let _ = reply.send(count);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::DownloadsDone(reply) => {
+                let _ = reply.send(self.downloads_done);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::LoopTurns(reply) => {
+                let _ = reply.send(self.loop_turns);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::ServesStarted(reply) => {
+                let _ = reply.send(self.serves_started);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::HoldServes(held, reply) => {
+                self.serve_hold.send_replace(held);
+                let _ = reply.send(());
+            }
+            // Handled by `run`.
+            Cmd::Shutdown(reply) => {
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    // --- Settings ---
+
+    /// See [`NodeHandle::apply_config`].
+    fn apply_config(&mut self, new: Config) -> Result<Applied, NodeError> {
+        let mut new = new.normalized();
+        // Node-owned (F3): never taken from a configuration read earlier.
+        new.manual_peers = self.config.manual_peers.clone();
+        new.disabled_peers = self.config.disabled_peers.clone();
+        new.deskflow_reminder_shown = self.config.deskflow_reminder_shown;
+        new.invalid_on_disk = self.config.invalid_on_disk;
+        // Compared with the saved values, never with the bound address (F1).
+        let renamed = new.device_name != self.config.device_name;
+        if renamed && self.membership.group_id().is_some() {
+            return Err(MembershipError::AlreadyInGroup.into());
+        }
+        // Against the values in use since start (never the bound address, F1): a change
+        // undone before a restart needs none.
+        let restart_required = new.device_name != self.device_name || new.port != self.start_port;
+        self.commit_config(new)?;
+        tracing::info!(restart_required, "settings applied");
+        Ok(Applied { restart_required })
+    }
+
+    /// See [`NodeHandle::set_peer_sharing`].
+    fn set_peer_sharing(&mut self, id: DeviceId, enabled: bool) -> Result<(), NodeError> {
+        if id == self.me || !self.membership.is_active(&id) {
+            return Err(MembershipError::NotMember.into());
+        }
+        let mut new = self.config.clone();
+        let hex = id.to_hex();
+        new.disabled_peers.retain(|p| !p.eq_ignore_ascii_case(&hex));
+        if !enabled {
+            // First: kept even when the list is at its cap (`normalized`).
+            new.disabled_peers.insert(0, hex);
+        }
+        self.commit_config(new.normalized())?;
+        tracing::info!(peer = %id.short(), enabled, "peer sharing changed");
+        Ok(())
+    }
+
+    /// Saves `new` (nothing changes if that fails), then applies it: the sync engine
+    /// is reconfigured and every effect it returns is carried out.
+    fn commit_config(&mut self, new: Config) -> Result<(), NodeError> {
+        if let Err(e) = new.save(&self.data_dir) {
+            tracing::warn!(kind = ?e.kind(), "cannot save config.toml: settings not applied");
+            // `save` refuses (InvalidData) only to keep a file that was invalid at load.
+            if new.invalid_on_disk && e.kind() == io::ErrorKind::InvalidData {
+                return Err(NodeError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    ConfigUnreadable,
+                )));
+            }
+            return Err(e.into());
+        }
+        self.use_config(new);
+        Ok(())
+    }
+
+    /// Puts `new` in use: the sync engine is reconfigured and every effect it returns
+    /// is carried out (serving stopped, a refused received offer withdrawn).
+    fn use_config(&mut self, new: Config) {
+        self.config = new;
+        self.disabled = self.config.disabled_peer_ids();
+        let effects = self
+            .engine
+            .reconfigure(SyncConfig::from_config(self.me, &self.config));
+        self.apply(effects, None);
+    }
+
+    /// Switches sharing off for `ids` (not yet in `disabled_peers`), saved; on a save
+    /// failure they are still disabled for this run.
+    fn disable_peers(&mut self, ids: &[DeviceId]) {
+        let fresh: Vec<DeviceId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.config.sharing_disabled(id))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let mut new = self.config.clone();
+        for id in &fresh {
+            // First: kept even when the list is at its cap (`normalized`).
+            new.disabled_peers.insert(0, id.to_hex());
+        }
+        let new = new.normalized();
+        tracing::info!(
+            count = fresh.len(),
+            "sharing off for members not paired directly"
+        );
+        // Enforced even if it cannot be saved (privacy first), just not remembered.
+        if let Err(e) = new.save(&self.data_dir) {
+            tracing::warn!(kind = ?e.kind(), "cannot save config.toml");
+        }
+        self.use_config(new);
+    }
+
+    // --- Sync engine ---
+
+    fn feed(&mut self, input: SyncInput) {
+        let from = match &input {
+            SyncInput::Remote { from, .. } => Some(*from),
+            _ => None,
+        };
+        let effects = self.engine.handle(input, Instant::now(), now_ms());
+        if let Some(keep) = self.purge_for(&effects) {
+            self.spawn_purge(keep);
+        }
+        // A new local copy or remote placement replaces the remote offer on the
+        // clipboard (even when no purge runs, e.g. a re-copy spanning folders).
+        let replaced = effects.iter().any(|e| {
+            matches!(
+                e,
+                SyncEffect::Broadcast(_)
+                    | SyncEffect::Write { .. }
+                    | SyncEffect::WriteOnDemand { .. }
+            )
+        });
+        if replaced {
+            self.remote_replaced();
+        }
+        self.apply(effects, from);
+        // `immediat`: an offer that is no longer live (replaced, or its text expired
+        // before its image arrived) is never written, so its download is abandoned
+        // now rather than finishing for nothing. Nobody waits on it: no notice.
+        let stale = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.immediate && self.engine.live_remote_offer() != Some(r.offer));
+        if stale {
+            tracing::debug!("immediate download abandoned: its offer is no longer live");
+            self.remote = None;
+        }
+    }
+
+    /// The clipboard no longer holds the remote offer (plan decision 6): an
+    /// immediate download stops; in `differe` the offer moves to `draining` only
+    /// while pastes wait on a running download (released once they are answered,
+    /// see `on_download_done`), so nothing is downloaded for replaced content and
+    /// a paste in progress still completes (M3).
+    fn remote_replaced(&mut self) {
+        let Some(remote) = self.remote.take() else {
+            return;
+        };
+        if !remote.immediate && remote.waiting() > 0 {
+            if let Some(evicted) = push_draining(&mut self.draining, remote) {
+                // Its pastes get `SourceGone` (`RemoteOffer::drop`): say so.
+                drop(evicted);
+                tracing::debug!("oldest drained offer dropped: too many pastes waiting");
+                self.transfer_failed(FetchFailure::SourceGone);
+            }
+        }
+        // Else dropped here: its downloads stop (nobody waits on them).
+    }
+
+    /// Replaces the remote offer; an old one with pastes waiting is drained, never
+    /// dropped under them.
+    fn set_remote(&mut self, remote: Option<RemoteOffer>) {
+        self.remote_replaced();
+        self.remote = remote;
+    }
+
+    /// Carries out the engine's effects; `from`: the author of the remote offer the
+    /// effects answer (for `Received`).
+    fn apply(&mut self, effects: Vec<SyncEffect>, from: Option<DeviceId>) {
+        for effect in effects {
+            match effect {
+                SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
+                SyncEffect::Write { offer, content } => {
+                    self.placing(offer, from);
+                    // No worker (it stopped): the write surely never happens; the
+                    // engine must not keep holding local copies for it.
+                    if self.clip_tx.send(ClipOp::Write(offer, content)).is_err() {
+                        self.feed(SyncInput::WriteFailed {
+                            offer,
+                            outcome_unknown: false,
+                        });
+                    }
+                }
+                SyncEffect::ArmExpiry { offer, after } => {
+                    let tx = self.msg_tx.clone();
+                    self.tasks.spawn(async move {
+                        tokio::time::sleep(after).await;
+                        let _ = tx.send(Msg::Expired(offer));
+                    });
+                }
+                SyncEffect::ExpireText { offer } => {
+                    let _ = self.clip_tx.send(ClipOp::ExpireText(offer));
+                }
+                SyncEffect::Notify(reason) => self.emit(NodeEvent::Skipped(reason)),
+                SyncEffect::Serve(served) => {
+                    tracing::debug!(?served, "serving our offer on demand");
+                    self.served = Some(Arc::new(served));
+                }
+                SyncEffect::StopServing => self.served = None,
+                SyncEffect::WriteOnDemand {
+                    offer,
+                    from,
+                    content,
+                    parts,
+                } => self.place_on_demand(offer, from, content, parts),
+                SyncEffect::WithdrawRemote { offer } => self.withdraw_remote(offer),
+            }
+        }
+    }
+
+    /// A write of the remote offer `offer` (by `from`) is about to be sent to the
+    /// clipboard worker.
+    fn placing(&mut self, offer: OfferId, from: Option<DeviceId>) {
+        self.last_placed = Some(offer);
+        if let Some(from) = from {
+            if self.received.len() >= MAX_UNREPORTED_WRITES {
+                self.received.pop_front();
+            }
+            self.received.push_back((offer, from));
+        }
+    }
+
+    /// The clipboard worker reported the write of `offer`: `Received` if it was a
+    /// remote offer still accepted.
+    fn write_reported(&mut self, offer: OfferId, done: bool) {
+        if let Some(i) = self.received.iter().position(|(o, _)| *o == offer) {
+            if let Some((_, from)) = self.received.remove(i) {
+                if done {
+                    self.emit(NodeEvent::Received { from });
+                }
+            }
+        }
+    }
+
+    /// `reconfigure` no longer accepts the live received offer `offer` (its author
+    /// was disabled, or text-only mode is on): its download stops (a paste waiting on
+    /// it gets `SourceGone`), an `immediat` write not sent yet never is, and its parts
+    /// not rendered yet leave the clipboard (queued behind its write, if in flight;
+    /// nothing pasted is touched). A write in flight is still reported to the engine.
+    fn withdraw_remote(&mut self, offer: OfferId) {
+        tracing::debug!("received offer withdrawn by the new settings");
+        if let Some(remote) = self.remote.take_if(|r| r.offer == offer) {
+            let waiting = remote.waiting() > 0;
+            drop(remote); // aborts its downloads, answers its pastes
+            if waiting {
+                self.transfer_failed(FetchFailure::SourceGone);
+            }
+        }
+        // No longer announced as received.
+        self.received.retain(|(o, _)| *o != offer);
+        if self.last_placed == Some(offer) {
+            let _ = self.clip_tx.send(ClipOp::ClearUnrendered(offer));
+        }
+    }
+
+    // --- Files and large images ---
+
+    /// Which purge the first effect of a batch calls for: a new local broadcast
+    /// keeps nothing but the received folder its files come from (F13: the user
+    /// re-copied received files; several such folders: no purge this time); a new
+    /// remote placement keeps its own folder. `None`: no purge.
+    fn purge_for(&self, effects: &[SyncEffect]) -> Option<Option<OfferId>> {
+        let first = effects.iter().find(|e| {
+            matches!(
+                e,
+                SyncEffect::Broadcast(_)
+                    | SyncEffect::Write { .. }
+                    | SyncEffect::WriteOnDemand { .. }
+            )
+        })?;
+        match first {
+            SyncEffect::Write { offer, .. } | SyncEffect::WriteOnDemand { offer, .. } => {
+                Some(Some(*offer))
+            }
+            _ => {
+                let mut held: Vec<OfferId> = effects
+                    .iter()
+                    .filter_map(|e| match e {
+                        SyncEffect::Serve(Served {
+                            files: Some(files), ..
+                        }) => Some(files),
+                        _ => None,
+                    })
+                    .flat_map(|files| files.sources.iter())
+                    .filter_map(|s| received_offer_of(&self.recus, &s.path))
+                    .collect();
+                held.sort_by_key(|o| o.0);
+                held.dedup();
+                match held[..] {
+                    [] => Some(None),
+                    [one] => Some(Some(one)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Removes every received folder but `keep`'s, on the blocking pool.
+    fn spawn_purge(&mut self, keep: Option<OfferId>) {
+        let root = self.recus.clone();
+        self.tasks.spawn(async move {
+            match tokio::task::spawn_blocking(move || purge_except(&root, keep)).await {
+                Ok(removed) => tracing::debug!(removed, "received folders purged"),
+                Err(e) => tracing::warn!(error = %e, "purge task failed"),
+            }
+        });
+    }
+
+    /// A fetch stream's request: what to serve, decided from our own state only.
+    fn on_fetch_request(
+        &mut self,
+        peer: DeviceId,
+        gen: u64,
+        request: &FetchRequest,
+        reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
+    ) {
+        // A peer sharing is switched off for is refused like a stale offer (`Gone`);
+        // a serve of it already running finishes.
+        let member = self.is_live(peer, gen)
+            && self.membership.is_active(&peer)
+            && !self.disabled.contains(&peer);
+        let decision = decide_fetch(
+            member,
+            self.served.as_deref(),
+            request,
+            self.serving_total,
+            self.serving_by_peer.get(&peer).copied().unwrap_or(0),
+        );
+        let answer = decision.map(|job| {
+            self.serving_total += 1;
+            *self.serving_by_peer.entry(peer).or_default() += 1;
+            self.serves_started += 1;
+            let guard = ServeGuard {
+                tx: self.msg_tx.clone(),
+                peer,
+                #[cfg(feature = "test-util")]
+                hold: self.serve_hold.subscribe(),
+            };
+            (job, guard)
+        });
+        if let Err(status) = &answer {
+            tracing::debug!(peer = %peer.short(), ?status, "fetch refused");
+        }
+        // A stream gone meanwhile drops the guard with the answer: the slot is freed.
+        let _ = reply.send(answer);
+    }
+
+    /// Places a received offer with on-demand parts: `differe` writes it with
+    /// delayed formats rendered through [`NodeRender`]; `immediat` downloads every
+    /// part at once and writes only when all are there (nothing on a failure).
+    fn place_on_demand(
+        &mut self,
+        offer: OfferId,
+        from: DeviceId,
+        content: ClipboardContent,
+        parts: RemoteParts,
+    ) {
+        let immediate = self.config.file_transfer == FileTransfer::Immediat;
+        let (files, image) = (parts.files.is_some(), parts.image.is_some());
+        // The previous remote offer's downloads stop here (see `RemoteOffer::drop`).
+        self.set_remote(Some(RemoteOffer {
+            offer,
+            from,
+            parts,
+            immediate,
+            content: None,
+            files: Slot::Idle,
+            image: Slot::Idle,
+            held_since: None,
+        }));
+        if !immediate {
+            let render = Arc::new(NodeRender {
+                tx: self.msg_tx.clone(),
+                stopping: Arc::clone(&self.stopping),
+            });
+            let op = ClipOp::WriteOnDemand(
+                offer,
+                content,
+                OnDemand::Deferred {
+                    files,
+                    image,
+                    render,
+                },
+            );
+            self.placing(offer, Some(from));
+            if self.clip_tx.send(op).is_err() {
+                self.feed(SyncInput::WriteFailed {
+                    offer,
+                    outcome_unknown: false,
+                });
+            }
+            return;
+        }
+        if let Some(remote) = self.remote.as_mut() {
+            remote.content = Some(content);
+        }
+        for kind in [RenderKind::Files, RenderKind::Image] {
+            let offered = self.remote.as_ref().is_some_and(|r| r.offers(kind));
+            if offered {
+                if let Err(failure) = self.start_download(kind, IMMEDIATE_DEADLINE) {
+                    self.reception_failed(kind, failure);
+                    self.remote = None;
+                    break;
+                }
+            }
+        }
+        // Nothing is written until the downloads end: the engine must not hold local
+        // copies meanwhile (a copy made now replaces this offer, which then is not
+        // written at all). A write emitted before this one and still in flight stays
+        // awaited. `finish_immediate` makes the write awaited again (`WriteStarting`).
+        self.feed(SyncInput::WriteDeferred(offer));
+    }
+
+    /// Starts downloading `kind` of the remote offer from its source (which must be
+    /// connected, else `SourceGone`).
+    fn start_download(&mut self, kind: RenderKind, deadline: Duration) -> Result<(), FetchFailure> {
+        let remote = self.remote.as_ref().ok_or(FetchFailure::SourceGone)?;
+        let conn = self
+            .peers
+            .get(&remote.from)
+            .map(|c| c.conn.clone())
+            .ok_or(FetchFailure::SourceGone)?;
+        let (offer, manifest, image) =
+            (remote.offer, remote.parts.files.clone(), remote.parts.image);
+        let root = self.recus.clone();
+        let tx = self.msg_tx.clone();
+        let abort = self.tasks.spawn(async move {
+            let download = async {
+                match kind {
+                    RenderKind::Files => {
+                        let manifest = manifest.ok_or(FetchFailure::SourceGone)?;
+                        // Any failure removes the offer folder (`fetch_files_on`); on
+                        // the deadline its `OfferDir` is dropped, which moves the
+                        // folder aside at once and removes it on the blocking pool.
+                        fetch_files(&conn, offer, &manifest, &root)
+                            .await
+                            .map(Rendered::Files)
+                    }
+                    RenderKind::Image => {
+                        let image = image.ok_or(FetchFailure::SourceGone)?;
+                        fetch_image(&conn, offer, &image).await.map(Rendered::Png)
+                    }
+                }
+            };
+            let result = tokio::time::timeout(deadline, download)
+                .await
+                .unwrap_or(Err(FetchFailure::Timeout));
+            let _ = tx.send(Msg::DownloadDone {
+                offer,
+                kind,
+                result,
+            });
+        });
+        if let Some(remote) = self.remote.as_mut() {
+            *remote.slot(kind) = Slot::Running {
+                waiters: Vec::new(),
+                abort,
+            };
+        }
+        Ok(())
+    }
+
+    fn transfer_failed(&self, failure: FetchFailure) {
+        tracing::info!(?failure, "transfer failed");
+        self.emit(NodeEvent::TransferFailed(failure));
+    }
+
+    /// `immediat`: the download of `kind` at reception failed (nothing written).
+    fn reception_failed(&self, kind: RenderKind, failure: FetchFailure) {
+        tracing::info!(?failure, ?kind, "transfer at reception failed");
+        self.emit(NodeEvent::ReceptionFailed {
+            image: kind == RenderKind::Image,
+            failure,
+        });
+    }
+
+    /// A paste asks for `kind` of `offer` (differe).
+    fn on_render(
+        &mut self,
+        offer: OfferId,
+        kind: RenderKind,
+        reply: std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>,
+    ) {
+        let Some(remote) = self
+            .remote
+            .as_mut()
+            .filter(|r| r.offer == offer && !r.immediate && r.offers(kind))
+        else {
+            let _ = reply.send(Err(FetchFailure::SourceGone));
+            return;
+        };
+        match remote.slot(kind) {
+            Slot::Done(rendered) => {
+                let _ = reply.send(Ok(rendered.clone()));
+            }
+            Slot::Running { waiters, .. } => waiters.push(reply),
+            Slot::Idle => match self.start_download(kind, DOWNLOAD_DEADLINE) {
+                Ok(()) => {
+                    if let Some(Slot::Running { waiters, .. }) =
+                        self.remote.as_mut().map(|r| r.slot(kind))
+                    {
+                        waiters.push(reply);
+                    }
+                }
+                Err(failure) => {
+                    self.transfer_failed(failure);
+                    let _ = reply.send(Err(failure));
+                }
+            },
+        }
+    }
+
+    fn on_download_done(
+        &mut self,
+        offer: OfferId,
+        kind: RenderKind,
+        result: Result<Rendered, FetchFailure>,
+    ) {
+        self.downloads_done += 1;
+        // A replaced offer kept for the pastes waiting on it: answered, then let go.
+        if let Some(i) = self.draining.iter().position(|r| r.offer == offer) {
+            let drained = &mut self.draining[i];
+            let answered = drained.settle(kind, &result);
+            if drained.waiting() == 0 {
+                self.draining.swap_remove(i);
+            }
+            if let (true, Err(failure)) = (answered, result) {
+                self.transfer_failed(failure);
+            }
+            return;
+        }
+        let Some(remote) = self.remote.as_mut().filter(|r| r.offer == offer) else {
+            return; // replaced meanwhile (its downloads were aborted)
+        };
+        if !remote.settle(kind, &result) {
+            return;
+        }
+        let immediate = remote.immediate;
+        match result {
+            Err(failure) => {
+                // Back to `Idle` (differe: the next paste tries again); immediat
+                // writes nothing.
+                if immediate {
+                    self.reception_failed(kind, failure);
+                    self.remote = None;
+                } else {
+                    self.transfer_failed(failure);
+                }
+            }
+            Ok(_) if immediate => self.finish_immediate(),
+            Ok(_) => {}
+        }
+    }
+
+    /// `immediat`: once every part is there, writes the offer, unless something
+    /// else replaced it meanwhile. Files go through `write_remote_on_demand`; an
+    /// image is written as the offer's PNG (F8; files never come with anything else).
+    /// The remote offer is then let go (M4): nothing is rendered from it.
+    ///
+    /// A local snapshot still on its way to the engine (being prepared, or queued:
+    /// see [`Delivery`]), or held by the engine behind an earlier write still in
+    /// flight, goes first (M9): the write waits for it, looking again every
+    /// `IMMEDIATE_HOLD_RETRY`, so a copy made before the write landed is judged as
+    /// the newer copy it is (it replaces this offer, which is then not written).
+    /// The wait is bounded by `IMMEDIATE_DEADLINE` (then the write goes anyway).
+    /// Residual race: a change the adapter has not yet reported at all.
+    fn finish_immediate(&mut self) {
+        let ready = self
+            .remote
+            .as_ref()
+            .filter(|r| r.immediate && r.complete() && r.content.is_some())
+            .map(|r| r.offer);
+        let Some(offer) = ready else {
+            return;
+        };
+        if self.engine.live_remote_offer() != Some(offer) {
+            tracing::debug!("downloaded offer replaced meanwhile: not written");
+            self.remote = None;
+            return;
+        }
+        // A local copy on its way, or one the engine holds behind an earlier write
+        // (judged when that write is reported), goes first; for at most
+        // `IMMEDIATE_DEADLINE`, then the write goes anyway.
+        let local_pending =
+            self.delivering.load(Ordering::SeqCst) > 0 || self.engine.has_held_local();
+        let held_since = *self
+            .remote
+            .as_mut()
+            .map(|r| r.held_since.get_or_insert_with(Instant::now))
+            .expect("checked above");
+        match hold_immediate(local_pending, held_since.elapsed(), IMMEDIATE_DEADLINE) {
+            Hold::Wait => {
+                let tx = self.msg_tx.clone();
+                self.tasks.spawn(async move {
+                    tokio::time::sleep(IMMEDIATE_HOLD_RETRY).await;
+                    let _ = tx.send(Msg::RetryImmediate);
+                });
+                return;
+            }
+            Hold::GiveUp => {
+                tracing::debug!("immediate write no longer held for a local copy (bound reached)");
+            }
+            Hold::Go => {}
+        }
+        let Some(mut remote) = self.remote.take() else {
+            return;
+        };
+        let Some(mut content) = remote.content.take() else {
+            return;
+        };
+        let files = std::mem::replace(&mut remote.files, Slot::Idle);
+        let image = std::mem::replace(&mut remote.image, Slot::Idle);
+        let from = remote.from;
+        drop(remote);
+        let op = match (files, image) {
+            (Slot::Done(Rendered::Files(paths)), _) => {
+                ClipOp::WriteOnDemand(offer, content, OnDemand::Files(paths))
+            }
+            (_, Slot::Done(Rendered::Png(png))) => {
+                // No copy when the downloaded buffer is not shared (it is not).
+                content.png = Some(Vec::from(png));
+                ClipOp::Write(offer, content)
+            }
+            _ => return,
+        };
+        // From here on local copies wait for this write's report again, so one
+        // read before it lands cannot pass for a new copy.
+        self.feed(SyncInput::WriteStarting(offer));
+        self.placing(offer, Some(from));
+        if self.clip_tx.send(op).is_err() {
+            self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            });
+        }
+    }
+
+    // --- Membership ---
+
+    fn members(&self) -> Vec<MemberStatus> {
+        self.membership
+            .active_members()
+            .into_iter()
+            .map(|mut info| {
+                // Names come from peer-signed log entries: never trusted as-is.
+                info.name = sanitize_name(&info.name);
+                MemberStatus {
+                    connected: info.id != self.me && self.peers.contains_key(&info.id),
+                    is_self: info.id == self.me,
+                    info,
+                }
+            })
+            .collect()
+    }
+
+    fn hello(&self) -> Envelope {
+        Envelope {
+            body: Some(Body::Hello(Hello {
+                proto_major: PROTO_MAJOR,
+                proto_minor: PROTO_MINOR,
+                device_name: self.device_name.clone(),
+                clock: self.engine.clock(),
+            })),
+        }
+    }
+
+    fn sync_envelope(&self) -> Envelope {
+        Envelope {
+            body: Some(Body::Membership(MembershipSync {
+                entries: self.membership.entries(),
+            })),
+        }
+    }
+
+    fn broadcast(&mut self, env: &Envelope, except: Option<DeviceId>) {
+        self.send_to_peers(except, |_| Some(env.clone()));
+    }
+
+    /// Sends a local offer to each peer as its protocol version may receive it
+    /// ([`offer_for_minor`]; nothing when no part is left for it). Peers sharing is
+    /// switched off for get nothing.
+    fn broadcast_offer(&mut self, offer: Offer) {
+        let slow = self.queue_to_peers(None, |conn| {
+            if self.disabled.contains(&conn.peer) {
+                return None;
+            }
+            offer_for_minor(&offer, conn.proto_minor).map(|o| Envelope {
+                body: Some(Body::Offer(o)),
+            })
+        });
+        self.drop_all_slow(slow);
+    }
+
+    /// Queues `make(conn)` (when `Some`) on every established peer but `except`; a
+    /// peer whose queue is full is closed as too slow.
+    fn send_to_peers(
+        &mut self,
+        except: Option<DeviceId>,
+        make: impl Fn(&ConnInfo) -> Option<Envelope>,
+    ) {
+        let slow = self.queue_to_peers(except, make);
+        self.drop_all_slow(slow);
+    }
+
+    /// Queues `make(conn)` (when `Some`) on every established peer but `except`;
+    /// returns the peers whose queue was full.
+    fn queue_to_peers(
+        &self,
+        except: Option<DeviceId>,
+        make: impl Fn(&ConnInfo) -> Option<Envelope>,
+    ) -> Vec<DeviceId> {
+        self.peers
+            .iter()
+            .filter(|(id, conn)| {
+                Some(**id) != except && make(conn).is_some_and(|env| !conn.queue(env))
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn drop_all_slow(&mut self, slow: Vec<DeviceId>) {
+        for id in slow {
+            self.drop_slow(id);
+        }
+    }
+
+    /// Closes the connection of a peer whose outgoing queue is full.
+    fn drop_slow(&mut self, peer: DeviceId) {
+        if let Some(c) = self.peers.remove(&peer) {
+            tracing::warn!(peer = %peer.short(), queued = OUT_CAPACITY, "peer too slow, connection closed");
+            c.abort_serves();
+            c.conn.close(CLOSE_SLOW.into(), b"too slow");
+            self.promote_or_disconnect(peer);
+        }
+    }
+
+    /// After the connection in use for `peer` went away: switch to a standby
+    /// connection if there is one, else report the peer disconnected.
+    fn promote_or_disconnect(&mut self, peer: DeviceId) {
+        let standby = self
+            .standby
+            .iter()
+            .filter(|(_, c)| c.peer == peer && c.conn.close_reason().is_none())
+            .map(|(gen, _)| *gen)
+            .max();
+        if let Some(c) = standby.and_then(|gen| self.standby.remove(&gen)) {
+            tracing::debug!(peer = %peer.short(), "standby connection now in use");
+            self.peers.insert(peer, c);
+            return;
+        }
+        tracing::info!(peer = %peer.short(), "peer disconnected");
+        self.emit(NodeEvent::PeerDisconnected(peer));
+    }
+
+    fn open_pairing(&mut self) -> Result<PairingCode, NodeError> {
+        self.check_can_pair()?;
+        if self.membership.group_id().is_none() {
+            let name = sanitize_name(&self.device_name);
+            let m = Membership::create_group(&self.identity, &name, now_ms());
+            m.save(&self.data_dir)?;
+            self.membership = m;
+            tracing::info!("group created");
+        }
+        if !self.membership.is_active(&self.me) {
+            return Err(MembershipError::NotMember.into());
+        }
+        let window = PairingWindow::open(Instant::now());
+        let code = window.code().clone();
+        self.window = Some(window);
+        self.window_gen += 1;
+        Ok(code)
+    }
+
+    /// Host side of a pairing: adds the new machine and persists the log.
+    fn add_member(&mut self, peer: DeviceId, name: &str) -> Result<Vec<SignedEntry>, NodeError> {
+        let was_active = self.membership.is_active(&peer);
+        let mut m = self.membership.clone();
+        m.add(&self.identity, peer, name, now_ms())?;
+        m.save(&self.data_dir)?;
+        self.membership = m;
+        // Paired with us directly.
+        self.direct.insert(peer);
+        if !was_active {
+            tracing::info!(peer = %peer.short(), "member added by pairing");
+            self.emit(NodeEvent::MemberJoined {
+                member: peer,
+                name: name.to_string(),
+                via: self.me,
+                sharing_enabled: !self.disabled.contains(&peer),
+            });
+        }
+        Ok(self.membership.entries())
+    }
+
+    fn on_pair_done(&mut self, window: Option<PairingWindow>, window_gen: u64, paired: bool) {
+        self.pairing_busy = false;
+        let added = std::mem::take(&mut self.pairing_added);
+        if added {
+            let sync = self.sync_envelope();
+            self.broadcast(&sync, None);
+        }
+        // An attempt that added nobody gives the window back, unless a newer one
+        // was opened meanwhile.
+        if let Some(window) = window.filter(|_| !paired && !added) {
+            if window_gen == self.window_gen
+                && self.window.is_none()
+                && window.check(Instant::now()).is_ok()
+            {
+                self.window = Some(window);
+            }
+        }
+    }
+
+    fn start_join(
+        &mut self,
+        addr: SocketAddr,
+        code: PairingCode,
+        reply: oneshot::Sender<Result<(), NodeError>>,
+    ) {
+        if let Err(e) = self.check_can_pair() {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        if self.membership.group_id().is_some() {
+            let _ = reply.send(Err(MembershipError::AlreadyInGroup.into()));
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let tx = self.msg_tx.clone();
+        let me = self.me;
+        let name = self.device_name.clone();
+        self.tasks.spawn(async move {
+            let result = join_remote(&transport, addr, &code, me, &name).await;
+            let _ = tx.send(Msg::JoinDone {
+                addr,
+                result,
+                reply,
+            });
+        });
+    }
+
+    fn finish_join(
+        &mut self,
+        addr: SocketAddr,
+        entries: Vec<SignedEntry>,
+    ) -> Result<(), NodeError> {
+        if self.membership.group_id().is_some() {
+            return Err(MembershipError::AlreadyInGroup.into());
+        }
+        let m = Membership::from_entries(entries);
+        if !m.is_active(&self.me) {
+            tracing::warn!("pairing: received log does not admit this machine");
+            return Err(PairError::Protocol.into());
+        }
+        m.save(&self.data_dir)?;
+        // Our host is the member that signed our admission.
+        let host = m
+            .active_members()
+            .into_iter()
+            .find(|i| i.id == self.me)
+            .and_then(|i| i.introduced_by);
+        self.membership = m;
+        tracing::info!(
+            members = self.membership.active_members().len(),
+            "joined group"
+        );
+        if let Some(host) = host {
+            self.direct.insert(host);
+        }
+        // Members we got with the log were not paired with us (F2): no event here.
+        if self.config.require_direct_pairing {
+            let me = self.me;
+            let others: Vec<DeviceId> = self
+                .membership
+                .active_members()
+                .into_iter()
+                .map(|i| i.id)
+                .filter(|id| *id != me && Some(*id) != host)
+                .collect();
+            self.disable_peers(&others);
+        }
+        self.add_manual_peer(addr);
+        Ok(())
+    }
+
+    fn revoke(&mut self, id: DeviceId) -> Result<(), NodeError> {
+        let mut m = self.membership.clone();
+        m.revoke(&self.identity, id, now_ms())?;
+        m.save(&self.data_dir)?;
+        self.membership = m;
+        tracing::info!(peer = %id.short(), "member revoked");
+        self.emit(NodeEvent::MemberRevoked(id));
+        let sync = self.sync_envelope();
+        self.drop_peer_flushed(id, &sync, CLOSE_REVOKED);
+        self.broadcast(&sync, None);
+        Ok(())
+    }
+
+    fn leave(&mut self) -> Result<(), NodeError> {
+        Membership::delete(&self.data_dir)?;
+        self.close_all(0);
+        self.membership = Membership::empty();
+        self.window = None;
+        tracing::info!("left the group");
+        Ok(())
+    }
+
+    fn reset_identity(&mut self) -> Result<DeviceId, NodeError> {
+        self.leave()?;
+        Identity::quarantine_stored(&self.data_dir)?;
+        let fresh = Identity::load_or_create(
+            &self.data_dir,
+            self.protector.as_ref(),
+            &self.config.device_name,
+        )?;
+        self.identity_reset = true;
+        tracing::info!(new = %fresh.device_id().short(), "identity reset; restart required");
+        Ok(fresh.device_id())
+    }
+
+    /// After `reset_identity`, the identity in use is no longer the stored one.
+    fn check_identity_current(&self) -> Result<(), NodeError> {
+        if self.identity_reset {
+            return Err(NodeError::Io(io::Error::other(IdentityReset)));
+        }
+        Ok(())
+    }
+
+    /// `open_pairing` and `join` need the identity in use and no rename waiting for a
+    /// restart (the running name would be announced instead of the new one).
+    fn check_can_pair(&self) -> Result<(), NodeError> {
+        self.check_identity_current()?;
+        if self.config.device_name != self.device_name {
+            return Err(NodeError::Io(io::Error::other(RenamePending)));
+        }
+        Ok(())
+    }
+
+    fn on_membership(&mut self, from: DeviceId, entries: Vec<SignedEntry>) {
+        let before = self.membership.entries().len();
+        let outcome = self.membership.merge(entries);
+        if self.membership.entries().len() == before {
+            return;
+        }
+        self.after_merge(from, outcome);
+    }
+
+    /// Membership presentation of a peer we do not know (yet): its first frame
+    /// is merged into a copy of our log, adopted only if that copy keeps our
+    /// group, makes the peer active and keeps every member active today. Nothing
+    /// has been sent to the peer before this check; on success our log and
+    /// `Hello` are queued.
+    ///
+    /// The merge (one signature check per unknown entry, up to 1 MiB of them) runs
+    /// on the blocking pool, not on this task; [`State::on_presented`] decides.
+    fn on_presentation(&mut self, info: ConnInfo, entries: Vec<SignedEntry>) {
+        let gen = info.gen;
+        self.verifying.insert(gen, info);
+        let mut candidate = self.membership.clone();
+        let tx = self.msg_tx.clone();
+        self.tasks.spawn(async move {
+            let checked = tokio::task::spawn_blocking(move || {
+                let base = candidate.entries();
+                candidate.merge(entries);
+                (base, candidate)
+            })
+            .await
+            .ok();
+            let _ = tx.send(Msg::Presented { gen, checked });
+        });
+    }
+
+    /// Verdict on a presented log merged off this task into a copy of the log as
+    /// it was (`base`). If our log changed meanwhile, its current entries are
+    /// merged into the candidate too (only the new ones need a signature check).
+    fn on_presented(&mut self, gen: u64, checked: Option<(Vec<SignedEntry>, Membership)>) {
+        let Some(mut info) = self.verifying.remove(&gen) else {
+            return; // Closed meanwhile.
+        };
+        let early = self.early_frames.remove(&gen).unwrap_or_default();
+        let peer = info.peer;
+        let Some((base, mut candidate)) = checked else {
+            tracing::warn!(peer = %peer.short(), "presentation check failed");
+            info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        };
+        let current = self.membership.entries();
+        if base != current {
+            candidate.merge(current.clone());
+        }
+        let accepted = candidate.group_id().is_some()
+            && candidate.group_id() == self.membership.group_id()
+            && candidate.is_active(&peer)
+            && self
+                .membership
+                .active_members()
+                .iter()
+                .all(|m| candidate.is_active(&m.id));
+        if !accepted {
+            tracing::debug!(peer = %peer.short(), "presented log refused");
+            info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
+        tracing::info!(peer = %peer.short(), "peer presented a log admitting it");
+        let changed = candidate.entries() != current;
+        // Every current member stays active: only joins can result.
+        let outcome = MergeOutcome {
+            joined: candidate
+                .active_members()
+                .into_iter()
+                .filter(|m| !self.membership.is_active(&m.id))
+                .collect(),
+            revoked: Vec::new(),
+        };
+        self.membership = candidate;
+        if changed {
+            self.after_merge(peer, outcome);
+        }
+        info.authorized = true;
+        info.admitted.store(true, Ordering::SeqCst);
+        let queued = info.queue(self.sync_envelope()) && info.queue(self.hello());
+        if !queued {
+            info.conn.close(CLOSE_SLOW.into(), b"too slow");
+            return;
+        }
+        self.pending.insert(info.gen, info);
+        // Frames the peer sent meanwhile (typically its `Hello`), in order.
+        for env in early.frames {
+            self.on_frame(peer, gen, env);
+        }
+    }
+
+    /// Saves the log and reacts to a merge that changed it: events, revocations,
+    /// re-broadcast to the other peers.
+    fn after_merge(&mut self, from: DeviceId, outcome: MergeOutcome) {
+        // Applied in memory even if saving fails, so that revocations are enforced.
+        if let Err(e) = self.membership.save(&self.data_dir) {
+            tracing::warn!(error = %e, "cannot save the membership log");
+        }
+        let me = self.me;
+        let joined: Vec<&MemberInfo> = outcome.joined.iter().filter(|m| m.id != me).collect();
+        // `require_direct_pairing`: members introduced by someone else get nothing.
+        if self.config.require_direct_pairing {
+            let indirect: Vec<DeviceId> = joined
+                .iter()
+                .map(|m| m.id)
+                .filter(|id| !self.direct.contains(id))
+                .collect();
+            self.disable_peers(&indirect);
+        }
+        for info in joined {
+            self.emit(NodeEvent::MemberJoined {
+                member: info.id,
+                name: sanitize_name(&info.name),
+                via: info.introduced_by.unwrap_or(from),
+                sharing_enabled: !self.disabled.contains(&info.id),
+            });
+        }
+        let sync = self.sync_envelope();
+        for id in outcome.revoked.iter().filter(|id| **id != me) {
+            tracing::info!(peer = %id.short(), "member revoked (learned from peer)");
+            self.emit(NodeEvent::MemberRevoked(*id));
+            self.drop_peer_flushed(*id, &sync, CLOSE_REVOKED);
+        }
+        if outcome.revoked.contains(&self.me) {
+            tracing::warn!("this machine was revoked from the group");
+            self.emit(NodeEvent::SelfRevoked);
+            self.close_all(CLOSE_REVOKED);
+            self.window = None;
+            return;
+        }
+        self.broadcast(&sync, Some(from));
+        self.schedule_dials();
+    }
+
+    // --- Connections ---
+
+    fn on_incoming(&mut self, inc: Incoming) {
+        let Incoming { conn, peer, alpn } = inc;
+        match alpn {
+            Alpn::Sync => {
+                if peer == self.me || !self.membership.is_active(&self.me) {
+                    tracing::debug!(peer = %peer.short(), "refusing a connection: not in a group");
+                    conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                    return;
+                }
+                // A peer we do not know gets to present its log first.
+                self.start_conn(conn, peer, peer, None);
+            }
+            Alpn::Pair => self.on_pair_incoming(conn, peer),
+        }
+    }
+
+    fn on_pair_incoming(&mut self, conn: Connection, peer: DeviceId) {
+        let now = Instant::now();
+        let usable = !self.pairing_busy
+            && self.membership.is_active(&self.me)
+            && self.window.as_ref().is_some_and(|w| w.check(now).is_ok());
+        let window = match self.window.take() {
+            Some(window) if usable => window,
+            other => {
+                self.window = other;
+                tracing::debug!(peer = %peer.short(), "pairing connection refused: no open window");
+                conn.close(CLOSE_PAIRING_CLOSED.into(), b"pairing closed");
+                return;
+            }
+        };
+        self.pairing_busy = true;
+        self.pairing_added = false;
+        let deadline = window.remaining(now).max(MIN_PAIRING_DEADLINE);
+        let (me, tx, window_gen) = (self.me, self.msg_tx.clone(), self.window_gen);
+        self.tasks.spawn(async move {
+            let mut guard = PairGuard {
+                tx: tx.clone(),
+                window: Some(window),
+                window_gen,
+                paired: false,
+            };
+            let Some(window) = guard.window.as_mut() else {
+                return;
+            };
+            let outcome =
+                tokio::time::timeout(deadline, host_pairing(&conn, window, me, peer, &tx)).await;
+            guard.paired = match outcome {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    tracing::debug!(peer = %peer.short(), error = %e, "pairing failed");
+                    false
+                }
+                Err(_) => {
+                    tracing::debug!(peer = %peer.short(), "pairing timed out");
+                    conn.close(0u32.into(), b"timeout");
+                    false
+                }
+            };
+            // Let the joiner read our last message and close first.
+            let _ = tokio::time::timeout(PAIRING_LINGER, conn.closed()).await;
+            conn.close(0u32.into(), b"");
+            // `guard` reports `PairDone` when dropped here.
+        });
+    }
+
+    /// Incoming connections of unknown peers awaiting their presentation or its
+    /// verdict (our own dials are not counted).
+    fn presenting(&self) -> impl Iterator<Item = &ConnInfo> {
+        self.pending
+            .values()
+            .filter(|c| !c.authorized)
+            .chain(self.verifying.values())
+            .filter(|c| c.dial.is_none())
+    }
+
+    /// Registers an authenticated connection and starts its I/O task. A member
+    /// gets our log then our `Hello` at once; a peer we do not know gets nothing
+    /// until its presented log is accepted (see [`State::on_presentation`]).
+    fn start_conn(
+        &mut self,
+        conn: Connection,
+        peer: DeviceId,
+        initiator: DeviceId,
+        dial: Option<DialTarget>,
+    ) {
+        let authorized = self.membership.is_active(&peer);
+        // Incoming connections of unknown peers cost a verification each: bounded,
+        // one per identity so a single stranger cannot take every slot. (Our own
+        // dials are bounded by the dial schedule.)
+        if !authorized && dial.is_none() {
+            let same_peer = self.presenting().any(|c| c.peer == peer);
+            if same_peer || self.presenting().count() >= MAX_PRESENTING {
+                tracing::debug!(peer = %peer.short(), same_peer, "unknown peer presentation refused");
+                conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                return;
+            }
+        }
+        let gen = self.next_gen;
+        self.next_gen += 1;
+        let (tx, rx) = mpsc::channel(OUT_CAPACITY);
+        let (close_tx, close_rx) = oneshot::channel();
+        if authorized {
+            let _ = tx.try_send(self.sync_envelope());
+            let _ = tx.try_send(self.hello());
+        }
+        let admitted = Arc::new(AtomicBool::new(authorized));
+        let serves = Arc::new(Mutex::new(ServeTasks::new()));
+        self.tasks.spawn(run_conn(
+            (conn.clone(), peer, gen),
+            (!authorized, Arc::clone(&admitted)),
+            (rx, close_rx),
+            self.msg_tx.clone(),
+            Arc::clone(&serves),
+        ));
+        self.pending.insert(
+            gen,
+            ConnInfo {
+                conn,
+                tx,
+                close: Some(close_tx),
+                peer,
+                initiator,
+                gen,
+                dial,
+                authorized,
+                admitted,
+                proto_minor: 0,
+                serves,
+            },
+        );
+    }
+
+    fn on_frame(&mut self, peer: DeviceId, gen: u64, env: Envelope) {
+        if self.verifying.contains_key(&gen) {
+            let early = self.early_frames.entry(gen).or_default();
+            if !early.push(env) {
+                self.early_frames.remove(&gen);
+                if let Some(info) = self.verifying.remove(&gen) {
+                    tracing::debug!(peer = %peer.short(), "too much sent before acceptance");
+                    info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                }
+            }
+            return;
+        }
+        if let Some(info) = self.pending.get(&gen) {
+            if !info.authorized {
+                let Some(info) = self.pending.remove(&gen) else {
+                    return;
+                };
+                match env.body {
+                    Some(Body::Membership(sync)) => self.on_presentation(info, sync.entries),
+                    _ => {
+                        tracing::debug!(peer = %peer.short(), "unknown peer did not present a log");
+                        info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                    }
+                }
+                return;
+            }
+            // A member's log may come before its `Hello`.
+            if let Some(Body::Membership(sync)) = env.body {
+                self.on_membership(peer, sync.entries);
+                return;
+            }
+            // Fetch messages belong on fetch streams: ignored on the control stream.
+            if matches!(
+                env.body,
+                Some(Body::FetchRequest(_)) | Some(Body::FetchResponse(_))
+            ) {
+                tracing::debug!(peer = %peer.short(), "fetch message on the control stream ignored");
+                return;
+            }
+            let Some(mut info) = self.pending.remove(&gen) else {
+                return;
+            };
+            match env.body {
+                Some(Body::Hello(hello)) if versions_compatible(PROTO_MAJOR, hello.proto_major) => {
+                    info.proto_minor = hello.proto_minor;
+                    // Nothing is taken from a peer sharing is switched off for, its
+                    // clock included.
+                    if !self.disabled.contains(&peer) {
+                        self.feed(SyncInput::ObserveClock(hello.clock));
+                    }
+                    self.establish(info);
+                }
+                Some(Body::Hello(hello)) => {
+                    tracing::info!(
+                        peer = %peer.short(),
+                        major = hello.proto_major,
+                        "incompatible protocol version"
+                    );
+                    info.conn
+                        .close(CLOSE_INCOMPATIBLE.into(), b"incompatible version");
+                    self.emit(NodeEvent::IncompatiblePeer(peer));
+                }
+                _ => {
+                    tracing::debug!(peer = %peer.short(), "expected Hello");
+                    info.conn.close(0u32.into(), b"protocol error");
+                }
+            }
+            return;
+        }
+        if !self.is_live(peer, gen) {
+            return; // Stale connection (replaced or closed).
+        }
+        match env.body {
+            Some(Body::Membership(sync)) => self.on_membership(peer, sync.entries),
+            Some(Body::Offer(offer)) if self.membership.is_active(&peer) => {
+                self.feed(SyncInput::Remote { from: peer, offer });
+            }
+            Some(Body::Offer(_)) => {
+                tracing::debug!(peer = %peer.short(), "offer from a non-member dropped");
+            }
+            Some(Body::Hello(_)) => {}
+            _ => tracing::debug!(peer = %peer.short(), "unexpected message ignored"),
+        }
+    }
+
+    fn establish(&mut self, info: ConnInfo) {
+        let peer = info.peer;
+        if !self.membership.is_active(&self.me) || !self.membership.is_active(&peer) {
+            info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
+        self.reset_backoff(peer, info.dial);
+        // The log may have changed since this connection queued its first sync.
+        if !info.queue(self.sync_envelope()) {
+            info.conn.close(CLOSE_SLOW.into(), b"too slow");
+            return;
+        }
+        let Some(existing) = self.peers.get(&peer) else {
+            tracing::info!(peer = %peer.short(), "peer connected");
+            self.peers.insert(peer, info);
+            self.emit(NodeEvent::PeerConnected(peer));
+            return;
+        };
+        let decision = if existing.conn.close_reason().is_some() {
+            Dup::Replace
+        } else {
+            dup_decision(self.me, peer, existing.initiator, info.initiator)
+        };
+        tracing::debug!(peer = %peer.short(), ?decision, "duplicate connection");
+        match decision {
+            Dup::KeepExisting => info.conn.close(CLOSE_DUPLICATE.into(), b"duplicate"),
+            Dup::Replace => {
+                if let Some(old) = self.peers.insert(peer, info) {
+                    old.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                }
+            }
+            Dup::Standby => {
+                if let Some(old) = self.peers.insert(peer, info) {
+                    self.standby.insert(old.gen, old);
+                }
+            }
+        }
+    }
+
+    fn on_conn_closed(&mut self, peer: DeviceId, gen: u64) {
+        self.early_frames.remove(&gen);
+        let other = self
+            .pending
+            .remove(&gen)
+            .or_else(|| self.standby.remove(&gen))
+            .or_else(|| self.verifying.remove(&gen));
+        if let Some(c) = other {
+            c.abort_serves();
+            return;
+        }
+        if self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
+            if let Some(c) = self.peers.remove(&peer) {
+                c.abort_serves();
+                c.conn.close(0u32.into(), b"");
+            }
+            self.promote_or_disconnect(peer);
+        }
+    }
+
+    /// Removes every connection of `peer`: the one in use gets `last` flushed
+    /// before closing with `code` (queued offers are dropped, and the close is
+    /// forced after `FLUSH_TIMEOUT`); the others are closed at once.
+    fn drop_peer_flushed(&mut self, peer: DeviceId, last: &Envelope, code: u32) {
+        for map in [&mut self.pending, &mut self.standby, &mut self.verifying] {
+            map.retain(|_, c| {
+                if c.peer == peer {
+                    c.abort_serves();
+                    c.conn.close(code.into(), b"");
+                }
+                c.peer != peer
+            });
+        }
+        if let Some(c) = self.peers.remove(&peer) {
+            // A revoked peer's transfers stop now, not when the close is flushed.
+            c.abort_serves();
+            c.close_flushed(Some(last.clone()), code, &mut self.tasks);
+            self.emit(NodeEvent::PeerDisconnected(peer));
+        }
+    }
+
+    fn close_all(&mut self, code: u32) {
+        for (_, c) in self
+            .pending
+            .drain()
+            .chain(self.standby.drain())
+            .chain(self.verifying.drain())
+        {
+            c.abort_serves();
+            c.conn.close(code.into(), b"");
+        }
+        self.early_frames.clear();
+        let peers: Vec<_> = self.peers.drain().collect();
+        for (id, c) in peers {
+            c.abort_serves();
+            c.conn.close(code.into(), b"");
+            self.emit(NodeEvent::PeerDisconnected(id));
+        }
+    }
+
+    // --- Dialing ---
+
+    fn add_manual_peer(&mut self, addr: SocketAddr) {
+        if !self.config.manual_peers.contains(&addr) {
+            self.config.manual_peers.push(addr);
+            if let Err(e) = self.config.save(&self.data_dir) {
+                tracing::warn!(error = %e, "cannot save config.toml");
+            }
+        }
+        if let Some(st) = self.dials.get_mut(&DialTarget::Manual(addr)) {
+            st.next = Instant::now();
+        }
+        self.schedule_dials();
+    }
+
+    /// Starts the dial attempts that are due: members not connected at their
+    /// discovered addresses, and manual addresses not known to be connected.
+    fn schedule_dials(&mut self) {
+        let candidates = self.dial_candidates();
+        self.start_due_dials(candidates);
+    }
+
+    /// Starts the due dials among `candidates` (from `dial_candidates`, with no
+    /// state change since).
+    fn start_due_dials(&mut self, candidates: Vec<DialCandidate>) {
+        let now = Instant::now();
+        for (target, addrs, expected) in candidates {
+            // A dial started earlier in this pass may now reach the same identity.
+            if !self.target_busy(target) && self.take_due(target, now) {
+                self.spawn_dial(target, addrs, expected);
+            }
+        }
+    }
+
+    /// Earliest instant at which `schedule_dials` has something to do (a backoff
+    /// expiring, a manual or discovered peer due); None when nothing is pending.
+    /// Computed over the same `candidates` that `start_due_dials` then gets, so a
+    /// due instant in the past is always taken there (the loop cannot spin on it).
+    fn next_dial_due(&self, candidates: &[DialCandidate]) -> Option<Instant> {
+        let now = Instant::now();
+        candidates
+            .iter()
+            .filter_map(|(target, _, _)| match self.dials.get(target) {
+                None => Some(now),
+                Some(st) if st.in_flight => None,
+                Some(st) => Some(st.next),
+            })
+            .min()
+    }
+
+    /// The targets `schedule_dials` may dial, with their addresses and expected
+    /// identity: members not connected at their discovered addresses, and manual
+    /// addresses not known to be connected (whether due or not).
+    fn dial_candidates(&self) -> Vec<DialCandidate> {
+        let mut out = Vec::new();
+        if !self.membership.is_active(&self.me) {
+            return out;
+        }
+        let discovered = self
+            .discovery
+            .as_ref()
+            .map(|d| d.peers())
+            .unwrap_or_default();
+        for p in discovered {
+            let target = DialTarget::Member(p.id);
+            if p.id == self.me
+                || p.addrs.is_empty()
+                || !self.membership.is_active(&p.id)
+                || self.target_busy(target)
+            {
+                continue;
+            }
+            out.push((target, p.addrs, Some(p.id)));
+        }
+        for &addr in &self.config.manual_peers {
+            let target = DialTarget::Manual(addr);
+            if addr == self.local_addr || self.target_busy(target) {
+                continue;
+            }
+            out.push((target, vec![addr], None));
+        }
+        out
+    }
+
+    /// True when the identity `target` reaches (when known) must not be dialed
+    /// through it now (see `identity_busy`).
+    fn target_busy(&self, target: DialTarget) -> bool {
+        let id = match target {
+            DialTarget::Member(id) => Some(id),
+            DialTarget::Manual(addr) => self.manual_ids.get(&addr).copied(),
+        };
+        id.is_some_and(|id| self.identity_busy(id, target))
+    }
+
+    /// True when `id` must not be dialed through `target`: it is connected, has
+    /// a connection awaiting `Hello`, or another dial known to reach it is in
+    /// flight. This keeps at most one dial in flight per identity.
+    fn identity_busy(&self, id: DeviceId, target: DialTarget) -> bool {
+        let in_flight =
+            |t: &DialTarget| *t != target && self.dials.get(t).is_some_and(|st| st.in_flight);
+        self.peers.contains_key(&id)
+            || self.pending.values().any(|c| c.peer == id)
+            || self.verifying.values().any(|c| c.peer == id)
+            || in_flight(&DialTarget::Member(id))
+            || self
+                .manual_ids
+                .iter()
+                .any(|(addr, known)| *known == id && in_flight(&DialTarget::Manual(*addr)))
+    }
+
+    /// True (and marks the target in flight) when a dial attempt is due.
+    fn take_due(&mut self, target: DialTarget, now: Instant) -> bool {
+        let st = self.dials.entry(target).or_insert(DialState {
+            next: now,
+            backoff: BACKOFF_MIN,
+            in_flight: false,
+        });
+        if st.in_flight || now < st.next {
+            return false;
+        }
+        st.in_flight = true;
+        true
+    }
+
+    fn spawn_dial(
+        &mut self,
+        target: DialTarget,
+        addrs: Vec<SocketAddr>,
+        expected: Option<DeviceId>,
+    ) {
+        let transport = Arc::clone(&self.transport);
+        let tx = self.msg_tx.clone();
+        self.tasks.spawn(async move {
+            let mut last = TransportError::Connect("no address".into());
+            for addr in addrs {
+                let attempt = transport.connect(addr, Alpn::Sync, expected);
+                match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+                    Ok(Ok(ok)) => {
+                        let _ = tx.send(Msg::Dialed {
+                            target,
+                            result: Ok(ok),
+                        });
+                        return;
+                    }
+                    Ok(Err(e)) => last = e,
+                    Err(_) => last = TransportError::TimedOut,
+                }
+            }
+            let _ = tx.send(Msg::Dialed {
+                target,
+                result: Err(last),
+            });
+        });
+    }
+
+    fn on_dialed(
+        &mut self,
+        target: DialTarget,
+        result: Result<(Connection, DeviceId), TransportError>,
+    ) {
+        // Pessimistic: the backoff only resets once the connection is established.
+        if let Some(st) = self.dials.get_mut(&target) {
+            st.in_flight = false;
+            st.next = Instant::now() + st.backoff;
+            st.backoff = (st.backoff * 2).min(BACKOFF_MAX);
+        }
+        let (conn, peer) = match result {
+            Ok(ok) => ok,
+            Err(e) => {
+                tracing::debug!(?target, error = %e, "dial failed");
+                return;
+            }
+        };
+        if let DialTarget::Manual(addr) = target {
+            self.manual_ids.insert(addr, peer);
+        }
+        if peer == self.me || !self.membership.is_active(&self.me) {
+            tracing::debug!(peer = %peer.short(), "dialed device cannot be used");
+            conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
+        // An unknown device answering at a manual address may present a log.
+        self.start_conn(conn, peer, self.me, Some(target));
+    }
+
+    fn reset_backoff(&mut self, peer: DeviceId, dial: Option<DialTarget>) {
+        let next = Instant::now() + BACKOFF_MIN;
+        let manual: Vec<DialTarget> = self
+            .manual_ids
+            .iter()
+            .filter(|(_, id)| **id == peer)
+            .map(|(addr, _)| DialTarget::Manual(*addr))
+            .collect();
+        let targets = manual
+            .into_iter()
+            .chain([DialTarget::Member(peer)])
+            .chain(dial);
+        for target in targets {
+            if let Some(st) = self.dials.get_mut(&target) {
+                st.backoff = BACKOFF_MIN;
+                st.next = st.next.max(next);
+            }
+        }
+    }
+}
+
+// --- Tasks ---
+
+async fn accept_loop(transport: Arc<Transport>, tx: mpsc::UnboundedSender<Msg>) {
+    while let Some(inc) = transport.accept().await {
+        if tx.send(Msg::Incoming(inc)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Releases the adapter's image gate when dropped: held alongside each snapshot that
+/// carries a raw image, so the gate is freed however that image goes (normalized,
+/// cancelled, superseded).
+struct ImagePermit(Option<Arc<ImageGate>>);
+
+impl ImagePermit {
+    fn of(gate: &Option<Arc<ImageGate>>, snapshot: &ClipboardSnapshot) -> Self {
+        Self(gate.clone().filter(|_| snapshot.image.is_some()))
+    }
+}
+
+impl Drop for ImagePermit {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.release();
+        }
+    }
+}
+
+/// Cancelled preparation jobs still running beyond which the forwarder warns. A
+/// cancelled job is detached, not awaited: it normally stops within a listed entry or
+/// a 256 KiB hash chunk, but a read on a hung disk or network share cannot be
+/// interrupted and keeps a blocking-pool thread until it returns. Each copy made
+/// meanwhile can leave one more such job; past this count a metadata-only warning
+/// (the count) is logged, nothing is refused.
+const MAX_DETACHED_PREPARATIONS: usize = 4;
+
+/// Counts one running preparation job in a shared counter until dropped.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Sets the flag when dropped: a preparation job is cancelled when it is superseded
+/// and when the forwarder stops or is aborted.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The forwarder's snapshot receiver. However the forwarder ends (channel closed,
+/// central task gone, task aborted at shutdown), it is closed and drained when
+/// dropped, releasing the gate once per raw image still queued: the adapter would
+/// otherwise never copy an image again.
+struct Snapshots {
+    rx: mpsc::UnboundedReceiver<ClipboardSnapshot>,
+    gate: Option<Arc<ImageGate>>,
+}
+
+impl Drop for Snapshots {
+    fn drop(&mut self) {
+        self.rx.close();
+        while let Ok(snapshot) = self.rx.try_recv() {
+            let permit = ImagePermit::of(&self.gate, &snapshot);
+            drop((snapshot, permit)); // the raw image first, then the gate
+        }
+    }
+}
+
+/// Hands local snapshots to the central task, in order. A local image or file list is
+/// first prepared on the blocking pool (image normalized to PNG, files scanned and
+/// hashed). Only the newest change matters (last copy wins): before a snapshot is
+/// prepared, snapshots already queued behind it replace it, and one arriving during
+/// its preparation cancels it and is handled at once (the cancelled job is not
+/// awaited: it stops soon and releases its image permit itself). A deferred
+/// snapshot (its image was not copied, see `ImageGate`) is dropped: the adapter
+/// reports that change again once the gate is released. Content with privacy markers
+/// or from our own writes is not normalized (the engine drops it).
+///
+/// Every snapshot taken from the adapter's channel carries a [`Delivery`] token
+/// (counted in `delivering`) until the central task has handled it, or until it is
+/// dropped here (superseded, deferred, failed).
+async fn forward_clipboard(
+    rx: mpsc::UnboundedReceiver<ClipboardSnapshot>,
+    tx: mpsc::UnboundedSender<Msg>,
+    gate: Option<Arc<ImageGate>>,
+    delivering: Arc<AtomicUsize>,
+) {
+    let mut snapshots = Snapshots {
+        rx,
+        gate: gate.clone(),
+    };
+    let mut next = None;
+    // Preparation jobs still running, the current one included.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    loop {
+        // Each snapshot gets its permit as soon as it leaves the channel (no await in
+        // between), so an abort at any point still releases the gate.
+        let (mut snapshot, mut permit, mut delivery) = match next.take() {
+            Some(held) => held,
+            None => match snapshots.rx.recv().await {
+                Some(s) => {
+                    let permit = ImagePermit::of(&gate, &s);
+                    (s, permit, Delivery::start(&delivering))
+                }
+                None => break,
+            },
+        };
+        if snapshot.needs_preparation() || snapshot.image_deferred {
+            while let Ok(newer) = snapshots.rx.try_recv() {
+                // Superseded: its raw image is freed, then the gate.
+                drop((snapshot, permit));
+                permit = ImagePermit::of(&gate, &newer);
+                snapshot = newer;
+                delivery = Delivery::start(&delivering);
+            }
+        }
+        if snapshot.image_deferred {
+            continue;
+        }
+        if snapshot.needs_preparation() {
+            // Set when this job is superseded, or when the forwarder stops (abort).
+            let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+            let flag = Arc::clone(&cancel.0);
+            let running = InFlight::start(&in_flight);
+            let mut job = tokio::task::spawn_blocking(move || {
+                let _running = running; // ends with the job, however it ends
+                let result = snapshot.normalize_image_with(&flag);
+                drop(permit); // the raw image is gone: the gate is not held while scanning
+                snapshot.scan_files_with(&flag);
+                (snapshot, result)
+            });
+            let mut open = true;
+            let done = loop {
+                tokio::select! {
+                    done = &mut job => break Some(done),
+                    newer = snapshots.rx.recv(), if open => match newer {
+                        Some(newer) => {
+                            let permit = ImagePermit::of(&gate, &newer);
+                            next = Some((newer, permit, Delivery::start(&delivering)));
+                            // Not awaited: the job stops soon and frees its own image,
+                            // permit and file list; the newer change goes on at once.
+                            drop(job);
+                            // Only the job being prepared is not cancelled, and it
+                            // is this one: every job still running is detached.
+                            let detached = in_flight.load(Ordering::Relaxed);
+                            if detached > MAX_DETACHED_PREPARATIONS {
+                                tracing::warn!(
+                                    detached,
+                                    "cancelled clipboard preparations still running \
+                                     (slow or unresponsive disk?)"
+                                );
+                            }
+                            break None;
+                        }
+                        // No more changes: this one is still forwarded.
+                        None => open = false,
+                    },
+                }
+            };
+            let Some(done) = done else {
+                continue;
+            };
+            match done {
+                Ok((normalized, result)) => {
+                    if let Err(kind) = result {
+                        tracing::warn!(?kind, "local image not shared");
+                    }
+                    snapshot = normalized;
+                }
+                Err(e) => {
+                    // The snapshot went with the task: this copy is not shared.
+                    tracing::warn!(error = %e, "clipboard preparation task failed");
+                    continue;
+                }
+            }
+        } else {
+            // Only drops a raw image or a file list that must not be shared (nothing
+            // is decoded nor scanned).
+            let _ = snapshot.prepare();
+            drop(permit);
+        }
+        if tx.send(Msg::Clip(snapshot, delivery)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Runs clipboard calls one at a time, off the async threads (they block). A write
+/// with a later write already queued is skipped (its content is wiped on drop): the
+/// later one replaces it anyway, and a burst of received offers costs one write.
+async fn clipboard_worker(
+    clipboard: Arc<dyn Clipboard>,
+    mut ops: mpsc::UnboundedReceiver<ClipOp>,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    let mut queued: VecDeque<ClipOp> = VecDeque::new();
+    loop {
+        let op = match queued.pop_front() {
+            Some(op) => op,
+            None => match ops.recv().await {
+                Some(op) => op,
+                None => break,
+            },
+        };
+        while let Ok(more) = ops.try_recv() {
+            queued.push_back(more);
+        }
+        let is_write = |o: &ClipOp| matches!(o, ClipOp::Write(..) | ClipOp::WriteOnDemand(..));
+        if is_write(&op) && queued.iter().any(is_write) {
+            continue;
+        }
+        let cb = Arc::clone(&clipboard);
+        match op {
+            ClipOp::Write(offer, content) => {
+                let written =
+                    tokio::task::spawn_blocking(move || cb.write_remote(offer, &content)).await;
+                report_write(&tx, offer, written);
+            }
+            ClipOp::WriteOnDemand(offer, content, on_demand) => {
+                let written = tokio::task::spawn_blocking(move || {
+                    cb.write_remote_on_demand(offer, &content, on_demand)
+                })
+                .await;
+                report_write(&tx, offer, written);
+            }
+            ClipOp::ExpireText(offer) => {
+                match tokio::task::spawn_blocking(move || cb.expire_text_if_origin(offer)).await {
+                    Ok(Ok(expired)) => tracing::debug!(expired, "expired text handled"),
+                    // TimedOut means "outcome unknown": nothing more to do.
+                    Ok(Err(e)) => {
+                        tracing::warn!(kind = ?e.kind(), error = %e, "clipboard text expiry failed")
+                    }
+                    Err(e) => tracing::warn!(error = %e, "clipboard text expiry task failed"),
+                }
+            }
+            ClipOp::ClearUnrendered(offer) => {
+                match tokio::task::spawn_blocking(move || cb.clear_unrendered_if_origin(offer))
+                    .await
+                {
+                    Ok(Ok(cleared)) => tracing::debug!(cleared, "withdrawn formats handled"),
+                    Ok(Err(e)) => {
+                        tracing::warn!(kind = ?e.kind(), error = %e, "cannot clear withdrawn formats")
+                    }
+                    Err(e) => tracing::warn!(error = %e, "clipboard clear task failed"),
+                }
+            }
+        }
+    }
+}
+
+/// Reports a clipboard write to the central task.
+fn report_write(
+    tx: &mpsc::UnboundedSender<Msg>,
+    offer: OfferId,
+    written: Result<io::Result<u32>, tokio::task::JoinError>,
+) {
+    match written {
+        Ok(Ok(seq)) => {
+            let _ = tx.send(Msg::WriteDone { offer, seq });
+        }
+        // TimedOut means "outcome unknown"; either way the engine stops
+        // holding local snapshots for this write.
+        Ok(Err(e)) => {
+            tracing::warn!(kind = ?e.kind(), error = %e, "clipboard write failed");
+            let _ = tx.send(Msg::WriteFailed {
+                offer,
+                outcome_unknown: e.kind() == io::ErrorKind::TimedOut,
+            });
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "clipboard write task failed");
+            let _ = tx.send(Msg::WriteFailed {
+                offer,
+                outcome_unknown: true,
+            });
+        }
+    }
+}
+
+/// Every `PURGE_INTERVAL` (the first at start), removes received folders older
+/// than `SWEEP_AGE`, on the blocking pool.
+async fn sweep_received(root: PathBuf) {
+    let mut tick = tokio::time::interval(PURGE_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let root = root.clone();
+        let swept = tokio::task::spawn_blocking(move || {
+            purge_older_than(&root, SystemTime::now(), SWEEP_AGE)
+        })
+        .await;
+        match swept {
+            Ok(removed) => tracing::debug!(removed, "old received folders swept"),
+            Err(e) => tracing::warn!(error = %e, "sweep task failed"),
+        }
+    }
+}
+
+/// The received offer whose folder (`<root>\<offer hex>\...`) holds `path`, if any.
+/// `root` is absolute; components compare without ASCII case, as Windows does.
+fn received_offer_of(root: &Path, path: &Path) -> Option<OfferId> {
+    let mut parts = path.components();
+    for r in root.components() {
+        let p = parts.next()?;
+        if !r.as_os_str().eq_ignore_ascii_case(p.as_os_str()) {
+            return None;
+        }
+    }
+    let Some(Component::Normal(name)) = parts.next() else {
+        return None;
+    };
+    let name = name.to_str()?;
+    if name.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(name.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    // Only the spelling `offer_dir_name` makes (lowercase hex) is an offer folder.
+    (crate::transfer::receive::offer_dir_name(OfferId(id)) == name).then_some(OfferId(id))
+}
+
+/// What a fetch request gets, decided by the node alone: only from our own current
+/// offer (`served`), for an authenticated active member on its live connection
+/// (`member`), for an item we captured; else `Gone` (`BadRequest` for a malformed
+/// request or a file index out of range). Within the caps, else `Busy`.
+fn decide_fetch(
+    member: bool,
+    served: Option<&Served>,
+    request: &FetchRequest,
+    total: usize,
+    of_peer: usize,
+) -> Result<ServeJob, FetchStatus> {
+    if !member {
+        return Err(FetchStatus::Gone);
+    }
+    let (offer, wanted) = parse_request(request)?;
+    let served = served
+        .filter(|s| s.offer == offer)
+        .ok_or(FetchStatus::Gone)?;
+    let job = match wanted {
+        Wanted::AllFiles => ServeJob::AllFiles(served.files.clone().ok_or(FetchStatus::Gone)?),
+        Wanted::File(i) => {
+            let files = served.files.clone().ok_or(FetchStatus::Gone)?;
+            if i >= files.sources.len() {
+                return Err(FetchStatus::BadRequest);
+            }
+            ServeJob::File(files, i)
+        }
+        Wanted::Image => ServeJob::Image(served.png.clone().ok_or(FetchStatus::Gone)?),
+    };
+    if total >= MAX_SERVES || of_peer >= MAX_SERVES_PER_PEER {
+        return Err(FetchStatus::Busy);
+    }
+    Ok(job)
+}
+
+/// Accepts the peer's fetch streams (after its control stream) for as long as the
+/// connection lives; each is handled in `serves`, at most
+/// `MAX_FETCH_STREAMS_PER_CONN` at a time (a stream past it is reset at once).
+async fn accept_fetches(
+    conn: &Connection,
+    peer: DeviceId,
+    gen: u64,
+    tx: &mpsc::UnboundedSender<Msg>,
+    serves: &Mutex<ServeTasks>,
+) -> Infallible {
+    loop {
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+            // Closed: the control stream ends too and decides.
+            loop {
+                std::future::pending::<()>().await;
+            }
+        };
+        let mut tasks = lock(serves);
+        if tasks.len() >= MAX_FETCH_STREAMS_PER_CONN {
+            tracing::debug!(peer = %peer.short(), "too many fetch streams, one reset");
+            let _ = send.reset(RESET_CODE.into());
+            let _ = recv.stop(RESET_CODE.into());
+            continue;
+        }
+        tasks.spawn(serve_fetch(send, recv, peer, gen, tx.clone()));
+    }
+}
+
+/// One fetch stream: reads its request (within `REQUEST_TIMEOUT`, else the stream is
+/// dropped), asks the central task, then serves (`serve_stream`: bounded by
+/// `IMMEDIATE_DEADLINE`, reset on error or abort) or refuses with a status.
+async fn serve_fetch(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    peer: DeviceId,
+    gen: u64,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    let _ = send.set_priority(FETCH_PRIORITY);
+    let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut recv)).await {
+        Ok(Ok(request)) => request,
+        Ok(Err(e)) => {
+            tracing::debug!(peer = %peer.short(), error = %e, "unusable fetch request");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(peer = %peer.short(), "no fetch request in time");
+            return;
+        }
+    };
+    drop(recv);
+    let (reply, answer) = oneshot::channel();
+    let asked = Msg::FetchRequest {
+        peer,
+        gen,
+        request,
+        reply,
+    };
+    if tx.send(asked).is_err() {
+        return;
+    }
+    match answer.await {
+        Ok(Ok((job, guard))) => {
+            #[cfg(feature = "test-util")]
+            let mut guard = guard;
+            #[cfg(feature = "test-util")]
+            let _ = guard.hold.wait_for(|held| !*held).await;
+            if let Err(e) = serve_stream(send, job, IMMEDIATE_DEADLINE).await {
+                tracing::debug!(peer = %peer.short(), kind = ?e.kind(), "serve ended early");
+            }
+            drop(guard); // the serve slot is held until here
+        }
+        Ok(Err(status)) => {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, refuse(&mut send, status)).await;
+        }
+        Err(_) => {}
+    }
+}
+
+/// I/O of one connection. Each side writes on a stream it opens itself, lazily on
+/// its first frame (so nothing at all reaches a peer we have not accepted), and
+/// reads the one stream the peer opens; streams the peer opens after it are fetch
+/// streams (see [`accept_fetches`]). Frames are read in one future and written
+/// from `out` in another. `presentation`: the peer is unknown and its first frame
+/// (its log) is bounded by `PRESENTATION_TIMEOUT` and `MAX_PRESENTATION_BYTES`.
+async fn run_conn(
+    (conn, peer, gen): (Connection, DeviceId, u64),
+    (presentation, admitted): (bool, Arc<AtomicBool>),
+    out: (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
+    tx: mpsc::UnboundedSender<Msg>,
+    serves: Arc<Mutex<ServeTasks>>,
+) {
+    tokio::join!(
+        read_loop(&conn, peer, gen, (presentation, &admitted), &tx, &serves),
+        write_loop(&conn, out)
+    );
+    // However the connection ended, its serves stop with it.
+    lock(&serves).abort_all();
+}
+
+async fn read_loop(
+    conn: &Connection,
+    peer: DeviceId,
+    gen: u64,
+    presentation: (bool, &AtomicBool),
+    tx: &mpsc::UnboundedSender<Msg>,
+    serves: &Mutex<ServeTasks>,
+) {
+    let code = read_frames(conn, peer, gen, presentation, tx, serves).await;
+    conn.close(code.into(), b"");
+    let _ = tx.send(Msg::ConnClosed { peer, gen });
+}
+
+/// Forwards the peer's frames until its stream ends; returns the close code. Once
+/// the control stream is there, the peer's later streams are accepted as fetch
+/// streams alongside.
+async fn read_frames(
+    conn: &Connection,
+    peer: DeviceId,
+    gen: u64,
+    (presentation, admitted): (bool, &AtomicBool),
+    tx: &mpsc::UnboundedSender<Msg>,
+    serves: &Mutex<ServeTasks>,
+) -> u32 {
+    let (first_wait, first_max, refused) = if presentation {
+        (
+            PRESENTATION_TIMEOUT,
+            MAX_PRESENTATION_BYTES,
+            CLOSE_NOT_MEMBER,
+        )
+    } else {
+        (HELLO_TIMEOUT, hyphen_proto::MAX_FRAME_LEN, 0)
+    };
+    let first = tokio::time::timeout(first_wait, async {
+        // The send half of the peer's stream is unused: we answer on our own stream.
+        let (_unused, mut recv) = conn.accept_bi().await.ok()?;
+        let frame = read_checked_frame(&mut recv, |_| first_max).await;
+        Some((recv, frame))
+    })
+    .await;
+    let (recv, frame) = match first {
+        Ok(Some(first)) => first,
+        Ok(None) => return 0,
+        Err(_) => {
+            tracing::debug!(peer = %peer.short(), presentation, "no first frame in time");
+            return refused;
+        }
+    };
+    if presentation && !matches!(frame, Ok(Some(_))) {
+        tracing::debug!(peer = %peer.short(), "unusable presentation");
+        return refused;
+    }
+    let control = control_frames(recv, frame, peer, gen, (presentation, admitted), tx);
+    tokio::select! {
+        code = control => code,
+        never = accept_fetches(conn, peer, gen, tx, serves) => match never {},
+    }
+}
+
+/// The control stream after its first frame (`frame`): forwards each frame until
+/// the stream ends; returns the close code.
+async fn control_frames(
+    mut recv: quinn::RecvStream,
+    mut frame: Result<Option<Envelope>, FrameError>,
+    peer: DeviceId,
+    gen: u64,
+    (presentation, admitted): (bool, &AtomicBool),
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> u32 {
+    let refused = if presentation { CLOSE_NOT_MEMBER } else { 0 };
+    // Until its `Hello`, the peer is bounded by `HELLO_TIMEOUT`.
+    let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    let mut hello_seen = false;
+    loop {
+        match frame {
+            Ok(Some(env)) => {
+                hello_seen |= matches!(env.body, Some(Body::Hello(_)));
+                if tx.send(Msg::Frame { peer, gen, env }).is_err() {
+                    return 0;
+                }
+            }
+            Ok(None) => {
+                tracing::debug!(peer = %peer.short(), "offer over the file caps dropped unread");
+                if tx.send(Msg::OversizedOffer { peer, gen }).is_err() {
+                    return 0;
+                }
+            }
+            // A presenting peer not admitted yet is refused whatever it announced;
+            // within MAX_FRAME_LEN, TooLarge can only come from the small limit.
+            Err(FrameError::TooLarge(len))
+                if presentation
+                    && (!admitted.load(Ordering::SeqCst) || len <= hyphen_proto::MAX_FRAME_LEN) =>
+            {
+                tracing::debug!(peer = %peer.short(), len, "frame too large before admission");
+                return refused;
+            }
+            Err(e) => {
+                tracing::debug!(peer = %peer.short(), error = %e, "control stream ended");
+                return 0;
+            }
+        }
+        frame = if hello_seen {
+            read_frame_admitted(&mut recv, presentation, admitted).await
+        } else {
+            let next = read_frame_admitted(&mut recv, presentation, admitted);
+            match tokio::time::timeout_at(hello_deadline, next).await {
+                Ok(frame) => frame,
+                Err(_) => {
+                    tracing::debug!(peer = %peer.short(), "no Hello in time");
+                    return 0;
+                }
+            }
+        };
+    }
+}
+
+/// Reads one frame whose size limit is decided when its length prefix has
+/// arrived, from `admitted` at that moment: a large frame sent right after
+/// the peer was accepted is not refused because the limit was read earlier.
+/// `Ok(None)`: an offer refused by the pre-scan (see [`read_checked_frame`]).
+async fn read_frame_admitted<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    presentation: bool,
+    admitted: &AtomicBool,
+) -> Result<Option<Envelope>, FrameError> {
+    read_checked_frame(r, |_| {
+        next_frame_limit(presentation, admitted.load(Ordering::SeqCst))
+    })
+    .await
+}
+
+/// Our sending stream, opened on first use.
+async fn send_stream<'a>(
+    conn: &Connection,
+    send: &'a mut Option<SendStream>,
+) -> Option<&'a mut SendStream> {
+    if send.is_none() {
+        // The receive half stays unused: the peer answers on its own stream.
+        *send = Some(conn.open_bi().await.ok()?.0);
+    }
+    send.as_mut()
+}
+
+async fn write_on(
+    conn: &Connection,
+    send: &mut Option<SendStream>,
+    env: &Envelope,
+) -> Result<(), String> {
+    let stream = send_stream(conn, send)
+        .await
+        .ok_or_else(|| "cannot open a stream".to_string())?;
+    write_frame(stream, env).await.map_err(|e| e.to_string())
+}
+
+async fn write_loop(
+    conn: &Connection,
+    (mut out, mut close): (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
+) {
+    let mut send: Option<SendStream> = None;
+    loop {
+        tokio::select! {
+            // A close request wins over queued frames, which are then discarded.
+            biased;
+            req = &mut close => {
+                // `Err`: the central task dropped this connection; it closes it itself.
+                if let Ok(CloseReq { last, code }) = req {
+                    if let Some(env) = last {
+                        let _ = tokio::time::timeout(FLUSH_TIMEOUT, write_on(conn, &mut send, &env)).await;
+                    }
+                    if let Some(stream) = send.as_mut() {
+                        let _ = stream.finish();
+                        let _ = tokio::time::timeout(FLUSH_TIMEOUT, stream.stopped()).await;
+                    }
+                    conn.close(code.into(), b"");
+                }
+                return;
+            }
+            item = out.recv() => {
+                let Some(env) = item else { return };
+                match tokio::time::timeout(WRITE_TIMEOUT, write_on(conn, &mut send, &env)).await {
+                    Ok(Ok(())) => {}
+                    // A connection that cannot write any more must not stay open, mute.
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "write failed, connection closed");
+                        conn.close(CLOSE_SLOW.into(), b"write failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("write stalled, connection closed");
+                        conn.close(CLOSE_SLOW.into(), b"too slow");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Host side of one pairing connection. Whether the machine was added to the
+/// log is tracked by the central task (`PairAdd`), not here.
+async fn host_pairing(
+    conn: &Connection,
+    window: &mut PairingWindow,
+    me: DeviceId,
+    peer: DeviceId,
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> Result<(), PairError> {
+    let (mut send, mut recv) = tokio::time::timeout(PAIR_STEP_TIMEOUT, conn.accept_bi())
+        .await
+        .map_err(|_| PairError::Io)?
+        .map_err(|_| PairError::Io)?;
+    let req =
+        pairing::host_handshake(&mut recv, &mut send, window, Instant::now(), me, peer).await?;
+    let name = sanitize_name(&req.device_name);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(Msg::PairAdd {
+        peer,
+        name,
+        reply: reply_tx,
+    })
+    .map_err(|_| PairError::Io)?;
+    match reply_rx.await {
+        Ok(Ok(entries)) => pairing::host_finish(&mut send, &req, entries).await,
+        Ok(Err(e)) => {
+            tracing::warn!(peer = %peer.short(), error = %e, "pairing: cannot add the machine");
+            let reason = match e {
+                NodeError::Membership(MembershipError::Revoked) => PairError::Revoked,
+                NodeError::Membership(MembershipError::GroupFull) => PairError::GroupFull,
+                // The code was right: anything else (disk error...) is ours.
+                _ => PairError::Internal,
+            };
+            let _ = pairing::host_refuse(&mut send, reason).await;
+            Err(reason)
+        }
+        Err(_) => Err(PairError::Io),
+    }
+}
+
+/// Joiner side: pairs with the member at `addr` and returns the group log.
+async fn join_remote(
+    transport: &Transport,
+    addr: SocketAddr,
+    code: &PairingCode,
+    me: DeviceId,
+    name: &str,
+) -> Result<Vec<SignedEntry>, NodeError> {
+    let (conn, host) =
+        tokio::time::timeout(CONNECT_TIMEOUT, transport.connect(addr, Alpn::Pair, None))
+            .await
+            .map_err(|_| TransportError::TimedOut)??;
+    let result = async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|_| PairError::Io)?;
+        pairing::join_handshake(&mut recv, &mut send, code, me, name, host).await
+    }
+    .await;
+    // A member showing no valid code closes the connection at once.
+    let window_closed = matches!(
+        conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(ref c))
+            if c.error_code == quinn::VarInt::from_u32(CLOSE_PAIRING_CLOSED)
+    );
+    conn.close(0u32.into(), b"");
+    match result {
+        Ok(entries) => Ok(entries),
+        Err(PairError::Io) if window_closed => Err(PairError::Expired.into()),
+        // The member's refusals that already have a membership meaning.
+        Err(PairError::Revoked) => Err(MembershipError::Revoked.into()),
+        Err(PairError::GroupFull) => Err(MembershipError::GroupFull.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer::{MAX_DEPTH, MAX_ENTRIES};
+    use crate::wire::frame_within_caps;
+    use prost::Message as _;
+
+    fn hello_of(name_len: usize) -> Envelope {
+        Envelope {
+            body: Some(Body::Hello(Hello {
+                proto_major: 1,
+                proto_minor: 1,
+                device_name: "n".repeat(name_len),
+                clock: 0,
+            })),
+        }
+    }
+
+    #[test]
+    fn early_frames_are_bounded_in_count_and_bytes() {
+        let mut small = EarlyFrames::default();
+        for _ in 0..MAX_EARLY_FRAMES {
+            assert!(small.push(hello_of(1)));
+        }
+        assert!(!small.push(hello_of(1)), "count bound");
+        let mut big = EarlyFrames::default();
+        assert!(big.push(hello_of(60 * 1024)));
+        assert!(big.push(hello_of(60 * 1024)));
+        assert!(big.push(hello_of(60 * 1024)));
+        assert!(big.push(hello_of(60 * 1024)));
+        assert!(!big.push(hello_of(60 * 1024)), "byte bound");
+        assert!(big.bytes <= MAX_EARLY_BYTES);
+        assert_eq!(big.frames.len(), 4);
+    }
+
+    fn image_snapshot(seq: u32, side: u32, text: &str) -> ClipboardSnapshot {
+        use crate::clipboard::image::{rgba_to_dibv5, Rgba};
+        let img = Rgba {
+            width: side,
+            height: side,
+            pixels: [seq as u8, 2, 3, 255].repeat((side * side) as usize),
+        };
+        ClipboardSnapshot {
+            seq,
+            content: ClipboardContent::from_text(text),
+            image: Some(crate::clipboard::RawImage::Dib(rgba_to_dibv5(&img))),
+            ..Default::default()
+        }
+    }
+
+    fn forwarded(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Vec<ClipboardSnapshot> {
+        let mut out = vec![];
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Clip(s, _) = msg {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_of_queued_image_snapshots_is_normalized() {
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for seq in 1..=5 {
+            snaps_tx.send(image_snapshot(seq, 8, "t")).unwrap();
+        }
+        drop(snaps_tx);
+        forward_clipboard(snaps_rx, tx, None, Default::default()).await;
+        let out = forwarded(&mut rx);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].seq, 5);
+        assert!(out[0].content.png.is_some() && out[0].image.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshots_are_counted_until_handled_or_dropped() {
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let delivering = Arc::new(AtomicUsize::new(0));
+        // Five queued images: four superseded (dropped), one prepared and sent.
+        for seq in 1..=5 {
+            snaps_tx.send(image_snapshot(seq, 8, "t")).unwrap();
+        }
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 6,
+                content: ClipboardContent::from_text("x"),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(snaps_tx);
+        forward_clipboard(snaps_rx, tx, None, Arc::clone(&delivering)).await;
+        // Sent but not handled yet: still counted.
+        let mut held = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Clip(s, d) = msg {
+                held.push((s.seq, d));
+            }
+        }
+        assert_eq!(held.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![6]);
+        assert_eq!(delivering.load(Ordering::SeqCst), 1);
+        drop(held); // handled
+        assert_eq!(delivering.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_newer_snapshot_cancels_the_image_being_normalized() {
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let fake = crate::clipboard::fake::FakeClipboard::new();
+        let gate = fake.image_gate().unwrap();
+        // The fake holds nothing here; the gate is taken as an adapter would.
+        assert!(gate.acquire_or_defer());
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            Some(gate.clone()),
+            Default::default(),
+        ));
+        // Very compressible: about 1.5 s to normalize unoptimized.
+        snaps_tx.send(image_snapshot(1, 3072, "img")).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = Instant::now();
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 2,
+                content: ClipboardContent::from_text("next"),
+                ..Default::default()
+            })
+            .unwrap();
+        let first = loop {
+            match rx.recv().await {
+                Some(Msg::Clip(s, _)) => break s,
+                Some(_) => {}
+                None => panic!("forwarder stopped"),
+            }
+        };
+        let lag = sent.elapsed();
+        assert_eq!(first.seq, 2, "the image was not cancelled");
+        assert!(lag < Duration::from_secs(1), "{lag:?}");
+        // The cancelled image releases the gate soon (the job is not awaited).
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !gate.acquire_or_defer() {
+            assert!(Instant::now() < deadline, "gate not released");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(snaps_tx);
+        forward.await.unwrap();
+        assert!(forwarded(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_copied_during_a_slow_file_scan_is_forwarded_promptly() {
+        use crate::clipboard::FileDrop;
+        use crate::transfer::source::{scan_blocked_at, BLOCKING_NAME};
+        let tmp = tempfile::tempdir().unwrap();
+        let blocked = tmp.path().join(BLOCKING_NAME);
+        std::fs::create_dir(&blocked).unwrap();
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None, Default::default()));
+        // The scan of this folder blocks until it is cancelled (test hook).
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 1,
+                file_drop: Some(FileDrop {
+                    paths: vec![blocked.clone()],
+                    truncated: false,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        // The text is copied once the scan is actually blocked.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !scan_blocked_at(&blocked) {
+            assert!(Instant::now() < deadline, "the scan never started");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let sent = Instant::now();
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 2,
+                content: ClipboardContent::from_text("next"),
+                ..Default::default()
+            })
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match rx.recv().await {
+                    Some(Msg::Clip(s, _)) => break s,
+                    Some(_) => {}
+                    None => panic!("forwarder stopped"),
+                }
+            }
+        })
+        .await
+        .expect("text held behind the file scan");
+        assert_eq!(first.seq, 2);
+        assert!(sent.elapsed() < Duration::from_secs(1));
+        drop(snaps_tx);
+        forward.await.unwrap();
+        assert!(
+            forwarded(&mut rx).is_empty(),
+            "the cancelled scan is not sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn images_still_queued_when_the_forwarder_stops_release_the_gate() {
+        use crate::clipboard::fake::FakeClipboard;
+        let fake = FakeClipboard::new();
+        let gate = fake.image_gate().unwrap();
+        let snaps = fake.watch();
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx); // the central task is gone: the first send fails
+        fake.copy_text("t");
+        fake.copy(image_snapshot(5, 8, "img")); // takes the gate, stays queued
+        forward_clipboard(snaps, tx, Some(gate.clone()), Default::default()).await;
+        assert!(gate.acquire_or_defer(), "gate left held by a queued image");
+        gate.release();
+        // A copy after the forwarder is gone frees the gate too.
+        fake.copy(image_snapshot(6, 8, "img"));
+        assert!(
+            gate.acquire_or_defer(),
+            "gate held by an undeliverable image"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_timed_out_write_is_reported() {
+        use crate::clipboard::fake::FakeClipboard;
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::Other] {
+            let fake = FakeClipboard::new();
+            fake.fail_writes(Some(kind));
+            let (ops_tx, ops_rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let offer = OfferId([7; 16]);
+            ops_tx
+                .send(ClipOp::Write(offer, ClipboardContent::from_text("x")))
+                .unwrap();
+            drop(ops_tx);
+            clipboard_worker(fake.clone(), ops_rx, tx).await;
+            assert!(
+                matches!(rx.try_recv(), Ok(Msg::WriteFailed { offer: o, outcome_unknown }) if o == offer
+                    && outcome_unknown == (kind == io::ErrorKind::TimedOut)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_write_superseded_by_a_later_one_is_skipped() {
+        use crate::clipboard::fake::FakeClipboard;
+        let fake = FakeClipboard::new();
+        let (ops_tx, ops_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (a, b, c) = (OfferId([1; 16]), OfferId([2; 16]), OfferId([3; 16]));
+        for (offer, text) in [(a, "a"), (b, "b")] {
+            ops_tx
+                .send(ClipOp::Write(offer, ClipboardContent::from_text(text)))
+                .unwrap();
+        }
+        ops_tx.send(ClipOp::ExpireText(b)).unwrap();
+        ops_tx
+            .send(ClipOp::Write(c, ClipboardContent::from_text("c")))
+            .unwrap();
+        drop(ops_tx);
+        clipboard_worker(fake.clone(), ops_rx, tx).await;
+        // Only the last write reached the clipboard (the expiry of b found nothing).
+        assert_eq!(fake.remote_writes(), 1);
+        assert_eq!(fake.current_text().as_deref(), Some("c"));
+        let mut done = vec![];
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::WriteDone { offer, .. } = msg {
+                done.push(offer);
+            }
+        }
+        assert_eq!(done, vec![c]);
+    }
+
+    #[test]
+    fn presenting_peers_read_small_frames_until_admitted() {
+        assert_eq!(next_frame_limit(true, false), MAX_PRE_ADMISSION_FRAME_BYTES);
+        assert_eq!(next_frame_limit(true, true), hyphen_proto::MAX_FRAME_LEN);
+        assert_eq!(next_frame_limit(false, false), hyphen_proto::MAX_FRAME_LEN);
+    }
+
+    #[tokio::test]
+    async fn frame_limit_is_decided_when_the_length_prefix_arrives() {
+        let big = hello_of(100 * 1024);
+        // Not admitted: refused before its payload is read.
+        let admitted = AtomicBool::new(false);
+        let (mut a, mut b) = tokio::io::duplex(256 * 1024);
+        write_frame(&mut a, &big).await.unwrap();
+        assert!(matches!(
+            read_frame_admitted(&mut b, true, &admitted).await,
+            Err(FrameError::TooLarge(_))
+        ));
+        // The read starts before admission; the peer is admitted before the
+        // frame arrives: the frame is accepted.
+        let admitted = std::sync::Arc::new(AtomicBool::new(false));
+        let (mut a, mut b) = tokio::io::duplex(256 * 1024);
+        let flag = std::sync::Arc::clone(&admitted);
+        let reader = tokio::spawn(async move { read_frame_admitted(&mut b, true, &flag).await });
+        tokio::task::yield_now().await;
+        admitted.store(true, Ordering::SeqCst);
+        write_frame(&mut a, &big).await.unwrap();
+        assert_eq!(reader.await.unwrap().unwrap(), Some(big));
+        // Clean EOF at a frame boundary.
+        let (a, mut b) = tokio::io::duplex(64);
+        drop(a);
+        assert!(matches!(
+            read_frame_admitted(&mut b, false, &AtomicBool::new(true)).await,
+            Err(FrameError::Closed)
+        ));
+    }
+
+    #[test]
+    fn names_are_sanitized() {
+        assert_eq!(sanitize_name("  pc-b \n"), "pc-b");
+        assert_eq!(sanitize_name("a\u{0}b\u{7}c"), "abc");
+        assert_eq!(sanitize_name("\t\r\n "), "machine");
+        assert_eq!(sanitize_name(""), "machine");
+        let long = "é".repeat(100);
+        let s = sanitize_name(&long);
+        assert!(s.len() <= MAX_NAME_BYTES && s.chars().all(|c| c == 'é'));
+        assert_eq!(s.len(), 64);
+        // Bidi and other invisible format controls cannot reorder or hide text.
+        let bidi = "a\u{202A}b\u{202B}c\u{202C}d\u{202D}e\u{202E}f\u{2066}g\u{2067}h\u{2068}i\u{2069}j\u{200E}k\u{200F}l\u{061C}m";
+        assert_eq!(sanitize_name(bidi), "abcdefghijklm");
+        assert_eq!(sanitize_name("\u{202E}\u{2066}"), "machine");
+    }
+
+    /// A connection in the model: (label, initiator).
+    type Conn = (u8, DeviceId);
+
+    /// One side's view after establishing `first` then `second`:
+    /// (in use, standby, closed by this side).
+    fn side(
+        me: DeviceId,
+        peer: DeviceId,
+        first: Conn,
+        second: Conn,
+    ) -> (Conn, Option<Conn>, Option<Conn>) {
+        match dup_decision(me, peer, first.1, second.1) {
+            Dup::KeepExisting => (first, None, Some(second)),
+            Dup::Replace => (second, None, Some(first)),
+            Dup::Standby => (second, Some(first), None),
+        }
+    }
+
+    #[test]
+    fn duplicate_rule_agrees_on_both_sides() {
+        let lo = DeviceId([1; 32]);
+        let hi = DeviceId([9; 32]);
+        // Every combination of who dialed each of two connections X and Y, and
+        // every (independent) establishment order on each side.
+        for (ix, iy) in [(lo, lo), (lo, hi), (hi, lo), (hi, hi)] {
+            let (x, y) = ((b'X', ix), (b'Y', iy));
+            // When one side dialed both, its own order defines "newest".
+            for lo_x_first in [true, false] {
+                for hi_x_first in [true, false] {
+                    let order = |x_first| if x_first { (x, y) } else { (y, x) };
+                    let (lf, ls) = order(lo_x_first);
+                    let (hf, hs) = order(hi_x_first);
+                    let on_lo = side(lo, hi, lf, ls);
+                    let on_hi = side(hi, lo, hf, hs);
+                    let closed: Vec<_> = [on_lo.2, on_hi.2].into_iter().flatten().collect();
+                    let survivors: Vec<_> =
+                        [x, y].into_iter().filter(|c| !closed.contains(c)).collect();
+                    assert_eq!(
+                        survivors.len(),
+                        1,
+                        "{ix:?} {iy:?} {lo_x_first} {hi_x_first}"
+                    );
+                    let survivor = survivors[0];
+                    // Each side ends up using the survivor (switching to its standby
+                    // once the other side's close arrives).
+                    for (in_use, standby, _) in [on_lo, on_hi] {
+                        let used = if closed.contains(&in_use) {
+                            standby
+                        } else {
+                            Some(in_use)
+                        };
+                        assert_eq!(used, Some(survivor));
+                    }
+                    if ix != iy {
+                        assert_eq!(
+                            survivor.1, lo,
+                            "the connection dialed by the smaller id wins"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn file_offer_frame(entries: usize, depth: usize) -> Vec<u8> {
+        use hyphen_proto::v1::{FileEntry, FileList};
+        let entry = FileEntry {
+            path: vec!["a".to_string(); depth],
+            dir: false,
+            size: 1,
+            blake3: vec![0; 32],
+        };
+        Envelope {
+            body: Some(Body::Offer(Offer {
+                id: vec![1; 16],
+                files: Some(FileList {
+                    entries: vec![entry; entries],
+                }),
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn offers_over_the_file_caps_are_refused_before_decoding() {
+        assert!(frame_within_caps(&file_offer_frame(MAX_ENTRIES, 1)));
+        assert!(!frame_within_caps(&file_offer_frame(MAX_ENTRIES + 1, 1)));
+        assert!(frame_within_caps(&file_offer_frame(1, MAX_DEPTH)));
+        assert!(!frame_within_caps(&file_offer_frame(1, MAX_DEPTH + 1)));
+        // Two `files` occurrences merge: their entries add up.
+        let mut twice = file_offer_frame(MAX_ENTRIES / 2 + 1, 1);
+        let half = file_offer_frame(MAX_ENTRIES / 2 + 1, 1);
+        // Append the second offer's body as another Envelope.offer field.
+        twice.extend_from_slice(&half);
+        assert!(!frame_within_caps(&twice));
+        // Other frames pass.
+        assert!(frame_within_caps(&hello_of(10).encode_to_vec()));
+        assert!(frame_within_caps(&[]));
+    }
+
+    /// Key then length-delimited `body`.
+    fn ld(field: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        prost::encoding::encode_varint(field << 3 | 2, &mut out);
+        prost::encoding::encode_varint(body.len() as u64, &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// An empty group (field 9): start, end.
+    const GROUP: [u8; 2] = [9 << 3 | 3, 9 << 3 | 4];
+
+    /// Envelope { offer { <offer_prefix> files { <entries> } } }, by hand.
+    fn hand_offer(offer_prefix: &[u8], entries: usize, entry_prefix: &[u8]) -> Vec<u8> {
+        let mut entry = entry_prefix.to_vec();
+        entry.extend(ld(1, b"a"));
+        let list: Vec<u8> = (0..entries).flat_map(|_| ld(1, &entry)).collect();
+        let mut offer = offer_prefix.to_vec();
+        offer.extend(ld(1, &[1; 16]));
+        offer.extend(ld(7, &list));
+        ld(3, &offer)
+    }
+
+    #[test]
+    fn the_pre_scan_fails_closed() {
+        // Sanity: the hand-built frames decode, and pass within the caps.
+        assert!(Envelope::decode(hand_offer(&[], 2, &[]).as_slice()).is_ok());
+        assert!(frame_within_caps(&hand_offer(&[], 2, &[])));
+        assert!(!frame_within_caps(&hand_offer(&[], MAX_ENTRIES + 1, &[])));
+
+        // A leading empty group, which the decoder would skip, at each level.
+        let mut env_group = GROUP.to_vec();
+        env_group.extend(hand_offer(&[], 2, &[]));
+        assert!(!frame_within_caps(&env_group), "envelope group");
+        assert!(
+            !frame_within_caps(&hand_offer(&GROUP, 2, &[])),
+            "offer group"
+        );
+        assert!(
+            !frame_within_caps(&hand_offer(&[], 2, &GROUP)),
+            "entry group"
+        );
+
+        // Unknown fields before `files` are skipped, and the count still holds.
+        let mut unknown = ld(99, b"zz");
+        // A varint, a fixed32, a fixed64 and a packed repeated varint field.
+        unknown.extend([12 << 3, 0x96, 0x01]);
+        unknown.extend([13 << 3 | 5, 1, 2, 3, 4]);
+        unknown.extend([14 << 3 | 1, 1, 2, 3, 4, 5, 6, 7, 8]);
+        unknown.extend(ld(15, &[0x01, 0x96, 0x01, 0xff, 0x7f]));
+        // A two-byte key (field 99).
+        unknown.extend([0x98, 0x06, 0x01]);
+        assert!(frame_within_caps(&hand_offer(&unknown, 2, &[])));
+        assert!(!frame_within_caps(&hand_offer(
+            &unknown,
+            MAX_ENTRIES + 1,
+            &[]
+        )));
+        assert!(!frame_within_caps(&hand_offer(
+            &[],
+            1,
+            &ld(1, b"a").repeat(MAX_DEPTH)
+        )));
+
+        // Varints and lengths.
+        let good = hand_offer(&[], 2, &[]);
+        for (name, bad) in [
+            ("truncated", good[..good.len() - 1].to_vec()),
+            ("cut varint", vec![0x1a, 0x80]),
+            ("overlong varint", [vec![0x80; 10], vec![0x00]].concat()),
+            ("10th byte over 1", [vec![0xff; 9], vec![0x02]].concat()),
+            ("field 0", vec![0x00, 0x00]),
+            ("wire type 6", vec![1 << 3 | 6]),
+            ("wire type 7", vec![1 << 3 | 7]),
+            ("length past the end", vec![0x1a, 0x05, 0x00]),
+            ("offer as a varint", vec![3 << 3, 0x01]),
+            ("files as a varint", ld(3, &[7 << 3, 0x01])),
+            ("entry as a varint", ld(3, &ld(7, &[1 << 3, 0x01]))),
+            ("path as a varint", ld(3, &ld(7, &ld(1, &[1 << 3, 0x01])))),
+        ] {
+            assert!(!frame_within_caps(&bad), "{name}");
+        }
+        // The largest 10-byte varint is fine (as a key it names a field past the
+        // limit, so it is used as a value here).
+        let max = [vec![1 << 3], vec![0xff; 9], vec![0x01]].concat();
+        assert!(frame_within_caps(&max));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_offer_is_skipped_and_the_stream_stays_in_step() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let big = file_offer_frame(MAX_ENTRIES + 1, 1);
+        let mut framed = (big.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&big);
+        tokio::io::AsyncWriteExt::write_all(&mut a, &framed)
+            .await
+            .unwrap();
+        write_frame(&mut a, &hello_of(3)).await.unwrap();
+        let admitted = AtomicBool::new(true);
+        assert!(matches!(
+            read_frame_admitted(&mut b, false, &admitted).await,
+            Ok(None)
+        ));
+        assert_eq!(
+            read_frame_admitted(&mut b, false, &admitted).await.unwrap(),
+            Some(hello_of(3))
+        );
+    }
+
+    #[test]
+    fn received_files_are_traced_to_their_offer_folder() {
+        let root = Path::new(r"C:\Users\u\AppData\Local\HyphenData\recus");
+        let hex = "0123456789abcdef0123456789abcdef";
+        let id = received_offer_of(root, &root.join(hex).join("Photos").join("a.txt"));
+        assert_eq!(
+            id.map(crate::transfer::receive::offer_dir_name),
+            Some(hex.to_string())
+        );
+        // Case-insensitive above the offer folder, as Windows compares.
+        let upper = Path::new(r"c:\USERS\u\appdata\local\hyphendata\RECUS")
+            .join(hex)
+            .join("x");
+        assert!(received_offer_of(root, &upper).is_some());
+        for other in [
+            root.join("not-an-offer").join("x"),
+            root.join(hex.to_uppercase()).join("x"),
+            PathBuf::from(r"C:\Users\u\Documents\a.txt"),
+            root.to_path_buf(),
+        ] {
+            assert_eq!(received_offer_of(root, &other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn fetches_are_decided_from_our_own_offer_only() {
+        use hyphen_proto::v1::fetch_request::Item;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a"), b"aaa").unwrap();
+        let files = Arc::new(crate::transfer::source::scan(&[tmp.path().join("a")]).unwrap());
+        let offer = OfferId([7; 16]);
+        let served = Served {
+            offer,
+            files: Some(files),
+            png: None,
+            image: None,
+        };
+        let req = |id: OfferId, item| FetchRequest {
+            offer_id: id.0.to_vec(),
+            item: Some(item),
+        };
+        let all = req(offer, Item::AllFiles(true));
+        let status = |r: Result<ServeJob, FetchStatus>| r.err();
+        assert!(matches!(
+            decide_fetch(true, Some(&served), &all, 0, 0),
+            Ok(ServeJob::AllFiles(_))
+        ));
+        assert!(matches!(
+            decide_fetch(true, Some(&served), &req(offer, Item::FileIndex(0)), 0, 0),
+            Ok(ServeJob::File(_, 0))
+        ));
+        // Not an authenticated member on its live connection, nothing served, another
+        // offer, an item we did not capture: Gone.
+        assert_eq!(
+            status(decide_fetch(false, Some(&served), &all, 0, 0)),
+            Some(FetchStatus::Gone)
+        );
+        assert_eq!(
+            status(decide_fetch(true, None, &all, 0, 0)),
+            Some(FetchStatus::Gone)
+        );
+        assert_eq!(
+            status(decide_fetch(
+                true,
+                Some(&served),
+                &req(OfferId([8; 16]), Item::AllFiles(true)),
+                0,
+                0
+            )),
+            Some(FetchStatus::Gone)
+        );
+        assert_eq!(
+            status(decide_fetch(
+                true,
+                Some(&served),
+                &req(offer, Item::Image(true)),
+                0,
+                0
+            )),
+            Some(FetchStatus::Gone)
+        );
+        // A file index out of range, a malformed request: BadRequest.
+        assert_eq!(
+            status(decide_fetch(
+                true,
+                Some(&served),
+                &req(offer, Item::FileIndex(1)),
+                0,
+                0
+            )),
+            Some(FetchStatus::BadRequest)
+        );
+        let malformed = FetchRequest {
+            offer_id: vec![7; 3],
+            item: Some(Item::AllFiles(true)),
+        };
+        assert_eq!(
+            status(decide_fetch(true, Some(&served), &malformed, 0, 0)),
+            Some(FetchStatus::BadRequest)
+        );
+        // The caps: Busy.
+        assert_eq!(
+            status(decide_fetch(true, Some(&served), &all, MAX_SERVES, 0)),
+            Some(FetchStatus::Busy)
+        );
+        assert_eq!(
+            status(decide_fetch(
+                true,
+                Some(&served),
+                &all,
+                1,
+                MAX_SERVES_PER_PEER
+            )),
+            Some(FetchStatus::Busy)
+        );
+        assert!(decide_fetch(
+            true,
+            Some(&served),
+            &all,
+            MAX_SERVES - 1,
+            MAX_SERVES_PER_PEER - 1
+        )
+        .is_ok());
+        // An image we serve.
+        let image = Served {
+            offer,
+            files: None,
+            png: Some(bytes::Bytes::from_static(b"png")),
+            image: None,
+        };
+        assert!(matches!(
+            decide_fetch(true, Some(&image), &req(offer, Item::Image(true)), 0, 0),
+            Ok(ServeJob::Image(_))
+        ));
+        assert_eq!(
+            status(decide_fetch(true, Some(&image), &all, 0, 0)),
+            Some(FetchStatus::Gone)
+        );
+    }
+
+    #[test]
+    fn immediate_writes_wait_for_local_copies_but_not_forever() {
+        let max = IMMEDIATE_DEADLINE;
+        assert_eq!(hold_immediate(false, Duration::ZERO, max), Hold::Go);
+        assert_eq!(hold_immediate(false, max * 2, max), Hold::Go);
+        assert_eq!(hold_immediate(true, Duration::ZERO, max), Hold::Wait);
+        assert_eq!(
+            hold_immediate(true, max - Duration::from_millis(1), max),
+            Hold::Wait
+        );
+        assert_eq!(hold_immediate(true, max, max), Hold::GiveUp);
+    }
+
+    /// A drained offer whose files download has one paste waiting on `rx`.
+    fn drained(
+        id: u8,
+    ) -> (
+        RemoteOffer,
+        std::sync::mpsc::Receiver<Result<Rendered, FetchFailure>>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let abort = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let offer = RemoteOffer {
+            offer: OfferId([id; 16]),
+            from: DeviceId([1; 32]),
+            parts: RemoteParts {
+                files: None,
+                image: None,
+            },
+            immediate: false,
+            content: None,
+            files: Slot::Running {
+                waiters: vec![tx],
+                abort,
+            },
+            image: Slot::Idle,
+            held_since: None,
+        };
+        (offer, rx)
+    }
+
+    #[tokio::test]
+    async fn draining_is_capped_and_the_oldest_paste_fails() {
+        let mut draining = Vec::new();
+        let mut waits = Vec::new();
+        for id in 1..=MAX_DRAINING as u8 {
+            let (offer, rx) = drained(id);
+            assert!(push_draining(&mut draining, offer).is_none());
+            waits.push(rx);
+        }
+        let (newest, _rx) = drained(9);
+        let evicted = push_draining(&mut draining, newest).expect("over the cap");
+        assert_eq!(evicted.offer, OfferId([1; 16]), "the oldest goes");
+        assert_eq!(draining.len(), MAX_DRAINING);
+        drop(evicted);
+        assert_eq!(waits[0].try_recv().unwrap(), Err(FetchFailure::SourceGone));
+        // The others still wait.
+        assert!(waits[1].try_recv().is_err());
+    }
+
+    #[test]
+    fn sweep_age_keeps_folders_under_purge_age() {
+        assert_eq!(SWEEP_AGE + PURGE_INTERVAL, PURGE_AGE);
+        assert_eq!(MAX_SERVES, 4);
+        assert_eq!(MAX_SERVES_PER_PEER, 2);
+        assert!(DOWNLOAD_DEADLINE < RENDER_TIMEOUT);
+    }
+
+    #[test]
+    fn backoff_bounds() {
+        assert_eq!(BACKOFF_MIN, Duration::from_secs(1));
+        assert_eq!(BACKOFF_MAX, Duration::from_secs(60));
+        let mut b = BACKOFF_MIN;
+        for _ in 0..10 {
+            b = (b * 2).min(BACKOFF_MAX);
+        }
+        assert_eq!(b, BACKOFF_MAX);
+    }
+}

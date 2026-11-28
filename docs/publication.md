@@ -1,4 +1,4 @@
-# Publier une version de Share My Glue
+# Publier une version de Hyphen
 
 Ce guide décrit les étapes **humaines** de la publication (spécification §12) : rien
 ici n'est automatisé ni stocké dans le dépôt. Aucune clé, aucun certificat, aucun mot
@@ -8,7 +8,7 @@ de passe ne doit jamais être ajouté au dépôt (`.gitignore` exclut `*.key` et
 Principe des mises à jour :
 
 - une version de publication connaît l'adresse de `latest.json` et la clé publique de
-  mise à jour **à la compilation** (`SMG_UPDATE_ENDPOINT`, `SMG_UPDATER_PUBKEY`) ;
+  mise à jour **à la compilation** (`HYPHEN_UPDATE_ENDPOINT`, `HYPHEN_UPDATER_PUBKEY`) ;
   une version compilée sans ces variables ne contacte jamais aucun serveur
   (« Mises à jour automatiques non configurées pour cette version. ») ;
 - l'application vérifie `latest.json` 60 s après le démarrage puis toutes les 24 h,
@@ -29,15 +29,15 @@ Sur le PC de publication uniquement (installer d'abord `tauri-cli` :
 `cargo install tauri-cli --locked`) :
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.smg"
-cargo tauri signer generate -w "$env:USERPROFILE\.smg\smg-updater.key"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.hyphen"
+cargo tauri signer generate -w "$env:USERPROFILE\.hyphen\hyphen-updater.key"
 ```
 
-(dans `cmd.exe` : `cargo tauri signer generate -w "%USERPROFILE%\.smg\smg-updater.key"`)
+(dans `cmd.exe` : `cargo tauri signer generate -w "%USERPROFILE%\.hyphen\hyphen-updater.key"`)
 
 - Choisir un mot de passe fort et le ranger dans un gestionnaire de mots de passe.
-- Sauvegarder `smg-updater.key` **hors ligne** (clé USB chiffrée au coffre, par
-  exemple). Le fichier public `smg-updater.key.pub` n'est pas secret.
+- Sauvegarder `hyphen-updater.key` **hors ligne** (clé USB chiffrée au coffre, par
+  exemple). Le fichier public `hyphen-updater.key.pub` n'est pas secret.
 - Ne jamais copier la clé privée dans le dépôt, un ticket, un courriel ou un service
   en ligne.
 - **Perdre la clé privée (ou son mot de passe) veut dire que les copies installées ne
@@ -51,7 +51,7 @@ ouvert, §12 : site web existant, stockage objet avec un nom de domaine, etc.). 
 adresses en `http://` sont refusées par l'application, pour `latest.json` comme pour
 l'installeur.
 
-Les adresses (`SMG_UPDATE_ENDPOINT` et les `url` de `latest.json`) ne doivent porter
+Les adresses (`HYPHEN_UPDATE_ENDPOINT` et les `url` de `latest.json`) ne doivent porter
 **aucun jeton ni secret** (pas de `?token=`, pas d'URL signée à durée limitée, pas
 d'identifiant dans l'adresse) : elles sont compilées dans l'application, lisibles par
 tout utilisateur et visibles du serveur et des proxys. Le contenu publié est public par
@@ -60,9 +60,9 @@ nature ; c'est la signature qui le protège.
 Arborescence :
 
 ```text
-https://<hôte>/smg/latest.json
-https://<hôte>/smg/Share.My.Glue_<version>_x64-setup.exe
-https://<hôte>/smg/Share.My.Glue_<version>_x64-setup.exe.sig   (copie de référence)
+https://<hôte>/hyphen/latest.json
+https://<hôte>/hyphen/Hyphen_<version>_x64-setup.exe
+https://<hôte>/hyphen/Hyphen_<version>_x64-setup.exe.sig   (copie de référence)
 ```
 
 `latest.json` (format du module de mise à jour Tauri) :
@@ -75,7 +75,7 @@ https://<hôte>/smg/Share.My.Glue_<version>_x64-setup.exe.sig   (copie de réfé
   "platforms": {
     "windows-x86_64": {
       "signature": "<contenu exact du fichier .sig>",
-      "url": "https://<hôte>/smg/Share.My.Glue_0.2.0_x64-setup.exe"
+      "url": "https://<hôte>/hyphen/Hyphen_0.2.0_x64-setup.exe"
     }
   }
 }
@@ -91,7 +91,7 @@ signé avec un certificat de signature de code :
 
 - certificat OV ou EV (sur jeton matériel ou HSM), ou **Azure Trusted Signing** ;
 - la configuration se met dans un fichier local **non versionné**
-  `crates/smg-app/release.conf.json`, fusionné avec `tauri.conf.json` à la
+  `crates/hyphen-app/release.conf.json`, fusionné avec `tauri.conf.json` à la
   compilation.
 
 Certificat installé dans le magasin Windows :
@@ -110,7 +110,7 @@ Certificat installé dans le magasin Windows :
   },
   "plugins": {
     "updater": {
-      "pubkey": "<contenu exact de smg-updater.key.pub (une ligne base64)>"
+      "pubkey": "<contenu exact de hyphen-updater.key.pub (une ligne base64)>"
     }
   }
 }
@@ -119,7 +119,7 @@ Certificat installé dans le magasin Windows :
 `plugins.updater.pubkey` : le `tauri.conf.json` du dépôt laisse cette clé **vide**
 (aucune clé dans le dépôt) ; `release.conf.json` la renseigne pour la compilation de
 publication. Ce fichier reste **local** au PC de publication (il est exclu par
-`.gitignore`). Il ne remplace pas `SMG_UPDATER_PUBKEY` (étape 4) : c'est cette variable,
+`.gitignore`). Il ne remplace pas `HYPHEN_UPDATER_PUBKEY` (étape 4) : c'est cette variable,
 compilée dans l'application, qui fixe la clé vérifiée à l'exécution ; la valeur de
 `release.conf.json` sert à la CLI au moment de signer. Les deux doivent être la même
 clé publique, celle de la clé privée utilisée pour signer : **la CLI se contente d'un
@@ -140,19 +140,19 @@ signature, par exemple :
 ## 4. Compilation de publication (PowerShell)
 
 Lancer `cargo test --workspace` **avant** de définir ces variables (ou dans une autre
-fenêtre) : compilés avec `SMG_UPDATE_ENDPOINT` / `SMG_UPDATER_PUBKEY`, les tests ne
+fenêtre) : compilés avec `HYPHEN_UPDATE_ENDPOINT` / `HYPHEN_UPDATER_PUBKEY`, les tests ne
 peuvent plus vérifier qu'une version sans source ne contacte rien, et le test
 `build_without_env_is_not_configured` l'ignore (message « skipped » dans sa sortie).
 
 Depuis la racine du dépôt, sur le PC de publication :
 
 ```powershell
-$env:SMG_UPDATER_PUBKEY = Get-Content -Raw "$env:USERPROFILE\.smg\smg-updater.key.pub"
-$env:SMG_UPDATE_ENDPOINT = "https://<hôte>/smg/latest.json"
-$env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.smg\smg-updater.key"   # chemin ou contenu
+$env:HYPHEN_UPDATER_PUBKEY = Get-Content -Raw "$env:USERPROFILE\.hyphen\hyphen-updater.key.pub"
+$env:HYPHEN_UPDATE_ENDPOINT = "https://<hôte>/hyphen/latest.json"
+$env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.hyphen\hyphen-updater.key"   # chemin ou contenu
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = Read-Host "Mot de passe de la clé" -MaskInput   # PowerShell 7
 
-Push-Location crates\smg-app
+Push-Location crates\hyphen-app
 cargo tauri build --config release.conf.json
 Pop-Location
 ```
@@ -161,11 +161,11 @@ Pop-Location
   `.sig` à côté de l'installeur, avec la version dans la signature.
 - L'installeur est dans le dossier `target` de l'espace de travail, à la racine du
   dépôt (chemins ci-dessous relatifs à cette racine) :
-  `target\release\bundle\nsis\Share My Glue_<version>_x64-setup.exe` (et `….exe.sig`).
+  `target\release\bundle\nsis\Hyphen_<version>_x64-setup.exe` (et `….exe.sig`).
 - Vérifier la signature Authenticode :
 
   ```powershell
-  signtool verify /pa /v "target\release\bundle\nsis\Share My Glue_<version>_x64-setup.exe"
+  signtool verify /pa /v "target\release\bundle\nsis\Hyphen_<version>_x64-setup.exe"
   ```
 
 - Vider les variables ensuite (ou fermer la fenêtre PowerShell) :
@@ -174,7 +174,7 @@ Pop-Location
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
   ```
 
-- Téléverser l'installeur (renommé sans espaces, comme dans `latest.json`), le `.sig`,
+- Téléverser l'installeur (sous le même nom que dans `latest.json`), le `.sig`,
   puis **en dernier** le nouveau `latest.json`.
 - Tester depuis une version précédente installée : 60 s après son démarrage, elle
   doit afficher « Mise à jour x.y.z prête. », puis le menu « Installer la mise à jour
@@ -187,12 +187,12 @@ Pour interdire les mises à jour automatiques (le service informatique déploie 
 lui-même les nouveaux installeurs) :
 
 ```cmd
-reg add HKLM\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_DWORD /d 1 /f
+reg add HKLM\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f
 ```
 
 - Intune : profil **Settings Catalog** (paramètre de registre personnalisé) ou
   profil personnalisé **OMA-URI** de type registre, valeur
-  `HKLM\Software\Policies\ShareMyGlue\DisableUpdates` = `1` (DWORD) ; ou un script
+  `HKLM\Software\Policies\Hyphen\DisableUpdates` = `1` (DWORD) ; ou un script
   de correction exécutant la commande ci-dessus.
 - Alternative par utilisateur : la même valeur sous `HKCU`, **déployée par le
   service informatique** (profil Intune affecté aux utilisateurs, ou GPO
@@ -201,7 +201,7 @@ reg add HKLM\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_DWORD /d 1 /
   modifiable par un compte standard. Valeur déployée :
 
   ```cmd
-  reg add HKCU\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_DWORD /d 1 /f
+  reg add HKCU\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f
   ```
 
 - Seule la valeur DWORD `1` désactive ; toute autre valeur ou un autre type est ignoré.
@@ -211,11 +211,11 @@ reg add HKLM\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_DWORD /d 1 /
   et la page « À propos » indique « Mises à jour automatiques désactivées par la
   stratégie de l'organisation (Intune / GPO). ».
 - Pour lever la stratégie :
-  `reg delete HKLM\Software\Policies\ShareMyGlue /v DisableUpdates /f`.
+  `reg delete HKLM\Software\Policies\Hyphen /v DisableUpdates /f`.
 
 ## 6. Vérification du refus (avant la première publication réelle)
 
-Les tests automatiques (`cargo test -p smg-app --test updater_signature`) vérifient
+Les tests automatiques (`cargo test -p hyphen-app --test updater_signature`) vérifient
 déjà, contre un serveur local, qu'un installeur modifié ou signé par une autre clé est
 refusé. À refaire une fois de bout en bout avec une vraie version installée :
 
@@ -226,7 +226,7 @@ refusé. À refaire une fois de bout en bout avec une vraie version installée :
 3. Publier un `latest.json` de test dont `signature` est le contenu de ce nouveau
    `.sig` (sur une adresse de test, ou temporairement à la place du vrai).
 4. Démarrer une version installée : après 60 s, le journal
-   `%LOCALAPPDATA%\ShareMyGlue\journaux\smg-app.log.<date>` contient
+   `%LOCALAPPDATA%\HyphenData\journaux\hyphen-app.log.<date>` contient
    `update download refused` avec `kind="signature"`, aucune notification « prête »
    n'apparaît et rien n'est installé.
 5. Remettre le vrai `latest.json` et supprimer `autre.key`.

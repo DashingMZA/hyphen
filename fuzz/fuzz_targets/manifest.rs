@@ -3,9 +3,9 @@
 
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
-use smg_core::transfer::manifest::FileManifest;
-use smg_core::transfer::{ImageRef, MAX_TRANSFER_BYTES};
-use smg_proto::v1::{FileList, ImageRef as WireImage};
+use hyphen_core::transfer::manifest::FileManifest;
+use hyphen_core::transfer::{ImageRef, MAX_TRANSFER_BYTES};
+use hyphen_proto::v1::{FileList, ImageRef as WireImage};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(list) = FileList::decode(data) {

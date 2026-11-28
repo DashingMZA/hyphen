@@ -2,7 +2,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use smg_core::clipboard::image::{dib_to_rgba, dimensions_allowed};
+use hyphen_core::clipboard::image::{dib_to_rgba, dimensions_allowed};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(img) = dib_to_rgba(data) {

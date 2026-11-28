@@ -1,0 +1,16 @@
+[package]
+name = "hyphen-proto"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+prost = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
+
+[build-dependencies]
+prost-build = "0.14.6"
+protox = "0.10.0"
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "io-util"] }

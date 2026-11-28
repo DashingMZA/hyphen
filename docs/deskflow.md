@@ -1,12 +1,12 @@
-# Deskflow avec Share My Glue
+# Deskflow avec Hyphen
 
-Ce guide explique comment partager le clavier et la souris entre plusieurs PC avec Deskflow, tout en gardant Share My Glue pour le presse-papiers.
+Ce guide explique comment partager le clavier et la souris entre plusieurs PC avec Deskflow, tout en gardant Hyphen pour le presse-papiers.
 
 ## Pourquoi Deskflow
 
-Share My Glue partage le presse-papiers, pas le clavier ni la souris. Pour utiliser un seul clavier et une seule souris sur plusieurs PC, la version 1.5 de Share My Glue s'appuie sur un outil séparé : [Deskflow](https://github.com/deskflow/deskflow). Share My Glue ne contient aucun code de partage du clavier ou de la souris : il ne lance pas Deskflow, ne le configure pas et ne modifie jamais ses réglages. Les deux programmes sont indépendants et se complètent.
+Hyphen partage le presse-papiers, pas le clavier ni la souris. Pour utiliser un seul clavier et une seule souris sur plusieurs PC, la version 1.5 de Hyphen s'appuie sur un outil séparé : [Deskflow](https://github.com/deskflow/deskflow). Hyphen ne contient aucun code de partage du clavier ou de la souris : il ne lance pas Deskflow, ne le configure pas et ne modifie jamais ses réglages. Les deux programmes sont indépendants et se complètent.
 
-Les deux outils peuvent partager le presse-papiers. Il faut n'en garder qu'un seul pour cela : Share My Glue (voir plus bas).
+Les deux outils peuvent partager le presse-papiers. Il faut n'en garder qu'un seul pour cela : Hyphen (voir plus bas).
 
 ## Installation
 
@@ -32,7 +32,7 @@ Au premier appairage, Deskflow affiche l'**empreinte du certificat** du serveur.
 
 ## Partage du presse-papiers désactivé
 
-C'est le réglage le plus important. Si Deskflow et Share My Glue partagent tous les deux le presse-papiers, chacun écrit dans le presse-papiers à la réception d'une copie et ils peuvent se renvoyer les copies sans fin.
+C'est le réglage le plus important. Si Deskflow et Hyphen partagent tous les deux le presse-papiers, chacun écrit dans le presse-papiers à la réception d'une copie et ils peuvent se renvoyer les copies sans fin.
 
 Désactivez-le **côté serveur Deskflow** :
 
@@ -47,7 +47,7 @@ end
 
 L'option `clipboardSharing` d'un fichier de configuration texte vaut pour Synergy, Barrier et Input Leap ; avec Deskflow, passez par la case de l'interface.
 
-Redémarrez le serveur Deskflow après le changement. Share My Glue s'occupe alors seul du presse-papiers.
+Redémarrez le serveur Deskflow après le changement. Hyphen s'occupe alors seul du presse-papiers.
 
 ## Disposition des écrans
 
@@ -67,8 +67,8 @@ Le serveur Deskflow peut taper au clavier et bouger la souris sur les autres mac
 
 Par défaut, Deskflow tourne dans votre session et ne peut pas agir sur l'écran de verrouillage ni sur les fenêtres de contrôle de compte d'utilisateur (UAC). Le « mode service » lève cette limite, mais il fait tourner Deskflow avec des privilèges élevés. N'activez pas ce mode s'il ne vous est pas indispensable.
 
-## Le rappel de Share My Glue
+## Le rappel de Hyphen
 
-Si Share My Glue détecte Deskflow (ou Synergy, Barrier, Input Leap) installé sur la machine, avec le partage du presse-papiers activé ou introuvable, il affiche **une seule fois** une notification qui vous rappelle de désactiver ce partage. Cette détection ne fait que lire les fichiers de réglages de ces outils et la liste des programmes installés sur la machine (registre Windows, dossiers de votre profil, `ProgramData` et Program Files) ; elle ne modifie rien.
+Si Hyphen détecte Deskflow (ou Synergy, Barrier, Input Leap) installé sur la machine, avec le partage du presse-papiers activé ou introuvable, il affiche **une seule fois** une notification qui vous rappelle de désactiver ce partage. Cette détection ne fait que lire les fichiers de réglages de ces outils et la liste des programmes installés sur la machine (registre Windows, dossiers de votre profil, `ProgramData` et Program Files) ; elle ne modifie rien.
 
-Pour revoir le rappel, arrêtez Share My Glue, ouvrez `%LOCALAPPDATA%\ShareMyGlue\config.toml`, mettez `deskflow_reminder_shown = false`, enregistrez, puis relancez Share My Glue : le rappel peut s'afficher de nouveau, une trentaine de secondes après le démarrage, tant que le partage du presse-papiers de l'autre outil n'est pas désactivé.
+Pour revoir le rappel, arrêtez Hyphen, ouvrez `%LOCALAPPDATA%\HyphenData\config.toml`, mettez `deskflow_reminder_shown = false`, enregistrez, puis relancez Hyphen : le rappel peut s'afficher de nouveau, une trentaine de secondes après le démarrage, tant que le partage du presse-papiers de l'autre outil n'est pas désactivé.

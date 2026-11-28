@@ -2070,6 +2070,82 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyphen-app"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "hyphen-core",
+ "minisign",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-notification",
+ "tauri-plugin-updater",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "windows",
+ "windows-registry",
+ "zeroize",
+]
+
+[[package]]
+name = "hyphen-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hyphen-core",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "hyphen-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "hyphen-proto",
+ "junction",
+ "mdns-sd",
+ "png",
+ "proptest",
+ "prost",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "serde",
+ "sha2 0.11.2",
+ "spake2",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "windows",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "hyphen-proto"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "prost",
+ "prost-build",
+ "protox",
+ "tokio",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4553,82 +4629,6 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
-
-[[package]]
-name = "smg-app"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "minisign",
- "serde",
- "serde_json",
- "smg-core",
- "tauri",
- "tauri-build",
- "tauri-plugin-notification",
- "tauri-plugin-updater",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "windows",
- "windows-registry",
- "zeroize",
-]
-
-[[package]]
-name = "smg-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "smg-core",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "zeroize",
-]
-
-[[package]]
-name = "smg-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "bytes",
- "ed25519-dalek",
- "getrandom 0.4.3",
- "hmac 0.13.0",
- "junction",
- "mdns-sd",
- "png",
- "proptest",
- "prost",
- "quinn",
- "rcgen",
- "rustls",
- "serde",
- "sha2 0.11.2",
- "smg-proto",
- "spake2",
- "tempfile",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "tracing",
- "windows",
- "x509-parser",
- "zeroize",
-]
-
-[[package]]
-name = "smg-proto"
-version = "0.1.0"
-dependencies = [
- "proptest",
- "prost",
- "prost-build",
- "protox",
- "tokio",
-]
 
 [[package]]
 name = "socket-pktinfo"

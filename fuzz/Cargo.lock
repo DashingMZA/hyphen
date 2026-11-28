@@ -614,6 +614,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyphen-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "hyphen-proto",
+ "mdns-sd",
+ "png",
+ "prost",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "serde",
+ "sha2 0.11.2",
+ "spake2",
+ "tokio",
+ "toml",
+ "tracing",
+ "windows",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "hyphen-fuzz"
+version = "0.0.0"
+dependencies = [
+ "hyphen-core",
+ "hyphen-proto",
+ "libfuzzer-sys",
+ "prost",
+ "tokio",
+]
+
+[[package]]
+name = "hyphen-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-build",
+ "protox",
+ "tokio",
+]
+
+[[package]]
 name = "if-addrs"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1382,54 +1430,6 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
-
-[[package]]
-name = "smg-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "bytes",
- "ed25519-dalek",
- "getrandom 0.4.3",
- "hmac 0.13.0",
- "mdns-sd",
- "png",
- "prost",
- "quinn",
- "rcgen",
- "rustls",
- "serde",
- "sha2 0.11.2",
- "smg-proto",
- "spake2",
- "tokio",
- "toml",
- "tracing",
- "windows",
- "x509-parser",
- "zeroize",
-]
-
-[[package]]
-name = "smg-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "prost",
- "smg-core",
- "smg-proto",
- "tokio",
-]
-
-[[package]]
-name = "smg-proto"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-build",
- "protox",
- "tokio",
-]
 
 [[package]]
 name = "socket-pktinfo"

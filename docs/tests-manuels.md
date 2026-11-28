@@ -8,7 +8,7 @@ Conventions :
 
 - **A** est la machine source (où l'on copie), **B** la machine destination (où l'on colle). Les deux sont sous Windows 11, dans le même groupe, sur un réseau en profil Privé, avec la règle de pare-feu de [`installation.md`](installation.md) §3.
 - « différé » et « immédiat » sont les deux valeurs du réglage « Collage des fichiers » (`file_transfer = "differe"` ou `"immediat"` dans `config.toml`).
-- Le journal de l'application est `%LOCALAPPDATA%\ShareMyGlue\journaux\smg-app.log.<date>`. Pour le journal détaillé (lignes `debug`, dont « render »), lancer l'outil de diagnostic `smg --verbose` à la place de l'application (voir le [README](../README.md)).
+- Le journal de l'application est `%LOCALAPPDATA%\HyphenData\journaux\hyphen-app.log.<date>`. Pour le journal détaillé (lignes `debug`, dont « render »), lancer l'outil de diagnostic `hyphen --verbose` à la place de l'application (voir le [README](../README.md)).
 - Dans PowerShell, ajouter `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"` si `cargo` n'est pas trouvé.
 
 Ordre conseillé : 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8.
@@ -36,14 +36,14 @@ Les deux spikes jetables décident du mode de collage des fichiers par défaut e
 | 1.1 | Matrice du rendu différé | Sur un PC : `spikes\delayed-render\target\release\delayed-render.exe --delay-ms <500, 4000, 10000> --file C:\temp\test.txt`, puis chaque ligne de la matrice (aucune action pendant 60 s, Win+V, clic droit dans un dossier sans coller, Ctrl+V dans l'Explorateur, Word, Excel, Outlook, Teams, champs d'envoi de Chrome et d'Edge, Ditto, fermeture avec une offre en attente), avec Win+V activé puis désactivé | Chaque cellule remplie : `WM_RENDERFORMAT` déclenché ou non, et comportement de l'application pendant l'attente | |
 | 1.2 | QUIC entre deux PC | PC A : `spikes\quic-echo\target\release\quic-echo.exe server --port 47600` ; PC B : `quic-echo.exe client <ip-de-A>:47600` ; en filaire puis en Wi-Fi | Un débit s'affiche (le noter, il sert de référence en 6.3). « délai dépassé : UDP probablement bloqué » veut dire qu'UDP est bloqué : arrêter et revoir le transport (TCP + TLS) | |
 | 1.3 | Remplir `2026-11-26-spike-results.md` | Date, machines, réseau, les trois matrices, les débits, les deux décisions | Décisions « Fichiers » et « Transport » écrites | |
-| 1.4 | Choisir le mode par défaut de `file_transfer` | Si un rendu se déclenche **sans collage** (Win+V, clic droit, Ditto) ou si l'Explorateur se fige à 4000 ms : le défaut devient `"immediat"` (modifier `FileTransfer::default` dans `crates/smg-core/src/config.rs` et le README) ; sinon le défaut `"differe"` reste | Décision écrite dans le document du spike ; le code et le README la suivent | |
+| 1.4 | Choisir le mode par défaut de `file_transfer` | Si un rendu se déclenche **sans collage** (Win+V, clic droit, Ditto) ou si l'Explorateur se fige à 4000 ms : le défaut devient `"immediat"` (modifier `FileTransfer::default` dans `crates/hyphen-core/src/config.rs` et le README) ; sinon le défaut `"differe"` reste | Décision écrite dans le document du spike ; le code et le README la suivent | |
 
 ## 2. Tests du presse-papiers réel (PC de développement)
 
 Ces tests écrasent le presse-papiers du PC. Ils demandent une session de bureau interactive : les lancer depuis un terminal normal, pas depuis un environnement isolé (où `OpenClipboard` est refusé).
 
 ```powershell
-cargo test -p smg-core --test clipboard_windows -- --ignored --test-threads=1
+cargo test -p hyphen-core --test clipboard_windows -- --ignored --test-threads=1
 ```
 
 | # | Résultat attendu | OK / remarque |
@@ -52,62 +52,62 @@ cargo test -p smg-core --test clipboard_windows -- --ignored --test-threads=1
 
 ## 3. Application de développement (PC de développement)
 
-Construire puis lancer `target\debug\smg-app.exe` :
+Construire puis lancer `target\debug\hyphen-app.exe` :
 
 ```powershell
-cargo build -p smg-app
-.\target\debug\smg-app.exe --data-dir E:\tmp\smg-essai
+cargo build -p hyphen-app
+.\target\debug\hyphen-app.exe --data-dir E:\tmp\hyphen-essai
 ```
 
-`--data-dir` évite de toucher `%LOCALAPPDATA%\ShareMyGlue` et n'écrit pas la valeur de démarrage automatique. Pour l'essai 3.15 (démarrage automatique), lancer sans `--data-dir`, puis faire le nettoyage 3.16.
+`--data-dir` évite de toucher `%LOCALAPPDATA%\HyphenData` et n'écrit pas la valeur de démarrage automatique. Pour l'essai 3.15 (démarrage automatique), lancer sans `--data-dir`, puis faire le nettoyage 3.16.
 
 | # | Essai | Résultat attendu | OK / remarque |
 |---|---|---|---|
-| 3.1 | Lancer | Icône grise dans la zone de notification ; info-bulle « Share My Glue — aucune machine connectée » | |
+| 3.1 | Lancer | Icône grise dans la zone de notification ; info-bulle « Hyphen — aucune machine connectée » | |
 | 3.2 | Premier lancement hors groupe, sans `--demarrage` | La fenêtre s'ouvre sur « Rejoindre un groupe ». Avec `--demarrage` : aucune fenêtre | |
 | 3.3 | Clic droit sur l'icône | Menu : « Mettre en pause », « Machines connectées » ▸ « Aucune autre machine » (grisé), « Ajouter une machine… », « Rejoindre un groupe… », « Réglages… », « Quitter » | |
 | 3.4 | Clic gauche ; puis « Réglages… » fenêtre ouverte ; puis fenêtre réduite | La fenêtre s'ouvre (Réglages) ; pas de seconde fenêtre, elle passe au premier plan ; la fenêtre réduite est restaurée | |
 | 3.5 | Fermer la fenêtre, la rouvrir | L'icône reste ; la fenêtre se rouvre (WebView neuve) | |
 | 3.6 | « Mettre en pause », puis « Reprendre » | Icône ambre avec deux barres de pause, libellé « Reprendre » ; puis retour à l'état précédent | |
-| 3.7 | Avec un pair appairé et connecté (`smg --data-dir E:\tmp\pair --port 47601` sur un autre PC, ou l'application sur un second PC) | Icône verte, info-bulle « Share My Glue — actif (1 machine connectée) », la machine listée « nom — connectée » dans « Machines connectées » | |
-| 3.8 | « Quitter » | Le processus s'arrête (plus de `smg-app.exe` dans le Gestionnaire des tâches) | |
-| 3.9 | Second lancement pendant que l'application tourne | Boîte « Share My Glue est déjà lancé sur cette machine… » ; le second processus s'arrête | |
-| 3.10 | Journal | `<dossier de données>\journaux\smg-app.log.<date>` existe ; il ne contient que des métadonnées (types, tailles, identifiants), jamais de contenu copié | |
-| 3.11 | Version de publication : `cargo build --release -p smg-app`, lancer `target\release\smg-app.exe` | Aucune fenêtre de console | |
+| 3.7 | Avec un pair appairé et connecté (`hyphen --data-dir E:\tmp\pair --port 47601` sur un autre PC, ou l'application sur un second PC) | Icône verte, info-bulle « Hyphen — actif (1 machine connectée) », la machine listée « nom — connectée » dans « Machines connectées » | |
+| 3.8 | « Quitter » | Le processus s'arrête (plus de `hyphen-app.exe` dans le Gestionnaire des tâches) | |
+| 3.9 | Second lancement pendant que l'application tourne | Boîte « Hyphen est déjà lancé sur cette machine… » ; le second processus s'arrête | |
+| 3.10 | Journal | `<dossier de données>\journaux\hyphen-app.log.<date>` existe ; il ne contient que des métadonnées (types, tailles, identifiants), jamais de contenu copié | |
+| 3.11 | Version de publication : `cargo build --release -p hyphen-app`, lancer `target\release\hyphen-app.exe` | Aucune fenêtre de console | |
 | 3.12 | Premier lancement d'un exe non installé | Une invite du pare-feu Windows peut apparaître (attendu ; l'installation la remplace par la règle de [`installation.md`](installation.md) §3) | |
 | 3.13 | Réglages : changer le port, enregistrer | L'application redémarre seule et rouvre les Réglages ; le nouveau port est utilisé | |
-| 3.14 | Toasts (exe de développement) : révoquer le pair depuis une autre machine ; puis provoquer un collage impossible (copier un fichier sur le pair, l'éteindre, coller ici) | Un toast Windows apparaît à chaque fois. Ne vérifier **que** son apparition : sur un exe non installé, Windows l'attribue à un autre programme (le nom « Share My Glue » se vérifie en 5.1) | |
+| 3.14 | Toasts (exe de développement) : révoquer le pair depuis une autre machine ; puis provoquer un collage impossible (copier un fichier sur le pair, l'éteindre, coller ici) | Un toast Windows apparaît à chaque fois. Ne vérifier **que** son apparition : sur un exe non installé, Windows l'attribue à un autre programme (le nom « Hyphen » se vérifie en 5.1) | |
 | 3.15 | Démarrage automatique (lancement **sans** `--data-dir`) : redémarrer le PC | Après l'ouverture de session, l'icône est dans la zone de notification, sans fenêtre | |
-| 3.16 | **Nettoyage obligatoire après 3.15** : décocher « Lancer Share My Glue à l'ouverture de session », enregistrer ; vérifier `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name ShareMyGlue` | La commande répond que la propriété n'existe pas : le chemin `target\debug\smg-app.exe` n'est plus dans la clé Run. À défaut : `Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name ShareMyGlue` | |
-| 3.17 | Fenêtre de réglages avec la permission minimale (`core:event:default` seulement, `capabilities/principale.json`) : ouvrir chaque page (Réglages, Machines, Ajouter, Rejoindre, À propos), enregistrer un réglage, puis, fenêtre ouverte sur Machines, connecter ou déconnecter le pair | Les valeurs se chargent et l'enregistrement répond (les commandes passent) ; la page Machines se met à jour seule quand le pair change d'état (les événements `smg://etat` et `smg://page` arrivent) ; aucune erreur « not allowed » dans la console des outils de développement de la WebView (F12, version de débogage) | |
+| 3.16 | **Nettoyage obligatoire après 3.15** : décocher « Lancer Hyphen à l'ouverture de session », enregistrer ; vérifier `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` | La commande répond que la propriété n'existe pas : le chemin `target\debug\hyphen-app.exe` n'est plus dans la clé Run. À défaut : `Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` | |
+| 3.17 | Fenêtre de réglages avec la permission minimale (`core:event:default` seulement, `capabilities/principale.json`) : ouvrir chaque page (Réglages, Machines, Ajouter, Rejoindre, À propos), enregistrer un réglage, puis, fenêtre ouverte sur Machines, connecter ou déconnecter le pair | Les valeurs se chargent et l'enregistrement répond (les commandes passent) ; la page Machines se met à jour seule quand le pair change d'état (les événements `hyphen://etat` et `hyphen://page` arrivent) ; aucune erreur « not allowed » dans la console des outils de développement de la WebView (F12, version de débogage) | |
 
-Les essais 3.1 à 3.12 sont la liste de contrôle de l'interface (12 points). Un lancement sans `--data-dir` crée aussi `%LOCALAPPDATA%\ShareMyGlue` (identité de la machine) : le supprimer après les essais si ce PC ne doit pas garder cette identité.
+Les essais 3.1 à 3.12 sont la liste de contrôle de l'interface (12 points). Un lancement sans `--data-dir` crée aussi `%LOCALAPPDATA%\HyphenData` (identité de la machine) : le supprimer après les essais si ce PC ne doit pas garder cette identité.
 
 ## 4. Installateur (à chaque version)
 
 | # | Essai | Comment | Résultat attendu | OK / remarque |
 |---|---|---|---|---|
-| 4.1 | Construire l'installeur | `cargo install tauri-cli --locked` (une fois), puis `cd crates\smg-app ; cargo tauri build` | `target\release\bundle\nsis\Share My Glue_<version>_x64-setup.exe` est produit. Le premier passage télécharge NSIS : si le téléchargement est bloqué (proxy), le faire sur un réseau qui l'autorise | |
+| 4.1 | Construire l'installeur | `cargo install tauri-cli --locked` (une fois), puis `cd crates\hyphen-app ; cargo tauri build` | `target\release\bundle\nsis\Hyphen_<version>_x64-setup.exe` est produit. Le premier passage télécharge NSIS : si le téléchargement est bloqué (proxy), le faire sur un réseau qui l'autorise | |
 | 4.2 | Installer | Lancer l'installeur dans une session utilisateur normale | Aucune demande d'élévation (UAC) ; assistant en français, sans choix de langue | |
-| 4.3 | Emplacement et nom du programme | `Test-Path "$env:LOCALAPPDATA\Share My Glue\smg-app.exe"` | `True` : le programme s'appelle bien `smg-app.exe` (le nom utilisé par la règle de pare-feu et la clé Run) | |
-| 4.4 | Menu Démarrer | Ouvrir le menu Démarrer, chercher « Share My Glue » | Une entrée « Share My Glue » lance l'application | |
-| 4.5 | Règle de pare-feu | Installation interactive : accepter l'invite UAC de fin d'installation, puis `Get-NetFirewallRule -DisplayName "ShareMyGlue" \| Get-NetFirewallApplicationFilter` | Le programme affiché est `C:\Users\<utilisateur>\AppData\Local\Share My Glue\smg-app.exe` ; au lancement, aucune invite du pare-feu. Relancer l'installeur : aucune nouvelle invite UAC. Refuser l'invite : l'installation se termine quand même, et la commande manuelle de §3 crée la règle | |
+| 4.3 | Emplacement et nom du programme | `Test-Path "$env:LOCALAPPDATA\Hyphen\hyphen-app.exe"` | `True` : le programme s'appelle bien `hyphen-app.exe` (le nom utilisé par la règle de pare-feu et la clé Run) | |
+| 4.4 | Menu Démarrer | Ouvrir le menu Démarrer, chercher « Hyphen » | Une entrée « Hyphen » lance l'application | |
+| 4.5 | Règle de pare-feu | Installation interactive : accepter l'invite UAC de fin d'installation, puis `Get-NetFirewallRule -DisplayName "Hyphen" \| Get-NetFirewallApplicationFilter` | Le programme affiché est `C:\Users\<utilisateur>\AppData\Local\Hyphen\hyphen-app.exe` ; au lancement, aucune invite du pare-feu. Relancer l'installeur : aucune nouvelle invite UAC. Refuser l'invite : l'installation se termine quand même, et la commande manuelle de §3 crée la règle | |
 | 4.6 | Profil réseau | Paramètres > Réseau et Internet > réseau connecté ; ou `Get-NetConnectionProfile` | `NetworkCategory : Private` (ou `DomainAuthenticated`). En profil Public, vérifier que les machines ne se trouvent pas, puis repasser en Privé | |
-| 4.7 | Désinstaller | Paramètres > Applications > Share My Glue > Désinstaller, **avec** la case « supprimer les données de l'application » cochée | Pas d'UAC ; `%LOCALAPPDATA%\Share My Glue\` disparaît ; la valeur de démarrage automatique est retirée (`Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name ShareMyGlue` répond que la propriété n'existe pas) ; `%LOCALAPPDATA%\ShareMyGlue\` (identité, `config.toml`, journal du groupe) est **intact** ; une réinstallation retrouve le groupe sans nouvel appairage | |
+| 4.7 | Désinstaller | Paramètres > Applications > Hyphen > Désinstaller, **avec** la case « supprimer les données de l'application » cochée | Pas d'UAC ; `%LOCALAPPDATA%\Hyphen\` disparaît ; la valeur de démarrage automatique est retirée (`Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` répond que la propriété n'existe pas) ; `%LOCALAPPDATA%\HyphenData\` (identité, `config.toml`, journal du groupe) est **intact** ; une réinstallation retrouve le groupe sans nouvel appairage | |
 
 ## 5. Application installée, un PC (à chaque version)
 
 | # | Essai | Comment | Résultat attendu | OK / remarque |
 |---|---|---|---|---|
-| 5.1 | Source des toasts | Provoquer une notification (révocation de cette machine depuis une autre, collage impossible, nouvelle machine dans le groupe) | Le toast est titré « Share My Glue », avec son icône ; il apparaît sous « Share My Glue » dans Paramètres > Système > Notifications | |
-| 5.2 | Démarrage automatique | Laisser « Lancer Share My Glue à l'ouverture de session » coché ; redémarrer ; puis `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name ShareMyGlue` | L'icône est dans la zone de notification après l'ouverture de session, sans fenêtre ; la valeur vaut `"C:\Users\<utilisateur>\AppData\Local\Share My Glue\smg-app.exe" --demarrage` (et non plus un chemin `target\debug`) | |
-| 5.3 | Désactiver le démarrage automatique | Décocher la case, enregistrer, relancer la commande de 5.2 | La valeur `ShareMyGlue` n'existe plus | |
-| 5.4 | Ressources au repos | Fenêtre fermée, laisser l'application 10 min sans copier. Gestionnaire des tâches (onglet Détails, colonnes « Mémoire (jeu de travail privé) » et « Processeur »), ou : `Get-Process smg-app, msedgewebview2 -ErrorAction SilentlyContinue \| Select Name, Id, @{n='Privé (Mo)';e={[math]::Round($_.PrivateMemorySize64/1MB,1)}}, CPU` (lancer deux fois à une minute d'intervalle) | `smg-app` < 50 Mo privés ; la colonne `CPU` (secondes cumulées) ne bouge presque pas entre les deux mesures (processeur ≈ 0 %) | |
-| 5.5 | WebView à la demande | Ouvrir les Réglages, puis fermer la fenêtre ; relancer la commande de 5.4 dans les 30 s | Les processus `msedgewebview2` de Share My Glue (ceux dont le dossier de données est `ShareMyGlue\webview`) disparaissent en moins de 30 s | |
-| 5.6 | Clé de stratégie HKLM | En administrateur : `reg add HKLM\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_DWORD /d 1 /f` ; relancer l'application ; ouvrir « À propos » et les Réglages. Puis `reg delete HKLM\Software\Policies\ShareMyGlue /v DisableUpdates /f` | « À propos » : « Mises à jour automatiques désactivées par la stratégie de l'organisation (Intune / GPO). » ; la case « Installer les mises à jour automatiquement » est grisée ; le journal indique `update check skipped`. Après suppression et relance : le texte revient à l'état normal | |
-| 5.7 | Clé de stratégie HKCU | La clé `HKCU\Software\Policies` n'est pas modifiable par un compte standard (en production, le service informatique la déploie) : dans PowerShell administrateur ouvert **avec le compte de l'utilisateur**, `reg add HKCU\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_DWORD /d 1 /f` ; relancer ; « À propos ». Puis `reg delete HKCU\Software\Policies\ShareMyGlue /v DisableUpdates /f` | Même effet qu'en 5.6 | |
-| 5.8 | Valeur de stratégie non prise en compte | Même console qu'en 5.7 : `reg add HKCU\Software\Policies\ShareMyGlue /v DisableUpdates /t REG_SZ /d 1 /f` (texte, pas DWORD), relancer, puis la supprimer | Aucun effet : seule la valeur DWORD `1` désactive | |
-| 5.9 | Rappel Deskflow | Avec Deskflow installé et son partage du presse-papiers activé, lancer l'application | Un toast de rappel apparaît **une fois**, environ 30 s après le démarrage ; il ne revient pas au lancement suivant. Après avoir désactivé le partage du presse-papiers dans Deskflow (et remis `deskflow_reminder_shown = false` dans `config.toml`, application arrêtée), il n'apparaît pas. S'il ne se déclenche jamais, noter les noms de clés du fichier INI de la version de Deskflow installée (à reporter dans `ini_hints`, `crates/smg-app/src/deskflow.rs`) | |
+| 5.1 | Source des toasts | Provoquer une notification (révocation de cette machine depuis une autre, collage impossible, nouvelle machine dans le groupe) | Le toast est titré « Hyphen », avec son icône ; il apparaît sous « Hyphen » dans Paramètres > Système > Notifications | |
+| 5.2 | Démarrage automatique | Laisser « Lancer Hyphen à l'ouverture de session » coché ; redémarrer ; puis `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` | L'icône est dans la zone de notification après l'ouverture de session, sans fenêtre ; la valeur vaut `"C:\Users\<utilisateur>\AppData\Local\Hyphen\hyphen-app.exe" --demarrage` (et non plus un chemin `target\debug`) | |
+| 5.3 | Désactiver le démarrage automatique | Décocher la case, enregistrer, relancer la commande de 5.2 | La valeur `Hyphen` n'existe plus | |
+| 5.4 | Ressources au repos | Fenêtre fermée, laisser l'application 10 min sans copier. Gestionnaire des tâches (onglet Détails, colonnes « Mémoire (jeu de travail privé) » et « Processeur »), ou : `Get-Process hyphen-app, msedgewebview2 -ErrorAction SilentlyContinue \| Select Name, Id, @{n='Privé (Mo)';e={[math]::Round($_.PrivateMemorySize64/1MB,1)}}, CPU` (lancer deux fois à une minute d'intervalle) | `hyphen-app` < 50 Mo privés ; la colonne `CPU` (secondes cumulées) ne bouge presque pas entre les deux mesures (processeur ≈ 0 %) | |
+| 5.5 | WebView à la demande | Ouvrir les Réglages, puis fermer la fenêtre ; relancer la commande de 5.4 dans les 30 s | Les processus `msedgewebview2` de Hyphen (ceux dont le dossier de données est `HyphenData\webview`) disparaissent en moins de 30 s | |
+| 5.6 | Clé de stratégie HKLM | En administrateur : `reg add HKLM\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f` ; relancer l'application ; ouvrir « À propos » et les Réglages. Puis `reg delete HKLM\Software\Policies\Hyphen /v DisableUpdates /f` | « À propos » : « Mises à jour automatiques désactivées par la stratégie de l'organisation (Intune / GPO). » ; la case « Installer les mises à jour automatiquement » est grisée ; le journal indique `update check skipped`. Après suppression et relance : le texte revient à l'état normal | |
+| 5.7 | Clé de stratégie HKCU | La clé `HKCU\Software\Policies` n'est pas modifiable par un compte standard (en production, le service informatique la déploie) : dans PowerShell administrateur ouvert **avec le compte de l'utilisateur**, `reg add HKCU\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f` ; relancer ; « À propos ». Puis `reg delete HKCU\Software\Policies\Hyphen /v DisableUpdates /f` | Même effet qu'en 5.6 | |
+| 5.8 | Valeur de stratégie non prise en compte | Même console qu'en 5.7 : `reg add HKCU\Software\Policies\Hyphen /v DisableUpdates /t REG_SZ /d 1 /f` (texte, pas DWORD), relancer, puis la supprimer | Aucun effet : seule la valeur DWORD `1` désactive | |
+| 5.9 | Rappel Deskflow | Avec Deskflow installé et son partage du presse-papiers activé, lancer l'application | Un toast de rappel apparaît **une fois**, environ 30 s après le démarrage ; il ne revient pas au lancement suivant. Après avoir désactivé le partage du presse-papiers dans Deskflow (et remis `deskflow_reminder_shown = false` dans `config.toml`, application arrêtée), il n'apparaît pas. S'il ne se déclenche jamais, noter les noms de clés du fichier INI de la version de Deskflow installée (à reporter dans `ini_hints`, `crates/hyphen-app/src/deskflow.rs`) | |
 
 ## 6. Deux PC installés (à chaque version)
 
@@ -177,7 +177,7 @@ Faire chaque ligne en mode différé **et** en mode immédiat, sauf indication c
 
 | # | Essai | Résultat attendu | OK / remarque |
 |---|---|---|---|
-| 6.2.1 | Mode différé : copier un fichier sur A ; sur B, ouvrir Win+V, ou faire un clic droit dans un dossier, **sans coller** | Aucun téléchargement : `%LOCALAPPDATA%\ShareMyGlue\recus\` ne contient pas la copie ; avec `smg --verbose` à la place de l'application sur B, aucune ligne « render » | |
+| 6.2.1 | Mode différé : copier un fichier sur A ; sur B, ouvrir Win+V, ou faire un clic droit dans un dossier, **sans coller** | Aucun téléchargement : `%LOCALAPPDATA%\HyphenData\recus\` ne contient pas la copie ; avec `hyphen --verbose` à la place de l'application sur B, aucune ligne « render » | |
 | 6.2.2 | Copier un fichier sur A ; quitter l'application sur B sans avoir collé | Le presse-papiers de B est vide (pas de fichier « fantôme ») | |
 | 6.2.3 | Copier un fichier sur A ; puis copier autre chose sur A (ou éteindre A) ; coller sur B | Toast « Collage impossible : … » sur B en moins de 10 s | |
 | 6.2.4 | Copier un fichier de 50 Mio sur A, le coller sur B en filaire, puis en Wi-Fi | Fichier collé ; noter les deux temps de collage | |
@@ -218,7 +218,7 @@ Faire chaque ligne en mode différé **et** en mode immédiat, sauf indication c
 | 6.4.2 | Les trois états de l'icône : aucune machine connectée, actif, en pause | Icône grise ; verte ; ambre avec deux barres de pause. Info-bulle à chaque fois juste | |
 | 6.4.3 | « Mettre en pause » / « Reprendre » | Rien n'est partagé pendant la pause, dans les deux sens | |
 | 6.4.4 | Sous-menu « Machines connectées » | Chaque membre est listé « nom — connectée » ou « nom — non connectée », à jour quand B se connecte ou se déconnecte | |
-| 6.4.5 | Second lancement | Refusé avec le message « Share My Glue est déjà lancé sur cette machine… » | |
+| 6.4.5 | Second lancement | Refusé avec le message « Hyphen est déjà lancé sur cette machine… » | |
 | 6.4.6 | Changer le port dans les Réglages de B, enregistrer | L'application redémarre seule ; les machines se reconnectent | |
 | 6.4.7 | Notifications §6.7 : collage échoué (6.2.3) ; contenu trop gros (6.2.6) ; nouvelle machine dans le groupe (C rejoint) ; machine révoquée (révoquer C depuis A, page Machines) | Un toast à chaque fois, sur la ou les machines concernées : « Collage impossible : … », « Fichiers non partagés : … », « C a rejoint le groupe. » (sur toutes les machines), « C a été révoquée du groupe. » | |
 | 6.4.8 | Option « Prévenir quand un contenu est reçu d'une autre machine » cochée sur B ; copier sur A | Toast « Contenu reçu de A. » sur B ; option décochée : aucun toast | |
@@ -227,14 +227,14 @@ Faire chaque ligne en mode différé **et** en mode immédiat, sauf indication c
 | 6.4.11 | Trois PC : « Exiger un appairage direct » coché sur B ; A appaire C | Toast « C a rejoint le groupe via A. Partage désactivé : activez-le dans Machines si vous reconnaissez cette machine. » sur B ; C apparaît sur B avec le partage désactivé ; rien ne passe entre B et C tant que le partage n'est pas activé sur B (page Machines) | |
 | 6.4.12 | Réglages : taille maximale des fichiers abaissée à 1 Mio sur B ; copier un fichier de 5 Mio sur A | B refuse : « Contenu reçu non accepté : taille maximale réglée dépassée. » | |
 | 6.4.13 | Appairage : sur A « Ajouter une machine… » ; sur B « Rejoindre un groupe… », A dans la liste des machines détectées, puis (après « Quitter le groupe » sur B) la même chose en saisissant l'adresse IP de A | A apparaît dans la liste de B ; les deux appairages réussissent ; « B a rejoint le groupe. » sur A ; un code expiré (après 2 min) est refusé | |
-| 6.4.14 | « Nouvelle identité » sur B (Machines > Avancé), confirmer | Confirmation demandée ; « Nouvelle identité créée : Share My Glue redémarre. » ; l'application redémarre seule, hors de tout groupe (fenêtre « Rejoindre un groupe ») ; A ne reconnaît plus B (B absent ou non connecté sur A, aucune copie ne passe) ; un nouvel appairage refonctionne. Les anciens fichiers `identity.*.corrupt-…` restent dans `%LOCALAPPDATA%\ShareMyGlue` | |
-| 6.4.15 | Renommer une machine hors groupe : sur B hors groupe, Réglages > « Nom de la machine », enregistrer ; puis dans un groupe, essayer de renommer | Hors groupe : « Le nouveau nom sera utilisé après le redémarrage de Share My Glue (automatique). », l'application redémarre seule, et A voit le nouveau nom dans la liste des machines détectées (« Rejoindre un groupe… ») puis, après l'appairage, dans son menu et ses toasts. Dans un groupe : le champ est grisé ou le refus « Quittez le groupe pour renommer cette machine. » s'affiche | |
+| 6.4.14 | « Nouvelle identité » sur B (Machines > Avancé), confirmer | Confirmation demandée ; « Nouvelle identité créée : Hyphen redémarre. » ; l'application redémarre seule, hors de tout groupe (fenêtre « Rejoindre un groupe ») ; A ne reconnaît plus B (B absent ou non connecté sur A, aucune copie ne passe) ; un nouvel appairage refonctionne. Les anciens fichiers `identity.*.corrupt-…` restent dans `%LOCALAPPDATA%\HyphenData` | |
+| 6.4.15 | Renommer une machine hors groupe : sur B hors groupe, Réglages > « Nom de la machine », enregistrer ; puis dans un groupe, essayer de renommer | Hors groupe : « Le nouveau nom sera utilisé après le redémarrage de Hyphen (automatique). », l'application redémarre seule, et A voit le nouveau nom dans la liste des machines détectées (« Rejoindre un groupe… ») puis, après l'appairage, dans son menu et ses toasts. Dans un groupe : le champ est grisé ou le refus « Quittez le groupe pour renommer cette machine. » s'affiche | |
 
 ### 6.5 Deskflow
 
 | # | Essai | Résultat attendu | OK / remarque |
 |---|---|---|---|
-| 6.5.1 | Dérouler [`deskflow.md`](deskflow.md) sur deux PC : Deskflow installé depuis une source officielle (vérifier l'identifiant `winget` et l'éditeur avant de le recommander), serveur et clients, TLS activé, partage du presse-papiers de Deskflow désactivé | Clavier et souris passent d'un PC à l'autre ; le presse-papiers passe par Share My Glue seulement (une copie n'arrive qu'une fois) ; la liste de trois points de la page « À propos » correspond au guide | |
+| 6.5.1 | Dérouler [`deskflow.md`](deskflow.md) sur deux PC : Deskflow installé depuis une source officielle (vérifier l'identifiant `winget` et l'éditeur avant de le recommander), serveur et clients, TLS activé, partage du presse-papiers de Deskflow désactivé | Clavier et souris passent d'un PC à l'autre ; le presse-papiers passe par Hyphen seulement (une copie n'arrive qu'une fois) ; la liste de trois points de la page « À propos » correspond au guide | |
 | 6.5.2 | Le rappel Deskflow : voir 5.9 | Voir 5.9 | |
 
 ## 7. Avant la première publication (PC de publication)
@@ -244,18 +244,18 @@ Les étapes 1 à 6 de [`publication.md`](publication.md), dans l'ordre.
 | # | Étape | Résultat attendu | OK / remarque |
 |---|---|---|---|
 | 7.1 | Clé de mise à jour (`cargo tauri signer generate`) | Clé privée et mot de passe sauvegardés hors ligne ; seule la clé publique sort du PC de publication ; rien dans le dépôt (`git status` propre) | |
-| 7.2 | Hôte HTTPS choisi (§12) | `https://<hôte>/smg/latest.json` répond | |
+| 7.2 | Hôte HTTPS choisi (§12) | `https://<hôte>/hyphen/latest.json` répond | |
 | 7.3 | Certificat de signature de code (OV/EV ou Azure Trusted Signing) et `release.conf.json` local, non versionné | `git status` ne montre pas `release.conf.json` | |
 | 7.4 | Compilation de publication, `signtool verify /pa /v` sur l'installeur, téléversement, puis essai depuis une version précédente installée | Signature Authenticode valide ; 60 s après le démarrage de l'ancienne version : « Mise à jour x.y.z prête. », puis « Installer la mise à jour x.y.z » ; après le clic, l'installeur passif tourne et l'application redémarre dans la nouvelle version (« À propos ») | |
 | 7.5 | Stratégie Intune / GPO | Voir 5.6 sur un poste géré | |
 | 7.6 | Refus de bout en bout : installeur signé avec une clé jetable ; puis `DisableUpdates` = 1 | Journal : `update download refused` avec `kind="signature"`, rien d'installé ; avec la stratégie : `update check skipped`, aucune requête au serveur | |
-| 7.7 | Échec de l'installation d'une mise à jour : sur l'adresse de test, publier un `latest.json` dont l'« installeur » est un fichier qui n'est pas un exécutable valide, signé avec la **vraie** clé de mise à jour (`cargo tauri signer sign`), pour que la vérification passe et que le lancement échoue ; sur une version installée, cliquer « Installer la mise à jour x.y.z » | Boîte « La mise à jour n'a pas pu être installée. Share My Glue redémarre dans sa version actuelle. » ; l'application redémarre dans la même version (« À propos ») ; le journal contient `update install failed`. Remettre ensuite le vrai `latest.json` | |
+| 7.7 | Échec de l'installation d'une mise à jour : sur l'adresse de test, publier un `latest.json` dont l'« installeur » est un fichier qui n'est pas un exécutable valide, signé avec la **vraie** clé de mise à jour (`cargo tauri signer sign`), pour que la vérification passe et que le lancement échoue ; sur une version installée, cliquer « Installer la mise à jour x.y.z » | Boîte « La mise à jour n'a pas pu être installée. Hyphen redémarre dans sa version actuelle. » ; l'application redémarre dans la même version (« À propos ») ; le journal contient `update install failed`. Remettre ensuite le vrai `latest.json` | |
 
 ## 8. Avant un déploiement sur postes gérés (M11)
 
 | # | Essai | Résultat attendu | OK / remarque |
 |---|---|---|---|
-| 8.1 | Présenter Share My Glue au service informatique et sécurité : copier des données entre machines peut contourner une politique DLP ou de classification. Revoir ensemble le mode « Texte seul », la stratégie `DisableUpdates`, la règle de pare-feu (Privé et Domaine, sous-réseau local) et l'emplacement des données | Accord écrit de l'IT, avec les réglages imposés (par exemple « Texte seul ») ; sans accord, pas de déploiement | |
+| 8.1 | Présenter Hyphen au service informatique et sécurité : copier des données entre machines peut contourner une politique DLP ou de classification. Revoir ensemble le mode « Texte seul », la stratégie `DisableUpdates`, la règle de pare-feu (Privé et Domaine, sous-réseau local) et l'emplacement des données | Accord écrit de l'IT, avec les réglages imposés (par exemple « Texte seul ») ; sans accord, pas de déploiement | |
 
 ## 9. Facultatif : fuzzing (nightly)
 

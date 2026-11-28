@@ -6,10 +6,10 @@ use std::time::Instant;
 
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
-use smg_core::config::Config;
-use smg_core::identity::DeviceId;
-use smg_core::sync::{SyncConfig, SyncEngine, SyncInput};
-use smg_proto::v1::{envelope::Body, Envelope};
+use hyphen_core::config::Config;
+use hyphen_core::identity::DeviceId;
+use hyphen_core::sync::{SyncConfig, SyncEngine, SyncInput};
+use hyphen_proto::v1::{envelope::Body, Envelope};
 
 /// One runtime for the whole run (building one per input would dominate).
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -24,7 +24,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 fuzz_target!(|data: &[u8]| {
     // Framing: the announced length is checked before anything is allocated.
     let mut framed = data;
-    let _ = runtime().block_on(smg_proto::read_frame(&mut framed));
+    let _ = runtime().block_on(hyphen_proto::read_frame(&mut framed));
 
     let Ok(env) = Envelope::decode(data) else {
         return;

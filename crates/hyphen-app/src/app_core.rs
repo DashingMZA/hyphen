@@ -1,0 +1,345 @@
+//! The node as the application drives it: start-up from the data folder, a status
+//! snapshot for the tray, pause toggling, the settings, machines and pairing views
+//! and actions of the window, and shutdown. Free of any UI library.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use hyphen_core::clipboard::Clipboard;
+use hyphen_core::config::Config;
+use hyphen_core::identity::DeviceId;
+use hyphen_core::membership::{Membership, MembershipError};
+use hyphen_core::node::{MemberStatus, Node, NodeError, NodeHandle, NodeOptions};
+use hyphen_core::pairing::CODE_TTL;
+use hyphen_core::store::Protector;
+use tokio::sync::Mutex;
+
+use crate::messages::{
+    describe_error, BAD_ADDRESS, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME, RESTART_FOR_PORT,
+    UNKNOWN_HOST, UNKNOWN_MACHINE,
+};
+use crate::settings::{
+    apply_form, display_name, member_views, parse_address, settings_view, spaced_code, FieldError,
+    JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm, SettingsView,
+};
+
+#[derive(Clone)]
+pub struct AppOptions {
+    pub data_dir: PathBuf,
+    pub mdns: bool,
+    pub protector: Arc<dyn Protector>,
+    pub clipboard: Arc<dyn Clipboard>,
+    /// `0.0.0.0` in the application; `127.0.0.1` in tests.
+    pub bind_ip: IpAddr,
+    /// Tests: `Some(0)` for an ephemeral port; `None` = `config.port`.
+    pub port_override: Option<u16>,
+}
+
+/// What the tray shows.
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub paused: bool,
+    /// Other members with an established connection.
+    pub connected: usize,
+    pub in_group: bool,
+    /// Active members, ourselves included.
+    pub members: Vec<MemberStatus>,
+}
+
+struct Shared {
+    node: NodeHandle,
+    data_dir: PathBuf,
+    /// Held across a pause toggle (read, then set) so two toggles never interleave.
+    toggling: Mutex<()>,
+    /// `config.port` at start: a different saved port waits for a restart.
+    start_port: u16,
+}
+
+/// Cheap to clone (one `Arc` inside).
+#[derive(Clone)]
+pub struct AppCore {
+    shared: Arc<Shared>,
+}
+
+impl AppCore {
+    /// `Config::load(data_dir)`, bind (`bind_ip`, `port_override` or `config.port`),
+    /// `Node::start`.
+    pub async fn start(opts: AppOptions) -> Result<AppCore, NodeError> {
+        let AppOptions {
+            data_dir,
+            mdns,
+            protector,
+            clipboard,
+            bind_ip,
+            port_override,
+        } = opts;
+        let config = Config::load(&data_dir);
+        let bind = SocketAddr::new(bind_ip, port_override.unwrap_or(config.port));
+        let start_port = config.port;
+        let node = Node::start(NodeOptions {
+            data_dir: data_dir.clone(),
+            config,
+            bind,
+            mdns,
+            protector,
+            clipboard,
+        })
+        .await?;
+        tracing::info!(addr = %node.local_addr(), "application core started");
+        Ok(AppCore {
+            shared: Arc::new(Shared {
+                node,
+                data_dir,
+                toggling: Mutex::new(()),
+                start_port,
+            }),
+        })
+    }
+
+    pub fn node(&self) -> &NodeHandle {
+        &self.shared.node
+    }
+
+    pub async fn status(&self) -> Status {
+        let paused = self.shared.node.is_paused().await;
+        let members = self.shared.node.members().await;
+        let connected = members.iter().filter(|m| !m.is_self && m.connected).count();
+        let in_group = self.in_group_with(&members).await;
+        Status {
+            paused,
+            connected,
+            in_group,
+            members,
+        }
+    }
+
+    /// Other active members decide; otherwise a stored log (alone after every other
+    /// member was revoked, or a group just created) says so, read off the async
+    /// workers.
+    async fn in_group_with(&self, members: &[MemberStatus]) -> bool {
+        members.len() > 1 || {
+            let dir = self.shared.data_dir.clone();
+            tokio::task::spawn_blocking(move || Membership::is_stored(&dir))
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "membership check failed");
+                    false
+                })
+        }
+    }
+
+    async fn in_group(&self) -> bool {
+        let members = self.shared.node.members().await;
+        self.in_group_with(&members).await
+    }
+
+    /// Returns the new paused state (the node's, never a copy of it).
+    pub async fn toggle_pause(&self) -> bool {
+        let _toggling = self.shared.toggling.lock().await;
+        let new = !self.shared.node.is_paused().await;
+        self.shared.node.set_paused(new).await;
+        new
+    }
+
+    pub async fn settings(&self, updates_locked: bool) -> SettingsView {
+        let config = self.shared.node.config().await;
+        settings_view(&config, self.in_group().await, updates_locked)
+    }
+
+    /// Validates the whole form, then saves and applies it. A port or name change
+    /// sets `restart` (the shell then restarts the application).
+    pub async fn save_settings(&self, form: SettingsForm) -> SaveResult {
+        let current = self.shared.node.config().await;
+        let in_group = self.in_group().await;
+        let new = match apply_form(&current, form, in_group) {
+            Ok(new) => new,
+            Err(errors) => {
+                return SaveResult {
+                    errors,
+                    restart: false,
+                    message: None,
+                }
+            }
+        };
+        let port = new.port;
+        match self.shared.node.apply_config(new).await {
+            Ok(applied) => {
+                let restart = applied.restart_required;
+                let message = restart.then(|| {
+                    if port != self.shared.start_port {
+                        RESTART_FOR_PORT
+                    } else {
+                        RESTART_FOR_NAME
+                    }
+                    .to_string()
+                });
+                SaveResult {
+                    errors: Vec::new(),
+                    restart,
+                    message,
+                }
+            }
+            // Joined a group since the form was checked.
+            Err(NodeError::Membership(MembershipError::AlreadyInGroup)) => SaveResult {
+                errors: vec![FieldError {
+                    field: "deviceName",
+                    message: RENAME_IN_GROUP.to_string(),
+                }],
+                restart: false,
+                message: None,
+            },
+            Err(e) => {
+                tracing::warn!("settings not saved");
+                let message = if e.is_config_unreadable() {
+                    describe_error(&e)
+                } else {
+                    format!("Réglages non enregistrés. {}", describe_error(&e))
+                };
+                SaveResult {
+                    errors: Vec::new(),
+                    restart: false,
+                    message: Some(message),
+                }
+            }
+        }
+    }
+
+    pub async fn member_views(&self) -> Vec<MemberView> {
+        let members = self.shared.node.members().await;
+        let config = self.shared.node.config().await;
+        member_views(&members, &config)
+    }
+
+    /// `id_hex`: another member's hex id, as `member_views` gives it.
+    pub async fn set_sharing(&self, id_hex: &str, enabled: bool) -> Result<(), String> {
+        let id = member_id(id_hex)?;
+        self.shared
+            .node
+            .set_peer_sharing(id, enabled)
+            .await
+            .map_err(|e| describe_member_error(&e))
+    }
+
+    pub async fn revoke(&self, id_hex: &str) -> Result<(), String> {
+        let id = member_id(id_hex)?;
+        self.shared
+            .node
+            .revoke(id)
+            .await
+            .map_err(|e| describe_member_error(&e))
+    }
+
+    /// Opens a fresh pairing window (creating the group if there is none).
+    pub async fn open_pairing(&self) -> Result<PairingView, String> {
+        let code = self
+            .shared
+            .node
+            .open_pairing()
+            .await
+            .map_err(|e| describe_error(&e))?;
+        Ok(PairingView {
+            code: spaced_code(code.as_str()),
+            expires_in_secs: CODE_TTL.as_secs(),
+        })
+    }
+
+    /// The node's `discovered()` list; `index` is the position in it (a machine
+    /// without any address is left out).
+    pub async fn nearby(&self) -> Vec<NearbyView> {
+        self.shared
+            .node
+            .discovered()
+            .await
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, peer)| {
+                let addr = preferred(&peer.addrs)?;
+                Some(NearbyView {
+                    index,
+                    id: peer.id.to_hex(),
+                    name: display_name(&peer.name, &peer.id.short()),
+                    addr: addr.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    /// Joins the group of `target` with `code` (six digits, spaces allowed).
+    pub async fn join(&self, target: JoinTarget, code: &str) -> Result<(), String> {
+        let addr = match target {
+            // The list may have changed since it was shown: the machine at `index`
+            // must still be the one chosen.
+            JoinTarget::Nearby { index, id } => {
+                let peers = self.shared.node.discovered().await;
+                peers
+                    .get(index)
+                    .filter(|p| p.id.to_hex().eq_ignore_ascii_case(id.trim()))
+                    .and_then(|p| preferred(&p.addrs))
+                    .ok_or_else(|| NEARBY_GONE.to_string())?
+            }
+            JoinTarget::Address { text } => {
+                let (host, port) = parse_address(&text).map_err(|()| BAD_ADDRESS.to_string())?;
+                let resolved = tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(|e| {
+                        tracing::info!(kind = ?e.kind(), "join address not resolved");
+                        UNKNOWN_HOST.to_string()
+                    })?;
+                let addrs: Vec<SocketAddr> = resolved.collect();
+                preferred(&addrs).ok_or_else(|| UNKNOWN_HOST.to_string())?
+            }
+        };
+        self.shared
+            .node
+            .join(addr, code)
+            .await
+            .map_err(|e| describe_error(&e))
+    }
+
+    pub async fn leave_group(&self) -> Result<(), String> {
+        self.shared
+            .node
+            .leave_group()
+            .await
+            .map_err(|e| describe_error(&e))
+    }
+
+    /// A new identity on disk; the shell then restarts the application.
+    pub async fn reset_identity(&self) -> Result<(), String> {
+        self.shared
+            .node
+            .reset_identity()
+            .await
+            .map(|_| ())
+            .map_err(|e| describe_error(&e))
+    }
+
+    /// Stops the node and waits for it (bounded). Other clones then see a stopped
+    /// node (empty member list, refused commands).
+    pub async fn shutdown(&self) {
+        self.shared.node.clone().shutdown().await;
+    }
+}
+
+/// Another member's id sent by the window, or « Machine inconnue. ».
+fn member_id(id_hex: &str) -> Result<DeviceId, String> {
+    DeviceId::from_hex(id_hex.trim()).ok_or_else(|| UNKNOWN_MACHINE.to_string())
+}
+
+/// An action on another member: « not a member » is about that machine.
+fn describe_member_error(error: &NodeError) -> String {
+    match error {
+        NodeError::Membership(MembershipError::NotMember) => UNKNOWN_MACHINE.to_string(),
+        e => describe_error(e),
+    }
+}
+
+/// The address to dial: the first IPv4 one, else the first one.
+fn preferred(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+}
