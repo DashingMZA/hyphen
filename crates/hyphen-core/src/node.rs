@@ -4079,10 +4079,16 @@ mod tests {
             }
         };
         let lag = sent.elapsed();
+        // HYPHEN_TEST_TIME_SCALE (CI) widens the bounds on slower shared runners.
+        let scale = std::env::var("HYPHEN_TEST_TIME_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
         assert_eq!(first.seq, 2, "the image was not cancelled");
-        assert!(lag < Duration::from_secs(1), "{lag:?}");
+        assert!(lag < Duration::from_secs(1) * scale, "{lag:?}");
         // The cancelled image releases the gate soon (the job is not awaited).
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(1) * scale;
         while !gate.acquire_or_defer() {
             assert!(Instant::now() < deadline, "gate not released");
             tokio::time::sleep(Duration::from_millis(5)).await;

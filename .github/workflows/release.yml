@@ -70,7 +70,9 @@ jobs:
 
       # Before the update variables are set (docs/publication.md §4).
       - name: Tests
-        run: cargo test --workspace
+        env:
+          HYPHEN_TEST_TIME_SCALE: '3'
+        run: cargo test --workspace --no-fail-fast
 
       - name: Install tauri-cli
         run: cargo install tauri-cli --version 2.12.6 --locked

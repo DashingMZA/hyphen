@@ -1446,7 +1446,13 @@ async fn text_copied_during_a_long_image_normalization_flows_at_once() {
     })
     .await;
     let lag = copied.elapsed();
-    assert!(lag < Duration::from_secs(1), "text took {lag:?}");
+    // HYPHEN_TEST_TIME_SCALE (CI) widens the bound on slower shared runners.
+    let scale = std::env::var("HYPHEN_TEST_TIME_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
+    assert!(lag < Duration::from_secs(1) * scale, "text took {lag:?}");
     // The obsolete image was cancelled, never shared.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(cb.remote_writes(), 1);

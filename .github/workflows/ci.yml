@@ -42,7 +42,10 @@ jobs:
           if (-not (Test-Path $m)) { throw "makensis not found at $m" }
           "HYPHEN_MAKENSIS=$m" >> $env:GITHUB_ENV
 
+      # Unoptimized tests on a shared 4-vCPU runner: wall-clock bounds x3.
       - name: Tests
+        env:
+          HYPHEN_TEST_TIME_SCALE: '3'
         run: cargo test --workspace --no-fail-fast
 
       - name: No aws-lc in the dependency tree

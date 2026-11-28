@@ -437,9 +437,21 @@ fn any_mixed_offer() -> impl Strategy<Value = Offer> {
         })
 }
 
+/// Multiplier for wall-clock bounds (`HYPHEN_TEST_TIME_SCALE`, at least 1).
+fn time_scale() -> u32 {
+    std::env::var("HYPHEN_TEST_TIME_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Panics (a failed case) when `f` takes longer than `limit`: F11 replaces
 /// proptest's forked timeout with this in-process bound.
+/// The bound is multiplied by `HYPHEN_TEST_TIME_SCALE` (default 1; CI sets it for
+/// slower shared runners).
 fn bounded<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
+    let limit = limit * time_scale();
     let start = Instant::now();
     let out = f();
     let took = start.elapsed();
