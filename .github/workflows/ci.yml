@@ -43,7 +43,7 @@ jobs:
           "HYPHEN_MAKENSIS=$m" >> $env:GITHUB_ENV
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: No aws-lc in the dependency tree
         shell: bash

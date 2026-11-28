@@ -1044,12 +1044,19 @@ mod tests {
         // Cancelled while it runs (a large, very compressible image: little output,
         // so the per-row check is what stops it). The lag includes wiping the raw and
         // decoded buffers, slow unoptimized: the image stays moderate.
-        let big = RawImage::Dib(rgba_to_dibv5(&flat(2048)));
+        // Timings are relative to a full run on the same machine (shared CI runners
+        // are several times slower than a desktop): cancelled at a quarter of a full
+        // run, it must stop well before the run would have ended.
+        let big_dib = rgba_to_dibv5(&flat(2048));
+        let started = std::time::Instant::now();
+        let _ = normalize(RawImage::Dib(big_dib.clone()), MAX_INLINE_BYTES);
+        let full = started.elapsed();
+        let big = RawImage::Dib(big_dib);
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let setter = {
             let flag = flag.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(full / 4);
                 flag.store(true, Ordering::SeqCst);
                 std::time::Instant::now()
             })
@@ -1057,9 +1064,9 @@ mod tests {
         let result = normalize_cancellable(big, MAX_INLINE_BYTES, &flag);
         let stopped = std::time::Instant::now();
         let set_at = setter.join().unwrap();
-        assert_eq!(result, Err(ImageError::Cancelled));
+        assert_eq!(result, Err(ImageError::Cancelled), "full run {full:?}");
         let lag = stopped.saturating_duration_since(set_at);
-        assert!(lag < std::time::Duration::from_millis(300), "{lag:?}");
+        assert!(lag < full / 2, "lag {lag:?}, full run {full:?}");
     }
 
     #[test]
