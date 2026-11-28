@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: fmt, clippy, tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Makes tests/conf.rs::firewall_hook_strings_compile_and_run mandatory (not skipped).
+      - name: Locate NSIS
+        shell: pwsh
+        run: |
+          $m = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path $m)) { choco install nsis -y --no-progress }
+          if (-not (Test-Path $m)) { throw "makensis not found at $m" }
+          "HYPHEN_MAKENSIS=$m" >> $env:GITHUB_ENV
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: No aws-lc in the dependency tree
+        shell: bash
+        run: |
+          cargo tree -e normal,build > "$RUNNER_TEMP/tree.txt"
+          if grep -n aws-lc "$RUNNER_TEMP/tree.txt"; then echo "aws-lc found"; exit 1; fi
+          echo "aws-lc: 0"

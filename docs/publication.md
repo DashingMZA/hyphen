@@ -1,7 +1,7 @@
 # Publier une version de Hyphen
 
-Ce guide décrit les étapes **humaines** de la publication (spécification §12) : rien
-ici n'est automatisé ni stocké dans le dépôt. Aucune clé, aucun certificat, aucun mot
+Ce guide décrit la publication automatique par GitHub Actions (§0), puis les étapes
+de la publication faite à la main depuis un PC (spécification §12). Aucune clé, aucun certificat, aucun mot
 de passe ne doit jamais être ajouté au dépôt (`.gitignore` exclut `*.key` et
 `release.conf.json`).
 
@@ -22,6 +22,57 @@ Principe des mises à jour :
 - décocher « Installer les mises à jour automatiquement » retire aussi une mise à jour
   déjà proposée ; la clé de registre `DisableUpdates` (étape 5) coupe tout, y compris
   l'installation d'une mise à jour déjà proposée.
+
+## 0. Publication automatique (GitHub Actions)
+
+Deux workflows sont fournis dans `.github/workflows/` :
+
+- **`ci.yml`** : à chaque push sur `main` ou `dev` et à chaque pull request, sur
+  Windows, il vérifie le formatage, lance clippy (`-D warnings`) et `cargo test --workspace`,
+  avec NSIS obligatoire pour le test du crochet de pare-feu, puis vérifie qu'aws-lc
+  n'est pas dans l'arbre des dépendances.
+- **`release.yml`** : au push d'un tag `v<version>` (la version de
+  `crates/hyphen-app/Cargo.toml`, sinon le workflow s'arrête), il lance les tests, puis
+  construit l'installeur signé pour les mises à jour avec l'adresse
+  `https://github.com/<dépôt>/releases/latest/download/latest.json`. Il crée ensuite une
+  Release GitHub qui contient l'installeur, son `.sig` et `latest.json`. La Release est
+  créée en brouillon puis publiée en dernier, pour que `latest.json` ne change qu'une fois
+  tous les fichiers en place. Un tag avec un tiret (`v0.2.0-beta`) donne une pré-version,
+  que les applications installées ignorent.
+
+Publier une version :
+
+```powershell
+# 1. Monter la version dans crates/hyphen-app/Cargo.toml, commiter, pousser sur main
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+Réglages du dépôt GitHub utilisés :
+
+| Nom | Type | Contenu |
+|---|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY` | secret | contenu de `hyphen-updater.key` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret | son mot de passe |
+| `UPDATER_PUBKEY` | variable | contenu de `hyphen-updater.key.pub` |
+| `RELEASE_REPO` | variable, facultative | `propriétaire/nom` d'un dépôt **public** qui héberge les Releases |
+| `RELEASE_TOKEN` | secret, requis avec `RELEASE_REPO` | jeton autorisé à créer des Releases dans ce dépôt (Contents : lecture et écriture) |
+
+**Le dépôt doit être public** pour que les applications installées téléchargent
+`latest.json` et l'installeur sans identifiants. Le workflow refuse de publier depuis un
+dépôt privé sans `RELEASE_REPO`. Si le dépôt du code reste privé, créer un dépôt public
+**avec au moins un commit** (cocher « Add a README » : un dépôt vide ne peut pas porter
+de tag), par exemple `hyphen-releases`, puis définir `RELEASE_REPO` et `RELEASE_TOKEN` :
+les Releases y sont publiées et l'adresse compilée le désigne.
+
+Autres règles : le tag doit désigner un commit de `main` ; seule la ligne de versions la
+plus récente est publiée, car chaque Release publiée devient « latest » ; une relance
+après un échec réutilise la Release existante.
+Attention : l'adresse est compilée dans l'application. Changer de dépôt après une
+première diffusion oblige à réinstaller à la main les copies déjà installées.
+
+Les Releases produites par la CI ne portent **pas de signature Authenticode** (voir
+§3) : SmartScreen affiche « Éditeur inconnu » au premier lancement de l'installeur.
 
 ## 1. Clé de mise à jour
 

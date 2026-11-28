@@ -165,23 +165,35 @@ fn installer_adds_a_narrow_firewall_rule_once() {
     );
 }
 
-/// Compiles windows/hook-test.nsi with the NSIS that `cargo tauri build` downloads
-/// and runs it: the expanded strings must be exactly the intended commands, and the
-/// check must report "absent" (1) for a program path no rule names. Skipped when
-/// NSIS is not installed (CI without a prior tauri build).
+/// Compiles windows/hook-test.nsi with NSIS (the system copy in CI, else the one
+/// `cargo tauri build` downloads) and runs it: the expanded strings must be exactly the intended commands, and the
+/// check must report "absent" (1) for a program path no rule names.
+/// `HYPHEN_MAKENSIS` (set in CI) names the makensis to use and makes it mandatory;
+/// without it the test uses the tauri-downloaded NSIS, and is skipped if absent.
 #[test]
 fn firewall_hook_strings_compile_and_run() {
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-        return;
+    let makensis = if let Some(forced) = std::env::var_os("HYPHEN_MAKENSIS") {
+        let path = std::path::PathBuf::from(forced);
+        assert!(
+            path.exists(),
+            "HYPHEN_MAKENSIS={} not found",
+            path.display()
+        );
+        path
+    } else {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let path = Path::new(&local)
+            .join("tauri")
+            .join("NSIS")
+            .join("makensis.exe");
+        if !path.exists() {
+            eprintln!("skipped: {} not found", path.display());
+            return;
+        }
+        path
     };
-    let makensis = Path::new(&local)
-        .join("tauri")
-        .join("NSIS")
-        .join("makensis.exe");
-    if !makensis.exists() {
-        eprintln!("skipped: {} not found", makensis.display());
-        return;
-    }
     let out = std::env::temp_dir().join(format!("hyphen-hook-test-{}", std::process::id()));
     std::fs::create_dir_all(&out).unwrap();
     let windows = Path::new(env!("CARGO_MANIFEST_DIR")).join("windows");

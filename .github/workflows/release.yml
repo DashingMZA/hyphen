@@ -1,0 +1,149 @@
+# Publishes a signed Hyphen release when a tag v<version> is pushed (docs/publication.md).
+# Repository settings used:
+#   secrets.TAURI_SIGNING_PRIVATE_KEY, secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD  (updater key)
+#   vars.UPDATER_PUBKEY        content of hyphen-updater.key.pub
+#   vars.RELEASE_REPO          optional: owner/name of a PUBLIC repository that hosts the
+#                              releases (installed apps download without credentials);
+#                              defaults to this repository
+#   secrets.RELEASE_TOKEN      required only with RELEASE_REPO: token allowed to create
+#                              releases there (contents: write)
+# Only the newest version line is released: each published release becomes "latest",
+# which is what installed apps follow.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      # Fail before a long build: the URL compiled into the app can never be fixed
+      # on installed copies, so it must point to a public repository.
+      - name: Preconditions
+        shell: pwsh
+        env:
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+        run: |
+          if ($env:RELEASE_REPO -eq $env:GITHUB_REPOSITORY -and $env:REPO_PRIVATE -eq 'true') {
+            throw "This repository is private: installed apps could not download updates. Make it public, or set the variable RELEASE_REPO (public repository) and the secret RELEASE_TOKEN (docs/publication.md §0)."
+          }
+          if ($env:RELEASE_REPO -ne $env:GITHUB_REPOSITORY -and $env:HAS_RELEASE_TOKEN -ne 'true') {
+            throw "RELEASE_REPO is set to $env:RELEASE_REPO but the secret RELEASE_TOKEN is missing."
+          }
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) { throw "Tag $env:GITHUB_REF_NAME is not on main." }
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $v = ($meta.packages | Where-Object name -eq 'hyphen-app').version
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match hyphen-app version $v" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+
+      - name: Locate NSIS
+        shell: pwsh
+        run: |
+          $m = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path $m)) { choco install nsis -y --no-progress }
+          if (-not (Test-Path $m)) { throw "makensis not found at $m" }
+          "HYPHEN_MAKENSIS=$m" >> $env:GITHUB_ENV
+
+      # Before the update variables are set (docs/publication.md §4).
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version 2.12.6 --locked
+
+      - name: Build the signed installer
+        shell: pwsh
+        env:
+          HYPHEN_UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+          HYPHEN_UPDATE_ENDPOINT: https://github.com/${{ env.RELEASE_REPO }}/releases/latest/download/latest.json
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:HYPHEN_UPDATER_PUBKEY) { throw "Repository variable UPDATER_PUBKEY is missing" }
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "Secret TAURI_SIGNING_PRIVATE_KEY is missing" }
+          $conf = @{
+            bundle  = @{ createUpdaterArtifacts = $true }
+            plugins = @{ updater = @{ pubkey = $env:HYPHEN_UPDATER_PUBKEY.Trim() } }
+          } | ConvertTo-Json -Depth 5
+          Set-Content -Path crates/hyphen-app/release.conf.json -Value $conf
+          Push-Location crates/hyphen-app
+          cargo tauri build --config release.conf.json
+          if ($LASTEXITCODE -ne 0) { throw "cargo tauri build failed" }
+          Pop-Location
+          Remove-Item crates/hyphen-app/release.conf.json
+
+      - name: Prepare assets and latest.json
+        shell: pwsh
+        run: |
+          $name = "Hyphen_${env:VERSION}_x64-setup.exe"
+          $src = Join-Path "target/release/bundle/nsis" $name
+          if (-not (Test-Path "$src.sig")) { throw "$src.sig not produced (updater signing failed?)" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $src "dist/$name"
+          Copy-Item "$src.sig" "dist/$name.sig"
+          $latest = [ordered]@{
+            version   = $env:VERSION
+            notes     = "Hyphen $env:VERSION"
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH':'mm':'ss'Z'", [cultureinfo]::InvariantCulture)
+            platforms = @{
+              'windows-x86_64' = [ordered]@{
+                signature = (Get-Content -Raw "dist/$name.sig").Trim()
+                url       = "https://github.com/$env:RELEASE_REPO/releases/download/$env:GITHUB_REF_NAME/$name"
+              }
+            }
+          }
+          $latest | ConvertTo-Json -Depth 5 | Set-Content -Path dist/latest.json
+          Get-ChildItem dist | Select-Object Name, Length
+
+      # Draft first, published last: /releases/latest/download/latest.json only moves
+      # once every asset is in place. Pre-release tags (v1.2.0-beta) are not "latest".
+      # A re-run after a failure reuses the existing release: installer and .sig are
+      # replaced first, latest.json last.
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ vars.RELEASE_REPO && secrets.RELEASE_TOKEN || github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $name = "Hyphen_${env:VERSION}_x64-setup.exe"
+          gh release view $tag --repo $env:RELEASE_REPO --json isDraft 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist/$name" "dist/$name.sig" --repo $env:RELEASE_REPO --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload (installer) failed" }
+            gh release upload $tag dist/latest.json --repo $env:RELEASE_REPO --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload (latest.json) failed" }
+          } else {
+            $ghArgs = @('release', 'create', $tag, "dist/$name", "dist/$name.sig", 'dist/latest.json',
+                        '--repo', $env:RELEASE_REPO, '--title', "Hyphen $env:VERSION", '--draft')
+            if ($env:RELEASE_REPO -eq $env:GITHUB_REPOSITORY) { $ghArgs += @('--verify-tag', '--generate-notes') }
+            else { $ghArgs += @('--notes', "Hyphen $env:VERSION") }
+            if ($tag.Contains('-')) { $ghArgs += '--prerelease' }
+            gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
+          gh release edit $tag --repo $env:RELEASE_REPO --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
