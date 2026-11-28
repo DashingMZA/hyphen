@@ -107,16 +107,24 @@ fn installer_adds_a_narrow_firewall_rule_once() {
         .to_string();
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(&hooks))
         .expect("hooks file");
-    let start = text
-        .find("!macro NSIS_HOOK_POSTINSTALL")
-        .expect("post-install hook");
-    let body = &text[start..];
-    let body = &body[..body.find("!macroend").expect("macro end")];
-    // Never prompts in silent (managed) installs, and only when no rule names this program.
-    assert!(body.contains("${IfNot} ${Silent}"), "{body}");
+    let define = |name: &str| -> String {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("!define {name} ")))
+            .unwrap_or_else(|| panic!("!define {name}"));
+        line.to_string()
+    };
+    let check = define("SMG_FW_CHECK");
+    let add = define("SMG_FW_ADD_ARGS");
+    // Backtick delimiters: NSIS has no doubled-quote escape, so '' would cut the string.
+    for line in [&check, &add] {
+        let value = line.splitn(3, ' ').nth(2).unwrap();
+        assert!(value.starts_with('`') && value.ends_with('`'), "{line}");
+        assert_eq!(value.matches('`').count(), 2, "{line}");
+    }
     assert!(
-        body.contains("Get-NetFirewallApplicationFilter -Program ''$INSTDIR\\smg-app.exe''"),
-        "{body}"
+        check.contains("Get-NetFirewallApplicationFilter -Program '$INSTDIR\\smg-app.exe'"),
+        "{check}"
     );
     // Same rule as docs/installation.md §3: this program, UDP, Private+Domain, local subnet.
     for part in [
@@ -128,11 +136,82 @@ fn installer_adds_a_narrow_firewall_rule_once() {
         "profile=private,domain",
         "remoteip=localsubnet",
     ] {
-        assert!(body.contains(part), "missing {part}: {body}");
+        assert!(add.contains(part), "missing {part}: {add}");
     }
     assert!(
-        !body.contains("profile=any") && !body.contains("public"),
+        !add.contains("profile=any") && !add.contains("public"),
+        "{add}"
+    );
+
+    let start = text
+        .find("!macro NSIS_HOOK_POSTINSTALL")
+        .expect("post-install hook");
+    let body = &text[start..];
+    let body = &body[..body.find("!macroend").expect("macro end")];
+    // Never prompts in silent (managed) installs, and only when no rule names this program.
+    assert!(body.contains("${IfNot} ${Silent}"), "{body}");
+    assert!(
+        body.contains("nsExec::ExecToStack `${SMG_FW_CHECK}`"),
         "{body}"
+    );
+    assert!(body.contains("${If} $0 != 0"), "{body}");
+    assert!(
+        body.contains(r#"ExecShellWait "runas" "$SYSDIR\netsh.exe" `${SMG_FW_ADD_ARGS}`"#),
+        "{body}"
+    );
+}
+
+/// Compiles windows/hook-test.nsi with the NSIS that `cargo tauri build` downloads
+/// and runs it: the expanded strings must be exactly the intended commands, and the
+/// check must report "absent" (1) for a program path no rule names. Skipped when
+/// NSIS is not installed (CI without a prior tauri build).
+#[test]
+fn firewall_hook_strings_compile_and_run() {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let makensis = Path::new(&local)
+        .join("tauri")
+        .join("NSIS")
+        .join("makensis.exe");
+    if !makensis.exists() {
+        eprintln!("skipped: {} not found", makensis.display());
+        return;
+    }
+    let out = std::env::temp_dir().join(format!("smg-hook-test-{}", std::process::id()));
+    std::fs::create_dir_all(&out).unwrap();
+    let windows = Path::new(env!("CARGO_MANIFEST_DIR")).join("windows");
+    let status = std::process::Command::new(&makensis)
+        .current_dir(&windows)
+        .arg("/V1")
+        .arg(format!("/DOUT={}", out.display()))
+        .arg("hook-test.nsi")
+        .status()
+        .unwrap();
+    assert!(status.success(), "makensis failed");
+    let instdir = r"C:\smg-no-such-dir\Share My Glue";
+    // NSIS reads /D= last and unquoted, even with spaces: pass it raw.
+    use std::os::windows::process::CommandExt;
+    let status = std::process::Command::new(out.join("hook-test.exe"))
+        .arg("/S")
+        .raw_arg(format!("/D={instdir}"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let report = std::fs::read_to_string(out.join("hook-test.txt")).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+    let program = format!(r"{instdir}\smg-app.exe");
+    assert!(
+        report.contains(&format!("-Program '{program}' -ErrorAction")),
+        "{report}"
+    );
+    assert!(report.contains("$_.Direction -eq 'Inbound'"), "{report}");
+    assert!(report.contains("EXIT=1\r\n"), "{report}");
+    assert!(
+        report.contains(&format!(
+            r#"ADD=advfirewall firewall add rule name="ShareMyGlue" dir=in action=allow protocol=UDP program="{program}" profile=private,domain remoteip=localsubnet"#
+        )),
+        "{report}"
     );
 }
 
