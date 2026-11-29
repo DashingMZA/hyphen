@@ -1742,6 +1742,41 @@ async fn a_failed_replacement_keeps_the_folder_still_on_the_clipboard() {
     eventually(Duration::from_secs(3), || async { !folder.exists() }).await;
 }
 
+/// C5 follow-up: the files of an offer whose write is still in flight when a newer
+/// offer is placed keep their folder (that write lands first; the newer one may
+/// fail); it goes once the newer write is reported done.
+#[tokio::test]
+async fn a_placement_keeps_the_folder_of_a_write_in_flight() {
+    let ((_a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    cb.hold_writes(true);
+    ca.copy_files(tree(src.path()));
+    // Downloaded, its write held in the worker.
+    eventually(Duration::from_secs(3), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    let recus = db.path().join("recus");
+    let folders: Vec<PathBuf> = std::fs::read_dir(&recus)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    let folder = folders[0].clone();
+
+    ca.copy_text("b");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let kept = folder.exists();
+    // Released before asserting: a held write would block the runtime's end.
+    cb.hold_writes(false);
+    assert!(kept, "the folder of the write in flight was purged");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("b")
+    })
+    .await;
+    eventually(Duration::from_secs(3), || async { !folder.exists() }).await;
+}
+
 #[tokio::test]
 async fn immediate_mode_downloads_at_reception() {
     let ((a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;

@@ -1345,8 +1345,8 @@ struct State {
     /// shared: what the clipboard actually holds. A placement's purge keeps its
     /// folder (the new offer's write may fail without touching the clipboard).
     on_clipboard: Option<OfferId>,
-    /// The placement whose purge kept `on_clipboard`'s folder, with that purge's
-    /// ticket: once its write is reported done, that folder is purged too (with
+    /// The placement whose purge kept `on_clipboard`'s and `last_placed`'s folders,
+    /// with that purge's ticket: once its write is reported done, they are purged (with
     /// the same ticket: nothing placed since is touched).
     purge_on_write: Option<(OfferId, u64)>,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
@@ -1974,15 +1974,15 @@ impl State {
             self.remote_replaced();
         }
         // A local copy shared: the clipboard no longer holds a received offer.
-        if effects
+        let broadcast = effects
             .iter()
-            .any(|e| matches!(e, SyncEffect::Broadcast(_)))
-        {
+            .any(|e| matches!(e, SyncEffect::Broadcast(_)));
+        if broadcast {
             self.on_clipboard = None;
             self.purge_on_write = None;
         }
         if let Some(keep) = self.purge_for(&effects) {
-            self.spawn_placement_purge(keep);
+            self.spawn_placement_purge(keep, !broadcast);
         }
         // `place_on_demand` checks the epoch was advanced for its placement (C5).
         let outer = std::mem::replace(&mut self.placement_epoch, replaced.then_some(epoch_before));
@@ -2159,24 +2159,30 @@ impl State {
         }
     }
 
-    /// The purge `purge_for` asked for (`keep`). A remote
-    /// placement also keeps the folder of the offer the clipboard actually holds
-    /// (`on_clipboard`) until the new offer's write is reported done: that write may
+    /// The purge `purge_for` asked for (`keep`); `placement`: for a remote placement
+    /// (else a local broadcast: `keep` is then F13's re-copied folder). A placement
+    /// also keeps, until its own write is reported done, the folders of the offer
+    /// the clipboard actually holds (`on_clipboard`) and of the write sent last
+    /// (`last_placed`, possibly still in flight: it lands first). The new write may
     /// fail without touching the clipboard (C5), whose pasted paths then still point
-    /// there. The folder goes on that report (`purge_on_write`).
-    ///
-    /// `on_clipboard` is `None` for a local broadcast (cleared by `feed` first), so
-    /// `keep` is then F13's re-copied folder, never a placement.
-    fn spawn_placement_purge(&mut self, keep: Option<OfferId>) {
+    /// there. Those folders go on that report (`purge_on_write`).
+    fn spawn_placement_purge(&mut self, keep: Option<OfferId>, placement: bool) {
         let ticket = self.purge_epoch.current();
         self.purge_on_write = None;
-        match (keep, self.on_clipboard) {
-            (Some(placed), Some(shown)) if placed != shown => {
-                self.purge_on_write = Some((placed, ticket));
-                self.spawn_purge(&[placed, shown], ticket);
+        let Some(placed) = keep.filter(|_| placement) else {
+            self.spawn_purge(keep.as_slice(), ticket);
+            return;
+        };
+        let mut kept = vec![placed];
+        for other in [self.on_clipboard, self.last_placed].into_iter().flatten() {
+            if !kept.contains(&other) {
+                kept.push(other);
             }
-            _ => self.spawn_purge(keep.as_slice(), ticket),
         }
+        if kept.len() > 1 {
+            self.purge_on_write = Some((placed, ticket));
+        }
+        self.spawn_purge(&kept, ticket);
     }
 
     /// Removes every received folder but `keep`'s and the drained offers' (see
