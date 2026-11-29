@@ -114,6 +114,11 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
             "Fichiers non partagés : lien, nom ou chemin non pris en charge, ou fichier illisible."
                 .to_string()
         }
+        NodeEvent::Skipped(SkipReason::SourceUnresponsive) => {
+            "Copie pas encore partagée : un disque ou un partage réseau ne répond pas. Elle le \
+             sera dès qu'il répondra, sauf si vous copiez autre chose entre-temps."
+                .to_string()
+        }
         NodeEvent::Skipped(SkipReason::RateLimited(id)) => format!(
             "Contenu de {} ignoré : trop d'envois en peu de temps.",
             name(id)
@@ -570,6 +575,11 @@ mod tests {
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::FilesUnsupported), name),
             "Fichiers non partagés : lien, nom ou chemin non pris en charge, ou fichier illisible."
+        );
+        assert_eq!(
+            describe_event(&NodeEvent::Skipped(SkipReason::SourceUnresponsive), name),
+            "Copie pas encore partagée : un disque ou un partage réseau ne répond pas. Elle le \
+             sera dès qu'il répondra, sauf si vous copiez autre chose entre-temps."
         );
     }
 

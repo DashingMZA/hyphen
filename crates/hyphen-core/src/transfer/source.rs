@@ -214,6 +214,48 @@ fn test_block(abs: &Path, name: &str, cancel: &AtomicBool) {
     }
 }
 
+/// Test hook: a scan reaching an entry with this name blocks, ignoring
+/// cancellation (a read on a hung disk or share), until [`release_stuck`] is
+/// called for a folder above it (at most 120 s, then goes on).
+#[cfg(test)]
+pub(crate) const STUCK_NAME: &str = "__hyphen_scan_stuck_until_released__";
+
+/// The stuck entries scans have reached, and the folders released (tests run
+/// in parallel: each test counts and releases what is below its own folder).
+#[cfg(test)]
+static STUCK_REACHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static STUCK_RELEASED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// How many scans have reached a stuck entry below `root` (see [`STUCK_NAME`]).
+#[cfg(test)]
+pub(crate) fn stuck_scans(root: &Path) -> usize {
+    let reached = STUCK_REACHED.lock().unwrap();
+    reached.iter().filter(|p| p.starts_with(root)).count()
+}
+
+/// Unblocks the scans stuck below `root`, now and from now on.
+#[cfg(test)]
+pub(crate) fn release_stuck(root: &Path) {
+    STUCK_RELEASED.lock().unwrap().push(root.to_path_buf());
+}
+
+#[cfg(test)]
+fn test_stuck(abs: &Path, name: &str) {
+    if name != STUCK_NAME {
+        return;
+    }
+    STUCK_REACHED.lock().unwrap().push(abs.to_path_buf());
+    let released = || {
+        let roots = STUCK_RELEASED.lock().unwrap();
+        roots.iter().any(|root| abs.starts_with(root))
+    };
+    let start = std::time::Instant::now();
+    while !released() && start.elapsed() < std::time::Duration::from_secs(120) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Directory entries listed on this thread (tests only).
@@ -507,6 +549,7 @@ impl Walk<'_> {
                 .fold(at.anchor.path.clone(), |p, c| p.join(c))
                 .join(&name);
             test_block(&abs, &name, self.cancel);
+            test_stuck(&abs, &name);
         }
         check(self.cancel)?;
         if info.is_link() || !name_allowed(&name) {

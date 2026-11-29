@@ -53,7 +53,7 @@ use hyphen_proto::v1::envelope::Body;
 use hyphen_proto::v1::{Envelope, FetchRequest, Hello, MembershipSync, Offer, SignedEntry};
 use hyphen_proto::{versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR};
 use quinn::{Connection, SendStream};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::clipboard::{
@@ -912,6 +912,8 @@ enum Msg {
     Incoming(Incoming),
     /// A local snapshot, with its delivery token (dropped once handled).
     Clip(ClipboardSnapshot, Delivery),
+    /// The cap on preparations is reached and a local copy waits (once per episode).
+    PreparationsStuck,
     /// Look again whether the held immediate write can go (see inish_immediate).
     RetryImmediate,
     WriteDone {
@@ -1613,6 +1615,9 @@ impl State {
             Msg::Clip(snapshot, delivery) => {
                 self.feed(SyncInput::Local(snapshot));
                 drop(delivery);
+            }
+            Msg::PreparationsStuck => {
+                self.emit(NodeEvent::Skipped(SkipReason::SourceUnresponsive));
             }
             Msg::RetryImmediate => self.finish_immediate(),
             Msg::WriteDone { offer, seq } => {
@@ -3674,27 +3679,36 @@ impl Drop for ImagePermit {
     }
 }
 
-/// Cancelled preparation jobs still running beyond which the forwarder warns. A
-/// cancelled job is detached, not awaited: it normally stops within a listed entry or
-/// a 256 KiB hash chunk, but a read on a hung disk or network share cannot be
-/// interrupted and keeps a blocking-pool thread until it returns. Each copy made
-/// meanwhile can leave one more such job; past this count a metadata-only warning
-/// (the count) is logged, nothing is refused.
-const MAX_DETACHED_PREPARATIONS: usize = 4;
+/// Preparation jobs alive at once, at most: the current one and the cancelled ones
+/// still running. A cancelled job is detached, not awaited: it normally stops within
+/// a listed entry or a 256 KiB hash chunk, but a read on a hung disk or network share
+/// cannot be interrupted and keeps a blocking-pool thread until it returns. At the
+/// cap, the newest copy that needs a preparation waits for a job to end.
+const MAX_PREPARATIONS: usize = 4;
 
-/// Counts one running preparation job in a shared counter until dropped.
-struct InFlight(Arc<AtomicUsize>);
+/// The preparation jobs alive. Only the forwarder starts them, so a count it finds
+/// below the cap cannot rise before it starts one.
+#[derive(Default)]
+struct Preparations {
+    alive: AtomicUsize,
+    /// Signalled each time a job ends (one signal is kept if nobody waits yet).
+    ended: Notify,
+}
+
+/// Counts one running preparation job until dropped.
+struct InFlight(Arc<Preparations>);
 
 impl InFlight {
-    fn start(count: &Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(count))
+    fn start(jobs: &Arc<Preparations>) -> Self {
+        jobs.alive.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(jobs))
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.alive.fetch_sub(1, Ordering::SeqCst);
+        self.0.ended.notify_one();
     }
 }
 
@@ -3737,6 +3751,12 @@ impl Drop for Snapshots {
 /// reports that change again once the gate is released. Content with privacy markers
 /// or from our own writes is not normalized (the engine drops it).
 ///
+/// At most [`MAX_PREPARATIONS`] jobs are alive. At the cap, the newest snapshot that
+/// needs one is held, whole, until a job ends; any later change replaces it (even a
+/// deferred one, which frees the gate a waiting image holds), and one that needs no
+/// preparation is forwarded at once. The central task is told that a copy waits, once
+/// until a preparation starts again.
+///
 /// Every snapshot taken from the adapter's channel carries a [`Delivery`] token
 /// (counted in `delivering`) until the central task has handled it, or until it is
 /// dropped here (superseded, deferred, failed).
@@ -3752,7 +3772,9 @@ async fn forward_clipboard(
     };
     let mut next = None;
     // Preparation jobs still running, the current one included.
-    let in_flight = Arc::new(AtomicUsize::new(0));
+    let jobs = Arc::new(Preparations::default());
+    // The user was told that a copy waits at the cap.
+    let mut told = false;
     loop {
         // Each snapshot gets its permit as soon as it leaves the channel (no await in
         // between), so an abort at any point still releases the gate.
@@ -3779,10 +3801,41 @@ async fn forward_clipboard(
             continue;
         }
         if snapshot.needs_preparation() {
+            if jobs.alive.load(Ordering::SeqCst) >= MAX_PREPARATIONS {
+                if !told {
+                    told = true;
+                    tracing::warn!(
+                        alive = MAX_PREPARATIONS,
+                        "clipboard preparations at the cap; the latest copy waits \
+                         (slow or unresponsive disk?)"
+                    );
+                    if tx.send(Msg::PreparationsStuck).is_err() {
+                        break;
+                    }
+                }
+                // Held until a job ends or a newer change replaces it; the loop's
+                // top then takes whichever it is, and anything queued behind. With
+                // the channel closed, only the end of a job is awaited.
+                next = Some(tokio::select! {
+                    () = jobs.ended.notified() => (snapshot, permit, delivery),
+                    Some(newer) = snapshots.rx.recv() => {
+                        // The new token first: the count never drops to zero here.
+                        let newer_delivery = Delivery::start(&delivering);
+                        drop((snapshot, permit, delivery));
+                        let permit = ImagePermit::of(&gate, &newer);
+                        (newer, permit, newer_delivery)
+                    }
+                });
+                continue;
+            }
+            // A preparation starts, so the cap is no longer holding copies back:
+            // the next one to wait is told again. (This also ends the episode when
+            // the waiting copy was replaced by one that needed no preparation.)
+            told = false;
             // Set when this job is superseded, or when the forwarder stops (abort).
             let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
             let flag = Arc::clone(&cancel.0);
-            let running = InFlight::start(&in_flight);
+            let running = InFlight::start(&jobs);
             let mut job = tokio::task::spawn_blocking(move || {
                 let _running = running; // ends with the job, however it ends
                 let result = snapshot.normalize_image_with(&flag);
@@ -3801,16 +3854,6 @@ async fn forward_clipboard(
                             // Not awaited: the job stops soon and frees its own image,
                             // permit and file list; the newer change goes on at once.
                             drop(job);
-                            // Only the job being prepared is not cancelled, and it
-                            // is this one: every job still running is detached.
-                            let detached = in_flight.load(Ordering::Relaxed);
-                            if detached > MAX_DETACHED_PREPARATIONS {
-                                tracing::warn!(
-                                    detached,
-                                    "cancelled clipboard preparations still running \
-                                     (slow or unresponsive disk?)"
-                                );
-                            }
                             break None;
                         }
                         // No more changes: this one is still forwarded.
@@ -4659,6 +4702,308 @@ mod tests {
             gate.acquire_or_defer(),
             "gate held by an undeliverable image"
         );
+    }
+
+    /// `bound`, widened by `HYPHEN_TEST_TIME_SCALE` (CI) on slower shared runners.
+    fn scaled(bound: Duration) -> Duration {
+        let scale = std::env::var("HYPHEN_TEST_TIME_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
+        bound * scale
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + scaled(Duration::from_secs(10));
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Releases the stuck scans below its folder when dropped, so that a failing
+    /// test ends too (the runtime waits for its blocking jobs).
+    struct ReleaseStuck(PathBuf);
+
+    impl Drop for ReleaseStuck {
+        fn drop(&mut self) {
+            crate::transfer::source::release_stuck(&self.0);
+        }
+    }
+
+    /// A copy of a folder whose scan blocks until released: a hung disk. The
+    /// folder is `root/<seq>/<STUCK_NAME>`.
+    fn stuck_snapshot(root: &Path, seq: u32) -> ClipboardSnapshot {
+        use crate::transfer::source::STUCK_NAME;
+        let path = root.join(seq.to_string()).join(STUCK_NAME);
+        std::fs::create_dir_all(&path).unwrap();
+        ClipboardSnapshot {
+            seq,
+            file_drop: Some(crate::clipboard::FileDrop {
+                paths: vec![path],
+                truncated: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn text_snapshot(seq: u32) -> ClipboardSnapshot {
+        ClipboardSnapshot {
+            seq,
+            content: ClipboardContent::from_text("next"),
+            ..Default::default()
+        }
+    }
+
+    /// What the forwarder sends next: `Some(seq)` for a snapshot, `None` for the
+    /// notice that a copy waits at the cap.
+    async fn next_sent(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Option<u32> {
+        let sent = tokio::time::timeout(scaled(Duration::from_secs(5)), rx.recv())
+            .await
+            .expect("nothing sent");
+        match sent {
+            Some(Msg::Clip(s, _)) => Some(s.seq),
+            Some(Msg::PreparationsStuck) => None,
+            Some(_) => panic!("unexpected message"),
+            None => panic!("forwarder stopped"),
+        }
+    }
+
+    /// Four stuck copies, one after the other (each scan running before the next
+    /// copy, so that none is merely superseded while queued).
+    async fn stick_four(snaps: &mpsc::UnboundedSender<ClipboardSnapshot>, root: &Path) {
+        for seq in 1..=4 {
+            snaps.send(stuck_snapshot(root, seq)).unwrap();
+            let own = root.join(seq.to_string());
+            until("the scan never started", || {
+                crate::transfer::source::stuck_scans(&own) == 1
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn preparations_are_capped_and_only_the_latest_waits() {
+        use crate::transfer::source::{release_stuck, stuck_scans};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let gate = crate::clipboard::fake::FakeClipboard::new()
+            .image_gate()
+            .unwrap();
+        let delivering = Arc::new(AtomicUsize::new(0));
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            Some(gate.clone()),
+            Arc::clone(&delivering),
+        ));
+        stick_four(&snaps_tx, root).await;
+        assert!(rx.try_recv().is_err(), "nothing to say below the cap");
+
+        // The fifth also holds the image gate, so that dropping it is seen.
+        assert!(gate.acquire_or_defer());
+        let mut fifth = stuck_snapshot(root, 5);
+        fifth.image = image_snapshot(5, 8, "img").image;
+        snaps_tx.send(fifth).unwrap();
+        assert_eq!(next_sent(&mut rx).await, None, "the user is told");
+        assert!(!gate.acquire_or_defer(), "the waiting copy is held whole");
+
+        snaps_tx.send(stuck_snapshot(root, 6)).unwrap();
+        until("the older waiting copy was kept", || {
+            gate.acquire_or_defer()
+        })
+        .await;
+        assert_eq!(
+            delivering.load(Ordering::SeqCst),
+            1,
+            "only the latest waits"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(stuck_scans(root), 4, "a fifth preparation started");
+        assert!(rx.try_recv().is_err(), "one notice, nothing forwarded");
+
+        // No more changes: the waiting copy is still forwarded.
+        drop(snaps_tx);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release_stuck(root);
+        let sent = tokio::time::timeout(scaled(Duration::from_secs(5)), rx.recv())
+            .await
+            .expect("the waiting copy was never forwarded");
+        let Some(Msg::Clip(snapshot, delivery)) = sent else {
+            panic!("expected the waiting copy");
+        };
+        assert_eq!(snapshot.seq, 6);
+        assert!(matches!(snapshot.files, Some(Ok(_))), "it is prepared");
+        drop(delivery);
+        forward.await.unwrap();
+        assert!(rx.try_recv().is_err(), "nothing else is ever forwarded");
+        assert_eq!(stuck_scans(&root.join("5")), 0, "the fifth was scanned");
+        assert_eq!(stuck_scans(root), 5);
+        assert_eq!(delivering.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn copies_without_preparation_are_not_held_back() {
+        use crate::transfer::source::{release_stuck, stuck_scans};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None, Default::default()));
+        stick_four(&snaps_tx, root).await;
+        snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, None);
+
+        // The four jobs never end here: whatever is sent was not held back.
+        snaps_tx.send(text_snapshot(6)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, Some(6));
+
+        release_stuck(root);
+        drop(snaps_tx);
+        forward.await.unwrap();
+        assert!(
+            forwarded(&mut rx).is_empty(),
+            "the copy that waited before the text is never forwarded"
+        );
+        assert_eq!(stuck_scans(root), 4);
+    }
+
+    /// A waiting image holds the gate: a newer image is only reported as deferred.
+    /// It replaces the waiting one all the same, which frees the gate so that the
+    /// adapter reports the newer image again.
+    #[tokio::test]
+    async fn a_deferred_newer_image_replaces_the_waiting_one() {
+        use crate::transfer::source::release_stuck;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let gate = crate::clipboard::fake::FakeClipboard::new()
+            .image_gate()
+            .unwrap();
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            Some(gate.clone()),
+            Default::default(),
+        ));
+        stick_four(&snaps_tx, root).await;
+        assert!(gate.acquire_or_defer());
+        snaps_tx.send(image_snapshot(5, 8, "img")).unwrap();
+        assert_eq!(next_sent(&mut rx).await, None);
+        assert!(!gate.acquire_or_defer());
+
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 6,
+                image_deferred: true,
+                ..Default::default()
+            })
+            .unwrap();
+        until("the waiting image kept the gate", || {
+            gate.acquire_or_defer()
+        })
+        .await;
+        gate.release();
+        release_stuck(root);
+        drop(snaps_tx);
+        forward.await.unwrap();
+        assert!(forwarded(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_user_is_told_once_per_episode() {
+        use crate::transfer::source::{release_stuck, stuck_scans};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None, Default::default()));
+        stick_four(&snaps_tx, root).await;
+        snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, None);
+
+        // A waiting copy starts: the episode ends, the next wait is told again.
+        release_stuck(&root.join("1"));
+        until("the waiting copy never started", || {
+            stuck_scans(&root.join("5")) == 1
+        })
+        .await;
+        snaps_tx.send(stuck_snapshot(root, 6)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, None);
+
+        // Same episode: another copy, a text (which drops it), another copy.
+        snaps_tx.send(stuck_snapshot(root, 7)).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        snaps_tx.send(text_snapshot(8)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, Some(8), "told once");
+        snaps_tx.send(stuck_snapshot(root, 9)).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        snaps_tx.send(text_snapshot(10)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, Some(10), "told once");
+
+        // No copy was waiting when the slot freed: the next preparation to start
+        // ends the episode too.
+        release_stuck(&root.join("2"));
+        snaps_tx.send(stuck_snapshot(root, 11)).unwrap();
+        until("the copy never started", || {
+            stuck_scans(&root.join("11")) == 1
+        })
+        .await;
+        // It may have waited a moment for the slot, silently or with a new notice.
+        while let Ok(msg) = rx.try_recv() {
+            assert!(matches!(msg, Msg::PreparationsStuck));
+        }
+        snaps_tx.send(stuck_snapshot(root, 12)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, None, "a new episode is told");
+
+        forward.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stuck_disk_is_reported_to_the_user() {
+        use crate::clipboard::fake::FakeClipboard;
+        use crate::transfer::source::stuck_scans;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("copied");
+        let release = ReleaseStuck(root.clone());
+        let clipboard = FakeClipboard::new();
+        let node = Node::start(NodeOptions {
+            data_dir: tmp.path().join("data"),
+            config: Config {
+                device_name: "a".to_string(),
+                ..Config::default()
+            },
+            bind: "127.0.0.1:0".parse().unwrap(),
+            port_overridden: false,
+            mdns: false,
+            protector: Arc::new(crate::store::PlainProtector),
+            clipboard: clipboard.clone(),
+        })
+        .await
+        .unwrap();
+        let mut events = node.events();
+        for seq in 1..=5 {
+            clipboard.copy(stuck_snapshot(&root, seq));
+            if seq <= 4 {
+                let own = root.join(seq.to_string());
+                until("the scan never started", || stuck_scans(&own) == 1).await;
+            }
+        }
+        let event = tokio::time::timeout(scaled(Duration::from_secs(5)), events.recv())
+            .await
+            .expect("the user is not told")
+            .unwrap();
+        assert_eq!(event, NodeEvent::Skipped(SkipReason::SourceUnresponsive));
+        drop(release);
+        node.shutdown().await;
     }
 
     #[tokio::test]

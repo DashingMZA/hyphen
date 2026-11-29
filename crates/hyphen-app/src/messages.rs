@@ -240,6 +240,11 @@ pub fn toast_for(
         NodeEvent::Skipped(SkipReason::OverUserCap) => {
             "Contenu reçu non accepté : taille maximale réglée dépassée.".to_string()
         }
+        NodeEvent::Skipped(SkipReason::SourceUnresponsive) => {
+            "Copie pas encore partagée : un disque ou un partage réseau ne répond pas. Elle le \
+             sera dès qu'il répondra, sauf si vous copiez autre chose entre-temps."
+                .to_string()
+        }
         NodeEvent::MemberJoined {
             member,
             name: joined,
@@ -454,6 +459,13 @@ mod tests {
         assert_eq!(
             body(NodeEvent::Skipped(SkipReason::OverUserCap)),
             some("Contenu reçu non accepté : taille maximale réglée dépassée.")
+        );
+        assert_eq!(
+            body(NodeEvent::Skipped(SkipReason::SourceUnresponsive)),
+            some(
+                "Copie pas encore partagée : un disque ou un partage réseau ne répond pas. Elle \
+                 le sera dès qu'il répondra, sauf si vous copiez autre chose entre-temps."
+            )
         );
         let joined = |via, sharing_enabled| NodeEvent::MemberJoined {
             member: id(4),

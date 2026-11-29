@@ -196,6 +196,9 @@ pub enum SkipReason {
     /// A local file copy was not shared: a link, a name or path that cannot be sent,
     /// or an unreadable file.
     FilesUnsupported,
+    /// A local copy is not shared yet: the cap on preparations is reached (a disk or
+    /// a network share does not answer). Raised by the node, never by the engine.
+    SourceUnresponsive,
     RateLimited(DeviceId),
     Malformed(DeviceId),
 }

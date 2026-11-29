@@ -45,6 +45,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   30 s in all and the installer 30 minutes (its download had no time limit). Temporary files
   left by an interrupted download are removed at a later start, once an hour old. The
   signature is checked as before.
+- At most four clipboard preparations (image conversion, scan and hash of copied files) run at
+  once, including cancelled ones stuck on a disk or network share that does not answer: each
+  new copy could otherwise leave one more running without limit. Beyond that, only the latest
+  copy that needs preparing waits, and a notification says so; text and other copies that
+  need no preparation are shared at once and replace the waiting one.
 
 ### Changed
 
