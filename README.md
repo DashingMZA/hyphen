@@ -1,5 +1,10 @@
 # Hyphen
 
+[![CI](https://github.com/jchable/hyphen/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jchable/hyphen/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/jchable/hyphen)](https://github.com/jchable/hyphen/releases/latest)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-0078D4)
+
 *Stay hyphenated.*
 
 Hyphen shares the clipboard between several Windows PCs on the same local network: copy on one PC, paste on another. Traffic is encrypted and authenticated (QUIC with mutual TLS); machines trust each other through pairing with a 6-digit code.

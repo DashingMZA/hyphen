@@ -54,3 +54,23 @@ jobs:
           cargo tree -e normal,build > "$RUNNER_TEMP/tree.txt"
           if grep -n aws-lc "$RUNNER_TEMP/tree.txt"; then echo "aws-lc found"; exit 1; fi
           echo "aws-lc: 0"
+
+  # Dependency policy (deny.toml). The action is a container: it runs on Linux and
+  # checks the Windows dependency graph (graph.targets in deny.toml).
+  deny:
+    name: cargo-deny (${{ matrix.checks }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: [bans licenses sources, advisories]
+    # A new RustSec advisory must not block unrelated pull requests: it is reported
+    # here and by Dependabot alerts, and fixed in its own pull request.
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check ${{ matrix.checks }}

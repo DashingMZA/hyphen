@@ -48,6 +48,10 @@ cargo test --workspace --all-features
 
 On a slow machine, `HYPHEN_TEST_TIME_SCALE=3` widens the wall-clock bounds of the timing tests.
 
+CI also runs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) with [`deny.toml`](deny.toml):
+dependency licenses must be compatible with MIT OR Apache-2.0, and known RustSec advisories are
+reported. To run it locally: `cargo install cargo-deny --locked`, then `cargo deny check`.
+
 Changes that touch the real clipboard, two-machine behaviour, the installer or updates also need
 the relevant steps of [`docs/manual-testing.md`](docs/manual-testing.md). Say in the pull request
 which ones you ran.
