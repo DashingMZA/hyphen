@@ -4,19 +4,30 @@
 //! (Mark-of-the-Web), and old offer folders are purged.
 //!
 //! Confinement: the names come from a validated [`FileManifest`]; `root`
-//! (`recus`), its parent (`HyphenData`) and the offer folder must be plain
-//! directories (no link, junction or mount point); what is above
-//! `HyphenData` (the profile, `%LOCALAPPDATA%`) is not checked, so a
-//! junctioned or redirected profile works. Every folder below the offer
-//! folder is made with `create_dir` and every file with `create_new`, so a
-//! name that resolves to something already there (a case or 8.3 short-name
-//! alias) fails the whole download, which then removes the offer folder. All
-//! paths written are `\\?\` absolute paths, so a long profile path plus a
-//! `MAX_REL_PATH_UNITS` relative path is fine.
+//! (`recus`) and its parent (`HyphenData`) must be plain directories (no
+//! link, junction or mount point); what is above `HyphenData` (the profile,
+//! `%LOCALAPPDATA%`) is not checked, so a junctioned or redirected profile
+//! works. Every write is handle-relative (`transfer::handle`): `HyphenData`
+//! is opened without following, `recus` relative to its handle, the offer
+//! folder is created relative to `recus`'s handle and every manifest folder
+//! relative to its parent's handle, and those handles stay open while the
+//! folder is filled; each file is created relative to its folder's handle.
+//! Every folder and file is created exclusively, so a name that resolves to
+//! something already there (a case or 8.3 short-name alias) fails the whole
+//! download, which then removes the offer folder. Each file's Mark-of-the-Web
+//! (`:Zone.Identifier`) is created on the new file's own handle and written
+//! before any data byte.
 //!
 //! Threat model: every component a peer controls is created fresh by this
-//! module. Races (TOCTOU) against local processes of the same user are out of
-//! scope: they already have the user's rights over these folders.
+//! module, and once `recus` is opened no path component is resolved again
+//! for a write: on a local volume, a folder renamed or replaced by a junction
+//! (by any local process) while the offer is filled can only move what is
+//! written along with the folder itself, never redirect a write outside the
+//! offer tree. The leftover removal before creation, the removals of
+//! `release`/`discard` and the purges stay path-based: they rename and remove
+//! entries of `recus` without following links. On a network share the
+//! redirector resolves relative opens by path on the server, so there this
+//! guarantee is only as good as the server's.
 //!
 //! Same offer twice: an offer folder being filled is registered in this
 //! process; a second `create` of the same offer fails (`Io`) until the first
@@ -41,15 +52,22 @@
 //! [`purge_except`], [`purge_except_at`] and [`purge_older_than`] do blocking file-system work
 //! (up to `MAX_ENTRIES` `create_dir`, or a `remove_dir_all`): from async code,
 //! call them inside `tokio::task::spawn_blocking`. [`OfferDir::write_next`]
-//! goes through `tokio::fs`. Dropping an unfinished `OfferDir` renames its
-//! folder to a tombstone (one quick rename) and hands the removal of the
-//! tombstone to `spawn_blocking` when a Tokio runtime is current, else removes
-//! it at once; use [`OfferDir::discard`] to wait for the removal. If the
-//! rename fails (a handle open inside), the folder stays registered while it
+//! creates each file on the blocking pool and writes it through `tokio::fs`.
+//! A live `OfferDir` holds one open handle per folder of its manifest (at most
+//! `MAX_ENTRIES`); relative opens take one component each, so a long profile
+//! path plus a `MAX_REL_PATH_UNITS` relative path is fine.
+//!
+//! Dropping an unfinished `OfferDir` closes its handles, renames its folder to
+//! a tombstone (one quick rename) and hands the removal of the tombstone to
+//! `spawn_blocking` when a Tokio runtime is current, else removes it at once;
+//! use [`OfferDir::discard`] to wait for the removal. If the rename fails (a
+//! handle open inside, such as a file still being written by a cancelled
+//! `write_next` on the blocking pool), the folder stays registered while it
 //! is removed in place (same blocking-pool rule, outside the registry lock)
 //! and is unregistered afterwards, so even then nothing races.
 
-use std::ffi::OsString;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
@@ -60,6 +78,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use super::handle::{self, Dir};
 use super::manifest::{EntryKind, FileManifest};
 use super::FetchFailure;
 use crate::clipboard::OfferId;
@@ -72,6 +91,8 @@ pub const PURGE_AGE: Duration = Duration::from_secs(24 * 3600);
 pub const DISK_MARGIN: u64 = 64 * 1024 * 1024;
 /// Content of the `Zone.Identifier` stream of every received file (Internet zone).
 pub const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+/// That stream, as a suffix of the file name.
+const ZONE_STREAM: &str = ":Zone.Identifier";
 
 /// Size of the copy buffer (and so of each write to the file).
 const WRITE_BUF: usize = 256 * 1024;
@@ -96,18 +117,26 @@ fn live_key(path: &Path) -> String {
 
 /// `<root>\<offer hex>` being filled. Dropping it without `finish` removes the folder.
 pub struct OfferDir {
-    /// `\\?\` path of the offer folder, used for every write; empty once released.
+    /// `\\?\` path of the offer folder, for its removal; empty once released.
     dir: PathBuf,
     /// Its entry in `LIVE`.
     key: String,
     /// The same folder as an ordinary absolute path, for `finish`.
     shown: PathBuf,
+    /// The folders written into, open: `[0]` the offer folder, then one per manifest
+    /// folder (`folders` maps its path to its index). Every file is created relative to
+    /// its folder's handle. Dropped before any rename or removal of the offer folder.
+    handles: Vec<Arc<Dir>>,
+    folders: HashMap<Vec<String>, usize>,
     manifest: FileManifest,
     /// Index into `manifest.files()` of the next file to write.
     next: usize,
     /// A `write_next` failed: nothing more is accepted.
     failed: bool,
     finished: bool,
+    /// Test hook: writing the next mark fails.
+    #[cfg(test)]
+    fail_mark: bool,
 }
 
 impl fmt::Debug for OfferDir {
@@ -122,14 +151,15 @@ impl fmt::Debug for OfferDir {
 }
 
 impl OfferDir {
-    /// Checks `root` (created if missing) is a directory and not a reparse point, checks free
-    /// space >= manifest.total_bytes() + DISK_MARGIN (`NoSpace`), removes any leftover folder
-    /// of this offer, creates it fresh with `create_dir` and every `Dir` entry in order.
+    /// Opens `root` (created if missing), which must be a directory and not a reparse
+    /// point, checks free space >= manifest.total_bytes() + DISK_MARGIN (`NoSpace`),
+    /// removes any leftover folder of this offer, creates it fresh relative to `root`'s
+    /// handle and every `Dir` entry in order, each relative to its parent's handle.
     ///
     /// The parent of `root` (`HyphenData`, created if missing) must also be a plain
-    /// directory; nothing above it is checked. The same offer already being filled in this
-    /// process -> `Io`. Any failure (`Io`) after the offer folder is made removes it before
-    /// returning. Blocking: see the module doc.
+    /// directory and `root` is opened relative to it; nothing above it is checked. The
+    /// same offer already being filled in this process -> `Io`. Any failure (`Io`) after
+    /// the offer folder is made removes it before returning. Blocking: see the module doc.
     pub fn create(
         root: &Path,
         offer: OfferId,
@@ -137,7 +167,7 @@ impl OfferDir {
     ) -> Result<OfferDir, FetchFailure> {
         let shown_root = std::path::absolute(root).map_err(|_| FetchFailure::Io)?;
         let vroot = verbatim(&shown_root).map_err(|_| FetchFailure::Io)?;
-        plain_root(&vroot, true).map_err(|_| FetchFailure::Io)?;
+        let root_dir = open_root(&vroot).map_err(|_| FetchFailure::Io)?;
         let free = free_space(&vroot).map_err(|_| FetchFailure::Io)?;
         if !enough_space(free, manifest.total_bytes()) {
             return Err(FetchFailure::NoSpace);
@@ -156,47 +186,70 @@ impl OfferDir {
         let mut od = OfferDir {
             dir,
             key,
-            shown: shown_root.join(name),
+            shown: shown_root.join(&name),
+            handles: Vec::new(),
+            folders: HashMap::new(),
             manifest: manifest.clone(),
             next: 0,
             failed: false,
             finished: false,
+            #[cfg(test)]
+            fail_mark: false,
         };
-        if od.make_tree().is_err() {
+        if od.make_tree(&root_dir, OsStr::new(&name)).is_err() {
             od.release(None);
             return Err(FetchFailure::Io);
         }
         Ok(od)
     }
 
-    /// Replaces any leftover by a fresh offer folder holding every `Dir` entry.
-    fn make_tree(&self) -> io::Result<()> {
-        let dir = &self.dir;
-        match fs::symlink_metadata(dir) {
+    /// Replaces any leftover by a fresh offer folder `name` in `root`, holding every
+    /// `Dir` entry, and keeps their handles.
+    fn make_tree(&mut self, root: &Dir, name: &OsStr) -> io::Result<()> {
+        match fs::symlink_metadata(&self.dir) {
             Ok(_) => {
-                let tomb = entomb(dir)?;
+                let tomb = entomb(&self.dir)?;
                 let _ = remove_entry(&tomb); // a leftover tombstone goes with the purges
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        fs::create_dir(dir)?;
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.is_dir() || is_reparse(&meta) {
-            return Err(io::Error::other("offer folder is not a plain directory"));
-        }
+        // Made here, through these handles: plain folders by construction.
+        self.handles.push(Arc::new(root.create_dir(name)?));
         for e in self.manifest.entries() {
-            if e.kind == EntryKind::Dir {
-                fs::create_dir(join(dir, &e.path))?;
+            if e.kind != EntryKind::Dir {
+                continue;
             }
+            let (parent, last) = self.parent_of(&e.path)?;
+            let made = self.handles[parent].create_dir(OsStr::new(last))?;
+            self.folders.insert(e.path.clone(), self.handles.len());
+            self.handles.push(Arc::new(made));
         }
+        #[cfg(test)]
+        tests::after_tree(&self.dir);
         Ok(())
+    }
+
+    /// The index in `handles` of the folder holding the entry `path`, and its last
+    /// component. The manifest lists every folder before its content.
+    fn parent_of<'p>(&self, path: &'p [String]) -> io::Result<(usize, &'p str)> {
+        let Some((last, up)) = path.split_last() else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        if up.is_empty() {
+            return Ok((0, last));
+        }
+        match self.folders.get(up) {
+            Some(&i) => Ok((i, last)),
+            None => Err(io::Error::other("folder not made")),
+        }
     }
 
     /// Takes the folder and its registry key out of `self` (which then owns nothing) and
     /// hands them to [`release`]. Idempotent.
     fn release(&mut self, rt: Option<tokio::runtime::Handle>) {
         self.finished = true;
+        self.drop_handles();
         let dir = std::mem::take(&mut self.dir);
         let key = std::mem::take(&mut self.key);
         if !dir.as_os_str().is_empty() {
@@ -204,9 +257,28 @@ impl OfferDir {
         }
     }
 
-    /// Writes the next file of `manifest.files()` from `bytes` (async, exactly `size` bytes,
-    /// `create_new`), checks BLAKE3, writes `<file>:Zone.Identifier`. Short read or hash
-    /// mismatch -> `Corrupt`; any I/O error -> `Io`.
+    #[cfg(test)]
+    fn take_fail_mark(&mut self) -> bool {
+        std::mem::take(&mut self.fail_mark)
+    }
+
+    #[cfg(not(test))]
+    fn take_fail_mark(&mut self) -> bool {
+        false
+    }
+
+    /// Closes every folder handle (a handle open inside the offer folder would make its
+    /// rename fail).
+    fn drop_handles(&mut self) {
+        self.folders.clear();
+        self.handles.clear();
+    }
+
+    /// Writes the next file of `manifest.files()` from `bytes` (async, exactly `size` bytes):
+    /// creates it exclusively relative to its folder's handle, writes its
+    /// `Zone.Identifier` stream on it before any data byte, then the data, and checks
+    /// BLAKE3. Short read or hash mismatch -> `Corrupt`; any I/O error (the mark included)
+    /// -> `Io`.
     ///
     /// Never reads more than `size` bytes from `bytes`: with one stream for all the files,
     /// the caller checks the end of the stream after the last one. No file left -> `Corrupt`.
@@ -227,8 +299,16 @@ impl OfferDir {
             self.failed = true;
             return Err(FetchFailure::Corrupt);
         };
-        let path = join(&self.dir, &rel);
-        let written = write_file(&path, size, &hash, bytes).await;
+        let Ok((parent, name)) = self.parent_of(&rel) else {
+            self.failed = true;
+            return Err(FetchFailure::Io);
+        };
+        let target = Target {
+            parent: self.handles[parent].clone(),
+            name: OsString::from(name),
+            fail_mark: self.take_fail_mark(),
+        };
+        let written = write_file(target, size, &hash, bytes).await;
         match written {
             Ok(()) => {
                 self.next += 1;
@@ -256,6 +336,7 @@ impl OfferDir {
             .map(|i| self.shown.join(&entries[i].path[0]))
             .collect();
         self.finished = true;
+        self.drop_handles();
         self.dir = PathBuf::new(); // the folder stays
         live().retain(|k| *k != self.key);
         Ok(paths)
@@ -264,6 +345,7 @@ impl OfferDir {
     /// Removes the folder of an unfinished `OfferDir` and waits until it is gone.
     pub async fn discard(mut self) {
         self.finished = true; // the folder moves to the blocking task
+        self.drop_handles();
         let dir = std::mem::take(&mut self.dir);
         let key = std::mem::take(&mut self.key);
         if dir.as_os_str().is_empty() {
@@ -351,36 +433,28 @@ fn is_tombstone(name: &str) -> bool {
         && name.ends_with(TOMB_SUFFIX)
 }
 
-/// Creates `path` (`create_new`) with its Mark-of-the-Web, then copies exactly `size` bytes
-/// from `bytes` while hashing them.
+/// Where `write_file` creates a file: the name `name` in the open folder `parent`.
+struct Target {
+    parent: Arc<Dir>,
+    name: OsString,
+    /// Test hook: the mark fails.
+    fail_mark: bool,
+}
+
+/// Creates the file of `target` with its Mark-of-the-Web, then copies exactly `size`
+/// bytes from `bytes` while hashing them.
 async fn write_file<R: AsyncRead + Unpin>(
-    path: &Path,
+    target: Target,
     size: u64,
     hash: &[u8; blake3::OUT_LEN],
     bytes: &mut R,
 ) -> Result<(), FetchFailure> {
     let io = |_| FetchFailure::Io;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let file = tokio::task::spawn_blocking(move || create_marked(&target))
         .await
+        .map_err(|_| FetchFailure::Io)?
         .map_err(io)?;
-    // The mark goes on first: the file never exists unmarked. No ADS support
-    // (FAT, exFAT) fails the download.
-    let mut zone = OsString::from(path.as_os_str());
-    zone.push(":Zone.Identifier");
-    let mut mark = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&zone)
-        .await
-        .map_err(io)?;
-    mark.write_all(ZONE_IDENTIFIER.as_bytes())
-        .await
-        .map_err(io)?;
-    mark.flush().await.map_err(io)?;
-    drop(mark);
+    let mut file = tokio::fs::File::from_std(file);
 
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; usize::try_from(size).unwrap_or(WRITE_BUF).min(WRITE_BUF)];
@@ -402,6 +476,30 @@ async fn write_file<R: AsyncRead + Unpin>(
         return Err(FetchFailure::Corrupt);
     }
     Ok(())
+}
+
+/// Creates the file of `target` exclusively, then its `Zone.Identifier` stream relative
+/// to that file's handle (so on the very file created, whatever its name names by now),
+/// and writes the mark: the file holds no data byte before its mark (each write is
+/// synchronous, complete when it returns). A stream created first would itself make the
+/// name exist (NTFS then creates an empty file; `handle` tests). A mark that cannot be
+/// written (no ADS support: FAT, exFAT) fails the download and removes the file. Blocking.
+fn create_marked(target: &Target) -> io::Result<fs::File> {
+    let file = target.parent.create_file(&target.name)?;
+    let marked = (|| {
+        if target.fail_mark {
+            return Err(io::Error::other("test: the mark fails"));
+        }
+        let mut mark = handle::create_stream(&file, OsStr::new(ZONE_STREAM))?;
+        io::Write::write_all(&mut mark, ZONE_IDENTIFIER.as_bytes())?;
+        io::Write::flush(&mut mark)
+    })();
+    if let Err(e) = marked {
+        // Removed when `file`, its last handle, closes below.
+        let _ = handle::delete_on_close(&file);
+        return Err(e);
+    }
+    Ok(file)
 }
 
 /// The offer folder name: 32 lowercase hex chars.
@@ -532,7 +630,7 @@ fn purge(
     let Ok(vroot) = std::path::absolute(root).and_then(|a| verbatim(&a)) else {
         return 0;
     };
-    if plain_root(&vroot, false).is_err() {
+    if plain_root(&vroot).is_err() {
         return 0;
     }
     let Ok(list) = fs::read_dir(&vroot) else {
@@ -577,11 +675,57 @@ fn purge(
     removed
 }
 
-/// `base` joined with the components of a validated manifest path.
-fn join(base: &Path, rel: &[String]) -> PathBuf {
-    let mut p = base.to_path_buf();
-    p.extend(rel);
-    p
+/// Opens `root` (`recus`, a `\\?\` path) for `create`, making it and its parent
+/// (`HyphenData`) when missing. The parent, unless it is the volume root, is opened
+/// without following and must be a plain directory; `root` is opened relative to the
+/// parent's handle, without following, and must be a plain directory too. Nothing above
+/// the parent is checked. Blocking.
+fn open_root(root: &Path) -> io::Result<Dir> {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        // `root` is a volume root itself.
+        return plain(Dir::open_path_no_follow(root)?);
+    };
+    let parent = if parent.parent().is_some() {
+        plain(open_or_make(parent)?)?
+    } else {
+        Dir::open_path(parent)? // the volume root
+    };
+    let root = match parent.open_dir(name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match parent.create_dir(name) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            parent.open_dir(name)?
+        }
+        r => r?,
+    };
+    plain(root)
+}
+
+/// The folder `path` opened without following, made first when missing.
+fn open_or_make(path: &Path) -> io::Result<Dir> {
+    match Dir::open_path_no_follow(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match fs::create_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            Dir::open_path_no_follow(path)
+        }
+        r => r,
+    }
+}
+
+/// `dir` (a folder opened without following) when it is not a reparse point.
+fn plain(dir: Dir) -> io::Result<Dir> {
+    if is_reparse(&dir.as_file().metadata()?) {
+        Err(io::Error::other("not a plain directory"))
+    } else {
+        Ok(dir)
+    }
 }
 
 /// `abs` (absolute) as a `\\?\` path, which Windows takes as it is: no length
@@ -620,25 +764,13 @@ fn verbatim(abs: &Path) -> io::Result<PathBuf> {
     Ok(abs.to_path_buf())
 }
 
-/// `root` (`recus`) and its parent (`HyphenData`, unless it is the volume root) are
-/// directories and not reparse points; nothing above is checked. With `create`, a
-/// missing one is made with `create_dir` (parent first) and checked once made; without
-/// it, a missing one is an error.
-fn plain_root(root: &Path, create: bool) -> io::Result<()> {
+/// For the purges (path-based): `root` (`recus`) and its parent (`HyphenData`, unless it
+/// is the volume root) exist and are directories, not reparse points; nothing above is
+/// checked.
+fn plain_root(root: &Path) -> io::Result<()> {
     let parent = root.parent().filter(|p| p.parent().is_some());
     for d in parent.into_iter().chain(std::iter::once(root)) {
-        let meta = match fs::symlink_metadata(d) {
-            Ok(m) => m,
-            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-                match fs::create_dir(d) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
-                }
-                fs::symlink_metadata(d)?
-            }
-            Err(e) => return Err(e),
-        };
+        let meta = fs::symlink_metadata(d)?;
         if !meta.is_dir() || is_reparse(&meta) {
             return Err(io::Error::other("not a plain directory"));
         }
@@ -721,6 +853,147 @@ mod tests {
 
     const O1: OfferId = OfferId([0x11; 16]);
     const O2: OfferId = OfferId([0xab; 16]);
+
+    type TreeHook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        /// Called once with the offer folder path when its tree is made.
+        static AFTER_TREE: std::cell::RefCell<Option<TreeHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_tree(offer: &Path) {
+        if let Some(mut hook) = AFTER_TREE.with(|h| h.borrow_mut().take()) {
+            hook(offer);
+        }
+    }
+
+    fn set_after_tree(hook: impl FnMut(&Path) + 'static) {
+        AFTER_TREE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// The `Zone.Identifier` stream of `path` (string concatenation: `Path::join`
+    /// would read a one-letter name before ':' as a drive).
+    fn motw_of(path: &Path) -> io::Result<String> {
+        let mut s = path.as_os_str().to_owned();
+        s.push(":Zone.Identifier");
+        fs::read_to_string(s)
+    }
+
+    #[tokio::test]
+    async fn subfolder_swapped_for_a_junction_during_download_stays_confined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recus");
+        let t = tmp.path().join("T");
+        fs::create_dir(&t).unwrap();
+        let m = FileManifest::new(vec![dir(&["d"]), file(&["d", "f"], b"data")]).unwrap();
+        let target = t.clone();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done = swapped.clone();
+        set_after_tree(move |offer| {
+            fs::rename(offer.join("d"), offer.join("d.old")).unwrap();
+            junction::create(&target, offer.join("d")).unwrap();
+            done.set(true);
+        });
+        let mut od = OfferDir::create(&root, O1, &m).unwrap();
+        assert!(swapped.get(), "the hook did not run");
+        od.write_next(&mut &b"data"[..]).await.unwrap();
+        od.finish().unwrap();
+        assert_eq!(
+            fs::read_dir(&t).unwrap().count(),
+            0,
+            "written through the junction"
+        );
+        let f = root.join(offer_dir_name(O1)).join("d.old").join("f");
+        assert_eq!(fs::read(&f).unwrap(), b"data");
+        assert_eq!(motw_of(&f).unwrap(), ZONE_IDENTIFIER);
+    }
+
+    #[tokio::test]
+    async fn offer_folder_swapped_before_writing_stays_confined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recus");
+        let t = tmp.path().join("T");
+        fs::create_dir(&t).unwrap();
+        let m = FileManifest::new(vec![file(&["b"], b"b")]).unwrap();
+        let target = t.clone();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done = swapped.clone();
+        set_after_tree(move |offer| {
+            fs::rename(offer, offer.with_file_name("moved")).unwrap();
+            junction::create(&target, offer).unwrap();
+            done.set(true);
+        });
+        let mut od = OfferDir::create(&root, O1, &m).unwrap();
+        assert!(swapped.get(), "the hook did not run");
+        match od.write_next(&mut &b"b"[..]).await {
+            Ok(()) => {
+                od.finish().unwrap();
+                assert_eq!(fs::read(root.join("moved").join("b")).unwrap(), b"b");
+            }
+            Err(e) => {
+                assert_eq!(e, FetchFailure::Io);
+                drop(od);
+            }
+        }
+        assert_eq!(
+            fs::read_dir(&t).unwrap().count(),
+            0,
+            "written through the junction"
+        );
+    }
+
+    /// Reads from `inner`, after checking once, at its first read, that
+    /// `file` exists, empty, with its mark in place.
+    struct MarkFirst<'a> {
+        file: PathBuf,
+        checked: bool,
+        inner: &'a [u8],
+    }
+
+    impl tokio::io::AsyncRead for MarkFirst<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if !self.checked {
+                self.checked = true;
+                assert_eq!(fs::metadata(&self.file).unwrap().len(), 0);
+                assert_eq!(motw_of(&self.file).unwrap(), ZONE_IDENTIFIER);
+            }
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mark_is_in_place_before_any_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let mut r = MarkFirst {
+            file: base.join("d").join("a"),
+            checked: false,
+            inner: b"aa",
+        };
+        od.write_next(&mut r).await.unwrap();
+        assert!(r.checked);
+        od.discard().await;
+
+        // A mark that cannot be written fails the download, and the file goes
+        // at once (before the offer folder does).
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.fail_mark = true;
+        assert_eq!(od.write_next(&mut &b"aa"[..]).await, Err(FetchFailure::Io));
+        assert!(fs::symlink_metadata(base.join("d").join("a")).is_err());
+        assert!(base.join("d").is_dir());
+        assert_eq!(
+            od.write_next(&mut &b"aa"[..]).await,
+            Err(FetchFailure::Corrupt)
+        );
+        od.discard().await;
+        assert!(!base.exists());
+    }
 
     /// The drop hands the removal to a blocking task: wait for it.
     async fn wait_gone(path: &Path) -> bool {

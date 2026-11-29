@@ -33,11 +33,12 @@ use ::windows::Win32::Foundation::{
     OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use ::windows::Win32::Storage::FileSystem::{
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
-    FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TRAVERSE,
+    FileDispositionInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE, FILE_ACCESS_RIGHTS,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TRAVERSE,
 };
 use ::windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -75,8 +76,6 @@ impl Dir {
 
     /// [`Dir::open_path`] without following the last component: a junction
     /// there is opened itself, for the caller to inspect and refuse.
-    // Used by the receive side (handle-relative creation, Task 6).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_path_no_follow(path: &Path) -> io::Result<Dir> {
         Self::open_path_with(
             path,
@@ -130,7 +129,6 @@ impl Dir {
     }
 
     /// Creates the folder `name` below this one (it must not exist, in any case).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn create_dir(&self, name: &OsStr) -> io::Result<Dir> {
         let file = self.open_relative(
             name,
@@ -156,13 +154,13 @@ impl Dir {
 
     /// Creates the file `name` below this one for writing (it must not
     /// exist, in any case). `name` may name an alternate data stream
-    /// (`file:Zone.Identifier`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// (`file:Zone.Identifier`). The handle may also delete the file
+    /// ([`delete_on_close`]).
     pub(crate) fn create_file(&self, name: &OsStr) -> io::Result<File> {
         self.open_relative(
             name,
             true,
-            FILE_GENERIC_WRITE,
+            FILE_GENERIC_WRITE | DELETE,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE.0,
         )
@@ -273,46 +271,92 @@ impl Dir {
         options: u32,
     ) -> io::Result<File> {
         check_component(name, allow_stream)?;
-        let mut wide: Vec<u16> = name.encode_wide().collect();
-        let len = u16::try_from(wide.len() * 2)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let object_name = UNICODE_STRING {
-            Length: len,
-            MaximumLength: len,
-            Buffer: PWSTR(wide.as_mut_ptr()),
-        };
-        let attributes = OBJECT_ATTRIBUTES {
-            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: HANDLE(self.file.as_raw_handle()),
-            ObjectName: &object_name,
-            Attributes: OBJ_CASE_INSENSITIVE,
-            ..Default::default()
-        };
-        let mut handle = HANDLE::default();
-        let mut status_block = IO_STATUS_BLOCK::default();
-        let file_attributes: FILE_FLAGS_AND_ATTRIBUTES = FILE_ATTRIBUTE_NORMAL;
-        // SAFETY: every pointer is valid for the call (`object_name` and the
-        // `wide` buffer it points to outlive it); the root handle is open for
-        // the lifetime of `self`.
-        let status = unsafe {
-            NtCreateFile(
-                &mut handle,
-                access,
-                &attributes,
-                &mut status_block,
-                None,
-                file_attributes,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                disposition,
-                NTCREATEFILE_CREATE_OPTIONS(options | FILE_SYNCHRONOUS_IO_NONALERT.0),
-                None,
-                0,
-            )
-        };
-        nt_result(status)?;
-        // SAFETY: a successful `NtCreateFile` returns a new handle we own.
-        Ok(unsafe { File::from_raw_handle(handle.0 as RawHandle) })
+        open_below(&self.file, name, access, disposition, options)
     }
+}
+
+/// Creates the alternate data stream `stream` (`":Zone.Identifier"`, the
+/// leading ':' included) of the open file `file`, relative to that file's
+/// handle: the stream belongs to the very file the handle holds, whatever
+/// its name names by now. It must not exist. For writing.
+pub(crate) fn create_stream(file: &File, stream: &OsStr) -> io::Result<File> {
+    check_component(stream, true)?;
+    if stream.encode_wide().next() != Some(b':' as u16) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    open_below(
+        file,
+        stream,
+        FILE_GENERIC_WRITE,
+        FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE.0,
+    )
+}
+
+/// Asks for the file `file` (opened with `DELETE` access, as
+/// [`Dir::create_file`] does) to be removed when its last handle closes.
+pub(crate) fn delete_on_close(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is open; `info` is valid for the size passed.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(win_error)
+}
+
+/// `NtCreateFile` of the single component (or stream suffix) `name`, already
+/// checked, relative to the handle `root`.
+fn open_below(
+    root: &File,
+    name: &OsStr,
+    access: FILE_ACCESS_RIGHTS,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+    options: u32,
+) -> io::Result<File> {
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    let len =
+        u16::try_from(wide.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let object_name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: PWSTR(wide.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(root.as_raw_handle()),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle = HANDLE::default();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    let file_attributes: FILE_FLAGS_AND_ATTRIBUTES = FILE_ATTRIBUTE_NORMAL;
+    // SAFETY: every pointer is valid for the call (`object_name` and the
+    // `wide` buffer it points to outlive it); the root handle is open for
+    // the lifetime of `root`.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status_block,
+            None,
+            file_attributes,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            disposition,
+            NTCREATEFILE_CREATE_OPTIONS(options | FILE_SYNCHRONOUS_IO_NONALERT.0),
+            None,
+            0,
+        )
+    };
+    nt_result(status)?;
+    // SAFETY: a successful `NtCreateFile` returns a new handle we own.
+    Ok(unsafe { File::from_raw_handle(handle.0 as RawHandle) })
 }
 
 /// Access asked for a folder: list it, read its attributes, open below it.
@@ -431,6 +475,65 @@ mod tests {
         assert!(Dir::from_file(as_file).is_ok());
         let e = sub.open_file(OsStr::new("..\\sub"), false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// What NTFS does with `f:Zone.Identifier` when `f` is absent (Task 6,
+    /// review amendment 7): it creates `f` too, empty, holding that stream. So a
+    /// mark created first would make the name `f` exist before its exclusive
+    /// creation; the receive side creates `f` first and the stream on its handle.
+    #[test]
+    fn a_stream_of_a_missing_file_creates_the_file() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_path(tmp.path()).unwrap();
+        dir.create_file(OsStr::new("ff:Zone.Identifier"))
+            .unwrap()
+            .write_all(b"mark")
+            .unwrap();
+        let f = tmp.path().join("ff");
+        let meta = fs::symlink_metadata(&f).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.len(), 0);
+        assert_eq!(
+            fs::read(tmp.path().join("ff:Zone.Identifier")).unwrap(),
+            b"mark"
+        );
+        // `f` now exists: its exclusive creation fails.
+        let e = dir.create_file(OsStr::new("ff")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn a_stream_is_created_on_the_file_its_handle_holds() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_path(tmp.path()).unwrap();
+        let file = dir.create_file(OsStr::new("ff")).unwrap();
+        // The name moves away and another file takes it: the stream still goes
+        // on the file the handle holds.
+        fs::rename(tmp.path().join("ff"), tmp.path().join("moved")).unwrap();
+        fs::write(tmp.path().join("ff"), "other").unwrap();
+        create_stream(&file, OsStr::new(":Zone.Identifier"))
+            .unwrap()
+            .write_all(b"mark")
+            .unwrap();
+        assert_eq!(
+            fs::read(tmp.path().join("moved:Zone.Identifier")).unwrap(),
+            b"mark"
+        );
+        assert!(fs::metadata(tmp.path().join("ff:Zone.Identifier")).is_err());
+        // It must not exist yet, and must be a stream suffix.
+        let e = create_stream(&file, OsStr::new(":Zone.Identifier")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        for bad in ["Zone.Identifier", "x:Zone.Identifier", ":a\\b", ""] {
+            let e = create_stream(&file, OsStr::new(bad)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        // A created file can delete itself.
+        delete_on_close(&file).unwrap();
+        drop(file);
+        assert!(fs::symlink_metadata(tmp.path().join("moved")).is_err());
+        assert_eq!(fs::read(tmp.path().join("ff")).unwrap(), b"other");
     }
 
     #[test]

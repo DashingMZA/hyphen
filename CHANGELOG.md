@@ -32,6 +32,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   redirect what is read, and a folder listing stops at the entry cap while it is being
   enumerated. On a network share the file and folder identity checks and the receiver's
   BLAKE3 check still apply.
+- Received files and folders are created relative to opened folder handles: once the receive
+  folder is open, a folder of a download renamed or replaced by a junction while it is filled
+  can no longer redirect a write outside it. Each received file is created first, then its
+  Mark-of-the-Web is written on that very file before any of its data; a mark that cannot be
+  written still fails the download, and the file is removed at once.
 - The update installer is downloaded to a temporary file with a 200 MiB cap: a larger package
   is refused from its announced size, or as soon as the received bytes go past the cap, and
   nothing is installed. The download refuses a redirect from `https` to `http`, follows at most
