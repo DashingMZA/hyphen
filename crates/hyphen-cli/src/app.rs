@@ -13,9 +13,10 @@ use hyphen_core::clipboard::Clipboard;
 use hyphen_core::config::Config;
 use hyphen_core::discovery::DiscoveredPeer;
 use hyphen_core::identity::DeviceId;
-use hyphen_core::instance::{InstanceLock, INSTANCE_LOCK_NAME};
-use hyphen_core::node::{Node, NodeEvent, NodeHandle, NodeOptions};
+use hyphen_core::instance::InstanceLock;
+use hyphen_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use hyphen_core::store::{default_data_dir, DpapiProtector};
+use hyphen_core::transport::TransportError;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use zeroize::Zeroize;
@@ -25,8 +26,8 @@ use crate::command::{
 };
 use crate::display::{
     connect_message, describe_error, describe_event, format_code, format_peers, is_silent,
-    join_hint, nearby_empty_message, restart_for_config, safe_name, stdin_error, ALREADY_RUNNING,
-    CONFIG_RELOADED, HELP, INVALID_CONFIG, RESET_WARNING,
+    join_hint, nearby_empty_message, port_in_use, restart_for_config, safe_name, stdin_error,
+    ALREADY_RUNNING, CONFIG_RELOADED, HELP, INVALID_CONFIG, RESET_WARNING,
 };
 use crate::input::ZeroizingLines;
 
@@ -44,7 +45,8 @@ struct Args {
     /// Dossier des données (par défaut : %LOCALAPPDATA%\HyphenData)
     #[arg(long, value_name = "DOSSIER")]
     data_dir: Option<PathBuf>,
-    /// Port UDP d'écoute, 1 à 65535 (remplace celui de config.toml ; défaut : 47600)
+    /// Port UDP d'écoute, 1 à 65535 (remplace celui de config.toml pour cette exécution
+    /// seulement ; défaut : 47600)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     port: Option<u16>,
     /// Désactive la découverte automatique (mDNS)
@@ -90,28 +92,23 @@ pub fn run() -> ExitCode {
 }
 
 async fn main_async(args: Args) -> ExitCode {
-    // One node per machine on the default data folder (shared with the tray
-    // application); an explicit --data-dir is a test instance and skips the lock.
-    // Held until the end of this function.
-    let _instance = if args.data_dir.is_none() {
-        match InstanceLock::acquire(INSTANCE_LOCK_NAME) {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => {
-                eprintln!("{ALREADY_RUNNING}");
-                return ExitCode::FAILURE;
-            }
-            Err(e) => {
-                eprintln!("Démarrage impossible : verrou d'instance indisponible ({e}).");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
     let data_dir = match args.data_dir.map_or_else(default_data_dir, Ok) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("Impossible de trouver le dossier des données : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // One node per data folder, `--data-dir` or not (the default one is shared
+    // with the tray application). Held until the end of this function.
+    let _instance = match InstanceLock::acquire(&data_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("{ALREADY_RUNNING}");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("Démarrage impossible : verrou d'instance indisponible ({e}).");
             return ExitCode::FAILURE;
         }
     };
@@ -143,7 +140,10 @@ async fn main_async(args: Args) -> ExitCode {
     {
         Ok(node) => node,
         Err(e) => {
-            eprintln!("Démarrage impossible : {}", describe_error(&e));
+            eprintln!(
+                "Démarrage impossible : {}",
+                start_failure_text(&e, bind.port())
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -179,6 +179,20 @@ async fn main_async(args: Args) -> ExitCode {
 fn bind_for(config: &Config, port: Option<u16>) -> (SocketAddr, bool) {
     let bound = port.unwrap_or(config.port);
     (SocketAddr::from(([0, 0, 0, 0], bound)), port.is_some())
+}
+
+/// Why the node did not start. A bind failure with `AddrInUse` or
+/// `PermissionDenied` names `port`, the one bound (see `bind_for`).
+fn start_failure_text(e: &NodeError, port: u16) -> String {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    match e {
+        NodeError::Transport(TransportError::Bind(bind))
+            if matches!(bind.kind(), AddrInUse | PermissionDenied) =>
+        {
+            port_in_use(port)
+        }
+        e => describe_error(e),
+    }
 }
 
 /// Reads commands until `quit`, end of input or Ctrl+C. A console read error is
@@ -397,6 +411,11 @@ mod tests {
         for english in ["Usage:", "Print help", "Print version"] {
             assert!(!help.contains(english), "{help}");
         }
+        // `--port` is never saved (see `bind_for`).
+        assert!(
+            help.contains("remplace celui de config.toml pour cette exécution seulement"),
+            "{help}"
+        );
     }
 
     #[test]
@@ -414,6 +433,33 @@ mod tests {
             bind_for(&config, Some(5000)),
             (SocketAddr::from(([0, 0, 0, 0], 5000)), true)
         );
+    }
+
+    /// The port-conflict message names the port that was bound: `--port` when given,
+    /// not the one in `config.toml`.
+    #[test]
+    fn port_conflict_names_the_bound_port() {
+        let config = Config {
+            port: 47_610,
+            ..Config::default()
+        };
+        let failure = |kind: std::io::ErrorKind| {
+            NodeError::Transport(TransportError::Bind(std::io::Error::from(kind)))
+        };
+        for (option, bound) in [(None, 47_610), (Some(5000), 5000)] {
+            let (bind, _) = bind_for(&config, option);
+            for kind in [
+                std::io::ErrorKind::AddrInUse,
+                std::io::ErrorKind::PermissionDenied,
+            ] {
+                assert_eq!(
+                    start_failure_text(&failure(kind), bind.port()),
+                    crate::display::port_in_use(bound)
+                );
+            }
+        }
+        let other = failure(std::io::ErrorKind::AddrNotAvailable);
+        assert_eq!(start_failure_text(&other, 5000), describe_error(&other));
     }
 
     #[test]

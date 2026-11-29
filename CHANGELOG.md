@@ -18,6 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own rule, limited to the local network, when that one is missing or cannot be checked.
   Automatic updates show no warning window. The installation guide explains how to remove a
   broad rule and describes the risk of rich formats (HTML, RTF).
+- "Hyphen is already running" is now decided per Windows user and data folder, by a lock file
+  (`instance.lock`) in that folder, instead of a machine-wide named object that another
+  account could create first to keep Hyphen from starting. The command-line `hyphen` takes the
+  lock with `--data-dir` too. A UDP port that is already taken, for example by another
+  Windows user's Hyphen, has its own message naming the port.
 - Copied files and folders are walked, hashed and served relative to opened folder handles
   (`NtCreateFile` relative to the parent folder, one name at a time, never following a link):
   a folder renamed or replaced by a junction after the copy can no longer redirect what is

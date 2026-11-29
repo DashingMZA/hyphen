@@ -30,9 +30,18 @@ const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut 
 const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
 
 /// Shown at start-up when another node (the application or another `hyphen`) holds
-/// the instance lock.
-pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé sur cette machine \
+/// the instance lock of the data folder.
+pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé pour ce dossier de données \
      (application ou autre hyphen). Utilisez --data-dir pour une seconde instance de test.";
+
+/// Start-up failed: `port` is taken. The instance lock is per user and per data
+/// folder, so another Windows user's Hyphen is only met here.
+pub fn port_in_use(port: u16) -> String {
+    format!(
+        "Le port UDP {port} est déjà utilisé sur cette machine (Hyphen d'un autre \
+         utilisateur Windows ou autre application). Relancez avec --port <autre port>."
+    )
+}
 
 /// Shown at start-up when `config.toml` exists but cannot be read.
 pub const INVALID_CONFIG: &str = "Attention : config.toml est illisible ou mal formé. Le \
@@ -336,8 +345,19 @@ mod tests {
     fn already_running_message_is_exact() {
         assert_eq!(
             ALREADY_RUNNING,
-            "Hyphen est déjà lancé sur cette machine (application ou autre hyphen). \
-             Utilisez --data-dir pour une seconde instance de test."
+            "Hyphen est déjà lancé pour ce dossier de données (application ou autre \
+             hyphen). Utilisez --data-dir pour une seconde instance de test."
+        );
+    }
+
+    #[test]
+    fn port_in_use_message_names_the_port_and_the_option() {
+        let text = port_in_use(5000);
+        assert!(text.contains("5000") && text.contains("--port"), "{text}");
+        assert_eq!(
+            text,
+            "Le port UDP 5000 est déjà utilisé sur cette machine (Hyphen d'un autre \
+             utilisateur Windows ou autre application). Relancez avec --port <autre port>."
         );
     }
 

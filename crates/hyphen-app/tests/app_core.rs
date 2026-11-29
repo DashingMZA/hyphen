@@ -11,7 +11,9 @@ use hyphen_app::messages::{CONFIG_PAUSED, NEARBY_GONE};
 use hyphen_app::settings::{JoinTarget, SettingsForm};
 use hyphen_core::clipboard::fake::FakeClipboard;
 use hyphen_core::config::Config;
+use hyphen_core::node::NodeError;
 use hyphen_core::store::PlainProtector;
+use hyphen_core::transport::TransportError;
 
 async fn start_in(dir: &Path) -> (AppCore, Arc<FakeClipboard>) {
     let clipboard = FakeClipboard::new();
@@ -385,5 +387,29 @@ async fn sharing_toggle_and_revoke() {
 
     for core in [a, b, c] {
         core.shutdown().await;
+    }
+}
+
+/// A12: the lock is per user, so another account's Hyphen is met at the bind. The
+/// failure must reach the shell as "address in use" (it then names the port).
+#[tokio::test(flavor = "multi_thread")]
+async fn port_taken_by_another_socket_is_reported_as_in_use() {
+    let taken = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let started = AppCore::start(AppOptions {
+        data_dir: dir.path().to_path_buf(),
+        mdns: false,
+        protector: Arc::new(PlainProtector),
+        clipboard: FakeClipboard::new(),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port_override: Some(taken.local_addr().unwrap().port()),
+    })
+    .await;
+    match started {
+        Err(NodeError::Transport(TransportError::Bind(e))) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+        Ok(_) => panic!("started on a taken port"),
     }
 }

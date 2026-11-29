@@ -73,7 +73,7 @@ cargo build -p hyphen-app
 | 3.6 | **Mettre en pause**, then **Reprendre** ("Resume") | Amber icon with two pause bars, label **Reprendre**; then back to the previous state | |
 | 3.7 | With a paired and connected peer (`hyphen --data-dir E:\tmp\pair --port 47601` on another PC, or the application on a second PC) | Green icon, tooltip "Hyphen — actif (1 machine connectée)" ("Hyphen — active (1 machine connected)"), the machine listed as "nom — connectée" ("name — connected") under **Machines connectées** | |
 | 3.8 | **Quitter** | The process stops (no more `hyphen-app.exe` in Task Manager) | |
-| 3.9 | Second launch while the application is running | Dialog "Hyphen est déjà lancé sur cette machine…" ("Hyphen is already running on this machine…"); the second process stops | |
+| 3.9 | Second launch on the same data folder while the application is running | Dialog "Hyphen est déjà lancé pour votre compte Windows…" ("Hyphen is already running for your Windows account…"); the second process stops | |
 | 3.10 | Log | `<data folder>\journaux\hyphen-app.log.<date>` exists; it contains only metadata (types, sizes, identifiers), never copied content | |
 | 3.11 | Release build: `cargo build --release -p hyphen-app`, run `target\release\hyphen-app.exe` | No console window | |
 | 3.12 | First launch of an exe that is not installed | A Windows Firewall prompt may appear (expected; installation replaces it with the rule from [`installation.md`](installation.md) §3) | |
@@ -221,7 +221,7 @@ Run each row in deferred mode **and** in immediate mode, unless stated otherwise
 | 6.4.2 | The three icon states: no machine connected, active, paused | Grey icon; green; amber with two pause bars. Tooltip correct each time | |
 | 6.4.3 | **Mettre en pause** / **Reprendre** | Nothing is shared during the pause, in either direction | |
 | 6.4.4 | **Machines connectées** submenu | Each member is listed as "nom — connectée" or "nom — non connectée" ("name — not connected"), up to date when B connects or disconnects | |
-| 6.4.5 | Second launch | Refused with the message "Hyphen est déjà lancé sur cette machine…" | |
+| 6.4.5 | Second launch | Refused with the message "Hyphen est déjà lancé pour votre compte Windows…" | |
 | 6.4.6 | Change the port in B's Réglages, save | The application restarts by itself; the machines reconnect | |
 | 6.4.7 | §6.7 notifications: paste failed (6.2.3); content too large (6.2.6); new machine in the group (C joins); machine revoked (revoke C from A, **Machines** page) | A toast each time, on the machine or machines concerned: "Collage impossible : …", "Fichiers non partagés : …" ("Files not shared: …"), "C a rejoint le groupe." ("C joined the group.", on every machine), "C a été révoquée du groupe." ("C was revoked from the group.") | |
 | 6.4.8 | Option **Prévenir quand un contenu est reçu d'une autre machine** ("Notify me when content is received from another machine") ticked on B; copy on A | Toast "Contenu reçu de A." ("Content received from A.") on B; option unticked: no toast | |

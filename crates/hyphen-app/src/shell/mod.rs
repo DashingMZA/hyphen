@@ -17,9 +17,11 @@ use std::time::Duration;
 
 use hyphen_core::clipboard::windows::WindowsClipboard;
 use hyphen_core::clipboard::Clipboard;
-use hyphen_core::instance::{InstanceLock, INSTANCE_LOCK_NAME};
-use hyphen_core::node::NodeEvent;
+use hyphen_core::config::Config;
+use hyphen_core::instance::InstanceLock;
+use hyphen_core::node::{NodeError, NodeEvent};
 use hyphen_core::store::{default_data_dir, DpapiProtector};
+use hyphen_core::transport::TransportError;
 use tauri::{AppHandle, Manager, RunEvent};
 use tokio::sync::broadcast::error::RecvError;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -30,10 +32,10 @@ use crate::messages::{describe_error, AUTOSTART_NOT_CHANGED};
 use notify::{names_may_change, Names, Notifier};
 use window::{open_page, Page};
 
-/// Shown when another instance holds the lock, in this session or in another
-/// Windows session (whose icon this user cannot see).
-pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé sur cette machine : son icône \
-     est dans la zone de notification (ou dans la session d'un autre utilisateur Windows).";
+/// Shown when this user's lock on the data folder is held: Hyphen runs in this
+/// Windows session or in another one of theirs (whose icon is not visible here).
+pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé pour votre compte Windows : son \
+     icône est dans la zone de notification (ou dans une autre de vos sessions Windows).";
 
 /// Daily log files kept in `<data_dir>\journaux`.
 const LOG_FILES_KEPT: usize = 7;
@@ -165,6 +167,33 @@ fn start_failed_node(message: &str) -> String {
     format!("Hyphen n'a pas pu démarrer.\n\n{message}")
 }
 
+/// Start-up failure text: a bind failure with `AddrInUse` or `PermissionDenied`
+/// names the port.
+pub fn start_failure_text(e: &NodeError, port: u16) -> String {
+    match e {
+        NodeError::Transport(TransportError::Bind(bind))
+            if matches!(
+                bind.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            port_in_use(port)
+        }
+        e => describe_error(e),
+    }
+}
+
+/// `port` is taken. The instance lock is per user, so another Windows user's Hyphen
+/// is only met here.
+pub fn port_in_use(port: u16) -> String {
+    format!(
+        "Le port UDP {port} est déjà utilisé sur cette machine, peut-être par Hyphen ouvert \
+         par un autre utilisateur Windows, ou par une autre application. Fermez l'autre \
+         instance, ou choisissez un autre port en modifiant `port` dans \
+         %LOCALAPPDATA%\\HyphenData\\config.toml, puis relancez Hyphen."
+    )
+}
+
 /// Logs `text` (metadata only: error kinds and messages, never clipboard content)
 /// and shows it.
 fn fail_with(text: &str) -> ExitCode {
@@ -268,9 +297,9 @@ pub fn run(args: Args) -> ExitCode {
 
     // Blocking (sleeps between tries): taken here, before any async runtime.
     let lock = if args.apres_redemarrage {
-        InstanceLock::acquire_waiting(INSTANCE_LOCK_NAME, RESTART_LOCK_WAIT)
+        InstanceLock::acquire_waiting(&data_dir, RESTART_LOCK_WAIT)
     } else {
-        InstanceLock::acquire(INSTANCE_LOCK_NAME)
+        InstanceLock::acquire(&data_dir)
     };
     let _instance = match lock {
         Ok(Some(lock)) => lock,
@@ -338,7 +367,7 @@ fn setup(
     let clipboard = WindowsClipboard::start()
         .map_err(|e| start_failed(&format!("presse-papiers Windows inaccessible ({e}).")))?;
     let core = tauri::async_runtime::block_on(AppCore::start(AppOptions {
-        data_dir,
+        data_dir: data_dir.clone(),
         mdns: true,
         protector: Arc::new(DpapiProtector),
         clipboard: clipboard as Arc<dyn Clipboard>,
@@ -348,7 +377,8 @@ fn setup(
     .map_err(|e| {
         // The window wording hides details: the cause goes to the logs.
         tracing::error!(error = %e, "node start failed");
-        start_failed_node(&describe_error(&e))
+        // Without `port_override`, the port bound is the one in `config.toml`.
+        start_failed_node(&start_failure_text(&e, Config::load(&data_dir).port))
     })?;
     app.manage(core.clone());
     let autostart = tauri::async_runtime::block_on(core.node().config()).autostart;
@@ -480,7 +510,39 @@ mod tests {
     #[test]
     fn already_running_names_both_cases() {
         assert!(ALREADY_RUNNING.contains("déjà lancé"));
+        // The lock is per user: the icon is this user's, in this or another session.
+        assert!(ALREADY_RUNNING.contains("votre compte Windows"));
         assert!(ALREADY_RUNNING.contains("zone de notification"));
-        assert!(ALREADY_RUNNING.contains("autre utilisateur"));
+    }
+
+    fn bind_failure(kind: io::ErrorKind) -> NodeError {
+        NodeError::Transport(TransportError::Bind(kind.into()))
+    }
+
+    #[test]
+    fn port_conflict_text_names_the_port() {
+        let text = start_failure_text(&bind_failure(io::ErrorKind::AddrInUse), 47600);
+        assert!(text.contains("47600"), "{text}");
+        assert!(text.contains("config.toml"), "{text}");
+        assert_eq!(text, port_in_use(47600));
+        assert_eq!(
+            text,
+            "Le port UDP 47600 est déjà utilisé sur cette machine, peut-être par Hyphen \
+             ouvert par un autre utilisateur Windows, ou par une autre application. Fermez \
+             l'autre instance, ou choisissez un autre port en modifiant `port` dans \
+             %LOCALAPPDATA%\\HyphenData\\config.toml, puis relancez Hyphen."
+        );
+        // Held exclusively by another account's socket: Windows answers "access
+        // denied" instead.
+        assert_eq!(
+            start_failure_text(&bind_failure(io::ErrorKind::PermissionDenied), 47600),
+            text
+        );
+        for other in [
+            bind_failure(io::ErrorKind::AddrNotAvailable),
+            NodeError::Io(io::ErrorKind::AddrInUse.into()),
+        ] {
+            assert_eq!(start_failure_text(&other, 47600), describe_error(&other));
+        }
     }
 }

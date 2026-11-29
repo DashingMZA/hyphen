@@ -1,69 +1,64 @@
-//! Single-instance lock: a named Windows mutex held for the life of the process.
+//! Single-instance lock: a file in the data folder held open with no sharing for
+//! the life of the process.
 //!
-//! The existence of the named object is the lock (nobody waits on it): the first
-//! process to create it holds it until its handle is closed (drop, or process exit,
-//! even a crash). Both the tray application and `hyphen` take it, so only one node
-//! runs per machine on the default data folder.
+//! The open handle is the lock, not the file: while it exists, every other open of
+//! `<data_dir>\instance.lock` fails with a sharing violation. The kernel closes it
+//! at exit, even after a crash, so a file left behind blocks nothing (it is never
+//! deleted). The lock is per data folder, hence per Windows user for the default
+//! one, and covers all of that user's sessions. Another account cannot take it
+//! first (the profile's access rights), unlike a named kernel object, which anyone
+//! who knows its name can create. Both the tray application and `hyphen` take it,
+//! so only one node runs on a data folder.
 
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
-};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
-/// Machine-wide (every session): a second user's instance would fight over the
-/// same UDP port.
-pub const INSTANCE_LOCK_NAME: &str = r"Global\Hyphen.Instance";
+/// Name of the lock file in the data folder.
+pub const INSTANCE_LOCK_FILE: &str = "instance.lock";
 
 /// Delay between two tries of [`InstanceLock::acquire_waiting`].
 const RETRY_EVERY: Duration = Duration::from_millis(100);
 
-/// Holds a named mutex; released on drop.
+/// Holds the lock file open; released on drop.
 #[derive(Debug)]
 pub struct InstanceLock {
-    handle: HANDLE,
+    /// Never read or written: owning the handle is the lock. Rust opens it
+    /// non-inheritable, so a child process (a restart) never keeps the lock.
+    _file: File,
 }
 
-// The handle is a kernel object reference, usable and closable from any thread.
-unsafe impl Send for InstanceLock {}
-unsafe impl Sync for InstanceLock {}
-
 impl InstanceLock {
-    /// Ok(None) when another holder exists (CreateMutexW -> ERROR_ALREADY_EXISTS;
-    /// handle closed). A `Global\` mutex created by another user's session cannot be
-    /// opened (ERROR_ACCESS_DENIED): it is held as well.
-    pub fn acquire(name: &str) -> io::Result<Option<InstanceLock>> {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` is NUL-terminated and outlives the call; no attributes.
-        let created = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) };
-        match created {
-            Ok(handle) => {
-                // Read right after the call: nothing in between sets the last error.
-                // SAFETY: plain thread-local read.
-                let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-                if already {
-                    // SAFETY: we own this handle and close it once.
-                    let _ = unsafe { CloseHandle(handle) };
-                    Ok(None)
-                } else {
-                    Ok(Some(InstanceLock { handle }))
-                }
-            }
-            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(None),
-            Err(e) => Err(io::Error::other(e)),
+    /// Creates `data_dir` if missing, then opens `<data_dir>\instance.lock` for
+    /// reading and writing with share mode 0. `Ok(None)` on a sharing violation (held
+    /// by another process of this user, in any session); any other error is returned.
+    pub fn acquire(data_dir: &Path) -> io::Result<Option<InstanceLock>> {
+        std::fs::create_dir_all(data_dir)?;
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(data_dir.join(INSTANCE_LOCK_FILE));
+        match opened {
+            Ok(file) => Ok(Some(InstanceLock { _file: file })),
+            Err(e) if is_sharing_violation(&e) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
     /// Retries every 100 ms until `timeout`. Blocks the calling thread (it sleeps
     /// between tries): call it before starting an async runtime, or inside
     /// `spawn_blocking`, never on an async worker.
-    pub fn acquire_waiting(name: &str, timeout: Duration) -> io::Result<Option<InstanceLock>> {
+    pub fn acquire_waiting(data_dir: &Path, timeout: Duration) -> io::Result<Option<InstanceLock>> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(lock) = Self::acquire(name)? {
+            if let Some(lock) = Self::acquire(data_dir)? {
                 return Ok(Some(lock));
             }
             let now = Instant::now();
@@ -75,57 +70,96 @@ impl InstanceLock {
     }
 }
 
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from CreateMutexW and is closed only here.
-        let _ = unsafe { CloseHandle(self.handle) };
-    }
+fn is_sharing_violation(error: &io::Error) -> bool {
+    error.raw_os_error() == i32::try_from(ERROR_SHARING_VIOLATION.0).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn random_hex() -> String {
-        let mut bytes = [0u8; 8];
-        getrandom::fill(&mut bytes).unwrap();
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    fn test_name() -> String {
-        format!(r"Local\hyphen-test-{}", random_hex())
+    /// Multiplier for wall-clock bounds (`HYPHEN_TEST_TIME_SCALE`, at least 1).
+    fn time_scale() -> u32 {
+        std::env::var("HYPHEN_TEST_TIME_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .max(1)
     }
 
     #[test]
     fn lock_is_exclusive_then_released() {
-        let name = test_name();
-        let a = InstanceLock::acquire(&name).unwrap().expect("first");
-        assert!(InstanceLock::acquire(&name).unwrap().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let a = InstanceLock::acquire(dir.path()).unwrap().expect("first");
+        assert!(InstanceLock::acquire(dir.path()).unwrap().is_none());
         drop(a);
-        assert!(InstanceLock::acquire(&name).unwrap().is_some());
+        assert!(InstanceLock::acquire(dir.path()).unwrap().is_some());
     }
 
     #[test]
     fn waiting_acquire_succeeds_after_release() {
-        let name = test_name();
-        let held = InstanceLock::acquire(&name).unwrap().expect("first");
+        let dir = tempfile::tempdir().unwrap();
+        let held = InstanceLock::acquire(dir.path()).unwrap().expect("first");
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(held);
         });
         let start = Instant::now();
-        let lock = InstanceLock::acquire_waiting(&name, Duration::from_secs(2)).unwrap();
+        let lock = InstanceLock::acquire_waiting(dir.path(), Duration::from_secs(2) * time_scale())
+            .unwrap();
         let waited = start.elapsed();
         assert!(lock.is_some());
         assert!(waited >= Duration::from_millis(250), "{waited:?}");
-        assert!(waited < Duration::from_millis(1000), "{waited:?}");
+        assert!(waited < Duration::from_secs(1) * time_scale(), "{waited:?}");
         release.join().unwrap();
 
         // Still held (by `lock`): gives up after the timeout.
         let start = Instant::now();
-        let none = InstanceLock::acquire_waiting(&name, Duration::from_millis(200)).unwrap();
+        let none = InstanceLock::acquire_waiting(dir.path(), Duration::from_millis(200)).unwrap();
         assert!(none.is_none());
         assert!(start.elapsed() >= Duration::from_millis(200));
         drop(lock);
+    }
+
+    #[test]
+    fn locks_of_two_folders_are_independent() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let _a = InstanceLock::acquire(a.path()).unwrap().expect("a");
+        let _b = InstanceLock::acquire(b.path()).unwrap().expect("b");
+        assert!(InstanceLock::acquire(a.path()).unwrap().is_none());
+        assert!(InstanceLock::acquire(b.path()).unwrap().is_none());
+    }
+
+    /// The file stays behind an exit or a crash: only an open handle is the lock.
+    #[test]
+    fn a_leftover_lock_file_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(INSTANCE_LOCK_FILE), "ancien").unwrap();
+        assert!(InstanceLock::acquire(dir.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn lock_creates_a_missing_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("profil").join("HyphenData");
+        let lock = InstanceLock::acquire(&data).unwrap();
+        assert!(lock.is_some());
+        assert!(data.join(INSTANCE_LOCK_FILE).is_file());
+    }
+
+    /// Only a sharing violation means "held": anything else must not be reported
+    /// as another running instance.
+    #[test]
+    fn other_failures_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder where the lock file goes: access denied, not a sharing violation.
+        std::fs::create_dir(dir.path().join(INSTANCE_LOCK_FILE)).unwrap();
+        assert!(InstanceLock::acquire(dir.path()).is_err());
+        assert!(InstanceLock::acquire_waiting(dir.path(), Duration::ZERO).is_err());
+        // The data folder cannot be created: a file is in the way.
+        let file = dir.path().join("fichier");
+        std::fs::write(&file, "x").unwrap();
+        assert!(InstanceLock::acquire(&file).is_err());
     }
 }
