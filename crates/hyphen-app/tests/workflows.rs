@@ -284,6 +284,65 @@ fn sign_job_takes_the_version_from_the_tag() {
 }
 
 #[test]
+fn sign_job_refuses_a_signature_made_with_another_key() {
+    let sign = job(&release(), "sign");
+    let check = steps(&sign)
+        .into_iter()
+        .find(|s| s.contains("UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}"))
+        .unwrap_or_else(|| panic!("no step is given UPDATER_PUBKEY: {sign}"));
+    // Lengths of the two minisign blobs, then their 8-byte key ids.
+    for part in [
+        "if (-not $env:UPDATER_PUBKEY) { throw",
+        "Get-KeyId $signature 74",
+        "Get-KeyId $env:UPDATER_PUBKEY.Trim() 42",
+        "$blob[2..9]",
+        "if ($signingKey -cne $expectedKey) {",
+    ] {
+        assert!(check.contains(part), "{part}: {check}");
+    }
+    // Refused before `latest.json` exists, so before anything is uploaded.
+    assert!(
+        position(&check, "$signingKey -cne $expectedKey")
+            < position(&check, "Set-Content -Path dist/latest.json"),
+        "{check}"
+    );
+    assert!(
+        position(&sign, "$signingKey -cne $expectedKey")
+            < position(&sign, "actions/upload-artifact@"),
+        "{sign}"
+    );
+}
+
+#[test]
+fn sign_job_fetches_the_signing_tool_after_the_artifact() {
+    // Nothing is unpacked over the verified tool before it signs.
+    let sign = job(&release(), "sign");
+    assert!(
+        position(&sign, "actions/download-artifact@") < position(&sign, "$env:TAURI_CLI_URL"),
+        "{sign}"
+    );
+    assert!(
+        position(&sign, "Expand-Archive") < position(&sign, "signer sign"),
+        "{sign}"
+    );
+}
+
+#[test]
+fn publish_checks_its_artifact_before_attesting() {
+    let publish = job(&release(), "publish");
+    let before_attest = &publish[..position(&publish, "actions/attest@")];
+    for part in [
+        "@($name, \"$name.sig\", 'latest.json', 'release-notes.md')",
+        "if ($found -cne $expected) { throw",
+        "needs.build.outputs.sha256",
+        "if ($actual -cne $env:EXPECTED_SHA256) { throw",
+        "$latest.platforms.'windows-x86_64'.signature -cne $signature",
+    ] {
+        assert!(before_attest.contains(part), "{part}: {publish}");
+    }
+}
+
+#[test]
 fn the_build_summary_names_what_will_be_signed() {
     let build = job(&release(), "build");
     let summary = steps(&build)

@@ -50,8 +50,8 @@ The release runs in three jobs, each with only the rights it needs:
 | Job | What it does | What it can reach |
 |---|---|---|
 | `build` | checks the tag, runs the tests, builds the **unsigned** installer, writes the tag, commit SHA, installer name and SHA-256 to the job summary | a read-only repository token; **no secret**: it never sees the signing key |
-| `sign` | waits for your approval (environment `release`), derives the version from the tag, checks the installer's name and SHA-256, signs it, checks that the signature covers the version, writes `latest.json` | the signing key; no token permission, no checkout, no cache, **no third-party code compiled** |
-| `publish` | attests the installer, creates and publishes the Release | a token that writes releases and attestations (and `RELEASE_TOKEN` with `RELEASE_REPO`); not the signing key |
+| `sign` | waits for your approval (environment `release`), derives the version from the tag, checks the installer's name and SHA-256, signs it, checks that the signature covers the version and comes from the key of `UPDATER_PUBKEY`, writes `latest.json` | the signing key; no token permission, no checkout, no cache, **no third-party code compiled** |
+| `publish` | checks the files it received (names, installer SHA-256, signature in `latest.json`), attests the installer, creates and publishes the Release | a token that writes releases and attestations (and `RELEASE_TOKEN` with `RELEASE_REPO`); not the signing key |
 
 `sign` signs with the official prebuilt `cargo-tauri` 2.12.6 (Windows x64) from the
 `tauri-apps/tauri` GitHub release, and runs it only if the downloaded archive has the SHA-256
@@ -83,17 +83,23 @@ After publication, the SHA-256 of the downloaded installer
 
 ### One-time GitHub settings
 
-Do all of this **before pushing the first tag** that uses these three jobs. If the environment
-does not exist, GitHub creates it on first use **without any protection**: while the signing
-secrets are still repository secrets, the release would then be signed and published with no
-approval.
+Do all of this **before pushing the first tag** that uses these three jobs, **in this order**.
+In two situations a release is signed and published with **no approval**:
+
+- the environment does not exist: GitHub creates it on first use **without any protection**,
+  and signing secrets that are still repository secrets are used;
+- the environment holds the signing secrets but has **no required reviewer**.
+
+So set the required reviewer (step 2) **before** adding the secrets to the environment
+(step 4).
 
 1. *Settings › Environments › New environment*: name `release`.
 2. *Required reviewers*: add your account (do not enable "Prevent self-review" if you release
-   alone).
+   alone), then **save the protection rules** and check that the reviewer is listed.
 3. *Deployment branches and tags*: "Selected branches and tags", tag rule `v*`.
-4. In environment `release`, *Add environment secret*: `TAURI_SIGNING_PRIVATE_KEY` and
-   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (same values as before); then **delete** them from
+4. Only once the reviewer is saved: in environment `release`, *Add environment secret*:
+   `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (same values as
+   before); then **delete** them from
    *Settings › Secrets and variables › Actions › Repository secrets*. A repository secret is
    readable by any job of any workflow: as long as it exists, the environment protects
    nothing.
@@ -103,9 +109,18 @@ approval.
    and deploy*; without approval nothing is signed or published.
 
 GitHub never shows a stored secret again: take the values from your password manager and the
-offline backup (§1). The workflow does not compare the private key
-with `UPDATER_PUBKEY`: after changing either one, test the update from an installed version
-(last item of §4), because installed applications refuse a signature made with another key.
+offline backup (§1).
+
+Before anything is uploaded, `sign` compares the **key id** of the signature it has just made
+with the key id of `UPDATER_PUBKEY`, the public key compiled into the application, and stops
+if they differ or if the variable is empty: a wrong key pasted into the environment publishes
+nothing. This compares key ids, it is **not a full verification** of the signature: after
+changing the key, its password or `UPDATER_PUBKEY`, still test the update from an installed
+version (last item of §4). The comparison uses the current `UPDATER_PUBKEY`, not the key
+compiled into copies already installed: replacing the key pair and the variable together
+passes it, and installed copies still refuse the update (§1). Define `UPDATER_PUBKEY` as a
+repository variable only: an environment variable of the same name would replace it in `sign`
+but not in `build`.
 
 ### Updating the pinned tools
 
@@ -135,8 +150,18 @@ git push origin v0.2.0
 ```
 
 Approve within **24 hours** of the build: the unsigned installer is kept for one day. After
-that, use *Re-run all jobs*. A signed installer waiting for `publish` is kept for 5 days.
-Running `sign` again asks for a new approval.
+that, use *Re-run all jobs* (nothing is published yet). A signed installer waiting for
+`publish` is kept for 5 days: if `publish` fails, use *Re-run failed jobs*, which publishes
+the same files. Running `sign` again asks for a new approval.
+
+**Never use *Re-run all jobs* once the release is published**, and do not run its `build` or
+`sign` job again. A new build is not byte-for-byte the same: it gives another installer and
+another signature under the same version, and `publish` would overwrite the published files
+one after the other. Until they match again, `latest.json` carries the signature of another
+installer and installed applications refuse the update (for good if the run stops half way).
+The installer's SHA-256 would change under an unchanged version number, so it would no longer
+be the file people downloaded or checked, and machines already on that version would never
+receive the new one. To change anything, release a new version.
 
 GitHub settings used:
 
@@ -156,8 +181,8 @@ a tag), for example `hyphen-releases`, then set `RELEASE_REPO` and `RELEASE_TOKE
 the Releases are published there and the compiled address points to it.
 
 Other rules: the tag must point to a commit on `main`; only the most recent version line
-is released, since every published Release becomes "latest"; a re-run
-after a failure reuses the existing Release.
+is released, since every published Release becomes "latest"; re-running
+the failed jobs reuses the existing Release.
 Warning: the address is compiled into the application. Changing repositories after a
 first distribution means the copies already installed must be reinstalled by hand.
 
