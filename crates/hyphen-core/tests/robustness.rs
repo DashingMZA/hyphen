@@ -47,6 +47,10 @@ fn config() -> ProptestConfig {
     ProptestConfig {
         cases: 256,
         failure_persistence: None,
+        // A case that hangs leaks its thread (see `bounded`): shrinking it would
+        // leak one per attempt, so shrinking is capped in count and in time.
+        max_shrink_iters: 16,
+        max_shrink_time: 30_000 * time_scale(),
         ..ProptestConfig::default()
     }
 }
@@ -457,17 +461,16 @@ fn bounded<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 's
     let limit = limit * time_scale();
     let (tx, rx) = std::sync::mpsc::channel();
     let start = Instant::now();
-    std::thread::spawn(move || {
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        // The receiver is gone once the bound has tripped.
-        let _ = tx.send(out);
-    });
+    std::thread::Builder::new()
+        .name("bounded-case".into())
+        .spawn(move || {
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            // The receiver is gone once the bound has tripped.
+            let _ = tx.send(out);
+        })
+        .expect("spawn the case thread");
     match rx.recv_timeout(limit) {
-        Ok(Ok(out)) => {
-            let took = start.elapsed();
-            assert!(took < limit, "case took {took:?} (bound {limit:?})");
-            out
-        }
+        Ok(Ok(out)) => out,
         Ok(Err(panic)) => std::panic::resume_unwind(panic),
         Err(_) => panic!("case took {:?} (bound {limit:?})", start.elapsed()),
     }
