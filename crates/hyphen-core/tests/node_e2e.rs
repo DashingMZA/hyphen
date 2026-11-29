@@ -1742,6 +1742,61 @@ async fn a_failed_replacement_keeps_the_folder_still_on_the_clipboard() {
     eventually(Duration::from_secs(3), || async { !folder.exists() }).await;
 }
 
+/// Received files a previous run left on the clipboard keep their folder after a
+/// restart: the first placement's purge spares it when that write fails, and it
+/// goes once a write succeeds.
+#[tokio::test]
+async fn files_left_on_the_clipboard_by_a_previous_run_survive_a_failed_write() {
+    let s = time_scale();
+    let (a, ca, _da) = spawn("a").await;
+    let db = tempfile::tempdir().unwrap();
+    let previous = OfferId([7; 16]);
+    let folder = received_folder(&db, previous);
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("rapport.txt");
+    std::fs::write(&file, "contenu").unwrap();
+    let cb = FakeClipboard::new();
+    cb.left_by_previous_run(previous, vec![file.clone()]);
+    let (b, cb) = start_with_clipboard("b", db.path(), localhost(), config("b"), cb).await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3 * u64::from(s)), || async {
+        connected_to(&a, b.device_id()).await && connected_to(&b, a.device_id()).await
+    })
+    .await;
+
+    // The first offer of this run cannot be written: the clipboard keeps the files.
+    cb.hold_writes(true);
+    ca.copy_text("x");
+    eventually(Duration::from_secs(2 * u64::from(s)), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    cb.fail_writes(Some(std::io::ErrorKind::InvalidData));
+    cb.hold_writes(false);
+    eventually(Duration::from_secs(2 * u64::from(s)), || async {
+        cb.writes_waiting() == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cb.origin(), Some(previous));
+    assert!(
+        file.exists(),
+        "the pasted files were removed from under the clipboard"
+    );
+
+    // Written: the previous run's folder goes.
+    cb.fail_writes(None);
+    ca.copy_text("y");
+    eventually(Duration::from_secs(2 * u64::from(s)), || async {
+        cb.current_text().as_deref() == Some("y")
+    })
+    .await;
+    eventually(Duration::from_secs(3 * u64::from(s)), || async {
+        !folder.exists()
+    })
+    .await;
+}
+
 /// C5 follow-up: the files of an offer whose write is still in flight when a newer
 /// offer is placed keep their folder (that write lands first; the newer one may
 /// fail); it goes once the newer write is reported done.

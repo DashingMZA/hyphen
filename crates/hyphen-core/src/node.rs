@@ -528,6 +528,21 @@ impl Node {
                 Err(e) => tracing::warn!(error = %e, "clipboard expiry task failed"),
             }
         }
+        // Received content a previous run left on the clipboard (its files may still
+        // be pasted from their received folder): placements keep that folder until a
+        // write of this run replaces it, like `on_clipboard` within a run.
+        let cb = Arc::clone(&clipboard);
+        let on_clipboard = match tokio::task::spawn_blocking(move || cb.current_origin()).await {
+            Ok(Ok(origin)) => origin,
+            Ok(Err(e)) => {
+                tracing::warn!(kind = ?e.kind(), error = %e, "cannot read the clipboard's origin");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "clipboard origin task failed");
+                None
+            }
+        };
         let watcher = Arc::clone(&clipboard);
         let snapshots = tokio::task::spawn_blocking(move || watcher.watch())
             .await
@@ -605,7 +620,7 @@ impl Node {
             recus,
             purge_epoch: PurgeEpoch::default(),
             placement_epoch: None,
-            on_clipboard: None,
+            on_clipboard,
             purge_on_write: None,
             served: None,
             serving_total: 0,
@@ -1341,7 +1356,8 @@ struct State {
     /// While `feed` applies effects that replace the clipboard content: the epoch
     /// before it advanced it (`place_on_demand` checks it moved past).
     placement_epoch: Option<u64>,
-    /// The received offer whose write was last reported done, until a local copy is
+    /// The received offer whose write was last reported done (at start: the one a
+    /// previous run left on the clipboard, by its origin tag), until a local copy is
     /// shared: what the clipboard actually holds. A placement's purge keeps its
     /// folder (the new offer's write may fail without touching the clipboard).
     on_clipboard: Option<OfferId>,

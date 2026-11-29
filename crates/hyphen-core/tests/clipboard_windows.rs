@@ -337,6 +337,11 @@ async fn remote_write_is_tagged_and_excluded_from_history() {
     assert!(s.seq >= seq, "echo {} < reported {seq}", s.seq);
     assert!(s.markers.history_disabled && s.markers.cloud_disabled);
     assert_eq!(s.content.text.as_deref(), Some("from-b"));
+    // What a later run reads at start.
+    assert_eq!(cb.current_origin().unwrap(), Some(OfferId([3; 16])));
+    set_text_raw("local", &[]);
+    let _ = next(&mut rx).await;
+    assert_eq!(cb.current_origin().unwrap(), None);
 }
 
 /// The sequence number `write_remote` reports is read while Hyphen still holds the

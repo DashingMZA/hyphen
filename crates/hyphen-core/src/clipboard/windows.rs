@@ -516,6 +516,10 @@ mod imp {
             offer: Option<OfferId>,
             reply: mpsc::Sender<io::Result<bool>>,
         },
+        /// `current_origin`.
+        Origin {
+            reply: mpsc::Sender<io::Result<Option<OfferId>>>,
+        },
     }
 
     /// The delayed formats a write declares (at least one kind).
@@ -935,6 +939,11 @@ mod imp {
                 offer: Some(offer),
                 reply,
             })
+        }
+
+        /// Reads the origin format on the clipboard thread (opened, nothing changed).
+        fn current_origin(&self) -> io::Result<Option<OfferId>> {
+            self.call(|reply| Request::Origin { reply })
         }
 
         /// Held from the copy of an image block until the node releases that raw
@@ -1439,6 +1448,11 @@ mod imp {
             }
             Request::ClearUnrendered { offer, reply } => {
                 let _ = reply.send(empty_if_unrendered(state, offer));
+            }
+            Request::Origin { reply } => {
+                let origin =
+                    OpenGuard::open(state.hwnd).map(|_guard| read_origin(state.formats.origin));
+                let _ = reply.send(origin);
             }
         }
     }

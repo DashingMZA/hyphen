@@ -238,6 +238,19 @@ impl FakeClipboard {
         self.state.lock().unwrap().origin
     }
 
+    /// Simulates received files a previous run wrote and left on the clipboard: the
+    /// content is `paths` as plain files tagged with `offer`, and no snapshot is
+    /// delivered (the change happened before anyone watched).
+    pub fn left_by_previous_run(&self, offer: OfferId, paths: Vec<PathBuf>) {
+        let mut st = self.state.lock().unwrap();
+        st.seq += 1;
+        st.content = ClipboardContent::default();
+        st.origin = Some(offer);
+        set_on_demand(&mut st, Some(Stored::Files(paths)));
+        st.last_copy = None;
+        st.reread_due = false;
+    }
+
     /// Sends `snapshot` to the watcher. Like the Windows adapter, a raw image nobody
     /// can receive (watcher gone) frees the gate, outside the state lock (a release
     /// may re-read).
@@ -398,6 +411,10 @@ impl Clipboard for FakeClipboard {
 
     fn expire_text_if_any_origin(&self) -> io::Result<bool> {
         self.expire_text(None)
+    }
+
+    fn current_origin(&self) -> io::Result<Option<OfferId>> {
+        Ok(self.state.lock().unwrap().origin)
     }
 
     fn image_gate(&self) -> Option<Arc<ImageGate>> {
