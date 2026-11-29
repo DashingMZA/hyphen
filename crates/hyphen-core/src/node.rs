@@ -605,6 +605,8 @@ impl Node {
             recus,
             purge_epoch: PurgeEpoch::default(),
             placement_epoch: None,
+            on_clipboard: None,
+            purge_on_write: None,
             served: None,
             serving_total: 0,
             serving_by_peer: HashMap::new(),
@@ -1336,6 +1338,14 @@ struct State {
     /// While `feed` applies effects that replace the clipboard content: the epoch
     /// before it advanced it (`place_on_demand` checks it moved past).
     placement_epoch: Option<u64>,
+    /// The received offer whose write was last reported done, until a local copy is
+    /// shared: what the clipboard actually holds. A placement's purge keeps its
+    /// folder (the new offer's write may fail without touching the clipboard).
+    on_clipboard: Option<OfferId>,
+    /// The placement whose purge kept `on_clipboard`'s folder, with that purge's
+    /// ticket: once its write is reported done, that folder is purged too (with
+    /// the same ticket: nothing placed since is touched).
+    purge_on_write: Option<(OfferId, u64)>,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
     served: Option<Arc<Served>>,
     /// Serves running, in all and per peer.
@@ -1385,9 +1395,10 @@ const MAX_DRAINING: usize = MAX_SERVES_PER_PEER;
 /// The received folders a purge keeps: `primary`'s, and those of the replaced
 /// offers still answering pastes (`draining`): their download may finish while the
 /// purge runs, and the paste then gets their paths.
-fn purge_keep(primary: Option<OfferId>, draining: &[RemoteOffer]) -> Vec<OfferId> {
+fn purge_keep(primary: &[OfferId], draining: &[RemoteOffer]) -> Vec<OfferId> {
     let mut keep: Vec<OfferId> = primary
-        .into_iter()
+        .iter()
+        .copied()
         .chain(draining.iter().map(|r| r.offer))
         .collect();
     keep.sort_by_key(|o| o.0);
@@ -1575,6 +1586,11 @@ impl State {
             Msg::RetryImmediate => self.finish_immediate(),
             Msg::WriteDone { offer, seq } => {
                 self.write_reported(offer, true);
+                // `offer` now replaces what its placement's purge still kept (C5).
+                self.on_clipboard = Some(offer);
+                if let Some((_, ticket)) = self.purge_on_write.take_if(|(o, _)| *o == offer) {
+                    self.spawn_purge(&[offer], ticket);
+                }
                 self.feed(SyncInput::WriteDone { offer, seq });
             }
             Msg::WriteFailed {
@@ -1582,6 +1598,8 @@ impl State {
                 outcome_unknown,
             } => {
                 self.write_reported(offer, false);
+                // The clipboard keeps what it held: so does the receive folder.
+                self.purge_on_write.take_if(|(o, _)| *o == offer);
                 self.feed(SyncInput::WriteFailed {
                     offer,
                     outcome_unknown,
@@ -1939,8 +1957,16 @@ impl State {
         if replaced {
             self.remote_replaced();
         }
+        // A local copy shared: the clipboard no longer holds a received offer.
+        if effects
+            .iter()
+            .any(|e| matches!(e, SyncEffect::Broadcast(_)))
+        {
+            self.on_clipboard = None;
+            self.purge_on_write = None;
+        }
         if let Some(keep) = self.purge_for(&effects) {
-            self.spawn_purge(keep);
+            self.spawn_placement_purge(keep);
         }
         // `place_on_demand` checks the epoch was advanced for its placement (C5).
         let outer = std::mem::replace(&mut self.placement_epoch, replaced.then_some(epoch_before));
@@ -2117,13 +2143,32 @@ impl State {
         }
     }
 
+    /// The purge `purge_for` asked for (`keep`). A remote
+    /// placement also keeps the folder of the offer the clipboard actually holds
+    /// (`on_clipboard`) until the new offer's write is reported done: that write may
+    /// fail without touching the clipboard (C5), whose pasted paths then still point
+    /// there. The folder goes on that report (`purge_on_write`).
+    ///
+    /// `on_clipboard` is `None` for a local broadcast (cleared by `feed` first), so
+    /// `keep` is then F13's re-copied folder, never a placement.
+    fn spawn_placement_purge(&mut self, keep: Option<OfferId>) {
+        let ticket = self.purge_epoch.current();
+        self.purge_on_write = None;
+        match (keep, self.on_clipboard) {
+            (Some(placed), Some(shown)) if placed != shown => {
+                self.purge_on_write = Some((placed, ticket));
+                self.spawn_purge(&[placed, shown], ticket);
+            }
+            _ => self.spawn_purge(keep.as_slice(), ticket),
+        }
+    }
+
     /// Removes every received folder but `keep`'s and the drained offers' (see
-    /// [`purge_keep`]), on the blocking pool, unless a newer offer is placed first
-    /// (`purge_epoch`).
-    fn spawn_purge(&mut self, keep: Option<OfferId>) {
+    /// [`purge_keep`]), on the blocking pool, unless a newer offer was placed after
+    /// `ticket` was taken (`purge_epoch`).
+    fn spawn_purge(&mut self, keep: &[OfferId], ticket: u64) {
         let root = self.recus.clone();
         let epoch = self.purge_epoch.clone();
-        let ticket = epoch.current();
         let keep = purge_keep(keep, &self.draining);
         self.tasks.spawn(async move {
             let purge = move || purge_except_at(&root, &keep, &epoch, ticket);
@@ -5057,15 +5102,18 @@ mod tests {
         let draining = vec![a, c];
         let b = OfferId([2; 16]);
         assert_eq!(
-            purge_keep(Some(b), &draining),
+            purge_keep(&[b], &draining),
             vec![OfferId([1; 16]), b, OfferId([3; 16])]
         );
         // A local copy keeps nothing of its own, the drained offers still.
         assert_eq!(
-            purge_keep(None, &draining),
+            purge_keep(&[], &draining),
             vec![OfferId([1; 16]), OfferId([3; 16])]
         );
-        assert_eq!(purge_keep(Some(b), &[]), vec![b]);
+        assert_eq!(purge_keep(&[b], &[]), vec![b]);
+        // A placement also keeps the offer still on the clipboard (C5).
+        let d = OfferId([4; 16]);
+        assert_eq!(purge_keep(&[d, b], &[]), vec![b, d]);
     }
 
     #[test]

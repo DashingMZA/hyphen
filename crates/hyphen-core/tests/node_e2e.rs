@@ -1699,6 +1699,49 @@ async fn folder_is_downloaded_only_when_pasted() {
     assert_eq!(a.serves_started().await, 1);
 }
 
+/// C5 follow-up: a newer offer whose write fails without touching the clipboard
+/// leaves the pasted files of the previous one there: their folder is kept until a
+/// replacement is actually written.
+#[tokio::test]
+async fn a_failed_replacement_keeps_the_folder_still_on_the_clipboard() {
+    let ((_a, ca, _da), (_b, cb, db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    let offer = deferred_write(&cb, Duration::from_secs(2), None).await;
+    let got = files_of(paste(&cb, RenderKind::Files).await);
+    let folder = received_folder(&db, offer);
+    assert!(got[0].starts_with(&folder) && folder.exists());
+
+    // B's write fails (e.g. an undecodable PNG): the clipboard keeps A's files.
+    cb.hold_writes(true);
+    ca.copy_text("b");
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    cb.fail_writes(Some(std::io::ErrorKind::InvalidData));
+    cb.hold_writes(false);
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cb.origin(), Some(offer));
+    assert!(
+        got[0].exists(),
+        "the pasted files were removed from under the clipboard"
+    );
+
+    // C written: A's folder goes.
+    cb.fail_writes(None);
+    ca.copy_text("c");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("c")
+    })
+    .await;
+    eventually(Duration::from_secs(3), || async { !folder.exists() }).await;
+}
+
 #[tokio::test]
 async fn immediate_mode_downloads_at_reception() {
     let ((a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;
