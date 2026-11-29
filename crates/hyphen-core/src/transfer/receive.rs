@@ -38,7 +38,7 @@
 //! same folder.
 //!
 //! Blocking: [`OfferDir::create`], [`OfferDir::finish`], [`free_space`],
-//! [`purge_except`] and [`purge_older_than`] do blocking file-system work
+//! [`purge_except`], [`purge_except_at`] and [`purge_older_than`] do blocking file-system work
 //! (up to `MAX_ENTRIES` `create_dir`, or a `remove_dir_all`): from async code,
 //! call them inside `tokio::task::spawn_blocking`. [`OfferDir::write_next`]
 //! goes through `tokio::fs`. Dropping an unfinished `OfferDir` renames its
@@ -55,7 +55,7 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -468,7 +468,45 @@ pub fn free_space(_path: &Path) -> io::Result<u64> {
 /// removed too, and not counted. Blocking.
 pub fn purge_except(root: &Path, keep: Option<OfferId>) -> usize {
     let keep = keep.map(offer_dir_name);
-    purge(root, |name, _| keep.as_deref() != Some(name))
+    purge(root, || true, |name, _| keep.as_deref() != Some(name))
+}
+
+/// Orders the purges of one receive folder. Whoever places a newer offer (whose
+/// folder a purge scheduled earlier must not remove) calls [`PurgeEpoch::advance`]
+/// before that offer's download can start; a purge started with an older ticket
+/// then removes nothing more. Cheap to clone (one shared counter).
+#[derive(Clone, Debug, Default)]
+pub struct PurgeEpoch(Arc<AtomicU64>);
+
+impl PurgeEpoch {
+    /// Makes every ticket handed out so far stale; returns the new current one.
+    pub fn advance(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The current ticket.
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// [`purge_except`] on behalf of `ticket`: stops as soon as `epoch` moved past it.
+/// The check is made under the `LIVE` lock right before each removal, the lock
+/// [`OfferDir::finish`] takes to release a downloaded folder: a newer offer whose
+/// download finished (after the `advance` that preceded it) is never removed by a
+/// purge scheduled before it (C5). Blocking.
+pub fn purge_except_at(
+    root: &Path,
+    keep: Option<OfferId>,
+    epoch: &PurgeEpoch,
+    ticket: u64,
+) -> usize {
+    let keep = keep.map(offer_dir_name);
+    purge(
+        root,
+        || epoch.current() == ticket,
+        |name, _| keep.as_deref() != Some(name),
+    )
 }
 
 /// Removes offer folders created more than `age` before `now`.
@@ -476,16 +514,25 @@ pub fn purge_except(root: &Path, keep: Option<OfferId>) -> usize {
 /// Same rules as [`purge_except`]. A folder whose creation time is unknown or after `now`
 /// stays. Blocking.
 pub fn purge_older_than(root: &Path, now: SystemTime, age: Duration) -> usize {
-    purge(root, |_, meta| {
-        meta.created()
-            .ok()
-            .and_then(|c| now.duration_since(c).ok())
-            .is_some_and(|d| d > age)
-    })
+    purge(
+        root,
+        || true,
+        |_, meta| {
+            meta.created()
+                .ok()
+                .and_then(|c| now.duration_since(c).ok())
+                .is_some_and(|d| d > age)
+        },
+    )
 }
 
-/// Removes the offer entries of `root` for which `doomed(name, metadata)` holds.
-fn purge(root: &Path, doomed: impl Fn(&str, &Metadata) -> bool) -> usize {
+/// Removes the offer entries of `root` for which `doomed(name, metadata)` holds,
+/// while `current()` holds (checked under the `LIVE` lock before each removal).
+fn purge(
+    root: &Path,
+    current: impl Fn() -> bool,
+    doomed: impl Fn(&str, &Metadata) -> bool,
+) -> usize {
     let Ok(vroot) = std::path::absolute(root).and_then(|a| verbatim(&a)) else {
         return 0;
     };
@@ -517,6 +564,9 @@ fn purge(root: &Path, doomed: impl Fn(&str, &Metadata) -> bool) -> usize {
         }
         let tomb = {
             let live = live();
+            if !current() {
+                break; // superseded: a newer offer's folder may be among the rest
+            }
             if live.contains(&live_key(&path)) {
                 continue;
             }
@@ -953,6 +1003,32 @@ mod tests {
         od.write_next(&mut &b"xyz"[..]).await.unwrap();
         let paths = od.finish().unwrap();
         assert_eq!(paths, vec![root.join(offer_dir_name(O1)).join(&a)]);
+    }
+
+    /// C5: offer A schedules a purge keeping A; before it runs, B replaces A, is
+    /// downloaded and published. A's purge, run last, must leave B's folder.
+    #[tokio::test]
+    async fn a_stale_purge_never_removes_a_newer_offer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let epoch = PurgeEpoch::default();
+        let ticket_a = epoch.advance(); // A placed: its purge is scheduled
+        epoch.advance(); // B placed, before A's purge ran
+        let mut od = OfferDir::create(tmp.path(), O2, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let published = od.finish().unwrap();
+        // A's purge finally runs.
+        assert_eq!(purge_except_at(tmp.path(), Some(O1), &epoch, ticket_a), 0);
+        assert!(
+            published.iter().all(|p| p.exists()),
+            "B's files were removed"
+        );
+        // A purge with the current ticket still works.
+        assert_eq!(
+            purge_except_at(tmp.path(), None, &epoch, epoch.current()),
+            1
+        );
+        assert!(!tmp.path().join(offer_dir_name(O2)).exists());
     }
 
     #[test]

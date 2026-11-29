@@ -73,7 +73,9 @@ use crate::transfer::fetch::{
     fetch_files, fetch_image, parse_request, read_request, refuse, serve_stream, FetchStatus,
     ServeJob, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
 };
-use crate::transfer::receive::{purge_except, purge_older_than, PURGE_AGE, RECEIVED_DIR};
+use crate::transfer::receive::{
+    purge_except_at, purge_older_than, PurgeEpoch, PURGE_AGE, RECEIVED_DIR,
+};
 use crate::transfer::{
     FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_SERVES, MAX_SERVES_PER_PEER,
     PURGE_INTERVAL, RENDER_TIMEOUT,
@@ -563,6 +565,7 @@ impl Node {
             identity_reset: false,
             join_gen: 0,
             recus,
+            purge_epoch: PurgeEpoch::default(),
             served: None,
             serving_total: 0,
             serving_by_peer: HashMap::new(),
@@ -1269,6 +1272,9 @@ struct State {
     /// Receive folder (`<data_dir>\recus`, absolute), the one value passed to
     /// `OfferDir::create` (through the fetches) and to the purges.
     recus: PathBuf,
+    /// Advanced whenever an offer replaces the clipboard content: a purge scheduled
+    /// before then removes nothing more (C5).
+    purge_epoch: PurgeEpoch,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
     served: Option<Arc<Served>>,
     /// Serves running, in all and per peer.
@@ -1779,9 +1785,6 @@ impl State {
             _ => None,
         };
         let effects = self.engine.handle(input, Instant::now(), now_ms());
-        if let Some(keep) = self.purge_for(&effects) {
-            self.spawn_purge(keep);
-        }
         // A new local copy or remote placement replaces the remote offer on the
         // clipboard (even when no purge runs, e.g. a re-copy spanning folders).
         let replaced = effects.iter().any(|e| {
@@ -1792,6 +1795,15 @@ impl State {
                     | SyncEffect::WriteOnDemand { .. }
             )
         });
+        if replaced {
+            // Before any download of the new offer can start (in `apply` below): a
+            // purge scheduled earlier, not run yet, can no longer remove its folder
+            // or the folders a re-copy now serves (C5).
+            self.purge_epoch.advance();
+        }
+        if let Some(keep) = self.purge_for(&effects) {
+            self.spawn_purge(keep);
+        }
         if replaced {
             self.remote_replaced();
         }
@@ -1967,11 +1979,15 @@ impl State {
         }
     }
 
-    /// Removes every received folder but `keep`'s, on the blocking pool.
+    /// Removes every received folder but `keep`'s, on the blocking pool, unless a
+    /// newer offer is placed first (`purge_epoch`).
     fn spawn_purge(&mut self, keep: Option<OfferId>) {
         let root = self.recus.clone();
+        let epoch = self.purge_epoch.clone();
+        let ticket = epoch.current();
         self.tasks.spawn(async move {
-            match tokio::task::spawn_blocking(move || purge_except(&root, keep)).await {
+            let purge = move || purge_except_at(&root, keep, &epoch, ticket);
+            match tokio::task::spawn_blocking(purge).await {
                 Ok(removed) => tracing::debug!(removed, "received folders purged"),
                 Err(e) => tracing::warn!(error = %e, "purge task failed"),
             }
