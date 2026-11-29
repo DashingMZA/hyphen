@@ -16,8 +16,8 @@ use hyphen_core::store::Protector;
 use tokio::sync::Mutex;
 
 use crate::messages::{
-    describe_error, BAD_ADDRESS, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME, RESTART_FOR_PORT,
-    UNKNOWN_HOST, UNKNOWN_MACHINE,
+    describe_error, BAD_ADDRESS, CONFIG_PAUSED, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME,
+    RESTART_FOR_PORT, UNKNOWN_HOST, UNKNOWN_MACHINE,
 };
 use crate::settings::{
     apply_form, display_name, member_views, parse_address, settings_view, spaced_code, FieldError,
@@ -45,6 +45,19 @@ pub struct Status {
     pub in_group: bool,
     /// Active members, ourselves included.
     pub members: Vec<MemberStatus>,
+}
+
+/// Outcome of [`AppCore::toggle_pause`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Toggled {
+    /// The new paused state.
+    pub paused: bool,
+    /// The resume read a repaired (or deleted) `config.toml` again and put it in
+    /// use: a settings window still shows the defaults and must reload.
+    pub settings_reloaded: bool,
+    /// That file's port or device name needs a restart (the shell restarts, as
+    /// after a settings save): the message to show.
+    pub restart: Option<&'static str>,
 }
 
 struct Shared {
@@ -134,12 +147,44 @@ impl AppCore {
         self.in_group_with(&members).await
     }
 
-    /// Returns the new paused state (the node's, never a copy of it).
-    pub async fn toggle_pause(&self) -> bool {
+    /// Returns the new paused state (the node's, never a copy of it), and whether a
+    /// resume read a repaired `config.toml` again. A resume the node refuses
+    /// (`config.toml` still unreadable: sharing stays paused) -> `Err` with the
+    /// French message to show.
+    pub async fn toggle_pause(&self) -> Result<Toggled, String> {
         let _toggling = self.shared.toggling.lock().await;
         let new = !self.shared.node.is_paused().await;
-        self.shared.node.set_paused(new).await;
-        new
+        let applied = self
+            .shared
+            .node
+            .set_paused(new)
+            .await
+            .map_err(|e| describe_error(&e))?;
+        let mut restart = None;
+        if applied.is_some_and(|a| a.restart_required) {
+            let port = self.shared.node.config().await.port;
+            restart = Some(if port != self.shared.start_port {
+                RESTART_FOR_PORT
+            } else {
+                RESTART_FOR_NAME
+            });
+        }
+        Ok(Toggled {
+            paused: new,
+            settings_reloaded: applied.is_some(),
+            restart,
+        })
+    }
+
+    /// What to tell the user at start-up: `config.toml` was unreadable, so the node
+    /// started paused ([`CONFIG_PAUSED`]); `None` otherwise.
+    pub async fn startup_notice(&self) -> Option<&'static str> {
+        self.shared
+            .node
+            .config()
+            .await
+            .invalid_on_disk
+            .then_some(CONFIG_PAUSED)
     }
 
     pub async fn settings(&self, updates_locked: bool) -> SettingsView {

@@ -1514,6 +1514,14 @@ mod imp {
     /// One clipboard session: open, empty, origin and markers, every payload, the
     /// delayed formats (declared last), close. `EmptyClipboard` drops the previous
     /// `Deferred` (through `WM_DESTROYCLIPBOARD`); the new one is stored once declared.
+    ///
+    /// The sequence number returned is read while the clipboard is still open, after
+    /// the last format is set: no other application can change the clipboard before
+    /// it, so every later change (a copy right after `CloseClipboard`) has a greater
+    /// number. Read after closing, it could already be that copy's, and the engine
+    /// would drop the copy as older than our write. Windows still raises the number at
+    /// `CloseClipboard` (synthesized formats), so the echo snapshot may report a
+    /// greater one: the echo is told by its origin format, not by its number.
     fn write_remote(
         state: &ThreadState,
         offer: OfferId,
@@ -1524,7 +1532,7 @@ mod imp {
         let declared = delayed
             .as_ref()
             .map_or_else(Vec::new, |d| deferred_formats(d.files, d.image, &f));
-        {
+        let seq = {
             let _guard = OpenGuard::open(state.hwnd)?;
             // SAFETY: clipboard open by this thread; the deferred lock is not held.
             unsafe { EmptyClipboard()? };
@@ -1540,9 +1548,9 @@ mod imp {
                     png: None,
                 });
             }
-        }
-        // SAFETY: plain FFI query, right after CloseClipboard.
-        let seq = unsafe { GetClipboardSequenceNumber() };
+            // SAFETY: plain FFI query, the clipboard still open by this thread.
+            unsafe { GetClipboardSequenceNumber() }
+        };
         tracing::debug!(
             seq,
             formats = payloads.len(),

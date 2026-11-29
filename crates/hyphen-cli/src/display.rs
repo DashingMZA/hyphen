@@ -35,9 +35,9 @@ pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé sur cette machine \
      (application ou autre hyphen). Utilisez --data-dir pour une seconde instance de test.";
 
 /// Shown at start-up when `config.toml` exists but cannot be read.
-pub const INVALID_CONFIG: &str = "Attention : config.toml est illisible ou mal formé. Les \
-     réglages par défaut sont utilisés et le fichier ne sera pas modifié (les adresses ajoutées \
-     par `connect` ne seront pas enregistrées). Corrigez-le ou supprimez-le, hyphen arrêté.";
+pub const INVALID_CONFIG: &str = "Attention : config.toml est illisible ou mal formé. Le \
+     fichier ne sera pas modifié et le partage démarre en pause. Corrigez-le ou supprimez-le, \
+     puis tapez `resume` : le fichier est alors relu et ses réglages appliqués.";
 
 /// Text shown by `reset-identity` before asking for confirmation.
 pub const RESET_WARNING: &str = "\
@@ -206,9 +206,24 @@ pub fn describe_error(error: &NodeError) -> String {
         // Already a complete French message.
         NodeError::Io(e) if is_unreadable_identity(e) => e.to_string(),
         e @ NodeError::Io(_) if e.is_rename_pending() => RENAME_PENDING.to_string(),
+        e @ NodeError::Io(_) if e.is_config_still_unreadable() => CONFIG_STILL_PAUSED.to_string(),
+        // Its text is the complete French message.
+        NodeError::Io(e) if error.is_join_cancelled() => e.to_string(),
         NodeError::Io(e) => format!("Erreur : {e}"),
     }
 }
+
+/// `resume` refused: `config.toml`, read again, is still unreadable.
+pub const CONFIG_STILL_PAUSED: &str = "config.toml est toujours illisible : le partage reste \
+     en pause. Corrigez-le ou supprimez-le, puis tapez `resume`.";
+
+/// `resume` read the repaired (or deleted) `config.toml` again.
+pub const CONFIG_RELOADED: &str = "config.toml relu : ses réglages sont appliqués.";
+
+/// `resume` read a `config.toml` whose port or device name differs from the ones in
+/// use: they apply after a restart (pairing waits for it after a rename).
+pub const RESTART_FOR_CONFIG: &str = "Le nom ou le port de config.toml sera utilisé après un \
+     redémarrage de hyphen (quittez puis relancez-le).";
 
 /// `add` / `join` refused: a new device name waits for a restart.
 pub const RENAME_PENDING: &str =
@@ -306,9 +321,24 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_join_is_shown_as_is() {
+        let e = NodeError::Io(std::io::Error::other(hyphen_core::node::JoinCancelled));
+        assert!(describe_error(&e).starts_with("Appairage annulé"));
+    }
+
+    #[test]
     fn invalid_config_warning_says_the_file_is_kept() {
         assert!(INVALID_CONFIG.contains("config.toml"));
         assert!(INVALID_CONFIG.contains("ne sera pas modifié"));
+    }
+
+    #[test]
+    fn a_resume_refused_on_a_still_invalid_config_says_so() {
+        let e = NodeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            hyphen_core::node::ConfigStillUnreadable,
+        ));
+        assert_eq!(describe_error(&e), CONFIG_STILL_PAUSED);
     }
 
     #[test]

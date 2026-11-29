@@ -1,0 +1,61 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For a **security vulnerability**, do not use this form: see SECURITY.md.
+        Never paste clipboard content, keys or the content of your `HyphenData` folder.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. On PC A, copy …
+        2. On PC B, paste …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Hyphen version
+      description: Shown in the "À propos" (About) page of the app.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      placeholder: Windows 11 24H2 (26100.xxxx)
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Tray application (hyphen-app)
+        - Command-line tool (hyphen)
+        - Installer / updates
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setup
+      description: Number of machines, network (Wi-Fi/Ethernet, profile Private/Domain), versions on the other machines, what kind of content (text, image, files and size).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from the log files (they never contain clipboard content). Remove machine names if you prefer.
+      render: text

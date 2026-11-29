@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "hyphen-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "hyphen-core",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "hyphen-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "hyphen-core",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "hyphen-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "hyphen-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "prost",

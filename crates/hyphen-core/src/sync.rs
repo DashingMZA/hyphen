@@ -239,6 +239,18 @@ pub struct SyncEngine {
     /// removes that offer's own content (the adapter checks the origin), so the
     /// local copy is never touched. One slot: a later timeout replaces it.
     unsettled: Option<OfferId>,
+    /// The received offer last reported written (`WriteDone`), until a later write
+    /// is reported done, a local copy replaces it, or its expiry runs. Its expiry is
+    /// honoured even when a newer offer became current meanwhile: that offer's write
+    /// may still be in flight or have failed without touching the clipboard (A's text
+    /// would otherwise stay forever). It is set on every `WriteDone`, even when that
+    /// offer is no longer current (withdrawn by `reconfigure`, or a local copy held
+    /// during the write and judged at its report, which then clears it): safe, since
+    /// `ExpireText` only removes that offer's own content (the adapter checks the
+    /// exact origin). `reconfigure` keeps it when the expiry is switched off, like
+    /// the current offer: an expiry already armed still runs, one never armed never
+    /// comes.
+    written: Option<OfferId>,
     /// Our offer whose on-demand parts the node serves (last `Serve` not yet
     /// followed by `StopServing`).
     serving: Option<OfferId>,
@@ -250,8 +262,23 @@ pub struct SyncEngine {
     /// A received offer withdrawn by `reconfigure` whose text expiry may still be due
     /// (its text stays on the clipboard until then). One slot.
     withdrawn: Option<OfferId>,
+    /// Received offers whose expiry ran while their write was still in flight
+    /// (`in_flight`: a slow write, possibly overtaken by a newer offer). Their
+    /// `WriteDone`, if it comes, expires them at once. Bounded by
+    /// [`MAX_EARLY_EXPIRIES`] (a write the worker skips is never reported): the
+    /// oldest is dropped.
+    early_expiries: VecDeque<OfferId>,
+    /// Remote writes emitted (or restarted by `WriteStarting`) and not yet reported,
+    /// oldest first. A report also drops the older ones (the worker handles writes
+    /// in order and reports only the last of those it skips). Bounded by
+    /// [`MAX_EARLY_EXPIRIES`]: only these offers' expiries are remembered early.
+    in_flight: VecDeque<OfferId>,
     peers: HashMap<DeviceId, PeerWindow>,
 }
+
+/// Bound on [`SyncEngine`]'s expiries remembered until their write is reported,
+/// and on the writes tracked as in flight.
+const MAX_EARLY_EXPIRIES: usize = 8;
 
 /// The user cap is clamped once, here: the engine then compares against it directly.
 fn checked(mut cfg: SyncConfig) -> SyncConfig {
@@ -275,10 +302,13 @@ impl SyncEngine {
             pending_before: None,
             held_local: None,
             unsettled: None,
+            written: None,
             serving: None,
             serving_bytes: 0,
             expiry_on_write: None,
             withdrawn: None,
+            early_expiries: VecDeque::new(),
+            in_flight: VecDeque::new(),
             peers: HashMap::new(),
         }
     }
@@ -291,18 +321,33 @@ impl SyncEngine {
             SyncInput::Remote { from, offer } => self.on_remote(from, offer, now, wall_ms),
             SyncInput::WriteDone { offer, seq } => {
                 self.last_write_seq = Some(seq);
+                self.reported(offer);
+                let expired = self.early_expiries.iter().position(|o| *o == offer);
+                if let Some(i) = expired {
+                    // Landed after its expiry ran: its text goes now (the adapter
+                    // checks the origin), and it is no longer kept as written.
+                    self.early_expiries.remove(i);
+                    self.written = None;
+                    let mut effects = vec![SyncEffect::ExpireText { offer }];
+                    effects.extend(self.write_settled(offer, wall_ms));
+                    return effects;
+                }
+                self.written = Some(offer);
                 self.write_settled(offer, wall_ms)
             }
             SyncInput::WriteFailed {
                 offer,
                 outcome_unknown,
             } => {
+                self.reported(offer);
                 if outcome_unknown {
                     self.unsettled = Some(offer);
                 }
                 self.write_settled(offer, wall_ms)
             }
             SyncInput::WriteDeferred(offer) => {
+                // Not sent now: `WriteStarting` puts it in flight again.
+                self.in_flight.retain(|o| *o != offer);
                 if self.pending_write != Some(offer) {
                     return vec![];
                 }
@@ -320,6 +365,7 @@ impl SyncEngine {
                 }
                 self.pending_write = Some(offer);
                 self.pending_before = None;
+                self.sent(offer);
                 // `immediat`: the text expiry starts with the actual write.
                 match (self.expiry_on_write.take(), self.cfg.text_expiry) {
                     (Some(o), Some(after)) if o == offer => {
@@ -343,7 +389,22 @@ impl SyncEngine {
                 if withdrawn {
                     self.withdrawn = None;
                 }
-                if still_current || unsettled || withdrawn {
+                // Written, and possibly still there although no longer current (the
+                // newer offer's write is in flight or failed).
+                let written = self.written == Some(offer);
+                if written {
+                    self.written = None;
+                } else if self.in_flight.contains(&offer) && !self.early_expiries.contains(&offer) {
+                    // Its write is not reported yet (slow, possibly overtaken by a
+                    // newer offer): its report then expires it (see `WriteDone`).
+                    // Offers already reported (written then replaced, cleared by a
+                    // local copy) have nothing left to expire: not remembered.
+                    if self.early_expiries.len() == MAX_EARLY_EXPIRIES {
+                        self.early_expiries.pop_front();
+                    }
+                    self.early_expiries.push_back(offer);
+                }
+                if still_current || unsettled || withdrawn || written {
                     // The text-like parts are about to be removed: this offer can no
                     // longer be expired (an image of the offer may remain).
                     if still_current {
@@ -382,7 +443,9 @@ impl SyncEngine {
     /// Panics in debug if `cfg.me` differs.
     pub fn reconfigure(&mut self, cfg: SyncConfig) -> Vec<SyncEffect> {
         debug_assert!(cfg.me == self.cfg.me, "reconfigure cannot change identity");
-        // Expiries already armed were armed under the old settings.
+        // Expiries already armed were armed under the old settings: they still run
+        // (current, `written`, `unsettled` and `withdrawn` are kept whatever the new
+        // `text_expiry`).
         let expiry_was_on = self.cfg.text_expiry.is_some();
         self.cfg = checked(cfg);
         let mut effects = Vec::new();
@@ -441,6 +504,50 @@ impl SyncEngine {
         self.unsettled
     }
 
+    /// Every received offer whose text may still sit on the clipboard and is due to
+    /// expire: the live one, one whose write timed out, the one last written (a newer
+    /// offer's write may have failed), one withdrawn by `reconfigure` and those whose
+    /// expiry ran before their write was reported. Without
+    /// duplicates. The node expires them all at shutdown; the adapter only removes
+    /// the one the clipboard actually holds (exact origin).
+    pub fn expirable_remote_offers(&self) -> Vec<OfferId> {
+        let mut offers = Vec::with_capacity(4 + self.early_expiries.len());
+        for offer in [
+            self.live_remote_offer(),
+            self.unsettled,
+            self.written,
+            self.withdrawn,
+        ]
+        .into_iter()
+        .flatten()
+        // Expired before their write was reported: it may still have landed.
+        .chain(self.early_expiries.iter().copied())
+        {
+            if !offers.contains(&offer) {
+                offers.push(offer);
+            }
+        }
+        offers
+    }
+
+    /// A remote write of `offer` is emitted (or restarted): in flight until reported.
+    fn sent(&mut self, offer: OfferId) {
+        self.in_flight.retain(|o| *o != offer);
+        if self.in_flight.len() == MAX_EARLY_EXPIRIES {
+            self.in_flight.pop_front();
+        }
+        self.in_flight.push_back(offer);
+    }
+
+    /// The write of `offer` was reported: it and the older ones (skipped by the
+    /// worker, which handles writes in order) are no longer in flight. A report of a
+    /// write not tracked changes nothing.
+    fn reported(&mut self, offer: OfferId) {
+        if let Some(i) = self.in_flight.iter().position(|o| *o == offer) {
+            self.in_flight.drain(..=i);
+        }
+    }
+
     /// The clipboard no longer holds the current offer (the user copied something else).
     /// The ordering key is kept: only expiry/clear stop acting on it.
     fn forget_current_offer(&mut self) {
@@ -491,6 +598,7 @@ impl SyncEngine {
         // From here on the user changed the clipboard: a pending expiry must not clear it,
         // and our served offer (if any) is no longer what sits on it.
         self.forget_current_offer();
+        self.written = None;
         let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
         effects.extend(self.share_local(snapshot, wall_ms));
         effects
@@ -741,6 +849,7 @@ impl SyncEngine {
             text_like,
         });
         self.pending_before = self.pending_write.replace(offer_id);
+        self.sent(offer_id);
         // Our served offer is replaced on the clipboard.
         let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
         effects.push(if !on_demand {
@@ -1533,6 +1642,184 @@ mod tests {
         );
         assert_eq!(e.unsettled_remote_offer(), None);
         assert_eq!(e.handle(SyncInput::ExpiryDue(offer), t0(), WALL), vec![]);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_expiry_of_what_stays_on_the_clipboard() {
+        // A is written and its expiry armed; B replaces it logically, but B's write
+        // fails without touching the clipboard (e.g. an undecodable PNG): A's text
+        // stays there, so A's expiry must still remove it (the adapter checks the
+        // origin: only A's own content is touched).
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        e.handle(SyncInput::WriteDone { offer: a, seq: 5 }, t0(), WALL);
+        let b = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
+        e.handle(
+            SyncInput::WriteFailed {
+                offer: b,
+                outcome_unknown: false,
+            },
+            t0(),
+            WALL,
+        );
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(a), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: a }]
+        );
+        // Once.
+        assert_eq!(e.handle(SyncInput::ExpiryDue(a), t0(), WALL), vec![]);
+
+        // Due while B's write is still in flight: honoured too (if B lands first,
+        // the adapter finds B's origin and touches nothing).
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        e.handle(SyncInput::WriteDone { offer: a, seq: 5 }, t0(), WALL);
+        remote_from(&mut e, PEER_LO, remote(2, "b"));
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(a), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: a }]
+        );
+
+        // B written: A is gone from the clipboard, its expiry does nothing.
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        e.handle(SyncInput::WriteDone { offer: a, seq: 5 }, t0(), WALL);
+        let b = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
+        e.handle(SyncInput::WriteDone { offer: b, seq: 6 }, t0(), WALL);
+        assert_eq!(e.handle(SyncInput::ExpiryDue(a), t0(), WALL), vec![]);
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(b), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: b }]
+        );
+
+        // B failed, then a local copy replaced A: nothing of A to expire.
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        e.handle(SyncInput::WriteDone { offer: a, seq: 5 }, t0(), WALL);
+        let b = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
+        e.handle(
+            SyncInput::WriteFailed {
+                offer: b,
+                outcome_unknown: false,
+            },
+            t0(),
+            WALL,
+        );
+        e.handle(SyncInput::Local(local(7, "mine")), t0(), WALL);
+        assert_eq!(e.handle(SyncInput::ExpiryDue(a), t0(), WALL), vec![]);
+    }
+
+    #[test]
+    fn an_expiry_due_before_the_write_is_reported_expires_it_on_its_report() {
+        // A's write is slow: B becomes current, A's expiry runs before A's write is
+        // reported (A then is neither current nor written), then A lands and B's
+        // write fails without touching the clipboard. A's text must still go.
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        let b = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
+        assert_eq!(e.handle(SyncInput::ExpiryDue(a), t0(), WALL), vec![]);
+        assert_eq!(
+            e.handle(SyncInput::WriteDone { offer: a, seq: 5 }, t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: a }]
+        );
+        e.handle(
+            SyncInput::WriteFailed {
+                offer: b,
+                outcome_unknown: false,
+            },
+            t0(),
+            WALL,
+        );
+        // Once: A is no longer kept as written, nor as expired early.
+        assert!(!e.expirable_remote_offers().contains(&a));
+        // B's own expiry still runs.
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(b), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: b }]
+        );
+
+        // Due while A is still current but its write not reported: expired now and
+        // again when it lands.
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(a), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: a }]
+        );
+        assert_eq!(
+            e.handle(SyncInput::WriteDone { offer: a, seq: 5 }, t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: a }]
+        );
+    }
+
+    #[test]
+    fn expiries_of_settled_offers_never_evict_an_early_one() {
+        // Offers written and reported, then replaced: their expiries are moot and
+        // are not remembered, so A (whose write is in flight) keeps its slot.
+        let mut e = engine();
+        let settled: Vec<OfferId> = (1..=MAX_EARLY_EXPIRIES as u64 + 2)
+            .map(|clock| {
+                let o = written_offer(&remote_from(&mut e, PEER_LO, remote(clock, "old")));
+                e.handle(
+                    SyncInput::WriteDone {
+                        offer: o,
+                        seq: clock as u32,
+                    },
+                    t0(),
+                    WALL,
+                );
+                o
+            })
+            .collect();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(100, "a")));
+        remote_from(&mut e, PEER_LO, remote(101, "b"));
+        assert_eq!(e.handle(SyncInput::ExpiryDue(a), t0(), WALL), vec![]);
+        for o in &settled {
+            e.handle(SyncInput::ExpiryDue(*o), t0(), WALL);
+        }
+        assert_eq!(e.early_expiries, VecDeque::from([a]));
+        assert_eq!(
+            e.handle(SyncInput::WriteDone { offer: a, seq: 200 }, t0(), WALL),
+            vec![SyncEffect::ExpireText { offer: a }]
+        );
+    }
+
+    #[test]
+    fn early_expiries_are_bounded() {
+        // Expiries of offers whose write is never reported (skipped by the worker)
+        // are remembered in a bounded set: the oldest is dropped.
+        let mut e = engine();
+        let mut expired = Vec::new();
+        for i in 0..=MAX_EARLY_EXPIRIES as u64 {
+            let o = written_offer(&remote_from(&mut e, PEER_LO, remote(2 * i + 1, "x")));
+            remote_from(&mut e, PEER_LO, remote(2 * i + 2, "y"));
+            assert_eq!(e.handle(SyncInput::ExpiryDue(o), t0(), WALL), vec![]);
+            expired.push(o);
+        }
+        assert_eq!(e.early_expiries.len(), MAX_EARLY_EXPIRIES);
+        assert_eq!(
+            e.handle(
+                SyncInput::WriteDone {
+                    offer: expired[0],
+                    seq: 5
+                },
+                t0(),
+                WALL
+            ),
+            vec![]
+        );
+        let last = *expired.last().unwrap();
+        assert_eq!(
+            e.handle(
+                SyncInput::WriteDone {
+                    offer: last,
+                    seq: 6
+                },
+                t0(),
+                WALL
+            ),
+            vec![SyncEffect::ExpireText { offer: last }]
+        );
     }
 
     #[test]
@@ -3273,6 +3560,74 @@ mod tests {
         assert_eq!(
             e.reconfigure(config_with(|c| c.disabled_peers = HashSet::from([PEER_LO]))),
             vec![]
+        );
+    }
+
+    #[test]
+    fn expirable_offers_cover_every_text_that_may_remain() {
+        let text_and_image = || {
+            let mut o = remote(WALL + 10, "t");
+            o.image = Some(wire_image(3 * MIB as u64, 1));
+            o
+        };
+        // Live.
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        assert_eq!(e.expirable_remote_offers(), vec![a]);
+        // Written, then a newer write failed: both (the adapter keeps to the origin).
+        e.handle(SyncInput::WriteDone { offer: a, seq: 5 }, t0(), WALL);
+        let b = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
+        e.handle(
+            SyncInput::WriteFailed {
+                offer: b,
+                outcome_unknown: false,
+            },
+            t0(),
+            WALL,
+        );
+        assert_eq!(e.expirable_remote_offers(), vec![b, a]);
+        // A local copy replaces them: nothing.
+        e.handle(SyncInput::Local(local(7, "mine")), t0(), WALL);
+        assert_eq!(e.expirable_remote_offers(), vec![]);
+        // Withdrawn while its write is in flight: still due to expire.
+        let mut e = engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, text_and_image()));
+        e.reconfigure(config_with(|c| c.text_only = true));
+        assert_eq!(e.live_remote_offer(), None);
+        assert_eq!(e.expirable_remote_offers(), vec![o]);
+        // Timed out, then replaced by a local copy: still due.
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        e.handle(SyncInput::Local(local(10, "mine")), t0(), WALL);
+        e.handle(
+            SyncInput::WriteFailed {
+                offer: a,
+                outcome_unknown: true,
+            },
+            t0(),
+            WALL,
+        );
+        assert_eq!(e.expirable_remote_offers(), vec![a]);
+    }
+
+    #[test]
+    fn echo_numbered_above_the_reported_write_is_dropped_by_its_origin() {
+        // The Windows adapter reports the number read in its own session; Windows
+        // raises it again at CloseClipboard, so the echo carries a greater one. It is
+        // still our own write: recognized by its origin, neither shared nor a reason
+        // to cancel the expiry.
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        e.handle(SyncInput::WriteDone { offer, seq: 42 }, t0(), WALL);
+        let echo = ClipboardSnapshot {
+            origin: Some(offer),
+            ..local(45, "yo")
+        };
+        assert_eq!(e.handle(SyncInput::Local(echo), t0(), WALL), vec![]);
+        assert_eq!(e.live_remote_offer(), Some(offer));
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer }]
         );
     }
 

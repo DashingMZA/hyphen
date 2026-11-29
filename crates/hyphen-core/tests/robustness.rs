@@ -47,6 +47,10 @@ fn config() -> ProptestConfig {
     ProptestConfig {
         cases: 256,
         failure_persistence: None,
+        // A case that hangs leaks its thread (see `bounded`): shrinking it would
+        // leak one per attempt, so shrinking is capped in count and in time.
+        max_shrink_iters: 16,
+        max_shrink_time: 30_000 * time_scale(),
         ..ProptestConfig::default()
     }
 }
@@ -447,16 +451,29 @@ fn time_scale() -> u32 {
 }
 
 /// Panics (a failed case) when `f` takes longer than `limit`: F11 replaces
-/// proptest's forked timeout with this in-process bound.
+/// proptest's forked timeout with this in-process bound. `f` runs on its own thread
+/// and this one waits for it at most `limit`, so a case that never returns is
+/// reported too (its thread is leaked, which a test can afford). A panic of `f`
+/// surfaces as a panic here.
 /// The bound is multiplied by `HYPHEN_TEST_TIME_SCALE` (default 1; CI sets it for
 /// slower shared runners).
-fn bounded<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
+fn bounded<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
     let limit = limit * time_scale();
+    let (tx, rx) = std::sync::mpsc::channel();
     let start = Instant::now();
-    let out = f();
-    let took = start.elapsed();
-    assert!(took < limit, "case took {took:?} (bound {limit:?})");
-    out
+    std::thread::Builder::new()
+        .name("bounded-case".into())
+        .spawn(move || {
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            // The receiver is gone once the bound has tripped.
+            let _ = tx.send(out);
+        })
+        .expect("spawn the case thread");
+    match rx.recv_timeout(limit) {
+        Ok(Ok(out)) => out,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!("case took {:?} (bound {limit:?})", start.elapsed()),
+    }
 }
 
 const CASE_BOUND: Duration = Duration::from_secs(5);
@@ -803,7 +820,7 @@ proptest! {
     /// 2. No panic; a decoded envelope re-encodes and decodes to an equal value.
     #[test]
     fn envelope_decode_roundtrips_what_it_accepts(bytes in envelope_bytes()) {
-        bounded(CASE_BOUND, || -> Result<(), TestCaseError> {
+        bounded(CASE_BOUND, move || -> Result<(), TestCaseError> {
             if let Ok(env) = Envelope::decode(bytes.as_slice()) {
                 let again = Envelope::decode(env.encode_to_vec().as_slice());
                 prop_assert_eq!(again.ok(), Some(env));
@@ -820,7 +837,7 @@ proptest! {
         text_only in prop::bool::weighted(0.2),
         cap in prop_oneof![3 => Just(MAX_TRANSFER_BYTES), 1 => Just(1024 * 1024u64)],
     ) {
-        bounded(CASE_BOUND, || -> Result<(), TestCaseError> {
+        bounded(CASE_BOUND, move || -> Result<(), TestCaseError> {
             let mut engine = engine(immediate, text_only, cap);
             let now = Instant::now();
             for (i, offer) in offers.into_iter().enumerate() {
@@ -876,7 +893,7 @@ proptest! {
     ///    keeps the entries; `ImageRef::from_proto` only yields in-range values.
     #[test]
     fn manifest_and_image_ref_follow_the_rules(list in any_files(), image in any_image()) {
-        bounded(CASE_BOUND, || -> Result<(), TestCaseError> {
+        bounded(CASE_BOUND, move || -> Result<(), TestCaseError> {
             let parsed = FileManifest::from_proto(&list);
             prop_assert_eq!(parsed.is_ok(), model_accepts(&list));
             if let Ok(m) = parsed {
@@ -944,7 +961,7 @@ proptest! {
             4 => seed_or_mutated(encode_rtf_block(&rtf_seed())),
         ],
     ) {
-        bounded(CASE_BOUND, || -> Result<(), TestCaseError> {
+        bounded(CASE_BOUND, move || -> Result<(), TestCaseError> {
             if let Some(html) = parse_cf_html(&html_block) {
                 prop_assert!(html.is_valid());
                 let markup = html.markup.as_bytes();
@@ -977,7 +994,7 @@ proptest! {
             seed_or_mutated(dib_declaring(tiny_dib24(), 65_535, -65_535)),
         ],
     ) {
-        bounded(Duration::from_secs(2), || -> Result<(), TestCaseError> {
+        bounded(Duration::from_secs(2), move || -> Result<(), TestCaseError> {
             let dims = png_dimensions(&png);
             if let Ok(img) = decode_png(&png) {
                 prop_assert!(dimensions_allowed(img.width, img.height));
@@ -995,7 +1012,7 @@ proptest! {
     /// 9. No entry without a member's valid signature changes the members.
     #[test]
     fn unsigned_entries_never_change_the_members(entries in any_signed_entries()) {
-        bounded(CASE_BOUND, || -> Result<(), TestCaseError> {
+        bounded(CASE_BOUND, move || -> Result<(), TestCaseError> {
             let g = group();
             let mut log = g.log.clone();
             let outcome = log.merge(entries);
@@ -1147,4 +1164,23 @@ fn generators_reach_the_accepting_paths() {
     ] {
         assert!(hits >= 10, "{hits}");
     }
+}
+
+/// C9: a closure that never returns is reported by the bound instead of hanging.
+#[test]
+#[should_panic(expected = "case took")]
+fn bounded_reports_a_hanging_case() {
+    bounded(Duration::from_millis(200), || loop {
+        std::thread::park();
+    });
+}
+
+/// `bounded` hands back the value of a case within its bound, and a panic of the
+/// case surfaces as a panic of the test.
+#[test]
+fn bounded_passes_the_value_and_the_panic_through() {
+    assert_eq!(bounded(Duration::from_secs(5), || 7), 7);
+    let caught = std::panic::catch_unwind(|| bounded(Duration::from_secs(5), || panic!("inner")));
+    let payload = caught.expect_err("the case panic must surface");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"inner"));
 }

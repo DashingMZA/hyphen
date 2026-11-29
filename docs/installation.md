@@ -1,17 +1,29 @@
-# Installer Hyphen
+# Installing Hyphen
 
-Hyphen s'installe **par utilisateur**, sans droits administrateur. Seule la règle de pare-feu (une fois par PC) demande une élévation.
+Hyphen installs **per user**, without administrator rights. Only the firewall rule (once per PC) requires elevation.
 
-## 1. Installer
+## 1. Install
 
-Lancer `Hyphen_<version>_x64-setup.exe` depuis la session de l'utilisateur qui s'en servira.
+Run `Hyphen_<version>_x64-setup.exe` from the session of the user who will use it.
 
-- Aucune demande d'élévation (UAC) n'apparaît : l'installeur NSIS travaille en mode « utilisateur courant ».
-- L'installeur est en français, sans choix de langue.
-- WebView2 est déjà présent sous Windows 11. S'il manquait, l'installeur télécharge et lance l'installeur officiel de Microsoft, en silence.
-- Une entrée « Hyphen » est ajoutée au menu Démarrer.
+- No elevation prompt (UAC) appears: the NSIS installer runs in "current user" mode.
+- The installer is in French, with no language choice.
+- WebView2 is already present on Windows 11. If it were missing, the installer downloads and runs Microsoft's official installer, silently.
+- A "Hyphen" entry is added to the Start menu.
 
-Pour construire l'installeur soi-même (poste de développement) :
+**Checking a downloaded installer (optional).** Each installer published on the
+[Releases page](https://github.com/jchable/hyphen/releases) carries a build provenance
+attestation: it proves the file was built by this repository's release workflow, from the
+tagged commit. With the [GitHub CLI](https://cli.github.com/):
+
+```powershell
+gh attestation verify .\Hyphen_<version>_x64-setup.exe --repo jchable/hyphen
+```
+
+The command must end with a successful verification; any other result means the file did not
+come from that workflow: do not run it. (Releases made before 0.1.1 have no attestation.)
+
+To build the installer yourself (development machine):
 
 ```powershell
 cargo install tauri-cli --locked
@@ -19,95 +31,93 @@ cd crates\hyphen-app
 cargo tauri build
 ```
 
-L'installeur est produit dans `target\release\bundle\nsis\Hyphen_<version>_x64-setup.exe`. Le premier `cargo tauri build` télécharge NSIS et ses extensions. Cet installeur n'est pas signé. La version publiée, signée et avec mises à jour, se construit comme décrit dans [`publication.md`](publication.md).
+The installer is produced in `target\release\bundle\nsis\Hyphen_<version>_x64-setup.exe`. The first `cargo tauri build` downloads NSIS and its plugins. This installer is not signed. The release version, signed and with updates, is built as described in [`releasing.md`](releasing.md).
 
-## 2. Où vont le programme et les données
+## 2. Where the program and the data go
 
-| Quoi | Où |
+| What | Where |
 |---|---|
-| Programme | `%LOCALAPPDATA%\Hyphen\hyphen-app.exe`, avec le désinstalleur à côté |
-| Données | `%LOCALAPPDATA%\HyphenData\` : identité de la machine (clé privée protégée par DPAPI), journal du groupe, `config.toml`, fichiers reçus (`recus\`), journaux (`journaux\`), profil WebView2 (`webview\`) |
+| Program | `%LOCALAPPDATA%\Hyphen\hyphen-app.exe`, with the uninstaller next to it |
+| Data | `%LOCALAPPDATA%\HyphenData\`: machine identity (private key protected by DPAPI), group log, `config.toml`, received files (`recus\`), logs (`journaux\`), WebView2 profile (`webview\`) |
 
-Les deux dossiers sont distincts : **`Hyphen`** contient le programme, **`HyphenData`** contient les données. Rien n'est écrit dans le profil itinérant.
+The two folders are separate: **`Hyphen`** holds the program, **`HyphenData`** holds the data. Nothing is written to the roaming profile.
 
-## 3. Règle de pare-feu (une seule fois par PC)
+## 3. Firewall rule (only once per PC)
 
-**L'installeur s'en charge.** À la fin de l'installation, s'il ne trouve aucune règle entrante pour ce programme, il demande une seule fois l'autorisation administrateur (UAC) et crée la règle décrite ci-dessous. Les mises à jour ne redemandent rien, car la règle existe déjà. Une installation silencieuse (`/S`, déploiement géré) ne crée pas la règle : l'informatique la déploie par GPO ou Intune. Si l'utilisateur refuse l'invite, ou n'a pas de compte administrateur, la commande manuelle ci-dessous reste valable.
+**The installer takes care of it.** At the end of the installation, if it finds no inbound rule for this program, it asks once for administrator permission (UAC) and creates the rule described below. Updates do not ask again, since the rule already exists. A silent installation (`/S`, managed deployment) does not create the rule: IT deploys it through GPO or Intune. If the user declines the prompt, or has no administrator account, the manual command below still applies.
 
-Commande manuelle :
-Ouvrir **PowerShell en administrateur depuis la session de l'utilisateur concerné**, pour que `$env:LOCALAPPDATA` désigne son profil, puis lancer :
-
-Ouvrir **PowerShell en administrateur depuis la session de l'utilisateur concerné**, pour que `$env:LOCALAPPDATA` désigne son profil, puis lancer :
+Manual command:
+Open **PowerShell as administrator from the session of the user concerned**, so that `$env:LOCALAPPDATA` points to their profile, then run:
 
 ```powershell
 New-NetFirewallRule -DisplayName "Hyphen" -Direction Inbound -Action Allow -Protocol UDP -Program "$env:LOCALAPPDATA\Hyphen\hyphen-app.exe" -Profile Private,Domain -RemoteAddress LocalSubnet
 ```
 
-- La règle vaut pour ce programme seulement, pour les profils réseau Privé et Domaine seulement, et pour le sous-réseau local seulement.
-- Si l'élévation se fait avec **un autre compte** (compte administrateur séparé), `$env:LOCALAPPDATA` désigne le profil de ce compte. Il faut alors écrire le chemin en entier : `-Program "C:\Users\<utilisateur>\AppData\Local\Hyphen\hyphen-app.exe"`.
-- **Intune / GPO** : la même règle, avec le chemin développé pour chaque utilisateur (`C:\Users\<utilisateur>\AppData\Local\Hyphen\hyphen-app.exe`).
-- Vérifier :
+- The rule applies to this program only, to the Private and Domain network profiles only, and to the local subnet only.
+- If elevation uses **another account** (separate administrator account), `$env:LOCALAPPDATA` points to that account's profile. You must then write the full path: `-Program "C:\Users\<user>\AppData\Local\Hyphen\hyphen-app.exe"`.
+- **Intune / GPO**: the same rule, with the path expanded for each user (`C:\Users\<user>\AppData\Local\Hyphen\hyphen-app.exe`).
+- Check:
 
   ```powershell
   Get-NetFirewallRule -DisplayName "Hyphen" | Get-NetFirewallApplicationFilter
   ```
 
-  Le chemin affiché doit être celui de `hyphen-app.exe` dans le profil de l'utilisateur.
-- Supprimer la règle (en administrateur) : `Remove-NetFirewallRule -DisplayName "Hyphen"`.
+  The path shown must be that of `hyphen-app.exe` in the user's profile.
+- Remove the rule (as administrator): `Remove-NetFirewallRule -DisplayName "Hyphen"`.
 
-Sans cette règle, Windows bloque les connexions entrantes. Il peut aussi afficher une invite du pare-feu au premier lancement, à laquelle un utilisateur sans droits ne peut pas répondre.
+Without this rule, Windows blocks inbound connections. It may also show a firewall prompt on first launch, which a user without rights cannot answer.
 
-## 4. Profil réseau Privé
+## 4. Private network profile
 
-Sur chaque PC : Paramètres > Réseau et Internet > Wi-Fi (ou Ethernet) > réseau connecté > Type de profil réseau : **Privé**.
+On each PC: Settings > Network & internet > Wi-Fi (or Ethernet) > connected network > Network profile type: **Private**.
 
-La règle ci-dessus ne s'applique pas au profil Public : les machines ne se trouvent pas et l'appairage échoue faute de réponse. Ne choisir Privé que sur un réseau de confiance (maison, bureau), jamais sur un Wi-Fi public. Sur un poste d'entreprise relié au domaine, le profil Domaine convient.
+The rule above does not apply to the Public profile: the machines do not find each other and pairing fails for lack of a response. Only choose Private on a trusted network (home, office), never on public Wi-Fi. On a company machine joined to the domain, the Domain profile is fine.
 
-## 5. Premier lancement et appairage
+## 5. First launch and pairing
 
-1. Lancer Hyphen depuis le menu Démarrer. L'icône apparaît dans la zone de notification (grise : aucune machine connectée). Si la machine n'est dans aucun groupe, la fenêtre s'ouvre sur « Rejoindre un groupe ».
-2. Sur le premier PC (A) : menu de l'icône > « Ajouter une machine… ». Un code à 6 chiffres s'affiche ; il est valable 2 minutes.
-3. Sur le second PC (B) : « Rejoindre un groupe… », choisir A dans la liste des machines détectées (ou saisir son adresse, par exemple `192.168.1.20` ou `pc-bureau:47600`), puis saisir le code.
-4. « B a rejoint le groupe. » s'affiche sur A. L'icône devient verte des deux côtés.
+1. Launch Hyphen from the Start menu. The icon appears in the notification area (grey: no machine connected). If the machine is in no group, the window opens on **Rejoindre un groupe** ("Join a group").
+2. On the first PC (A): icon menu > **Ajouter une machine…** ("Add a machine…"). A 6-digit code is displayed; it is valid for 2 minutes.
+3. On the second PC (B): **Rejoindre un groupe…** ("Join a group…"), choose A in the list of detected machines (or enter its address, for example `192.168.1.20` or `pc-bureau:47600`), then enter the code.
+4. **B a rejoint le groupe.** ("B joined the group.") is displayed on A. The icon turns green on both sides.
 
-Aux lancements suivants, les machines se reconnectent seules.
+On subsequent launches, the machines reconnect on their own.
 
-## 6. Mises à jour et clé de stratégie
+## 6. Updates and policy key
 
-La version publiée vérifie les mises à jour 60 s après le démarrage, puis toutes les 24 h. Elle télécharge l'installeur, vérifie sa signature, puis propose « Installer la mise à jour x.y.z » dans le menu de l'icône. Les mises à jour se désactivent :
+The release version checks for updates 60 s after startup, then every 24 h. It downloads the installer, verifies its signature, then offers **Installer la mise à jour x.y.z** ("Install update x.y.z") in the icon menu. Updates can be disabled:
 
-- par l'utilisateur, avec la case « Installer les mises à jour automatiquement » des réglages ;
-- par l'informatique, avec la valeur `DisableUpdates` = 1 (DWORD) sous `HKLM\Software\Policies\Hyphen`. La même valeur sous `HKCU\Software\Policies\Hyphen`, déployée elle aussi par l'informatique (un compte standard ne peut pas écrire sous `Policies`), a le même effet pour un seul utilisateur.
+- by the user, with the **Installer les mises à jour automatiquement** ("Install updates automatically") checkbox in the settings;
+- by IT, with the value `DisableUpdates` = 1 (DWORD) under `HKLM\Software\Policies\Hyphen`. The same value under `HKCU\Software\Policies\Hyphen`, also deployed by IT (a standard account cannot write under `Policies`), has the same effect for a single user.
 
-Les commandes, l'effet exact et la publication des versions sont décrits dans [`publication.md`](publication.md) (étapes 5 et 4).
+The commands, the exact effect and how versions are released are described in [`releasing.md`](releasing.md) (steps 5 and 4).
 
-## 7. Démarrage automatique
+## 7. Automatic startup
 
-La case « Lancer Hyphen à l'ouverture de session » des réglages est cochée par défaut. Elle écrit, pour l'utilisateur seulement, la valeur `Hyphen` sous `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, avec la valeur `"<dossier du programme>\hyphen-app.exe" --demarrage`. Au démarrage de la session, l'application se place alors dans la zone de notification sans ouvrir de fenêtre.
+The **Lancer Hyphen à l'ouverture de session** ("Launch Hyphen at sign-in") checkbox in the settings is checked by default. It writes, for the user only, the value `Hyphen` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with the data `"<program folder>\hyphen-app.exe" --demarrage`. At session startup, the application then sits in the notification area without opening a window.
 
-Vérifier :
+Check:
 
 ```powershell
 Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen
 ```
 
-Décocher la case et enregistrer supprime la valeur.
+Unchecking the box and saving removes the value.
 
-## 8. Désinstaller
+## 8. Uninstall
 
-1. Quitter Hyphen (menu de l'icône > « Quitter »).
-2. Paramètres > Applications > Applications installées > Hyphen > Désinstaller (aucun droit administrateur n'est demandé).
+1. Quit Hyphen (icon menu > **Quitter** ("Quit")).
+2. Settings > Apps > Installed apps > Hyphen > Uninstall (no administrator rights are requested).
 
-Le désinstalleur retire aussi la valeur de démarrage automatique `Hyphen` de `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (crochet NSIS `crates/hyphen-app/windows/hooks.nsh`) : Windows n'essaie plus de lancer un programme supprimé. Vérifier : `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` répond que la propriété n'existe pas. Si une mise à jour passe par ce même désinstalleur, l'application relancée réécrit la valeur au démarrage, tant que la case « Lancer Hyphen à l'ouverture de session » est cochée.
+The uninstaller also removes the `Hyphen` automatic startup value from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (NSIS hook `crates/hyphen-app/windows/hooks.nsh`): Windows no longer tries to launch a deleted program. Check: `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` reports that the property does not exist. If an update goes through this same uninstaller, the relaunched application writes the value again at startup, as long as the **Lancer Hyphen à l'ouverture de session** checkbox is checked.
 
-La case « supprimer les données de l'application » du désinstalleur ne retire que les dossiers propres à WebView2 et à Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). Elle **ne touche jamais** `%LOCALAPPDATA%\HyphenData\` : l'identité, le groupe et les réglages restent, et une réinstallation retrouve le groupe.
+The uninstaller's **supprimer les données de l'application** ("delete the application data") checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again.
 
-Pour tout effacer :
+To erase everything:
 
-1. avant de désinstaller, quitter le groupe (Machines > Avancé > « Quitter le groupe »), ou révoquer la machine depuis une autre ;
-2. après la désinstallation, supprimer le dossier `%LOCALAPPDATA%\HyphenData` ;
-3. en administrateur, supprimer la règle de pare-feu (`Remove-NetFirewallRule -DisplayName "Hyphen"`).
+1. before uninstalling, leave the group (**Machines** > **Avancé** ("Advanced") > **Quitter le groupe** ("Leave the group")), or revoke the machine from another one;
+2. after uninstalling, delete the `%LOCALAPPDATA%\HyphenData` folder;
+3. as administrator, remove the firewall rule (`Remove-NetFirewallRule -DisplayName "Hyphen"`).
 
-## 9. `hyphen`, l'outil de diagnostic
+## 9. `hyphen`, the diagnostic tool
 
-`hyphen.exe` (ligne de commande, voir le [README](../README.md)) n'est **pas installé** : c'est un outil de diagnostic et de développement, qui se compile avec `cargo build --release -p hyphen-cli`. Il utilise le même dossier de données que l'application et ne peut pas tourner en même temps qu'elle, sauf avec un autre dossier (`hyphen --data-dir <dossier> --port <autre port>`). Lancé depuis un autre dossier, il lui faut sa propre règle de pare-feu (voir le README).
+`hyphen.exe` (command line, see the [README](../README.md)) is **not installed**: it is a diagnostic and development tool, built with `cargo build --release -p hyphen-cli`. It uses the same data folder as the application and cannot run at the same time as it, except with another folder (`hyphen --data-dir <folder> --port <other port>`). Launched from another folder, it needs its own firewall rule (see the README).

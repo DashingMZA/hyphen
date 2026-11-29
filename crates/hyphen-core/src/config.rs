@@ -78,7 +78,8 @@ pub struct Config {
     pub deskflow_reminder_shown: bool,
     /// Set by [`Config::load`] when `config.toml` exists but could not be read or
     /// parsed (defaults are then in use). While that file is still there, `save`
-    /// refuses to replace it. Never serialized.
+    /// refuses to replace it, and the node starts paused (its `disabled_peers`,
+    /// `text_only` and `require_direct_pairing` were lost). Never serialized.
     #[serde(skip)]
     pub invalid_on_disk: bool,
     /// Test-only expiry that bypasses the 10..=600 s bound (see `Config::with_text_expiry`).

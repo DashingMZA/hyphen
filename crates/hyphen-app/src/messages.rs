@@ -24,6 +24,14 @@ pub const UNKNOWN_MACHINE: &str = "Machine inconnue.";
 /// `config.toml` was unreadable at start and is still there: never overwritten.
 pub const CONFIG_UNREADABLE: &str =
     "Réglages non enregistrés : config.toml est illisible. Corrigez-le ou supprimez-le, puis réessayez.";
+/// `config.toml` was unreadable at start: the node starts paused (its privacy
+/// settings were lost), until the user repairs or deletes it and resumes from the
+/// tray (the file is read again then).
+pub const CONFIG_PAUSED: &str =
+    "Réglages illisibles : le partage est en pause. Corrigez ou supprimez config.toml, puis reprenez.";
+/// Resume refused: `config.toml`, read again, is still unreadable.
+pub const CONFIG_STILL_PAUSED: &str =
+    "config.toml est toujours illisible : le partage reste en pause. Corrigez-le ou supprimez-le, puis reprenez.";
 /// A save refused because the name changed while in a group.
 pub const RENAME_IN_GROUP: &str = "Quittez le groupe pour renommer cette machine.";
 /// The port changed: the shell restarts the application.
@@ -122,7 +130,10 @@ pub fn describe_error(error: &NodeError) -> String {
         },
         e if e.is_rename_pending() => RENAME_PENDING.to_string(),
         e if e.is_config_unreadable() => CONFIG_UNREADABLE.to_string(),
+        e if e.is_config_still_unreadable() => CONFIG_STILL_PAUSED.to_string(),
         e if e.is_stopped() => "Hyphen est en cours d'arrêt.".to_string(),
+        // Its text is the French message.
+        NodeError::Io(e) if error.is_join_cancelled() => e.to_string(),
         e if e.is_identity_reset() => "Nouvelle identité créée : Hyphen doit redémarrer \
              avant d'appairer cette machine."
             .to_string(),
@@ -553,6 +564,13 @@ mod tests {
             ))),
             CONFIG_UNREADABLE
         );
+        assert_eq!(
+            describe_error(&io_of(io::Error::new(
+                io::ErrorKind::InvalidData,
+                hyphen_core::node::ConfigStillUnreadable
+            ))),
+            CONFIG_STILL_PAUSED
+        );
         // The same English text without the marker is not recognized.
         let lookalike = io_of(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -565,6 +583,10 @@ mod tests {
         );
         assert!(describe_error(&io_of(io::Error::other(IdentityReset)))
             .starts_with("Nouvelle identité créée"));
+        assert!(
+            describe_error(&io_of(io::Error::other(hyphen_core::node::JoinCancelled)))
+                .starts_with("Appairage annulé")
+        );
         // Raw texts never reach the window.
         let secret = "détail-interne";
         for e in [

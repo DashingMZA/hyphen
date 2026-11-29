@@ -73,7 +73,9 @@ use crate::transfer::fetch::{
     fetch_files, fetch_image, parse_request, read_request, refuse, serve_stream, FetchStatus,
     ServeJob, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
 };
-use crate::transfer::receive::{purge_except, purge_older_than, PURGE_AGE, RECEIVED_DIR};
+use crate::transfer::receive::{
+    purge_except_at, purge_older_than, PurgeEpoch, PURGE_AGE, RECEIVED_DIR,
+};
 use crate::transfer::{
     FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_SERVES, MAX_SERVES_PER_PEER,
     PURGE_INTERVAL, RENDER_TIMEOUT,
@@ -99,10 +101,21 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest presented log accepted from a peer we do not know, checked before reading.
 const MAX_PRESENTATION_BYTES: usize = 1024 * 1024;
+// Any log we accept can be presented in full to a peer that does not know us.
+const _: () = assert!(crate::membership::MAX_LOG_BYTES <= MAX_PRESENTATION_BYTES);
 /// Most incoming connections of peers we do not know (yet) at once, one per
 /// identity: awaiting their presentation or having it verified. Past it, new ones
 /// are closed at once with `CLOSE_NOT_MEMBER` (they retry later).
 const MAX_PRESENTING: usize = 4;
+/// Incoming connections of one member awaiting its `Hello` at once; past it a new
+/// one is closed at once with `CLOSE_DUPLICATE` (each waits at most `HELLO_TIMEOUT`).
+const MAX_PENDING_PER_PEER: usize = 2;
+/// Standby connections kept per peer (see [`dup_decision`]); past it the oldest is
+/// closed with `CLOSE_DUPLICATE`.
+const MAX_STANDBY_PER_PEER: usize = 1;
+/// A standby connection still unused after this delay is closed with
+/// `CLOSE_DUPLICATE`: the peer that dialed it closes it itself well before.
+const STANDBY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Frames buffered per connection while its presentation is verified.
 const MAX_EARLY_FRAMES: usize = 8;
 /// Total bytes of those buffered frames, per connection.
@@ -292,6 +305,24 @@ impl fmt::Display for IdentityReset {
 
 impl std::error::Error for IdentityReset {}
 
+/// `join` cancelled: this machine left the group or reset its identity while the
+/// join waited for its host; nothing received was saved. Carried as
+/// `NodeError::Io`; see [`NodeError::is_join_cancelled`]. Its text is the French
+/// message shown to the user.
+#[derive(Debug)]
+pub struct JoinCancelled;
+
+impl fmt::Display for JoinCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "Appairage annulé : cette machine a quitté le groupe ou changé d'identité pendant \
+             l'appairage.",
+        )
+    }
+}
+
+impl std::error::Error for JoinCancelled {}
+
 /// Settings not saved: `config.toml` was invalid at start and is still there (it is
 /// never overwritten). Carried as `NodeError::Io` (`InvalidData`); see
 /// [`NodeError::is_config_unreadable`].
@@ -305,6 +336,20 @@ impl fmt::Display for ConfigUnreadable {
 }
 
 impl std::error::Error for ConfigUnreadable {}
+
+/// Resume refused: `config.toml` was invalid at start and, read again, still is
+/// (sharing stays paused). Carried as `NodeError::Io` (`InvalidData`); see
+/// [`NodeError::is_config_still_unreadable`].
+#[derive(Debug)]
+pub struct ConfigStillUnreadable;
+
+impl fmt::Display for ConfigStillUnreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("config.toml is still invalid; sharing stays paused")
+    }
+}
+
+impl std::error::Error for ConfigStillUnreadable {}
 
 impl NodeError {
     fn io_is<T: std::error::Error + 'static>(&self) -> bool {
@@ -326,9 +371,19 @@ impl NodeError {
         self.io_is::<IdentityReset>()
     }
 
+    /// A join cancelled by a leave or an identity reset made while it ran.
+    pub fn is_join_cancelled(&self) -> bool {
+        self.io_is::<JoinCancelled>()
+    }
+
     /// Settings refused because `config.toml` was invalid at start.
     pub fn is_config_unreadable(&self) -> bool {
         self.io_is::<ConfigUnreadable>()
+    }
+
+    /// Resume refused because `config.toml`, read again, is still invalid.
+    pub fn is_config_still_unreadable(&self) -> bool {
+        self.io_is::<ConfigStillUnreadable>()
     }
 }
 
@@ -358,6 +413,24 @@ fn sanitize_name(raw: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// The frame carrying a local `offer` to the connected `peer` (protocol minor
+/// `minor`), or `None`: nothing for a peer sharing is switched off for, nor for a
+/// peer that is not an active member, even if its connection is still registered.
+fn offer_envelope_for(
+    offer: &Offer,
+    peer: DeviceId,
+    minor: u32,
+    disabled: &HashSet<DeviceId>,
+    membership: &Membership,
+) -> Option<Envelope> {
+    if disabled.contains(&peer) || !membership.is_active(&peer) {
+        return None;
+    }
+    offer_for_minor(offer, minor).map(|o| Envelope {
+        body: Some(Body::Offer(o)),
+    })
 }
 
 /// What to do when a second connection to the same peer becomes established.
@@ -408,9 +481,13 @@ impl Node {
             clipboard,
         } = opts;
         std::fs::create_dir_all(&data_dir)?;
-        if config.invalid_on_disk {
+        // An unusable `config.toml` lost its privacy settings (`disabled_peers`, text
+        // only, direct pairing): the node starts paused until the user resumes (A10).
+        let paused = config.invalid_on_disk;
+        if paused {
             tracing::warn!(
-                "config.toml is invalid: defaults in use, the file will not be modified"
+                "config.toml is invalid: defaults in use, the file will not be modified; \
+                 sharing paused"
             );
         }
         let identity =
@@ -459,7 +536,11 @@ impl Node {
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let engine = SyncEngine::new(SyncConfig::from_config(me, &config));
+        let mut engine = SyncEngine::new(SyncConfig::from_config(me, &config));
+        if paused {
+            // Nothing is served or offered yet: no effect to carry out.
+            let _ = engine.handle(SyncInput::SetPaused(true), Instant::now(), now_ms());
+        }
 
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
@@ -491,7 +572,7 @@ impl Node {
             serve_hold: tokio::sync::watch::channel(false).0,
             disabled: config.disabled_peer_ids(),
             config,
-            paused: false,
+            paused,
             direct: HashSet::new(),
             received: VecDeque::new(),
             last_placed: None,
@@ -511,6 +592,7 @@ impl Node {
             early_frames: HashMap::new(),
             peers: HashMap::new(),
             standby: HashMap::new(),
+            standby_timeout: STANDBY_TIMEOUT,
             window: None,
             window_gen: 0,
             pairing_busy: false,
@@ -519,7 +601,12 @@ impl Node {
             manual_ids: HashMap::new(),
             protector,
             identity_reset: false,
+            group_gen: 0,
             recus,
+            purge_epoch: PurgeEpoch::default(),
+            placement_epoch: None,
+            on_clipboard: None,
+            purge_on_write: None,
             served: None,
             serving_total: 0,
             serving_by_peer: HashMap::new(),
@@ -643,11 +730,22 @@ impl NodeHandle {
             .unwrap_or_else(|| Err(stopped()))
     }
 
-    pub async fn set_paused(&self, paused: bool) {
-        self.request(|reply| Cmd::SetPaused(paused, reply)).await;
+    /// Pauses or resumes sharing. Resuming a node whose `config.toml` was invalid
+    /// at start (`Config::invalid_on_disk`) first reads the file again: repaired (or
+    /// deleted), it is put in use like a settings change, then sharing resumes, and
+    /// `Ok(Some(Applied))` tells whether a restart is required as for
+    /// [`NodeHandle::apply_config`] (a renamed device in a group included: see
+    /// `State::reload_config`); still invalid -> `Err`
+    /// ([`NodeError::is_config_still_unreadable`]), still paused. Otherwise `Ok(None)`.
+    pub async fn set_paused(&self, paused: bool) -> Result<Option<Applied>, NodeError> {
+        self.request(|reply| Cmd::SetPaused(paused, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
     }
 
-    /// Whether sharing is paused (`set_paused`).
+    /// Whether sharing is paused (`set_paused`). A node started with a
+    /// `config.toml` that could not be read (`Config::invalid_on_disk`) starts
+    /// paused: its privacy settings were lost.
     pub async fn is_paused(&self) -> bool {
         self.request(Cmd::IsPaused).await.unwrap_or_default()
     }
@@ -694,6 +792,14 @@ impl NodeHandle {
     #[cfg(feature = "test-util")]
     pub async fn hold_serves(&self, held: bool) {
         self.request(|reply| Cmd::HoldServes(held, reply)).await;
+    }
+
+    /// Test helper: replaces `STANDBY_TIMEOUT` for the standby connections (an
+    /// existing one too: its deadline counts from when it became a standby).
+    #[cfg(feature = "test-util")]
+    pub async fn set_standby_timeout(&self, timeout: Duration) {
+        self.request(|reply| Cmd::SetStandbyTimeout(timeout, reply))
+            .await;
     }
 
     /// Test helper: open connections to `peer` (established, standby and
@@ -755,7 +861,7 @@ enum Cmd {
     Revoke(DeviceId, oneshot::Sender<Result<(), NodeError>>),
     Leave(oneshot::Sender<Result<(), NodeError>>),
     ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
-    SetPaused(bool, oneshot::Sender<()>),
+    SetPaused(bool, oneshot::Sender<Result<Option<Applied>, NodeError>>),
     IsPaused(oneshot::Sender<bool>),
     Config(oneshot::Sender<Config>),
     ApplyConfig(Box<Config>, oneshot::Sender<Result<Applied, NodeError>>),
@@ -767,6 +873,8 @@ enum Cmd {
     ServesStarted(oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
     HoldServes(bool, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    SetStandbyTimeout(Duration, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     DownloadsDone(oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
@@ -809,6 +917,8 @@ enum Msg {
     PairAdd {
         peer: DeviceId,
         name: String,
+        /// `State::group_gen` when the pairing connection was accepted.
+        group_gen: u64,
         reply: oneshot::Sender<Result<Vec<SignedEntry>, NodeError>>,
     },
     /// Always sent when a host pairing task ends (even by panic or abort).
@@ -825,6 +935,9 @@ enum Msg {
     },
     JoinDone {
         addr: SocketAddr,
+        /// `State::group_gen` when the join started: stale once a leave or an
+        /// identity reset ran meanwhile.
+        group_gen: u64,
         result: Result<Vec<SignedEntry>, NodeError>,
         reply: oneshot::Sender<Result<(), NodeError>>,
     },
@@ -1095,6 +1208,8 @@ struct ConnInfo {
     proto_minor: u32,
     /// Fetch streams of this connection being handled (shared with its reader).
     serves: Arc<Mutex<ServeTasks>>,
+    /// When it last became a standby (`add_standby`); `None` otherwise.
+    standby_since: Option<Instant>,
 }
 
 impl ConnInfo {
@@ -1198,8 +1313,11 @@ struct State {
     peers: HashMap<DeviceId, ConnInfo>,
     /// Older established connections the peer dialed as well, kept open until
     /// the peer closes one (see [`dup_decision`]), by generation. Frames on them
-    /// are accepted; nothing is sent on them.
+    /// are accepted; nothing is sent on them. At most `MAX_STANDBY_PER_PEER` per
+    /// peer, each for at most `STANDBY_TIMEOUT` (see [`State::add_standby`]).
     standby: HashMap<u64, ConnInfo>,
+    /// `STANDBY_TIMEOUT` (shorter in tests, `set_standby_timeout`).
+    standby_timeout: Duration,
     window: Option<PairingWindow>,
     window_gen: u64,
     pairing_busy: bool,
@@ -1211,9 +1329,26 @@ struct State {
     protector: Arc<dyn Protector>,
     /// `reset_identity` ran: the stored identity is no longer the one in use.
     identity_reset: bool,
+    /// Bumped by `leave` (and so `reset_identity`): a join started before, or a
+    /// host pairing started for the group left, is stale.
+    group_gen: u64,
     /// Receive folder (`<data_dir>\recus`, absolute), the one value passed to
     /// `OfferDir::create` (through the fetches) and to the purges.
     recus: PathBuf,
+    /// Advanced whenever an offer replaces the clipboard content: a purge scheduled
+    /// before then removes nothing more (C5).
+    purge_epoch: PurgeEpoch,
+    /// While `feed` applies effects that replace the clipboard content: the epoch
+    /// before it advanced it (`place_on_demand` checks it moved past).
+    placement_epoch: Option<u64>,
+    /// The received offer whose write was last reported done, until a local copy is
+    /// shared: what the clipboard actually holds. A placement's purge keeps its
+    /// folder (the new offer's write may fail without touching the clipboard).
+    on_clipboard: Option<OfferId>,
+    /// The placement whose purge kept `on_clipboard`'s and `last_placed`'s folders,
+    /// with that purge's ticket: once its write is reported done, they are purged (with
+    /// the same ticket: nothing placed since is touched).
+    purge_on_write: Option<(OfferId, u64)>,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
     served: Option<Arc<Served>>,
     /// Serves running, in all and per peer.
@@ -1259,6 +1394,20 @@ fn hold_immediate(local_pending: bool, held_for: Duration, max: Duration) -> Hol
 /// Most replaced offers kept for the pastes waiting on them (each holds a running
 /// download).
 const MAX_DRAINING: usize = MAX_SERVES_PER_PEER;
+
+/// The received folders a purge keeps: `primary`'s, and those of the replaced
+/// offers still answering pastes (`draining`): their download may finish while the
+/// purge runs, and the paste then gets their paths.
+fn purge_keep(primary: &[OfferId], draining: &[RemoteOffer]) -> Vec<OfferId> {
+    let mut keep: Vec<OfferId> = primary
+        .iter()
+        .copied()
+        .chain(draining.iter().map(|r| r.offer))
+        .collect();
+    keep.sort_by_key(|o| o.0);
+    keep.dedup();
+    keep
+}
 
 /// Adds `remote` to `draining`; past `MAX_DRAINING` the oldest one is taken out
 /// and returned (dropping it answers its pastes `SourceGone`).
@@ -1313,7 +1462,8 @@ impl State {
     /// The central loop. Nothing wakes it periodically: dials sleep until the next
     /// one is due, recomputed every turn (every change that can make a dial due —
     /// a connection closing, a dial ending, a manual peer, a membership change — is
-    /// handled here; mDNS changes arrive through `found`).
+    /// handled here; mDNS changes arrive through `found`). Standby connections
+    /// expire the same way, at the oldest one's deadline.
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
         let mut found = self.discovery.as_ref().map(Discovery::subscribe);
         loop {
@@ -1322,6 +1472,7 @@ impl State {
             // fires (any other wake ends this turn and recomputes it).
             let candidates = self.dial_candidates();
             let due = self.next_dial_due(&candidates);
+            let standby_due = self.next_standby_due();
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(Msg::Cmd(Cmd::Shutdown(reply))) => {
@@ -1336,6 +1487,7 @@ impl State {
                     }
                 },
                 () = sleep_until_due(due) => self.start_due_dials(candidates),
+                () = sleep_until_due(standby_due) => self.expire_standbys(),
                 changed = discovery_changed(&mut found) => {
                     if !changed {
                         found = None; // the daemon stopped
@@ -1396,16 +1548,10 @@ impl State {
         if self.config.text_expiry().is_none() {
             return;
         }
-        // The live offer, and one whose write timed out (it may have landed): each is
-        // removed only if it is what the clipboard holds.
-        let mut offers: Vec<OfferId> = [
-            self.engine.live_remote_offer(),
-            self.engine.unsettled_remote_offer(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        offers.dedup();
+        // The live offer, one whose write timed out (it may have landed), the one last
+        // written (a newer write may have failed) and a withdrawn one: each is removed
+        // only if it is what the clipboard holds.
+        let offers = self.engine.expirable_remote_offers();
         if offers.is_empty() {
             return;
         }
@@ -1443,6 +1589,11 @@ impl State {
             Msg::RetryImmediate => self.finish_immediate(),
             Msg::WriteDone { offer, seq } => {
                 self.write_reported(offer, true);
+                // `offer` now replaces what its placement's purge still kept (C5).
+                self.on_clipboard = Some(offer);
+                if let Some((_, ticket)) = self.purge_on_write.take_if(|(o, _)| *o == offer) {
+                    self.spawn_purge(&[offer], ticket);
+                }
                 self.feed(SyncInput::WriteDone { offer, seq });
             }
             Msg::WriteFailed {
@@ -1450,6 +1601,8 @@ impl State {
                 outcome_unknown,
             } => {
                 self.write_reported(offer, false);
+                // The clipboard keeps what it held: so does the receive folder.
+                self.purge_on_write.take_if(|(o, _)| *o == offer);
                 self.feed(SyncInput::WriteFailed {
                     offer,
                     outcome_unknown,
@@ -1459,8 +1612,20 @@ impl State {
             Msg::Dialed { target, result } => self.on_dialed(target, result),
             Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
             Msg::ConnClosed { peer, gen } => self.on_conn_closed(peer, gen),
-            Msg::PairAdd { peer, name, reply } => {
-                let result = self.add_member(peer, &name);
+            Msg::PairAdd {
+                peer,
+                name,
+                group_gen,
+                reply,
+            } => {
+                // A pairing started before a leave belongs to the group left: its
+                // joiner never enters the group created since (refused: Internal).
+                let result = if group_gen != self.group_gen {
+                    tracing::info!(peer = %peer.short(), "pairing of a group left refused");
+                    Err(MembershipError::NotMember.into())
+                } else {
+                    self.add_member(peer, &name)
+                };
                 self.pairing_added |= result.is_ok();
                 let _ = reply.send(result);
             }
@@ -1472,10 +1637,21 @@ impl State {
             Msg::Presented { gen, checked } => self.on_presented(gen, checked),
             Msg::JoinDone {
                 addr,
+                group_gen,
                 result,
                 reply,
             } => {
-                let _ = reply.send(result.and_then(|entries| self.finish_join(addr, entries)));
+                // A leave or an identity reset since the join started cancels it:
+                // nothing it received is saved or adopted (C7).
+                let result = if group_gen != self.group_gen {
+                    tracing::info!(
+                        "join cancelled: left the group or reset the identity meanwhile"
+                    );
+                    Err(NodeError::Io(io::Error::other(JoinCancelled)))
+                } else {
+                    result.and_then(|entries| self.finish_join(addr, entries))
+                };
+                let _ = reply.send(result);
             }
             Msg::FetchRequest {
                 peer,
@@ -1560,6 +1736,16 @@ impl State {
                 let _ = reply.send(self.commit_config(new));
             }
             Cmd::SetPaused(paused, reply) => {
+                let mut reloaded = None;
+                if !paused && self.config.invalid_on_disk {
+                    match self.reload_config() {
+                        Ok(applied) => reloaded = Some(applied),
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                    }
+                }
                 self.paused = paused;
                 self.feed(SyncInput::SetPaused(paused));
                 // Pausing stops sharing: an immediate download in progress is
@@ -1567,7 +1753,7 @@ impl State {
                 if paused && self.remote.as_ref().is_some_and(|r| r.immediate) {
                     self.remote = None;
                 }
-                let _ = reply.send(());
+                let _ = reply.send(Ok(reloaded));
             }
             #[cfg(feature = "test-util")]
             Cmd::ConnectionCount(peer, reply) => {
@@ -1588,6 +1774,11 @@ impl State {
             #[cfg(feature = "test-util")]
             Cmd::ServesStarted(reply) => {
                 let _ = reply.send(self.serves_started);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::SetStandbyTimeout(timeout, reply) => {
+                self.standby_timeout = timeout;
+                let _ = reply.send(());
             }
             #[cfg(feature = "test-util")]
             Cmd::HoldServes(held, reply) => {
@@ -1659,6 +1850,60 @@ impl State {
         Ok(())
     }
 
+    /// Resuming after a start on an invalid `config.toml` (A10): reads the file
+    /// again. Still invalid -> `Err(ConfigStillUnreadable)`, nothing changes. Repaired
+    /// (or deleted) -> put in use like a settings change, keeping what this run added
+    /// to the node-owned lists (`manual_peers`, `disabled_peers`: saved then, best
+    /// effort, since they could not be before).
+    ///
+    /// `restart_required` as for `apply_config`: the file's port or device name
+    /// differs from the ones in use since start. Unlike `apply_config`, a name
+    /// change is accepted while in a group: the running name is only the default
+    /// that replaced the unreadable file, and the file holds the name saved before
+    /// (renames are refused while in a group), exactly what a restart would load
+    /// without any check. It is used after the restart; until then pairing is
+    /// refused ([`NodeError::is_rename_pending`]), as after a rename.
+    fn reload_config(&mut self) -> Result<Applied, NodeError> {
+        let loaded = Config::load(&self.data_dir);
+        if loaded.invalid_on_disk {
+            tracing::warn!("config.toml is still invalid: sharing stays paused");
+            return Err(NodeError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ConfigStillUnreadable,
+            )));
+        }
+        let mut new = loaded.clone();
+        for addr in &self.config.manual_peers {
+            if !new.manual_peers.contains(addr) {
+                new.manual_peers.push(*addr);
+            }
+        }
+        // This run's first: kept even when the list is at its cap (`normalized`).
+        new.disabled_peers = self
+            .config
+            .disabled_peers
+            .iter()
+            .chain(&loaded.disabled_peers)
+            .cloned()
+            .collect();
+        new.deskflow_reminder_shown |= self.config.deskflow_reminder_shown;
+        let new = new.normalized();
+        if new != loaded {
+            if let Err(e) = new.save(&self.data_dir) {
+                tracing::warn!(kind = ?e.kind(), "cannot save config.toml");
+            }
+        }
+        #[cfg(feature = "test-util")]
+        let new = Config {
+            text_expiry_override: self.config.text_expiry_override,
+            ..new
+        };
+        let restart_required = new.device_name != self.device_name || new.port != self.start_port;
+        tracing::info!(restart_required, "config.toml read again: settings applied");
+        self.use_config(new);
+        Ok(Applied { restart_required })
+    }
+
     /// Puts `new` in use: the sync engine is reconfigured and every effect it returns
     /// is carried out (serving stopped, a refused received offer withdrawn).
     fn use_config(&mut self, new: Config) {
@@ -1706,9 +1951,7 @@ impl State {
             _ => None,
         };
         let effects = self.engine.handle(input, Instant::now(), now_ms());
-        if let Some(keep) = self.purge_for(&effects) {
-            self.spawn_purge(keep);
-        }
+        let epoch_before = self.purge_epoch.current();
         // A new local copy or remote placement replaces the remote offer on the
         // clipboard (even when no purge runs, e.g. a re-copy spanning folders).
         let replaced = effects.iter().any(|e| {
@@ -1720,9 +1963,31 @@ impl State {
             )
         });
         if replaced {
+            // Before any download of the new offer can start (in `apply` below): a
+            // purge scheduled earlier, not run yet, can no longer remove its folder
+            // or the folders a re-copy now serves (C5).
+            self.purge_epoch.advance();
+        }
+        // First: a replaced offer with pastes waiting moves to `draining`, whose
+        // folders the purge below keeps.
+        if replaced {
             self.remote_replaced();
         }
+        // A local copy shared: the clipboard no longer holds a received offer.
+        let broadcast = effects
+            .iter()
+            .any(|e| matches!(e, SyncEffect::Broadcast(_)));
+        if broadcast {
+            self.on_clipboard = None;
+            self.purge_on_write = None;
+        }
+        if let Some(keep) = self.purge_for(&effects) {
+            self.spawn_placement_purge(keep, !broadcast);
+        }
+        // `place_on_demand` checks the epoch was advanced for its placement (C5).
+        let outer = std::mem::replace(&mut self.placement_epoch, replaced.then_some(epoch_before));
         self.apply(effects, from);
+        self.placement_epoch = outer;
         // `immediat`: an offer that is no longer live (replaced, or its text expired
         // before its image arrived) is never written, so its download is abandoned
         // now rather than finishing for nothing. Nobody waits on it: no notice.
@@ -1894,11 +2159,42 @@ impl State {
         }
     }
 
-    /// Removes every received folder but `keep`'s, on the blocking pool.
-    fn spawn_purge(&mut self, keep: Option<OfferId>) {
+    /// The purge `purge_for` asked for (`keep`); `placement`: for a remote placement
+    /// (else a local broadcast: `keep` is then F13's re-copied folder). A placement
+    /// also keeps, until its own write is reported done, the folders of the offer
+    /// the clipboard actually holds (`on_clipboard`) and of the write sent last
+    /// (`last_placed`, possibly still in flight: it lands first). The new write may
+    /// fail without touching the clipboard (C5), whose pasted paths then still point
+    /// there. Those folders go on that report (`purge_on_write`).
+    fn spawn_placement_purge(&mut self, keep: Option<OfferId>, placement: bool) {
+        let ticket = self.purge_epoch.current();
+        self.purge_on_write = None;
+        let Some(placed) = keep.filter(|_| placement) else {
+            self.spawn_purge(keep.as_slice(), ticket);
+            return;
+        };
+        let mut kept = vec![placed];
+        for other in [self.on_clipboard, self.last_placed].into_iter().flatten() {
+            if !kept.contains(&other) {
+                kept.push(other);
+            }
+        }
+        if kept.len() > 1 {
+            self.purge_on_write = Some((placed, ticket));
+        }
+        self.spawn_purge(&kept, ticket);
+    }
+
+    /// Removes every received folder but `keep`'s and the drained offers' (see
+    /// [`purge_keep`]), on the blocking pool, unless a newer offer was placed after
+    /// `ticket` was taken (`purge_epoch`).
+    fn spawn_purge(&mut self, keep: &[OfferId], ticket: u64) {
         let root = self.recus.clone();
+        let epoch = self.purge_epoch.clone();
+        let keep = purge_keep(keep, &self.draining);
         self.tasks.spawn(async move {
-            match tokio::task::spawn_blocking(move || purge_except(&root, keep)).await {
+            let purge = move || purge_except_at(&root, &keep, &epoch, ticket);
+            match tokio::task::spawn_blocking(purge).await {
                 Ok(removed) => tracing::debug!(removed, "received folders purged"),
                 Err(e) => tracing::warn!(error = %e, "purge task failed"),
             }
@@ -1954,6 +2250,14 @@ impl State {
         content: ClipboardContent,
         parts: RemoteParts,
     ) {
+        // C5: the purge epoch was advanced for this placement (in `feed`, before
+        // `apply`), so no purge scheduled earlier can remove the folder its
+        // downloads are about to create.
+        debug_assert!(
+            self.placement_epoch
+                .is_some_and(|before| self.purge_epoch.current() > before),
+            "an on-demand offer placed without advancing the purge epoch first"
+        );
         let immediate = self.config.file_transfer == FileTransfer::Immediat;
         let (files, image) = (parts.files.is_some(), parts.image.is_some());
         // The previous remote offer's downloads stop here (see `RemoteOffer::drop`).
@@ -2277,15 +2581,17 @@ impl State {
 
     /// Sends a local offer to each peer as its protocol version may receive it
     /// ([`offer_for_minor`]; nothing when no part is left for it). Peers sharing is
-    /// switched off for get nothing.
+    /// switched off for get nothing, nor do peers that are no longer active members
+    /// (checked at every send, whatever closed or not their connection).
     fn broadcast_offer(&mut self, offer: Offer) {
         let slow = self.queue_to_peers(None, |conn| {
-            if self.disabled.contains(&conn.peer) {
-                return None;
-            }
-            offer_for_minor(&offer, conn.proto_minor).map(|o| Envelope {
-                body: Some(Body::Offer(o)),
-            })
+            offer_envelope_for(
+                &offer,
+                conn.peer,
+                conn.proto_minor,
+                &self.disabled,
+                &self.membership,
+            )
         });
         self.drop_all_slow(slow);
     }
@@ -2342,8 +2648,9 @@ impl State {
             .filter(|(_, c)| c.peer == peer && c.conn.close_reason().is_none())
             .map(|(gen, _)| *gen)
             .max();
-        if let Some(c) = standby.and_then(|gen| self.standby.remove(&gen)) {
+        if let Some(mut c) = standby.and_then(|gen| self.standby.remove(&gen)) {
             tracing::debug!(peer = %peer.short(), "standby connection now in use");
+            c.standby_since = None;
             self.peers.insert(peer, c);
             return;
         }
@@ -2428,10 +2735,12 @@ impl State {
         let tx = self.msg_tx.clone();
         let me = self.me;
         let name = self.device_name.clone();
+        let group_gen = self.group_gen;
         self.tasks.spawn(async move {
             let result = join_remote(&transport, addr, &code, me, &name).await;
             let _ = tx.send(Msg::JoinDone {
                 addr,
+                group_gen,
                 result,
                 reply,
             });
@@ -2496,6 +2805,10 @@ impl State {
     }
 
     fn leave(&mut self) -> Result<(), NodeError> {
+        // A join still waiting for its host is cancelled, and a host pairing still
+        // running can no longer add its joiner (also by `reset_identity`, which
+        // leaves first), even if deleting the log fails below.
+        self.group_gen += 1;
         Membership::delete(&self.data_dir)?;
         self.close_all(0);
         self.membership = Membership::empty();
@@ -2536,9 +2849,10 @@ impl State {
     }
 
     fn on_membership(&mut self, from: DeviceId, entries: Vec<SignedEntry>) {
-        let before = self.membership.entries().len();
         let outcome = self.membership.merge(entries);
-        if self.membership.entries().len() == before {
+        // By content, not by length: at the entry cap a revocation replaces a
+        // dropped entry and leaves the length unchanged.
+        if !outcome.changed {
             return;
         }
         self.after_merge(from, outcome);
@@ -2610,6 +2924,7 @@ impl State {
                 .filter(|m| !self.membership.is_active(&m.id))
                 .collect(),
             revoked: Vec::new(),
+            changed,
         };
         self.membership = candidate;
         if changed {
@@ -2708,6 +3023,7 @@ impl State {
         self.pairing_added = false;
         let deadline = window.remaining(now).max(MIN_PAIRING_DEADLINE);
         let (me, tx, window_gen) = (self.me, self.msg_tx.clone(), self.window_gen);
+        let group_gen = self.group_gen;
         self.tasks.spawn(async move {
             let mut guard = PairGuard {
                 tx: tx.clone(),
@@ -2718,8 +3034,11 @@ impl State {
             let Some(window) = guard.window.as_mut() else {
                 return;
             };
-            let outcome =
-                tokio::time::timeout(deadline, host_pairing(&conn, window, me, peer, &tx)).await;
+            let outcome = tokio::time::timeout(
+                deadline,
+                host_pairing(&conn, window, (me, peer, group_gen), &tx),
+            )
+            .await;
             guard.paired = match outcome {
                 Ok(Ok(())) => true,
                 Ok(Err(e)) => {
@@ -2771,6 +3090,20 @@ impl State {
                 return;
             }
         }
+        // A member's incoming connections awaiting their `Hello` are bounded too (C4);
+        // established ones are bounded by the standby rule (`add_standby`).
+        if authorized && dial.is_none() {
+            let waiting = self
+                .pending
+                .values()
+                .filter(|c| c.peer == peer && c.dial.is_none())
+                .count();
+            if waiting >= MAX_PENDING_PER_PEER {
+                tracing::debug!(peer = %peer.short(), waiting, "member connection refused: too many awaiting Hello");
+                conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                return;
+            }
+        }
         let gen = self.next_gen;
         self.next_gen += 1;
         let (tx, rx) = mpsc::channel(OUT_CAPACITY);
@@ -2802,6 +3135,7 @@ impl State {
                 admitted,
                 proto_minor: 0,
                 serves,
+                standby_since: None,
             },
         );
     }
@@ -2924,8 +3258,64 @@ impl State {
             }
             Dup::Standby => {
                 if let Some(old) = self.peers.insert(peer, info) {
-                    self.standby.insert(old.gen, old);
+                    self.add_standby(old);
                 }
+            }
+        }
+    }
+
+    /// Keeps `conn` as a standby of its peer, bounded (C4): at most
+    /// `MAX_STANDBY_PER_PEER` per peer (the oldest goes first), each closed after
+    /// `standby_timeout` (`STANDBY_TIMEOUT`) if still unused (`expire_standbys`).
+    fn add_standby(&mut self, mut conn: ConnInfo) {
+        let (peer, gen) = (conn.peer, conn.gen);
+        // Since now, even for a connection that was a standby before.
+        conn.standby_since = Some(Instant::now());
+        self.standby.insert(gen, conn);
+        let mut gens: Vec<u64> = self
+            .standby
+            .iter()
+            .filter(|(_, c)| c.peer == peer)
+            .map(|(g, _)| *g)
+            .collect();
+        gens.sort_unstable();
+        let excess = gens.len().saturating_sub(MAX_STANDBY_PER_PEER);
+        for g in &gens[..excess] {
+            if let Some(c) = self.standby.remove(g) {
+                tracing::debug!(peer = %peer.short(), "oldest standby connection closed");
+                c.abort_serves();
+                c.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+            }
+        }
+    }
+
+    /// When the oldest standby reaches `standby_timeout`; `None` without standby.
+    fn next_standby_due(&self) -> Option<Instant> {
+        self.standby
+            .values()
+            .filter_map(|c| c.standby_since)
+            .min()
+            .map(|since| since + self.standby_timeout)
+    }
+
+    /// Closes (`CLOSE_DUPLICATE`) every standby unused for `standby_timeout`.
+    fn expire_standbys(&mut self) {
+        let now = Instant::now();
+        let timeout = self.standby_timeout;
+        let expired: Vec<u64> = self
+            .standby
+            .iter()
+            .filter(|(_, c)| {
+                c.standby_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= timeout)
+            })
+            .map(|(g, _)| *g)
+            .collect();
+        for g in expired {
+            if let Some(c) = self.standby.remove(&g) {
+                tracing::debug!(peer = %c.peer.short(), "unused standby connection closed");
+                c.abort_serves();
+                c.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
             }
         }
     }
@@ -3867,12 +4257,12 @@ async fn write_loop(
 }
 
 /// Host side of one pairing connection. Whether the machine was added to the
-/// log is tracked by the central task (`PairAdd`), not here.
+/// log is tracked by the central task (`PairAdd`), not here. `group_gen`:
+/// `State::group_gen` when the connection was accepted.
 async fn host_pairing(
     conn: &Connection,
     window: &mut PairingWindow,
-    me: DeviceId,
-    peer: DeviceId,
+    (me, peer, group_gen): (DeviceId, DeviceId, u64),
     tx: &mpsc::UnboundedSender<Msg>,
 ) -> Result<(), PairError> {
     let (mut send, mut recv) = tokio::time::timeout(PAIR_STEP_TIMEOUT, conn.accept_bi())
@@ -3886,6 +4276,7 @@ async fn host_pairing(
     tx.send(Msg::PairAdd {
         peer,
         name,
+        group_gen,
         reply: reply_tx,
     })
     .map_err(|_| PairError::Io)?;
@@ -3946,6 +4337,42 @@ mod tests {
     use crate::transfer::{MAX_DEPTH, MAX_ENTRIES};
     use crate::wire::frame_within_caps;
     use prost::Message as _;
+
+    /// `broadcast_offer` decides per registered connection: a peer revoked in the
+    /// log gets no offer even while its connection is still open.
+    #[test]
+    fn offers_go_only_to_active_members_sharing_is_on_for() {
+        let (a, b, c) = (
+            Identity::generate("a"),
+            Identity::generate("b"),
+            Identity::generate("c"),
+        );
+        let (b_id, c_id) = (b.device_id(), c.device_id());
+        let mut m = Membership::create_group(&a, "a", 1);
+        m.add(&a, b_id, "b", 2).unwrap();
+        m.add(&a, c_id, "c", 3).unwrap();
+        let offer = Offer {
+            id: vec![1; 16],
+            clock: 5,
+            text: Some("t".into()),
+            ..Default::default()
+        };
+        let none = HashSet::new();
+        let send = |peer, disabled: &HashSet<DeviceId>, m: &Membership| {
+            offer_envelope_for(&offer, peer, PROTO_MINOR, disabled, m)
+        };
+        assert!(send(b_id, &none, &m).is_some());
+        assert!(send(c_id, &none, &m).is_some());
+        assert!(send(c_id, &HashSet::from([c_id]), &m).is_none());
+        m.revoke(&a, c_id, 4).unwrap();
+        assert!(
+            send(c_id, &none, &m).is_none(),
+            "offer sent to a revoked member"
+        );
+        assert!(send(b_id, &none, &m).is_some());
+        // A machine that never was a member gets nothing either.
+        assert!(send(Identity::generate("x").device_id(), &none, &m).is_none());
+    }
 
     fn hello_of(name_len: usize) -> Envelope {
         Envelope {
@@ -4688,6 +5115,27 @@ mod tests {
         assert_eq!(waits[0].try_recv().unwrap(), Err(FetchFailure::SourceGone));
         // The others still wait.
         assert!(waits[1].try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn purges_keep_the_drained_offers() {
+        let (a, _rx_a) = drained(1);
+        let (c, _rx_c) = drained(3);
+        let draining = vec![a, c];
+        let b = OfferId([2; 16]);
+        assert_eq!(
+            purge_keep(&[b], &draining),
+            vec![OfferId([1; 16]), b, OfferId([3; 16])]
+        );
+        // A local copy keeps nothing of its own, the drained offers still.
+        assert_eq!(
+            purge_keep(&[], &draining),
+            vec![OfferId([1; 16]), OfferId([3; 16])]
+        );
+        assert_eq!(purge_keep(&[b], &[]), vec![b]);
+        // A placement also keeps the offer still on the clipboard (C5).
+        let d = OfferId([4; 16]);
+        assert_eq!(purge_keep(&[d, b], &[]), vec![b, d]);
     }
 
     #[test]

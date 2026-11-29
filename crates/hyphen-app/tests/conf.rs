@@ -69,7 +69,7 @@ fn installer_is_per_user_nsis() {
         b["windows"]["webviewInstallMode"],
         json!({ "type": "downloadBootstrapper", "silent": true })
     );
-    // Release builds override it (docs/publication.md, release.conf.json).
+    // Release builds override it (docs/releasing.md, release.conf.json).
     assert_eq!(b["createUpdaterArtifacts"], json!(false));
     // The install folder (%LOCALAPPDATA%\<productName>) must not be the data folder.
     // Windows paths ignore case, so the comparison does too.

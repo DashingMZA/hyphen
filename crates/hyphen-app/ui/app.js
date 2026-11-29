@@ -25,6 +25,8 @@
   };
   const EVENT_PAGE = "hyphen://page";
   const EVENT_ETAT = "hyphen://etat";
+  // The settings in use were replaced (a resume read the repaired config.toml).
+  const EVENT_REGLAGES = "hyphen://reglages";
 
   const SECTIONS = ["reglages", "machines", "ajouter", "rejoindre", "a-propos"];
   const NEARBY_EVERY_MS = 3000;
@@ -536,6 +538,14 @@
 
   // ---- Start ----
 
+  /** The form showed settings no longer in use: reload it (never saved back). */
+  async function onReglages() {
+    // Until reloaded, a save is refused (the form holds the old values).
+    settingsLoaded = false;
+    await loadSettings();
+    if (settingsLoaded) banner("reglages-banniere", "Réglages relus depuis config.toml.", "info");
+  }
+
   function onEtat() {
     if (current === "machines") loadMembers();
     else if (current === "ajouter") checkNewMembers();
@@ -565,6 +575,7 @@
       else location.hash = anchor;
     }).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
     T.event.listen(EVENT_ETAT, onEtat).catch((e) => banner("machines-banniere", errorText(e), "erreur"));
+    T.event.listen(EVENT_REGLAGES, onReglages).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
     fromHash();
   }
 

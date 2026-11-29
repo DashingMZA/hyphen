@@ -1,23 +1,23 @@
-# Résultats des spikes (Task 0)
+# Spike results (Task 0)
 
-Document à compléter par une personne devant deux PC Windows 11. Les spikes sont jetables : ils décident
-(1) du mécanisme de collage des fichiers (plan 3) et (2) de la viabilité d'UDP/QUIC sur le réseau (Task 4).
+Document to be completed by a person in front of two Windows 11 PCs. The spikes are throwaway: they decide
+(1) the file pasting mechanism (plan 3) and (2) whether UDP/QUIC is viable on the network (Task 4).
 
-Date des mesures : _à compléter_ — Machines : _à compléter_ — Réseau : _à compléter_
+Measurement date: _to be completed_ — Machines: _to be completed_ — Network: _to be completed_
 
-## Comment lancer
+## How to run
 
-Compilation (déjà faite, à refaire si besoin) :
+Build (already done, redo if needed):
 
 ```powershell
 cd E:\Sources\share-my-glue\spikes\delayed-render ; cargo build --release
 cd E:\Sources\share-my-glue\spikes\quic-echo      ; cargo build --release
 ```
 
-### Rendu différé (`delayed-render`)
+### Delayed rendering (`delayed-render`)
 
-Un seul PC. Choisir un fichier quelconque à offrir (par exemple `C:\temp\test.txt`), puis lancer, pour chaque
-délai 500, 4000 et 10000 :
+A single PC. Pick any file to offer (for example `C:\temp\test.txt`), then run, for each
+delay of 500, 4000 and 10000:
 
 ```powershell
 E:\Sources\share-my-glue\spikes\delayed-render\target\release\delayed-render.exe --delay-ms 500 --file C:\temp\test.txt
@@ -25,15 +25,15 @@ E:\Sources\share-my-glue\spikes\delayed-render\target\release\delayed-render.exe
 E:\Sources\share-my-glue\spikes\delayed-render\target\release\delayed-render.exe --delay-ms 10000 --file C:\temp\test.txt
 ```
 
-La console journalise chaque `WM_RENDERFORMAT` (heure et processus au premier plan), `WM_RENDERALLFORMATS` et
-`WM_DESTROYCLIPBOARD`. Ctrl+C ferme la fenêtre proprement (ligne « Fermer le spike alors que l'offre est en
-attente »). Refaire la matrice avec l'historique Win+V activé puis désactivé
-(Paramètres > Système > Presse-papiers).
+The console logs each `WM_RENDERFORMAT` (time and foreground process), `WM_RENDERALLFORMATS` and
+`WM_DESTROYCLIPBOARD`. Ctrl+C closes the window cleanly (row "Close the spike while the offer is
+pending"). Redo the matrix with the Win+V history enabled, then disabled
+(Settings > System > Clipboard).
 
 ### QUIC (`quic-echo`)
 
-PC A (serveur) puis PC B (client), en filaire puis en Wi-Fi. Autoriser `quic-echo.exe` dans le pare-feu Windows
-(UDP entrant) sur le PC A si une invite apparaît.
+PC A (server) then PC B (client), wired then over Wi-Fi. Allow `quic-echo.exe` in Windows Firewall
+(inbound UDP) on PC A if a prompt appears.
 
 ```powershell
 # PC A
@@ -43,71 +43,71 @@ E:\Sources\share-my-glue\spikes\quic-echo\target\release\quic-echo.exe server --
 E:\Sources\share-my-glue\spikes\quic-echo\target\release\quic-echo.exe client <ip-de-A>:47600
 ```
 
-Un débit affiché signifie que QUIC passe. « délai dépassé : UDP probablement bloqué » (10 s) signifie qu'UDP est bloqué.
+A displayed throughput means QUIC gets through. "délai dépassé : UDP probablement bloqué" ("timed out: UDP probably blocked", after 10 s) means UDP is blocked.
 
-## Matrice de collage
+## Paste matrix
 
-Pour chaque ligne, noter si `WM_RENDERFORMAT` se déclenche et ce que l'application fait pendant l'attente.
+For each row, note whether `WM_RENDERFORMAT` fires and what the application does while waiting.
 
 ### `--delay-ms 500`
 
-| Action | Avec Win+V activé | Avec Win+V désactivé |
+| Action | With Win+V enabled | With Win+V disabled |
 |---|---|---|
-| Aucune action pendant 60 s | | |
-| Ouvrir l'historique Win+V | | |
-| Clic droit dans un dossier de l'Explorateur, sans coller | | |
-| Ctrl+V dans l'Explorateur | | |
-| Ctrl+V dans Word, Excel, Outlook (pièce jointe), Teams | | |
-| Ctrl+V dans un champ d'envoi de fichier de Chrome et d'Edge | | |
-| Un gestionnaire de presse-papiers installé (Ditto) | | |
-| Fermer le spike alors que l'offre est en attente | | |
+| No action for 60 s | | |
+| Open the Win+V history | | |
+| Right-click in a File Explorer folder, without pasting | | |
+| Ctrl+V in File Explorer | | |
+| Ctrl+V in Word, Excel, Outlook (attachment), Teams | | |
+| Ctrl+V in a file upload field in Chrome and Edge | | |
+| An installed clipboard manager (Ditto) | | |
+| Close the spike while the offer is pending | | |
 
 ### `--delay-ms 4000`
 
-| Action | Avec Win+V activé | Avec Win+V désactivé |
+| Action | With Win+V enabled | With Win+V disabled |
 |---|---|---|
-| Aucune action pendant 60 s | | |
-| Ouvrir l'historique Win+V | | |
-| Clic droit dans un dossier de l'Explorateur, sans coller | | |
-| Ctrl+V dans l'Explorateur | | |
-| Ctrl+V dans Word, Excel, Outlook (pièce jointe), Teams | | |
-| Ctrl+V dans un champ d'envoi de fichier de Chrome et d'Edge | | |
-| Un gestionnaire de presse-papiers installé (Ditto) | | |
-| Fermer le spike alors que l'offre est en attente | | |
+| No action for 60 s | | |
+| Open the Win+V history | | |
+| Right-click in a File Explorer folder, without pasting | | |
+| Ctrl+V in File Explorer | | |
+| Ctrl+V in Word, Excel, Outlook (attachment), Teams | | |
+| Ctrl+V in a file upload field in Chrome and Edge | | |
+| An installed clipboard manager (Ditto) | | |
+| Close the spike while the offer is pending | | |
 
 ### `--delay-ms 10000`
 
-| Action | Avec Win+V activé | Avec Win+V désactivé |
+| Action | With Win+V enabled | With Win+V disabled |
 |---|---|---|
-| Aucune action pendant 60 s | | |
-| Ouvrir l'historique Win+V | | |
-| Clic droit dans un dossier de l'Explorateur, sans coller | | |
-| Ctrl+V dans l'Explorateur | | |
-| Ctrl+V dans Word, Excel, Outlook (pièce jointe), Teams | | |
-| Ctrl+V dans un champ d'envoi de fichier de Chrome et d'Edge | | |
-| Un gestionnaire de presse-papiers installé (Ditto) | | |
-| Fermer le spike alors que l'offre est en attente | | |
+| No action for 60 s | | |
+| Open the Win+V history | | |
+| Right-click in a File Explorer folder, without pasting | | |
+| Ctrl+V in File Explorer | | |
+| Ctrl+V in Word, Excel, Outlook (attachment), Teams | | |
+| Ctrl+V in a file upload field in Chrome and Edge | | |
+| An installed clipboard manager (Ditto) | | |
+| Close the spike while the offer is pending | | |
 
-## Débits mesurés
+## Measured throughputs
 
-| Liaison | Débit (Mo/s) | Remarques |
+| Link | Throughput (MB/s) | Notes |
 |---|---|---|
-| Filaire | | |
+| Wired | | |
 | Wi-Fi | | |
 
-Mesure complémentaire du développeur (50 Mio, `127.0.0.1`, serveur et client sur la même machine) :
-190 Mo/s (environ 1523 Mbit/s) — **boucle locale, non représentatif** du réseau réel ; elle ne prouve que
-le bon fonctionnement du binaire.
+Additional measurement by the developer (50 MiB, `127.0.0.1`, server and client on the same machine):
+190 MB/s (about 1523 Mbit/s) — **local loopback, not representative** of the real network; it only proves
+that the binary works.
 
-## Décisions
+## Decisions
 
-- **Fichiers** : À compléter — « rendu différé » (spec §6.4 nominal) ou « repli : transfert à la réception ».
-  Le repli s'impose si un rendu se déclenche sans collage, ou si l'Explorateur se fige à 4000 ms.
-- **Transport** : À compléter — « QUIC » ou « UDP bloqué ».
-  Si « UDP bloqué » : arrêter l'exécution du plan ; la Task 4 doit être réécrite pour TCP + TLS.
+- **Files**: To be completed — "delayed rendering" (spec §6.4 nominal) or "fallback: transfer on receipt".
+  The fallback is required if a render fires without a paste, or if File Explorer freezes at 4000 ms.
+- **Transport**: To be completed — "QUIC" or "UDP blocked".
+  If "UDP blocked": stop executing the plan; Task 4 must be rewritten for TCP + TLS.
 
-## Constat préliminaire (non manuel)
+## Preliminary finding (not manual)
 
-Test automatisé sur une seule machine : `delayed-render --delay-ms 500` pose bien l'offre, et une lecture
-`GetFileDropList` déclenche `WM_RENDERFORMAT` (format 15 = CF_HDROP) puis le rendu fourni après 500 ms.
-Cela valide le spike, pas la matrice ci-dessus.
+Automated test on a single machine: `delayed-render --delay-ms 500` does place the offer, and a
+`GetFileDropList` read triggers `WM_RENDERFORMAT` (format 15 = CF_HDROP) then the rendering provided after 500 ms.
+This validates the spike, not the matrix above.

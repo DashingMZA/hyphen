@@ -746,6 +746,74 @@ async fn offers_from_revoked_peer_are_refused() {
     );
 }
 
+/// A revocation learned from a peer while the log is at its entry cap: merging it
+/// drops another entry, so the log length is unchanged, yet the revocation must
+/// still be saved, propagated and enforced (connections closed, no more offers).
+#[tokio::test]
+async fn revocation_learned_at_the_entry_cap_is_enforced() {
+    use hyphen_core::membership::MAX_ENTRIES;
+    let dirs: Vec<TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let ids: Vec<Identity> = ["a", "b", "c"]
+        .iter()
+        .zip(&dirs)
+        .map(|(name, dir)| Identity::load_or_create(dir.path(), &PlainProtector, name).unwrap())
+        .collect();
+    // One group of a, b, c, padded to exactly MAX_ENTRIES with ineffective entries.
+    let mut log = Membership::create_group(&ids[0], "a", 1);
+    log.add(&ids[0], ids[1].device_id(), "b", 2).unwrap();
+    log.add(&ids[0], ids[2].device_id(), "c", 3).unwrap();
+    let padding = outsider_padding(&log.group_id().unwrap(), MAX_ENTRIES - log.entries().len());
+    log.merge(padding);
+    assert_eq!(log.entries().len(), MAX_ENTRIES);
+    for dir in &dirs {
+        log.save(dir.path()).unwrap();
+    }
+    let (a, ca) = start_at("a", dirs[0].path(), localhost(), config("a")).await;
+    let (b, cb) = start_at("b", dirs[1].path(), localhost(), config("b")).await;
+    let (c, cc) = start_at("c", dirs[2].path(), localhost(), config("c")).await;
+    b.add_manual_peer(a.local_addr()).await;
+    c.add_manual_peer(a.local_addr()).await;
+    c.add_manual_peer(b.local_addr()).await;
+    let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    eventually(Duration::from_secs(5), || async {
+        connected_to(&a, b_id).await
+            && connected_to(&a, c_id).await
+            && connected_to(&b, c_id).await
+            && connected_to(&c, b_id).await
+    })
+    .await;
+    let (mut b_events, mut c_events) = (b.events(), c.events());
+    a.revoke(c_id).await.unwrap();
+    // c learns it from a (a log of unchanged length): it must stop.
+    expect_event(&mut c_events, Duration::from_secs(3), |e| {
+        *e == NodeEvent::SelfRevoked
+    })
+    .await;
+    // b learns it from a too: it reports it and closes its connection to c.
+    expect_event(&mut b_events, Duration::from_secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(c_id)
+    })
+    .await;
+    eventually(Duration::from_secs(3), || async {
+        !connected_to(&c, b_id).await && !connected_to(&c, a_id).await
+    })
+    .await;
+    // b saved the revocation.
+    let saved = Membership::load(dirs[1].path()).unwrap();
+    assert!(!saved.is_active(&c_id), "revocation not saved by b");
+    assert!(saved.is_active(&b_id));
+    // b's copies no longer reach c.
+    let c_writes = cc.remote_writes();
+    cb.copy_text("after revocation");
+    eventually(Duration::from_secs(2), || async {
+        ca.current_text().as_deref() == Some("after revocation")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cc.remote_writes(), c_writes);
+    assert_ne!(cc.current_text().as_deref(), Some("after revocation"));
+}
+
 #[tokio::test]
 async fn reconnects_after_peer_restart() {
     let (a, ca, da) = spawn("a").await;
@@ -913,6 +981,36 @@ async fn shutdown_clears_live_received_text_only() {
 }
 
 #[tokio::test]
+async fn shutdown_clears_received_text_left_by_a_failed_write() {
+    // x is written; y replaces it logically but its write fails without touching the
+    // clipboard: x is still there, and quitting must still remove it.
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let mut events = b.events();
+    let a_id = a.device_id();
+    ca.copy_text("x");
+    expect_event(&mut events, Duration::from_secs(2), |e| {
+        *e == NodeEvent::Received { from: a_id }
+    })
+    .await;
+    assert_eq!(cb.current_text().as_deref(), Some("x"));
+    cb.hold_writes(true);
+    ca.copy_text("y");
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    cb.fail_writes(Some(std::io::ErrorKind::InvalidData));
+    cb.hold_writes(false);
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 0
+    })
+    .await;
+    assert_eq!(cb.current_text().as_deref(), Some("x"));
+    b.shutdown().await;
+    assert_eq!(cb.current_text(), None, "received text left after quit");
+}
+
+#[tokio::test]
 async fn start_clears_leftover_received_text_only() {
     let leftover = FakeClipboard::new();
     let content = hyphen_core::clipboard::ClipboardContent::from_text("left by a crash");
@@ -940,7 +1038,7 @@ async fn paused_node_neither_sends_nor_receives() {
     let (b, cb, _db) = spawn("b").await;
     pair(&a, &b).await;
     eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
-    b.set_paused(true).await;
+    b.set_paused(true).await.unwrap();
     ca.copy_text("to b");
     cb.copy_text("to a");
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -948,7 +1046,7 @@ async fn paused_node_neither_sends_nor_receives() {
     assert_eq!(ca.remote_writes(), 0);
     assert_eq!(cb.current_text().as_deref(), Some("to a"));
     // Resuming restores both directions.
-    b.set_paused(false).await;
+    b.set_paused(false).await.unwrap();
     ca.copy_text("resumed");
     eventually(Duration::from_secs(2), || async {
         cb.current_text().as_deref() == Some("resumed")
@@ -1601,6 +1699,84 @@ async fn folder_is_downloaded_only_when_pasted() {
     assert_eq!(a.serves_started().await, 1);
 }
 
+/// C5 follow-up: a newer offer whose write fails without touching the clipboard
+/// leaves the pasted files of the previous one there: their folder is kept until a
+/// replacement is actually written.
+#[tokio::test]
+async fn a_failed_replacement_keeps_the_folder_still_on_the_clipboard() {
+    let ((_a, ca, _da), (_b, cb, db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    let offer = deferred_write(&cb, Duration::from_secs(2), None).await;
+    let got = files_of(paste(&cb, RenderKind::Files).await);
+    let folder = received_folder(&db, offer);
+    assert!(got[0].starts_with(&folder) && folder.exists());
+
+    // B's write fails (e.g. an undecodable PNG): the clipboard keeps A's files.
+    cb.hold_writes(true);
+    ca.copy_text("b");
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    cb.fail_writes(Some(std::io::ErrorKind::InvalidData));
+    cb.hold_writes(false);
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cb.origin(), Some(offer));
+    assert!(
+        got[0].exists(),
+        "the pasted files were removed from under the clipboard"
+    );
+
+    // C written: A's folder goes.
+    cb.fail_writes(None);
+    ca.copy_text("c");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("c")
+    })
+    .await;
+    eventually(Duration::from_secs(3), || async { !folder.exists() }).await;
+}
+
+/// C5 follow-up: the files of an offer whose write is still in flight when a newer
+/// offer is placed keep their folder (that write lands first; the newer one may
+/// fail); it goes once the newer write is reported done.
+#[tokio::test]
+async fn a_placement_keeps_the_folder_of_a_write_in_flight() {
+    let ((_a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    cb.hold_writes(true);
+    ca.copy_files(tree(src.path()));
+    // Downloaded, its write held in the worker.
+    eventually(Duration::from_secs(3), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    let recus = db.path().join("recus");
+    let folders: Vec<PathBuf> = std::fs::read_dir(&recus)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    let folder = folders[0].clone();
+
+    ca.copy_text("b");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let kept = folder.exists();
+    // Released before asserting: a held write would block the runtime's end.
+    cb.hold_writes(false);
+    assert!(kept, "the folder of the write in flight was purged");
+    eventually(Duration::from_secs(2), || async {
+        cb.current_text().as_deref() == Some("b")
+    })
+    .await;
+    eventually(Duration::from_secs(3), || async { !folder.exists() }).await;
+}
+
 #[tokio::test]
 async fn immediate_mode_downloads_at_reception() {
     let ((a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;
@@ -2216,7 +2392,7 @@ async fn pausing_abandons_an_immediate_download() {
         offer_folders(&db) == 1
     })
     .await;
-    b.set_paused(true).await;
+    b.set_paused(true).await.unwrap();
     eventually(Duration::from_secs(3), || async { offer_folders(&db) == 0 }).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
@@ -2235,7 +2411,7 @@ async fn pausing_abandons_an_immediate_download() {
         );
     }
     // After resume, a new copy arrives normally.
-    b.set_paused(false).await;
+    b.set_paused(false).await.unwrap();
     ca.copy_text("after");
     eventually(Duration::from_secs(2), || async {
         cb.current_text().as_deref() == Some("after")
@@ -2742,8 +2918,435 @@ async fn text_only_withdraws_an_immediate_download() {
 async fn pause_state_is_reported() {
     let (a, _ca, _da) = spawn("a").await;
     assert!(!a.is_paused().await);
-    a.set_paused(true).await;
+    a.set_paused(true).await.unwrap();
     assert!(a.is_paused().await);
-    a.set_paused(false).await;
+    a.set_paused(false).await.unwrap();
     assert!(!a.is_paused().await);
+}
+
+/// A10: an unreadable `config.toml` (its `disabled_peers`, text-only mode and
+/// direct-pairing requirement lost) starts the node paused; a first run (no file)
+/// does not.
+#[tokio::test]
+async fn an_unreadable_config_starts_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "text_only = \"oui\"").unwrap();
+    let loaded = Config::load(dir.path());
+    assert!(loaded.invalid_on_disk);
+    let (b, _cb) = start_at(
+        "b",
+        dir.path(),
+        localhost(),
+        Config {
+            device_name: "b".into(),
+            ..loaded
+        },
+    )
+    .await;
+    assert!(b.is_paused().await, "sharing resumed with default settings");
+    assert!(b.config().await.invalid_on_disk);
+    // The file is still invalid: resuming would share with the defaults.
+    let refused = b.set_paused(false).await.unwrap_err();
+    assert!(refused.is_config_still_unreadable(), "{refused:?}");
+    assert!(b.is_paused().await, "resumed on an invalid config.toml");
+    assert!(b.config().await.invalid_on_disk);
+    // Deleted: the defaults are then the user's choice.
+    std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+    b.set_paused(false).await.unwrap();
+    assert!(!b.is_paused().await);
+    assert!(!b.config().await.invalid_on_disk);
+
+    let fresh = tempfile::tempdir().unwrap();
+    let loaded = Config::load(fresh.path());
+    assert!(!loaded.invalid_on_disk);
+    let (c, _cc) = start_at(
+        "c",
+        fresh.path(),
+        localhost(),
+        Config {
+            device_name: "c".into(),
+            ..loaded
+        },
+    )
+    .await;
+    assert!(!c.is_paused().await);
+}
+
+/// A10 follow-up: resuming after the user repaired `config.toml` puts the repaired
+/// settings in use (not the defaults loaded at start) and settings can be saved again.
+#[tokio::test]
+async fn resuming_after_repairing_the_config_applies_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let (b, _cb) = start_at(
+        "b",
+        dir.path(),
+        localhost(),
+        Config {
+            device_name: "b".into(),
+            ..Config::load(dir.path())
+        },
+    )
+    .await;
+    assert!(b.is_paused().await);
+    assert!(!b.config().await.text_only);
+
+    std::fs::write(&path, "device_name = \"b\"\ntext_only = true\n").unwrap();
+    assert_eq!(
+        b.set_paused(false).await.unwrap(),
+        Some(Applied {
+            restart_required: false
+        })
+    );
+    assert!(!b.is_paused().await, "resume refused after the repair");
+    let config = b.config().await;
+    assert!(
+        config.text_only,
+        "sharing resumed with the default settings"
+    );
+    assert!(!config.invalid_on_disk);
+    // Saving settings works again.
+    b.apply_config(Config {
+        notify_received: true,
+        ..config
+    })
+    .await
+    .unwrap();
+    let saved = Config::load(dir.path());
+    assert!(saved.text_only && saved.notify_received);
+    // Pausing and resuming again reads nothing.
+    assert_eq!(b.set_paused(true).await.unwrap(), None);
+    assert_eq!(b.set_paused(false).await.unwrap(), None);
+}
+
+/// A repaired `config.toml` naming this device otherwise (or another port) needs a
+/// restart, reported like a settings change; in a group too (the running name was
+/// only the default), and pairing waits for that restart.
+#[tokio::test]
+async fn a_repaired_config_with_another_name_requires_a_restart() {
+    let (a, _ca, _da) = spawn("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let (b, _cb) = start_at("b", dir.path(), localhost(), config("b")).await;
+    pair(&a, &b).await;
+    b.shutdown().await;
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let (b, _cb) = start_at(
+        "b",
+        dir.path(),
+        localhost(),
+        Config {
+            device_name: "b".into(),
+            ..Config::load(dir.path())
+        },
+    )
+    .await;
+    assert!(b.is_paused().await);
+    std::fs::write(&path, "device_name = \"pc-bureau\"\n").unwrap();
+    assert_eq!(
+        b.set_paused(false).await.unwrap(),
+        Some(Applied {
+            restart_required: true
+        })
+    );
+    assert!(!b.is_paused().await);
+    assert_eq!(b.config().await.device_name, "pc-bureau");
+    assert!(b.open_pairing().await.unwrap_err().is_rename_pending());
+}
+
+/// A host scripted by the test for `joiner`: it accepts the pairing and checks the
+/// code at once, then holds its answer (the group log admitting the joiner) until
+/// `go` fires. Returns the host address, the code, a signal once the code was
+/// checked, and `go`.
+async fn held_host() -> (
+    SocketAddr,
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use hyphen_core::pairing::{host_finish, host_handshake, PairingWindow};
+    let host = Identity::generate("h");
+    let raw = Transport::bind(&host, localhost()).unwrap();
+    let addr = raw.local_addr();
+    let mut window = PairingWindow::open(Instant::now());
+    let code = window.code().as_str().to_string();
+    let (checked_tx, checked_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let inc = raw.accept().await.unwrap();
+        let (mut send, mut recv) = inc.conn.accept_bi().await.unwrap();
+        let req = host_handshake(
+            &mut recv,
+            &mut send,
+            &mut window,
+            Instant::now(),
+            host.device_id(),
+            inc.peer,
+        )
+        .await
+        .unwrap();
+        let _ = checked_tx.send(());
+        let _ = go_rx.await;
+        let mut log = Membership::create_group(&host, "h", 1);
+        log.add(&host, inc.peer, "b", 2).unwrap();
+        let _ = host_finish(&mut send, &req, log.entries()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), inc.conn.closed()).await;
+    });
+    (addr, code, checked_rx, go_tx, task)
+}
+
+/// C7: leaving (or resetting the identity) while a join waits for its host's
+/// answer cancels that join: the log received afterwards is neither saved nor
+/// adopted.
+#[tokio::test]
+async fn leave_or_reset_during_a_pending_join_cancels_it() {
+    for reset in [false, true] {
+        let (b, _cb, db) = spawn("b").await;
+        let (addr, code, checked, go, host) = held_host().await;
+        let join = tokio::spawn({
+            let b = b.clone();
+            async move { b.join(addr, &code).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), checked)
+            .await
+            .expect("the host never checked the code")
+            .unwrap();
+        if reset {
+            b.reset_identity().await.unwrap();
+        } else {
+            b.leave_group().await.unwrap();
+        }
+        go.send(()).unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("join never answered")
+            .unwrap();
+        assert!(
+            r.as_ref().is_err_and(NodeError::is_join_cancelled),
+            "reset {reset}: join not cancelled: {r:?}"
+        );
+        assert!(
+            !Membership::is_stored(db.path()),
+            "reset {reset}: the received log was saved"
+        );
+        assert!(
+            b.members().await.iter().all(|m| m.is_self),
+            "reset {reset}: the received log was adopted"
+        );
+        let _ = host.await;
+        b.shutdown().await;
+    }
+}
+
+/// Opens a raw connection of `raw` to `node` and writes `first` on its control
+/// stream; waits (bounded) until `node` either sends its own first frames (the
+/// connection is registered) or closes it.
+async fn raw_conn_with(
+    raw: &Transport,
+    node: &NodeHandle,
+    first: &Envelope,
+) -> (quinn::Connection, quinn::SendStream) {
+    let (conn, _) = raw
+        .connect(node.local_addr(), Alpn::Sync, Some(node.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    hyphen_proto::write_frame(&mut send, first).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), conn.accept_bi()).await;
+    (conn, send)
+}
+
+/// C4: a member opening connection after connection, each with a valid `Hello`,
+/// never keeps more than one in use and one standby; connections that never send
+/// their `Hello` are capped too.
+#[tokio::test]
+async fn a_member_cannot_pile_up_connections() {
+    let ((a, _ca, _da), (raw, _conn, identity), _offers) = raw_member(1).await;
+    let c_id = identity.device_id();
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 1,
+            device_name: "c".into(),
+            clock: 0,
+        })),
+    };
+    let mut kept = Vec::new();
+    for _ in 0..6 {
+        kept.push(raw_conn_with(&raw, &a, &hello).await);
+    }
+    eventually(Duration::from_secs(5), || async {
+        a.connection_count(c_id).await <= 2
+    })
+    .await;
+    assert!(connected_to(&a, c_id).await);
+    // Connections that stop before their `Hello` (each waits up to 10 s for it).
+    let mut silent = Vec::new();
+    for _ in 0..6 {
+        silent.push(raw_conn_with(&raw, &a, &sync_env(Vec::new())).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let n = a.connection_count(c_id).await;
+    assert!(n <= 4, "{n} connections of one member kept open");
+    assert!(connected_to(&a, c_id).await);
+}
+
+/// Reads through `inner` but holds what it read until `open` fires; `arrived`
+/// fires once the first bytes are there.
+struct GatedReader<R> {
+    inner: R,
+    stash: Vec<u8>,
+    pos: usize,
+    arrived: Option<tokio::sync::oneshot::Sender<()>>,
+    open: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for GatedReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::Poll;
+        let this = &mut *self;
+        if let Some(open) = this.open.as_mut() {
+            if this.stash.is_empty() {
+                let mut tmp = [0u8; 4096];
+                let mut rb = tokio::io::ReadBuf::new(&mut tmp);
+                match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) if rb.filled().is_empty() => return Poll::Ready(Ok(())),
+                    Poll::Ready(Ok(())) => this.stash.extend_from_slice(rb.filled()),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+                if let Some(arrived) = this.arrived.take() {
+                    let _ = arrived.send(());
+                }
+            }
+            match std::pin::Pin::new(open).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => this.open = None,
+            }
+        }
+        if this.pos < this.stash.len() {
+            let n = buf.remaining().min(this.stash.len() - this.pos);
+            buf.put_slice(&this.stash[this.pos..this.pos + n]);
+            this.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+/// A host pairing still running when its machine leaves the group and creates a
+/// new one never adds its joiner to the new group.
+#[tokio::test]
+async fn an_old_pairing_cannot_add_its_joiner_to_a_new_group() {
+    use hyphen_core::pairing::{join_handshake, PairingCode};
+    let (a, _ca, _da) = spawn("a").await;
+    let code = a.open_pairing().await.unwrap();
+    let joiner = Identity::generate("j");
+    let j_id = joiner.device_id();
+    let raw = Transport::bind(&joiner, localhost()).unwrap();
+    let (conn, host) = raw.connect(a.local_addr(), Alpn::Pair, None).await.unwrap();
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (open, open_rx) = tokio::sync::oneshot::channel();
+    let mut gated = GatedReader {
+        inner: recv,
+        stash: Vec::new(),
+        pos: 0,
+        arrived: Some(arrived_tx),
+        open: Some(open_rx),
+    };
+    let code = PairingCode::parse(code.as_str()).unwrap();
+    let join = tokio::spawn(async move {
+        let r = join_handshake(&mut gated, &mut send, &code, j_id, "j", host).await;
+        drop(conn);
+        r
+    });
+    // The host answered the joiner's first message: its pairing task runs.
+    tokio::time::timeout(Duration::from_secs(5), arrived)
+        .await
+        .expect("no answer from the host")
+        .unwrap();
+    a.leave_group().await.unwrap();
+    a.open_pairing().await.unwrap(); // a new group
+    open.send(()).unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), join)
+        .await
+        .expect("the joiner never got an answer")
+        .unwrap();
+    assert!(r.is_err(), "the old pairing went through");
+    assert!(
+        !a.members().await.iter().any(|m| m.info.id == j_id),
+        "the old pairing added its joiner to the new group"
+    );
+}
+
+/// Multiplier for wall-clock bounds (`HYPHEN_TEST_TIME_SCALE`, at least 1).
+fn time_scale() -> u32 {
+    std::env::var("HYPHEN_TEST_TIME_SCALE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// An unused standby connection is closed once its deadline passes, counted from
+/// when it last became a standby: one promoted then made a standby again is not
+/// closed at its first deadline.
+#[tokio::test]
+async fn a_standby_expires_from_when_it_last_became_one() {
+    let s = time_scale();
+    let timeout = Duration::from_secs(4) * s;
+    let ((a, _ca, _da), (raw, conn0, identity), _offers) = raw_member(1).await;
+    let c_id = identity.device_id();
+    a.set_standby_timeout(timeout).await;
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 1,
+            device_name: "c".into(),
+            clock: 0,
+        })),
+    };
+    // conn1 in use, conn0 its standby.
+    let (conn1, _send1) = raw_conn_with(&raw, &a, &hello).await;
+    eventually(Duration::from_secs(3), || async {
+        a.connection_count(c_id).await == 2
+    })
+    .await;
+    let t0 = Instant::now();
+    tokio::time::sleep(Duration::from_secs(2) * s).await;
+    // conn1 goes: conn0 is in use again, then a standby again behind conn2.
+    conn1.close(0u32.into(), b"");
+    eventually(Duration::from_secs(3), || async {
+        a.connection_count(c_id).await == 1
+    })
+    .await;
+    let (_conn2, _send2) = raw_conn_with(&raw, &a, &hello).await;
+    eventually(Duration::from_secs(3), || async {
+        a.connection_count(c_id).await == 2
+    })
+    .await;
+    // Past its first deadline, before its second one.
+    tokio::time::sleep(
+        (t0 + timeout + Duration::from_secs(1) * s).saturating_duration_since(Instant::now()),
+    )
+    .await;
+    assert!(
+        conn0.close_reason().is_none(),
+        "closed at the deadline of an earlier standby"
+    );
+    // Its own deadline closes it; conn2 stays in use.
+    let err = tokio::time::timeout(timeout * 2, conn0.closed())
+        .await
+        .expect("standby never closed");
+    assert_eq!(close_code(err), hyphen_core::transport::CLOSE_DUPLICATE);
+    assert_eq!(a.connection_count(c_id).await, 1);
+    assert!(connected_to(&a, c_id).await);
 }

@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hyphen_app::app_core::{AppCore, AppOptions};
-use hyphen_app::messages::NEARBY_GONE;
+use hyphen_app::app_core::{AppCore, AppOptions, Toggled};
+use hyphen_app::messages::{CONFIG_PAUSED, NEARBY_GONE};
 use hyphen_app::settings::{JoinTarget, SettingsForm};
 use hyphen_core::clipboard::fake::FakeClipboard;
 use hyphen_core::config::Config;
@@ -76,6 +76,63 @@ async fn sees_connected(core: &AppCore, other: &AppCore) -> bool {
         .any(|m| m.id == id && m.connected)
 }
 
+/// A10: an unreadable `config.toml` starts the application paused, with a notice
+/// saying why; a first run (no file) starts sharing, with no notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_config_starts_paused_with_a_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "port = \"abc\"").unwrap();
+    let (a, _ca) = start_in(dir.path()).await;
+    assert!(a.status().await.paused);
+    assert_eq!(a.startup_notice().await, Some(CONFIG_PAUSED));
+    let fresh = tempfile::tempdir().unwrap();
+    let (b, _cb) = start_in(fresh.path()).await;
+    assert!(!b.status().await.paused);
+    assert_eq!(b.startup_notice().await, None);
+}
+
+/// A10 follow-up: resuming reads the repaired `config.toml` (the window must reload
+/// its settings); another port in it asks for the restart, as a settings save does.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_reads_the_repaired_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "port = \"abc\"").unwrap();
+    let (a, _ca) = start_in(dir.path()).await;
+    assert_eq!(
+        a.toggle_pause().await,
+        Err(hyphen_app::messages::CONFIG_STILL_PAUSED.to_string())
+    );
+    assert!(a.status().await.paused);
+    std::fs::write(&path, "text_only = true\n").unwrap();
+    assert_eq!(
+        a.toggle_pause().await,
+        Ok(Toggled {
+            paused: false,
+            settings_reloaded: true,
+            restart: None
+        })
+    );
+    assert!(a.settings(false).await.text_only);
+    // A later pause and resume read nothing.
+    let toggled = a.toggle_pause().await.unwrap();
+    assert!(toggled.paused && !toggled.settings_reloaded);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "port = \"abc\"").unwrap();
+    let (b, _cb) = start_in(dir.path()).await;
+    std::fs::write(&path, "port = 47601\n").unwrap();
+    assert_eq!(
+        b.toggle_pause().await,
+        Ok(Toggled {
+            paused: false,
+            settings_reloaded: true,
+            restart: Some(hyphen_app::messages::RESTART_FOR_PORT)
+        })
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn status_follows_pairing_and_pause() {
     let dir_a = tempfile::tempdir().unwrap();
@@ -104,14 +161,14 @@ async fn status_follows_pairing_and_pause() {
     assert!(b.status().await.in_group);
 
     // The node's own state: paused for real.
-    assert!(a.toggle_pause().await);
+    assert!(a.toggle_pause().await.unwrap().paused);
     assert!(a.status().await.paused);
     assert!(a.node().is_paused().await);
     cb.copy_text("pendant la pause");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(ca.remote_writes(), 0, "a copy reached a paused machine");
 
-    assert!(!a.toggle_pause().await);
+    assert!(!a.toggle_pause().await.unwrap().paused);
     assert!(!a.status().await.paused);
     cb.copy_text("après la pause");
     eventually(Duration::from_secs(3), || async {

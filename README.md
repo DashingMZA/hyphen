@@ -1,151 +1,179 @@
 # Hyphen
 
+[![CI](https://github.com/jchable/hyphen/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jchable/hyphen/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/jchable/hyphen)](https://github.com/jchable/hyphen/releases/latest)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-0078D4)
+
 *Stay hyphenated.*
 
-Hyphen partage le presse-papiers entre plusieurs PC Windows d'un même réseau local : on copie sur un PC, on colle sur l'autre. Les échanges sont chiffrés et authentifiés (QUIC avec TLS mutuel) ; les machines se font confiance par appairage avec un code à 6 chiffres.
+Hyphen shares the clipboard between several Windows PCs on the same local network: copy on one PC, paste on another. Traffic is encrypted and authenticated (QUIC with mutual TLS); machines trust each other through pairing with a 6-digit code.
 
-L'application **Hyphen** (`hyphen-app.exe`, icône dans la zone de notification, fenêtre de réglages) est la manière normale de s'en servir. L'outil en ligne de commande `hyphen` décrit plus bas reste un outil de diagnostic et de développement ; il n'est pas installé.
+**Status:** early version (0.1.x), Windows 11 only.
+
+> **Note:** the application's interface is currently in French only (translation is planned). In this document, UI labels and messages are quoted in French, as the app shows them, with an English translation in parentheses.
+
+The **Hyphen** application (`hyphen-app.exe`, an icon in the notification area plus a settings window) is the normal way to use it. The `hyphen` command-line tool described below is a diagnostic and development tool; it is not installed.
 
 ## Documentation
 
-- [`docs/installation.md`](docs/installation.md) : installer (par utilisateur, sans droits administrateur), règle de pare-feu, profil réseau Privé, démarrage automatique, désinstallation ;
-- [`docs/deskflow.md`](docs/deskflow.md) : partager aussi le clavier et la souris avec Deskflow ;
-- [`docs/publication.md`](docs/publication.md) : publier une version signée, mises à jour, clé de stratégie pour Intune / GPO ;
-- [`docs/tests-manuels.md`](docs/tests-manuels.md) : toutes les vérifications manuelles (deux PC, installeur, presse-papiers réel).
+- [`docs/installation.md`](docs/installation.md): installing (per user, without administrator rights), firewall rule, Private network profile, automatic startup, uninstalling;
+- [`docs/deskflow.md`](docs/deskflow.md): also sharing the keyboard and mouse with Deskflow;
+- [`docs/releasing.md`](docs/releasing.md): publishing a signed release, updates, policy key for Intune / GPO;
+- [`docs/manual-testing.md`](docs/manual-testing.md): all the manual checks (two PCs, installer, real clipboard).
 
-## Limites actuelles
+## Current limits
 
-Cette première version est volontairement réduite :
+This first version is deliberately limited:
 
-- **texte, HTML, RTF, images, fichiers et dossiers** : le texte et les images jusqu'à 2 Mio partent avec la copie ; les images au-delà de 2 Mio, ainsi que les fichiers et dossiers (jusqu'à **50 Mio** et **10 000 éléments** par copie), sont transférés à la demande (voir « Fichiers et dossiers ») ; au-delà, rien n'est partagé et un message le signale ;
-- **Windows 11 uniquement** ;
-- **réseau local uniquement** (pas de passage par Internet) ;
-- **10 machines au maximum** par groupe ;
-- pas de fichiers virtuels (pièces jointes copiées depuis Outlook, par exemple) : prévus pour une version ultérieure.
+- **text, HTML, RTF, images, files and folders**: text and images up to 2 MiB travel with the copy; images over 2 MiB, as well as files and folders (up to **50 MiB** and **10,000 items** per copy), are transferred on demand (see "Files and folders"); beyond that, nothing is shared and a message says so;
+- **Windows 11 only**;
+- **local network only** (no relaying over the Internet);
+- **10 machines at most** per group;
+- no virtual files (attachments copied from Outlook, for example): planned for a later version.
 
-Le contenu du presse-papiers n'apparaît jamais dans les journaux. Les copies provenant de gestionnaires de mots de passe connus (KeePass, KeePassXC, 1Password, Bitwarden, liste modifiable dans les réglages ou dans `config.toml`) ne sont pas partagées.
+Clipboard content never appears in the logs. Copies made from known password managers (KeePass, KeePassXC, 1Password, Bitwarden; the list can be edited in the settings or in `config.toml`) are not shared.
 
-## Compilation
+## Building
 
-Il faut la chaîne Rust stable (cible MSVC) :
+You need the stable Rust toolchain (MSVC target):
 
 ```
 cargo build --release -p hyphen-app
 cargo build --release -p hyphen-cli
 ```
 
-Les programmes sont produits dans `target\release\hyphen-app.exe` (l'application) et `target\release\hyphen.exe` (l'outil de diagnostic). L'installeur se construit avec `cargo tauri build` (voir [`docs/installation.md`](docs/installation.md)).
+The programs are produced in `target\release\hyphen-app.exe` (the application) and `target\release\hyphen.exe` (the diagnostic tool). The installer is built with `cargo tauri build` (see [`docs/installation.md`](docs/installation.md)).
 
-## Outil de diagnostic `hyphen`
+## The `hyphen` diagnostic tool
 
-Les sections suivantes, jusqu'à « Où sont les données », décrivent l'outil en ligne de commande. Avec l'application installée, suivre plutôt [`docs/installation.md`](docs/installation.md) : la règle de pare-feu y vise `hyphen-app.exe`, et l'appairage se fait par le menu de l'icône (« Ajouter une machine… », « Rejoindre un groupe… »). `hyphen` et l'application ne peuvent pas tourner en même temps sur le même dossier de données : lancer `hyphen` avec `--data-dir <autre dossier> --port <autre port>` à côté de l'application.
+The following sections, up to "Where the data lives", describe the command-line tool. With the application installed, follow [`docs/installation.md`](docs/installation.md) instead: the firewall rule there targets `hyphen-app.exe`, and pairing is done from the tray icon menu (**Ajouter une machine…** ("Add a machine…"), **Rejoindre un groupe…** ("Join a group…")). `hyphen` and the application cannot run at the same time on the same data folder: run `hyphen` with `--data-dir <other folder> --port <other port>` alongside the application.
 
-## Première utilisation (`hyphen`)
+## First use (`hyphen`)
 
-Lancer `hyphen.exe` dans un terminal sur chaque PC, avec les mêmes droits qu'un utilisateur normal (aucun droit administrateur n'est nécessaire à l'exécution).
+Run `hyphen.exe` in a terminal on each PC, with the rights of a normal user (no administrator rights are needed to run it).
 
-1. **Pare-feu (une seule fois par PC).** Dans un terminal ouvert **en administrateur**, autoriser le programme (remplacer `<chemin>` par le dossier de `hyphen.exe`) :
+1. **Firewall (once per PC).** In a terminal opened **as administrator**, allow the program (replace `<path>` with the folder containing `hyphen.exe`):
 
    ```
-   netsh advfirewall firewall add rule name="Hyphen" dir=in action=allow program="<chemin>\hyphen.exe" profile=private,domain remoteip=localsubnet
+   netsh advfirewall firewall add rule name="Hyphen" dir=in action=allow program="<path>\hyphen.exe" profile=private,domain remoteip=localsubnet
    ```
 
-2. **Vérifier que le réseau est en profil Privé (sur chaque PC).** Paramètres > Réseau et Internet > Wi-Fi (ou Ethernet) > réseau connecté > Type de profil réseau : **Privé**. La règle de pare-feu ci-dessus ne s'applique qu'aux profils Privé et Domaine : sur un réseau en profil Public, Windows bloque les connexions entrantes et les machines ne se trouvent pas (`join` échoue alors faute de réponse). Ne choisir Privé que sur un réseau de confiance (maison, bureau), jamais sur un Wi-Fi public.
-3. **PC A** : lancer `hyphen`, puis taper `add`. Le programme affiche un code, par exemple `Code : 123 456 (valable 2 minutes)`.
-4. **PC B** : lancer `hyphen`, taper `nearby` pour lister les machines détectées, puis `join 1 123456` (1 = numéro de PC A dans la liste, suivi du code ; le code peut aussi s'écrire `123 456` ou `123-456`).
-5. Sur A s'affiche « *nom-de-B* a rejoint le groupe ». `peers` montre l'autre machine connectée des deux côtés.
-6. Copier du texte sur un PC, le coller sur l'autre.
+2. **Check that the network uses the Private profile (on each PC).** Settings > Network & internet > Wi-Fi (or Ethernet) > connected network > Network profile type: **Private**. The firewall rule above only applies to the Private and Domain profiles: on a network with the Public profile, Windows blocks incoming connections and the machines cannot find each other (`join` then fails for lack of a response). Only choose Private on a trusted network (home, office), never on public Wi-Fi.
+3. **PC A**: run `hyphen`, then type `add`. The program displays a code, for example `Code : 123 456 (valable 2 minutes)` ("Code: 123 456 (valid for 2 minutes)").
+4. **PC B**: run `hyphen`, type `nearby` to list the detected machines, then `join 1 123456` (1 = PC A's number in the list, followed by the code; the code can also be written `123 456` or `123-456`).
+5. PC A displays "*name-of-B* a rejoint le groupe" ("*name-of-B* joined the group"). `peers` shows the other machine as connected on both sides.
+6. Copy text on one PC and paste it on the other.
 
-Si la détection automatique ne fonctionne pas (réseau qui filtre le multicast, par exemple), utiliser l'adresse directement : `join 192.168.1.20:47600 123456`.
+If automatic discovery does not work (a network that filters multicast, for example), use the address directly: `join 192.168.1.20:47600 123456`.
 
-Aux lancements suivants, les machines se reconnectent seules : l'appairage n'est à faire qu'une fois. Le code est valable 2 minutes et n'accepte que 3 essais.
+On later launches, the machines reconnect on their own: pairing only has to be done once. The code is valid for 2 minutes and only allows 3 attempts.
 
-Si `join` échoue parce que l'autre machine ne répond pas, `hyphen` le rappelle : vérifier la règle de pare-feu (étape 1) et le profil Privé (étape 2) sur les deux PC.
+If `join` fails because the other machine does not respond, `hyphen` reminds you to check the firewall rule (step 1) and the Private profile (step 2) on both PCs.
 
-## Commandes
+## Commands
 
-Une commande par ligne, à taper dans la fenêtre de `hyphen` :
+One command per line, typed in the `hyphen` window:
 
-| Commande | Effet |
+| Command | Effect |
 |---|---|
-| `add` | ouvre un code d'appairage (valable 2 minutes) pour une autre machine |
-| `nearby` | liste numérotée des machines détectées sur le réseau local |
-| `join <n° ou ip:port> <code>` | rejoint le groupe d'une machine ; `<n°>` est le numéro donné par le dernier `nearby` |
-| `peers` | liste les membres du groupe et leur état de connexion |
-| `connect <ip:port>` | ajoute une adresse à contacter (conservée dans `config.toml`) |
-| `revoke <début d'identifiant>` | exclut une machine du groupe ; l'identifiant est affiché par `peers` (préfixe ambigu refusé) |
-| `leave` | quitte le groupe |
-| `reset-identity` | donne une nouvelle identité à cette machine (demande de taper `oui`) ; voir « Machine révoquée » |
-| `pause` / `resume` | suspend / reprend la synchronisation |
-| `help` | affiche l'aide |
-| `quit` | quitte (Ctrl+C et la fin de l'entrée fonctionnent aussi) |
+| `add` | opens a pairing code (valid for 2 minutes) for another machine |
+| `nearby` | numbered list of the machines detected on the local network |
+| `join <no. or ip:port> <code>` | joins a machine's group; `<no.>` is the number given by the last `nearby` |
+| `peers` | lists the group members and their connection state |
+| `connect <ip:port>` | adds an address to contact (kept in `config.toml`) |
+| `revoke <identifier prefix>` | excludes a machine from the group; the identifier is shown by `peers` (an ambiguous prefix is refused) |
+| `leave` | leaves the group |
+| `reset-identity` | gives this machine a new identity (asks you to type `oui`, "yes"); see "Revoked machine" |
+| `pause` / `resume` | suspends / resumes synchronisation |
+| `help` | shows the help |
+| `quit` | quits (Ctrl+C and end of input also work) |
 
-Options de lancement : `hyphen [--data-dir <dossier>] [--port <n>] [--no-mdns] [--verbose]`.
+Launch options: `hyphen [--data-dir <folder>] [--port <n>] [--no-mdns] [--verbose]`.
 
-- `--data-dir` : dossier des données (voir ci-dessous) ;
-- `--port` : port UDP d'écoute, prioritaire sur `config.toml` (47600 par défaut) ;
-- `--no-mdns` : désactive la détection automatique ;
-- `--verbose` : journaux détaillés (niveau `debug`).
+- `--data-dir`: data folder (see below);
+- `--port`: UDP listening port, takes precedence over `config.toml` (47600 by default);
+- `--no-mdns`: disables automatic discovery;
+- `--verbose`: detailed logs (`debug` level).
 
-## Machine révoquée
+## Revoked machine
 
-Une machine exclue par `revoke` ne peut plus jamais revenir dans le groupe avec la même identité : un nouvel appairage est refusé avec le message « Cette machine a été révoquée de ce groupe… ». Pour la rajouter quand même :
+A machine excluded with `revoke` can never come back into the group with the same identity: a new pairing is refused with the message "Cette machine a été révoquée de ce groupe…" ("This machine has been revoked from this group…"). To add it back anyway:
 
-1. sur la machine révoquée, taper `reset-identity`, puis `oui` pour confirmer : elle quitte son groupe, son ancienne identité est mise de côté (fichiers `identity.*.corrupt-…` dans le dossier des données) et une nouvelle est créée ;
-2. relancer `hyphen` (le programme s'arrête après la réinitialisation) ;
-3. l'appairer de nouveau (`add` sur une machine du groupe, `join` sur celle-ci).
+1. on the revoked machine, type `reset-identity`, then `oui` to confirm: it leaves its group, its old identity is set aside (`identity.*.corrupt-…` files in the data folder) and a new one is created;
+2. restart `hyphen` (the program exits after the reset);
+3. pair it again (`add` on a machine in the group, `join` on this one).
 
-## Où sont les données
+## Where the data lives
 
-Tout est stocké en local dans `%LOCALAPPDATA%\HyphenData` (jamais dans le profil itinérant) : identité de la machine (clé privée protégée par Windows DPAPI, liée à votre compte), journal du groupe et `config.toml`.
+Everything is stored locally in `%LOCALAPPDATA%\HyphenData` (never in the roaming profile): the machine's identity (private key protected by Windows DPAPI, tied to your account), the group log and `config.toml`.
 
-`config.toml` se modifie par les Réglages de l'application, ou à la main, l'application et `hyphen` arrêtés. Il contient notamment le nom de la machine, le port, la liste des applications exclues et les adresses ajoutées par `connect`.
+`config.toml` is edited through the application's settings window, **Réglages** ("Settings"), or by hand with both the application and `hyphen` stopped. It contains, among other things, the machine name, the port, the list of excluded applications and the addresses added with `connect`.
 
-## Fichiers et dossiers
+## Files and folders
 
-Des fichiers ou dossiers copiés dans l'Explorateur sur un PC se collent sur un autre : dans l'Explorateur, comme pièce jointe (Outlook, Teams), dans Word ou dans un champ d'envoi de fichier d'un navigateur. Une copie fait au plus **50 Mio** et **10 000 éléments** (dossiers compris) ; au-delà, elle n'est pas partagée et un message le signale. Les images de plus de 2 Mio (une capture d'écran 4K, par exemple) suivent le même chemin : seule leur description part avec la copie, le contenu est envoyé au moment du collage.
+Files or folders copied in File Explorer on one PC can be pasted on another: in File Explorer, as an attachment (Outlook, Teams), in Word, or in a browser's file upload field. A copy is at most **50 MiB** and **10,000 items** (folders included); beyond that, it is not shared and a message says so. Images over 2 MiB (a 4K screenshot, for example) take the same path: only their description travels with the copy, and the content is sent at paste time.
 
-**Mode de transfert** (`file_transfer` dans `config.toml`) :
+**Transfer mode** (`file_transfer` in `config.toml`):
 
-- `"differe"` (par défaut) : rien n'est téléchargé à la copie ; Windows demande le contenu au moment où une application colle (rendu différé), et le collage attend le transfert (10 s au plus, sinon il échoue avec un message). Ouvrir Win+V ou faire un clic droit dans un dossier sans coller ne déclenche aucun téléchargement ;
-- `"immediat"` : les fichiers sont téléchargés dès la réception de la copie, puis posés dans le presse-papiers. À choisir si les essais du spike (`docs/superpowers/specs/2026-11-26-spike-results.md`) montrent des rendus sans collage ou un Explorateur figé jusqu'à 4 s pendant le collage. Rien n'est posé avant la fin du transfert (60 s au plus) ; si le transfert échoue, rien n'est posé et un message « Fichiers reçus non transférés : … » (ou « Image reçue non transférée : … ») le signale. Une copie faite entre-temps (sur ce PC ou sur un autre) l'emporte : le transfert en cours est abandonné, sans message. Le délai d'expiration du texte accompagnant une grande image ne part qu'au moment où texte et image sont posés.
+- `"differe"` (default): nothing is downloaded at copy time; Windows requests the content when an application pastes (delayed rendering), and the paste waits for the transfer (10 s at most, otherwise it fails with a message). Opening Win+V or right-clicking in a folder without pasting does not trigger any download;
+- `"immediat"`: files are downloaded as soon as the copy is received, then placed on the clipboard. Choose this if the spike tests (`docs/superpowers/specs/2026-11-26-spike-results.md`) show delayed renderings triggered without any paste, or File Explorer freezing for up to 4 s during the paste. Nothing is placed before the transfer completes (60 s at most); if the transfer fails, nothing is placed and a message "Fichiers reçus non transférés : …" ("Received files not transferred: …") (or "Image reçue non transférée : …", "Received image not transferred: …") says so. A copy made in the meantime (on this PC or another) wins: the transfer in progress is abandoned, without a message. The expiry delay of the text accompanying a large image only starts once both text and image are placed.
 
-**Où vont les fichiers reçus.** Dans `%LOCALAPPDATA%\HyphenData\recus\<identifiant de la copie>\`. Le collage dans l'Explorateur les copie de là vers le dossier choisi. Ce dossier est vidé quand une nouvelle copie remplace la précédente (sur ce PC ou sur un autre), et au plus tard 24 h après la réception. Exception : si vous copiez sur ce PC des fichiers reçus (pris dans `recus`) pour les renvoyer, le dossier dont ils viennent est conservé tant qu'ils sont proposés aux autres machines. Si cette copie mélange des fichiers de plusieurs dossiers reçus, aucun dossier n'est vidé à ce moment-là ; la purge des dossiers de plus de 24 h s'en charge ensuite.
+**Where received files go.** In `%LOCALAPPDATA%\HyphenData\recus\<copy identifier>\`. Pasting in File Explorer copies them from there to the chosen folder. This folder is emptied when a new copy replaces the previous one (on this PC or another), and at the latest 24 h after reception. Exception: if you copy received files (taken from `recus`) on this PC to send them on, the folder they come from is kept as long as they are offered to the other machines. If that copy mixes files from several received folders, no folder is emptied at that point; the purge of folders older than 24 h takes care of them later.
 
-**Sécurité.** Chaque fichier reçu porte le Mark-of-the-Web (zone Internet, comme un téléchargement) : SmartScreen et le mode protégé d'Office s'appliquent. Les noms dangereux (`..`, chemins absolus, noms réservés comme `CON`, flux alternatifs) sont refusés, jamais réécrits.
+**Security.** Every received file carries the Mark-of-the-Web (Internet zone, like a download): SmartScreen and Office Protected View apply. Dangerous names (`..`, absolute paths, reserved names such as `CON`, alternate data streams) are refused, never rewritten.
 
-**Ce qui est partagé ou non à la source :**
+**What is shared or not at the source:**
 
-- les liens symboliques et les jonctions ne sont pas suivis : une copie qui en contient est refusée (un message le signale) ;
-- les fichiers OneDrive présents sur le disque sont partagés ; les fichiers « uniquement en ligne » (non téléchargés) sont refusés, pour ne pas déclencher leur téléchargement ;
-- les fichiers compressés par Windows (WOF, « compact ») et les fichiers dédupliqués sont partagés normalement ;
-- si le fichier source est modifié ou supprimé entre la copie et le collage, le collage échoue avec un message, sans laisser de fichier partiel.
+- symbolic links and junctions are not followed: a copy that contains any is refused (a message says so);
+- OneDrive files present on disk are shared; "online-only" files (not downloaded) are refused, so as not to trigger their download;
+- files compressed by Windows (WOF, "compact") and deduplicated files are shared normally;
+- if the source file is modified or deleted between the copy and the paste, the paste fails with a message, without leaving a partial file.
 
-Si la machine source a copié autre chose ou s'est éteinte, le collage échoue avec une notification (en moins de 10 s). Fermer `hyphen` alors qu'une copie reçue n'a pas encore été collée vide le presse-papiers : il ne reste pas de fichier « fantôme » impossible à coller.
+If the source machine has copied something else or has shut down, the paste fails with a notification (in under 10 s). Closing `hyphen` while a received copy has not yet been pasted empties the clipboard: no "ghost" file that cannot be pasted is left behind.
 
-Deux grandes captures d'écran faites coup sur coup : la seconde arrive bien (la copie est relue dès que la première est traitée).
+Two large screenshots taken back to back: the second one does arrive (the clipboard is read again as soon as the first one has been processed).
 
-## Expiration du texte reçu
+## Received text expiry
 
-Le texte reçu d'une autre machine est effacé du presse-papiers au bout de **60 secondes** (si le presse-papiers n'a pas changé entre-temps), et il n'est pas placé dans l'historique Windows (Win+V). Il est aussi effacé quand `hyphen` s'arrête, et au lancement suivant s'il était resté dans le presse-papiers (arrêt brutal, plantage). La durée se règle dans `config.toml` (`text_expiry_secs`, entre 10 et 600) et l'expiration se désactive avec `text_expiry_enabled = false`.
+Text received from another machine is cleared from the clipboard after **60 seconds** (if the clipboard has not changed in the meantime), and it is not placed in the Windows clipboard history (Win+V). It is also cleared when `hyphen` stops, and at the next launch if it was still on the clipboard (abrupt shutdown, crash). The duration is set in `config.toml` (`text_expiry_secs`, between 10 and 600) and expiry is disabled with `text_expiry_enabled = false`.
 
-La mise en forme reçue (HTML, RTF) expire avec le texte. Une image reçue n'est pas effacée : ni au bout du délai, ni à l'arrêt de `hyphen`, ni au lancement suivant ; elle n'est pas non plus placée dans l'historique Windows. C'est vrai aussi d'une grande image transférée à la demande : quand le texte qui l'accompagne expire, l'image reste disponible au collage. Seule exception : à l'arrêt de `hyphen`, une image ou des fichiers reçus à la demande et pas encore collés sont retirés du presse-papiers, puisqu'ils ne pourraient plus être transférés. Les fichiers reçus n'expirent pas (seule la purge de `recus` les retire).
+Received formatting (HTML, RTF) expires with the text. A received image is not cleared: not after the delay, not when `hyphen` stops, not at the next launch; nor is it placed in the Windows history. This also holds for a large image transferred on demand: when the text accompanying it expires, the image remains available for pasting. The only exception: when `hyphen` stops, an image or files received on demand and not yet pasted are removed from the clipboard, since they could no longer be transferred. Received files do not expire (only the purge of `recus` removes them).
 
-Une machine encore en version précédente reçoit ce que sa version comprend :
+A machine still running a previous version receives what its version understands:
 
-- version sans formats riches (protocole 1.1) : le texte des copies seulement (sans mise en forme ni image) ; une copie d'image seule ne lui est pas envoyée ;
-- version avec formats riches mais sans fichiers (protocole 1.2) : texte, HTML, RTF et images jusqu'à 2 Mio ; elle ne reçoit ni fichiers ni dossiers, ni grandes images (une copie de fichiers ne lui est pas envoyée ; d'une copie texte + grande image, elle ne reçoit que le texte).
+- version without rich formats (protocol 1.1): only the text of copies (no formatting or images); an image-only copy is not sent to it;
+- version with rich formats but without files (protocol 1.2): text, HTML, RTF and images up to 2 MiB; it receives neither files nor folders, nor large images (a copy of files is not sent to it; from a text + large image copy, it only receives the text).
 
 ## Tests
 
-Les tests automatiques se lancent avec :
+The automated tests are run with:
 
 ```
 cargo test --workspace --all-features
 ```
 
-**Écart à la spécification (M7)** : la spécification demande un « fuzzing du décodeur de messages dans la CI ». Le projet n'a pas de CI ; à la place, des tests de propriétés (`proptest`) sur le décodage des messages, des listes de fichiers, des formats du presse-papiers et du journal du groupe tournent à chaque `cargo test --workspace`. Des cibles `cargo-fuzz` facultatives, pour des campagnes longues avec la chaîne nightly, sont décrites dans [`fuzz/README.md`](fuzz/README.md).
+A GitHub Actions CI (`.github/workflows/ci.yml`, on `windows-latest`) checks formatting (`cargo fmt`), runs `cargo clippy` with `-D warnings` and runs `cargo test --workspace` on every push and pull request; a separate release workflow builds the releases. Property tests (`proptest`) on the decoding of messages, file lists, clipboard formats and the group log are part of that test suite, so the decoders are exercised in CI at every push and pull request. Long fuzzing campaigns with `cargo-fuzz` (nightly toolchain) are optional and described in [`fuzz/README.md`](fuzz/README.md).
 
-## Tests manuels à faire
+## Manual tests
 
-Les vérifications qui ne peuvent pas être automatisées (spike, presse-papiers réel, matrice sur deux PC, installeur, démarrage automatique, ressources au repos, mises à jour, Deskflow, validation DLP avec l'informatique) sont regroupées, avec leurs commandes et leurs résultats attendus, dans [`docs/tests-manuels.md`](docs/tests-manuels.md).
+The checks that cannot be automated (spike, real clipboard, two-PC matrix, installer, automatic startup, idle resource usage, updates, Deskflow, DLP validation with IT) are gathered, with their commands and expected results, in [`docs/manual-testing.md`](docs/manual-testing.md).
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Security
+
+To report a vulnerability, follow [`SECURITY.md`](SECURITY.md). Please do not open a public issue for security vulnerabilities.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
+- MIT license ([`LICENSE-MIT`](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

@@ -1,0 +1,299 @@
+# Releasing a version of Hyphen
+
+This guide describes the automatic release through GitHub Actions (§0), then the steps
+of a release done by hand from a PC (specification §12). No key, certificate or
+password must ever be added to the repository (`.gitignore` excludes `*.key` and
+`release.conf.json`).
+
+How updates work:
+
+- a release build knows the address of `latest.json` and the update public key
+  **at compile time** (`HYPHEN_UPDATE_ENDPOINT`, `HYPHEN_UPDATER_PUBKEY`);
+  a build compiled without these variables never contacts any server
+  (**Mises à jour automatiques non configurées pour cette version.**, "Automatic updates
+  not configured for this version.");
+- the application checks `latest.json` 60 s after startup, then every 24 h,
+  downloads the installer, **verifies its signature** with the embedded public key, then
+  offers **Installer la mise à jour x.y.z** ("Install update x.y.z") in the icon menu. The
+  installer is not kept in memory: on click, the application downloads it again,
+  **verifies it again**, then installs it (the NSIS installer runs in `passive` mode
+  and relaunches the application). Nothing is installed without that click;
+- the signature must also cover the announced version (`requireSignedVersion`): a
+  modified `latest.json` cannot make the application reinstall an older signed version;
+- unchecking **Installer les mises à jour automatiquement** ("Install updates
+  automatically") also withdraws an update already offered; the `DisableUpdates` registry
+  value (step 5) cuts everything off, including installing an update already offered.
+
+## 0. Automatic release (GitHub Actions)
+
+Two workflows are provided in `.github/workflows/`:
+
+- **`ci.yml`**: on every push to `main` or `dev` and on every pull request, on
+  Windows, it checks formatting, runs clippy (`-D warnings`) and `cargo test --workspace`,
+  with NSIS required for the firewall hook test, then checks that aws-lc
+  is not in the dependency tree.
+- **`release.yml`**: when a `v<version>` tag is pushed (the version in
+  `crates/hyphen-app/Cargo.toml`, otherwise the workflow stops), it runs the tests, then
+  builds the installer signed for updates with the address
+  `https://github.com/<repo>/releases/latest/download/latest.json`. It then creates a
+  GitHub Release that contains the installer, its `.sig` and `latest.json`. The Release is
+  created as a draft and published last, so that `latest.json` only changes once
+  all the files are in place. A tag with a hyphen (`v0.2.0-beta`) produces a pre-release,
+  which installed applications ignore. The Release notes are the `## [<version>]` section
+  of `CHANGELOG.md` (followed by GitHub's generated list of pull requests); the workflow
+  stops before building if that section is missing or empty. It also publishes a
+  **build provenance attestation** of the installer (Sigstore), which anyone can check with
+  `gh attestation verify` ([`installation.md`](installation.md) §1).
+
+Third-party actions are pinned by commit SHA in both workflows, because the release job holds
+the updater signing key; Dependabot proposes the updates (`.github/dependabot.yml`). Review
+those pull requests like code: a changed SHA runs new code with access to that key.
+
+Releasing a version:
+
+```powershell
+# 1. Bump the version in crates/hyphen-app/Cargo.toml
+# 2. In CHANGELOG.md, rename "## [Unreleased]" to "## [0.2.0] - <date>", add a new empty
+#    "## [Unreleased]" above it and update the comparison links at the end of the file
+# 3. Commit, merge to main, then:
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+GitHub repository settings used:
+
+| Name | Type | Content |
+|---|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY` | secret | content of `hyphen-updater.key` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret | its password |
+| `UPDATER_PUBKEY` | variable | content of `hyphen-updater.key.pub` |
+| `RELEASE_REPO` | variable, optional | `owner/name` of a **public** repository that hosts the Releases |
+| `RELEASE_TOKEN` | secret, required with `RELEASE_REPO` | token allowed to create Releases in that repository (Contents: read and write) |
+
+**The repository must be public** so that installed applications can download
+`latest.json` and the installer without credentials. The workflow refuses to publish from a
+private repository without `RELEASE_REPO`. If the code repository stays private, create a public
+repository **with at least one commit** (check "Add a README": an empty repository cannot hold
+a tag), for example `hyphen-releases`, then set `RELEASE_REPO` and `RELEASE_TOKEN`:
+the Releases are published there and the compiled address points to it.
+
+Other rules: the tag must point to a commit on `main`; only the most recent version line
+is released, since every published Release becomes "latest"; a re-run
+after a failure reuses the existing Release.
+Warning: the address is compiled into the application. Changing repositories after a
+first distribution means the copies already installed must be reinstalled by hand.
+
+Releases produced by CI carry **no Authenticode signature** (see
+§3): SmartScreen shows "Unknown publisher" the first time the installer is run.
+
+## 1. Update key
+
+On the release machine only (first install `tauri-cli`:
+`cargo install tauri-cli --locked`):
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.hyphen"
+cargo tauri signer generate -w "$env:USERPROFILE\.hyphen\hyphen-updater.key"
+```
+
+(in `cmd.exe`: `cargo tauri signer generate -w "%USERPROFILE%\.hyphen\hyphen-updater.key"`)
+
+- Choose a strong password and store it in a password manager.
+- Back up `hyphen-updater.key` **offline** (an encrypted USB drive in a safe, for
+  example). The public file `hyphen-updater.key.pub` is not secret.
+- Never copy the private key into the repository, a ticket, an email or an online
+  service.
+- **Losing the private key (or its password) means that installed copies can no
+  longer be updated**: a version carrying a new public key will have to be reinstalled
+  by hand on every machine.
+
+## 2. Server
+
+Any **static HTTPS** hosting that you control (the choice remains
+open, §12: existing website, object storage with a domain name, etc.). The
+application refuses `http://` addresses, for `latest.json` as well as for
+the installer.
+
+The addresses (`HYPHEN_UPDATE_ENDPOINT` and the `url` entries of `latest.json`) must carry
+**no token or secret** (no `?token=`, no time-limited signed URL, no
+credentials in the address): they are compiled into the application, readable by
+any user and visible to the server and to proxies. The published content is public by
+nature; the signature is what protects it.
+
+Layout:
+
+```text
+https://<host>/hyphen/latest.json
+https://<host>/hyphen/Hyphen_<version>_x64-setup.exe
+https://<host>/hyphen/Hyphen_<version>_x64-setup.exe.sig   (reference copy)
+```
+
+`latest.json` (Tauri updater format):
+
+```json
+{
+  "version": "0.2.0",
+  "notes": "Fixes and improvements.",
+  "pub_date": "2026-12-01T09:00:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "<exact content of the .sig file>",
+      "url": "https://<host>/hyphen/Hyphen_0.2.0_x64-setup.exe"
+    }
+  }
+}
+```
+
+`signature` is the **content** of the `.sig` file (a single base64 line), not its
+address. `version` must be the installer's version (the one in `Cargo.toml`).
+
+## 3. Code signing (Authenticode)
+
+For Windows SmartScreen and antivirus software to accept the installer, it must be
+signed with a code signing certificate:
+
+- OV or EV certificate (on a hardware token or HSM), or **Azure Trusted Signing**;
+- the configuration goes into a local, **unversioned** file
+  `crates/hyphen-app/release.conf.json`, merged with `tauri.conf.json` at
+  compile time.
+
+Certificate installed in the Windows certificate store:
+
+```json
+{
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "certificateThumbprint": "<SHA-1 thumbprint of the certificate>",
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "<exact content of hyphen-updater.key.pub (one base64 line)>"
+    }
+  }
+}
+```
+
+`plugins.updater.pubkey`: the repository's `tauri.conf.json` leaves this key **empty**
+(no key in the repository); `release.conf.json` fills it in for the release
+build. This file stays **local** to the release machine (it is excluded by
+`.gitignore`). It does not replace `HYPHEN_UPDATER_PUBKEY` (step 4): that variable,
+compiled into the application, is what sets the key verified at run time; the value in
+`release.conf.json` is used by the CLI at signing time. Both must be the same
+public key, the one matching the private key used for signing: **the CLI only issues a
+warning** if the private key does not match `pubkey`, it does not block the
+build. Read its messages, and do the test in step 4 (update from an
+installed version) before any distribution.
+
+Online HSM (Azure Trusted Signing or other): replace the three keys
+`certificateThumbprint`, `digestAlgorithm` and `timestampUrl` with a signing
+command, for example:
+
+```json
+"windows": {
+  "signCommand": "trusted-signing-cli -e https://<region>.codesigning.azure.net -a <account> -c <profile> %1"
+}
+```
+
+## 4. Release build (PowerShell)
+
+Run `cargo test --workspace` **before** setting these variables (or in another
+window): compiled with `HYPHEN_UPDATE_ENDPOINT` / `HYPHEN_UPDATER_PUBKEY`, the tests
+can no longer check that a build without a source contacts nothing, and the test
+`build_without_env_is_not_configured` skips it ("skipped" message in its output).
+
+From the repository root, on the release machine:
+
+```powershell
+$env:HYPHEN_UPDATER_PUBKEY = Get-Content -Raw "$env:USERPROFILE\.hyphen\hyphen-updater.key.pub"
+$env:HYPHEN_UPDATE_ENDPOINT = "https://<host>/hyphen/latest.json"
+$env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.hyphen\hyphen-updater.key"   # path or content
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = Read-Host "Key password" -MaskInput   # PowerShell 7
+
+Push-Location crates\hyphen-app
+cargo tauri build --config release.conf.json
+Pop-Location
+```
+
+- `bundle.createUpdaterArtifacts: true` (in `release.conf.json`) produces the
+  `.sig` file next to the installer, with the version in the signature.
+- The installer is in the workspace's `target` folder, at the repository
+  root (paths below relative to that root):
+  `target\release\bundle\nsis\Hyphen_<version>_x64-setup.exe` (and `….exe.sig`).
+- Verify the Authenticode signature:
+
+  ```powershell
+  signtool verify /pa /v "target\release\bundle\nsis\Hyphen_<version>_x64-setup.exe"
+  ```
+
+- Clear the variables afterwards (or close the PowerShell window):
+
+  ```powershell
+  Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+  ```
+
+- Upload the installer (under the same name as in `latest.json`), the `.sig`,
+  then **last** the new `latest.json`.
+- Test from a previously installed version: 60 s after it starts, it
+  must display **Mise à jour x.y.z prête.** ("Update x.y.z ready."), then the menu item
+  **Installer la mise à jour x.y.z**; after the click, the installer runs and the
+  application restarts in the new version (**À propos** ("About") page).
+
+## 5. Managed machines (Intune / GPO)
+
+To forbid automatic updates (IT then deploys the new installers
+itself):
+
+```cmd
+reg add HKLM\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f
+```
+
+- Intune: **Settings Catalog** profile (custom registry setting) or
+  **OMA-URI** custom profile of registry type, value
+  `HKLM\Software\Policies\Hyphen\DisableUpdates` = `1` (DWORD); or a
+  remediation script running the command above.
+- Per-user alternative: the same value under `HKCU`, **deployed by
+  IT** (Intune profile assigned to users, or GPO
+  "User Configuration > Preferences > Registry"), not by the user
+  themselves: the `HKCU\Software\Policies` key is reserved for policies and cannot be
+  modified by a standard account. Deployed value:
+
+  ```cmd
+  reg add HKCU\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f
+  ```
+
+- Only the DWORD value `1` disables updates; any other value or another type is ignored.
+- Effect: no check and no download; an update already downloaded
+  can no longer be installed (**Mise à jour bloquée par la stratégie de l'organisation.**,
+  "Update blocked by the organisation's policy."); the **Installer les mises à jour
+  automatiquement** checkbox is greyed out in the settings and the **À propos** page
+  shows **Mises à jour automatiques désactivées par la stratégie de l'organisation
+  (Intune / GPO).** ("Automatic updates disabled by the organisation's policy (Intune / GPO).").
+- To lift the policy:
+  `reg delete HKLM\Software\Policies\Hyphen /v DisableUpdates /f`.
+
+## 6. Verifying rejection (before the first real release)
+
+The automated tests (`cargo test -p hyphen-app --test updater_signature`) already
+check, against a local server, that an installer that was modified or signed with another
+key is rejected. Do it once more end to end with a real installed version:
+
+1. Generate a **throwaway key** outside the repository:
+   `cargo tauri signer generate -w "$env:TEMP\autre.key"`.
+2. Sign the published installer with this other key:
+   `cargo tauri signer sign -f "$env:TEMP\autre.key" --app-version <version> "<installer>"`.
+3. Publish a test `latest.json` whose `signature` is the content of this new
+   `.sig` (at a test address, or temporarily in place of the real one).
+4. Start an installed version: after 60 s, the log
+   `%LOCALAPPDATA%\HyphenData\journaux\hyphen-app.log.<date>` contains
+   `update download refused` with `kind="signature"`, no "ready" notification
+   appears and nothing is installed.
+5. Put the real `latest.json` back and delete `autre.key`.
+
+Do the same with `DisableUpdates` = 1 (step 5): the log shows
+`update check skipped` and no request reaches the server.
