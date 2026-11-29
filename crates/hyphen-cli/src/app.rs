@@ -27,7 +27,7 @@ use crate::command::{
 use crate::display::{
     connect_message, describe_error, describe_event, format_code, format_peers, is_silent,
     join_hint, nearby_empty_message, port_in_use, restart_for_config, safe_name, stdin_error,
-    ALREADY_RUNNING, CONFIG_RELOADED, HELP, INVALID_CONFIG, RESET_WARNING,
+    ALREADY_RUNNING, CONFIG_RELOADED, HELP, INVALID_CONFIG, OLD_GROUP_NOTICE, RESET_WARNING,
 };
 use crate::input::ZeroizingLines;
 
@@ -164,6 +164,9 @@ async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
         node.local_addr()
     );
     println!("Tapez `help` pour la liste des commandes.");
+    if node.old_group_closed().await {
+        println!("{OLD_GROUP_NOTICE}");
+    }
 
     let printer = tokio::spawn(print_events(node.clone(), node.events()));
     let result = command_loop(&node, mdns, port_overridden).await;

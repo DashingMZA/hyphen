@@ -27,6 +27,17 @@
 //! in order on this task means a stale save can never land after a newer one,
 //! and user commands (pairing, revoke) can report a failed save.
 //!
+//! Hyphen 0.1.x (see `membership.rs` and `transport.rs`): at start, a 0.1.x log
+//! (`membership.pb`) is set aside unread before the log is loaded, and
+//! `disabled_peers` (ids of that old group) is cleared when `config.toml` is
+//! readable; [`NodeHandle::old_group_closed`] reports the old group until a new
+//! group exists (creating or joining one deletes the set-aside file). A
+//! connection negotiated with `hyphen-pair/1` is closed at once with
+//! `CLOSE_INCOMPATIBLE`, nothing read or sent, the pairing window untouched, and
+//! raises [`NodeEvent::OutdatedPairingAttempt`] once per open window; a join whose
+//! host negotiates `hyphen-pair/1` sends nothing and fails with
+//! `PairError::OutdatedPeer`.
+//!
 //! Logs carry metadata only (peer ids, sizes, error kinds), never clipboard text,
 //! pairing material, file names or paths, or `Debug` of `Pair*` messages.
 //!
@@ -82,8 +93,8 @@ use crate::transfer::{
     PURGE_INTERVAL, RENDER_TIMEOUT,
 };
 use crate::transport::{
-    Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE, CLOSE_INCOMPATIBLE,
-    CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SLOW,
+    negotiated_alpn, Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE,
+    CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SLOW,
 };
 use crate::wire::read_checked_frame;
 
@@ -187,6 +198,10 @@ pub enum NodeEvent {
     SelfRevoked,
     Skipped(SkipReason),
     IncompatiblePeer(DeviceId),
+    /// A Hyphen 0.1.x machine tried to pair while the pairing window was open (once
+    /// per window). Advisory: any certificate holder can cause it, and it changes
+    /// nothing (the window, its code and its attempts are untouched).
+    OutdatedPairingAttempt,
     /// A paste of received files or of a large image failed (`differe`, once per
     /// attempt).
     TransferFailed(FetchFailure),
@@ -486,7 +501,18 @@ impl Node {
             protector,
             clipboard,
         } = opts;
+        let mut config = config;
         std::fs::create_dir_all(&data_dir)?;
+        // A Hyphen 0.1.x log is set aside unread (membership.rs): 0.2.0 starts
+        // without a group. A failed rename changes nothing else: the old file is
+        // never read anyway, and the old group is still reported.
+        let set_aside = Membership::set_aside_old_file(&data_dir).unwrap_or_else(|e| {
+            tracing::warn!(kind = ?e.kind(), error = %e, "cannot set the 0.1.x group file aside");
+            false
+        });
+        if set_aside {
+            tracing::info!("0.1.x group file set aside; this machine has no group");
+        }
         // An unusable `config.toml` lost its privacy settings (`disabled_peers`, text
         // only, direct pairing): the node starts paused until the user resumes (A10).
         let paused = config.invalid_on_disk;
@@ -507,6 +533,18 @@ impl Node {
             )?;
         let me = identity.device_id();
         let membership = Membership::load(&data_dir)?;
+        // `disabled_peers` holds ids of the old group: cleared (and saved) with a
+        // readable config, also at each start while a set-aside failed and no group
+        // exists (harmless: without a group it refers to nobody). An unreadable
+        // config is never touched.
+        let old_group = Membership::old_file_present(&data_dir) && membership.group_id().is_none();
+        if (set_aside || old_group) && !config.invalid_on_disk && !config.disabled_peers.is_empty()
+        {
+            config.disabled_peers.clear();
+            if let Err(e) = config.save(&data_dir) {
+                tracing::warn!(kind = ?e.kind(), error = %e, "cannot save config.toml after setting the 0.1.x group aside");
+            }
+        }
         let transport = Arc::new(Transport::bind(&identity, bind)?);
         let local_addr = transport.local_addr();
 
@@ -618,6 +656,7 @@ impl Node {
             standby_timeout: STANDBY_TIMEOUT,
             window: None,
             window_gen: 0,
+            outdated_notice_gen: None,
             pairing_busy: false,
             pairing_added: false,
             dials: HashMap::new(),
@@ -812,6 +851,26 @@ impl NodeHandle {
             .unwrap_or_else(|| Err(stopped()))
     }
 
+    /// A 0.1.x group was set aside on this machine and no group exists yet (the
+    /// old file is present under either name; nothing of it is read).
+    pub async fn old_group_closed(&self) -> bool {
+        self.request(Cmd::OldGroupClosed).await.unwrap_or_default()
+    }
+
+    /// Test helper: the ALPN of every connection this node's transport negotiated
+    /// so far (accepted or dialed, pairings included), in order.
+    #[cfg(feature = "test-util")]
+    pub async fn negotiated_alpns(&self) -> Vec<&'static [u8]> {
+        self.request(Cmd::NegotiatedAlpns).await.unwrap_or_default()
+    }
+
+    /// Test helper: attempts left in the open pairing window (`None`: no window,
+    /// or one in use by a pairing).
+    #[cfg(feature = "test-util")]
+    pub async fn pairing_attempts_left(&self) -> Option<u32> {
+        self.request(Cmd::PairingAttemptsLeft).await.flatten()
+    }
+
     /// Test helper: while `held`, serves this node grants wait before streaming
     /// (counted in `serves_started` already).
     #[cfg(feature = "test-util")]
@@ -892,6 +951,11 @@ enum Cmd {
     ApplyConfig(Box<Config>, oneshot::Sender<Result<Applied, NodeError>>),
     SetPeerSharing(DeviceId, bool, oneshot::Sender<Result<(), NodeError>>),
     MarkDeskflowReminderShown(oneshot::Sender<Result<(), NodeError>>),
+    OldGroupClosed(oneshot::Sender<bool>),
+    #[cfg(feature = "test-util")]
+    NegotiatedAlpns(oneshot::Sender<Vec<&'static [u8]>>),
+    #[cfg(feature = "test-util")]
+    PairingAttemptsLeft(oneshot::Sender<Option<u32>>),
     #[cfg(feature = "test-util")]
     ConnectionCount(DeviceId, oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
@@ -1355,6 +1419,8 @@ struct State {
     standby_timeout: Duration,
     window: Option<PairingWindow>,
     window_gen: u64,
+    /// `window_gen` of the last `OutdatedPairingAttempt` (one per window).
+    outdated_notice_gen: Option<u64>,
     pairing_busy: bool,
     /// The running host pairing added its machine to the log.
     pairing_added: bool,
@@ -1789,6 +1855,19 @@ impl State {
                 let mut new = self.config.clone();
                 new.deskflow_reminder_shown = true;
                 let _ = reply.send(self.commit_config(new));
+            }
+            Cmd::OldGroupClosed(reply) => {
+                let closed = self.membership.group_id().is_none()
+                    && Membership::old_file_present(&self.data_dir);
+                let _ = reply.send(closed);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::NegotiatedAlpns(reply) => {
+                let _ = reply.send(self.transport.negotiated_alpns());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::PairingAttemptsLeft(reply) => {
+                let _ = reply.send(self.window.as_ref().map(PairingWindow::attempts_left));
             }
             Cmd::SetPaused(paused, reply) => {
                 let mut reloaded = None;
@@ -2743,6 +2822,7 @@ impl State {
             m.save(&self.data_dir)?;
             self.membership = m;
             tracing::info!("group created");
+            self.forget_old_group();
         }
         if !self.membership.is_active(&self.me) {
             return Err(MembershipError::NotMember.into());
@@ -2838,6 +2918,7 @@ impl State {
             return Err(PairError::Protocol.into());
         }
         m.save(&self.data_dir)?;
+        self.forget_old_group();
         // Our host is the member that signed our admission.
         let host = m
             .active_members()
@@ -2866,6 +2947,21 @@ impl State {
         }
         self.add_manual_peer(addr);
         Ok(())
+    }
+
+    /// A new group exists: the 0.1.x file is no longer needed to tell the user
+    /// anything. Errors are logged only (a file left behind just keeps the old-group
+    /// banner hidden, since a group now exists).
+    fn forget_old_group(&self) {
+        if let Err(e) = Membership::delete_set_aside_old_file(&self.data_dir) {
+            tracing::warn!(kind = ?e.kind(), error = %e, "cannot delete the set-aside 0.1.x group file");
+        }
+        let old = self.data_dir.join(crate::membership::OLD_FILE_NAME);
+        if old.symlink_metadata().is_ok() {
+            if let Err(e) = std::fs::remove_file(&old) {
+                tracing::warn!(kind = ?e.kind(), error = %e, "cannot delete the 0.1.x group file");
+            }
+        }
     }
 
     fn revoke(&mut self, id: DeviceId) -> Result<(), NodeError> {
@@ -3079,6 +3175,21 @@ impl State {
                 self.start_conn(conn, peer, peer, None);
             }
             Alpn::Pair => self.on_pair_incoming(conn, peer),
+            Alpn::PairV1 => {
+                // A Hyphen 0.1.x joiner: closed at once, no stream opened or read.
+                // No SPAKE exchange starts, so the window, its code and its
+                // attempts are untouched.
+                conn.close(CLOSE_INCOMPATIBLE.into(), b"outdated version");
+                let open = self
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.check(Instant::now()).is_ok());
+                if open && self.outdated_notice_gen != Some(self.window_gen) {
+                    self.outdated_notice_gen = Some(self.window_gen);
+                    tracing::info!(peer = %peer.short(), "a Hyphen 0.1.x machine tried to pair");
+                    self.emit(NodeEvent::OutdatedPairingAttempt);
+                }
+            }
         }
     }
 
@@ -4464,6 +4575,12 @@ async fn join_remote(
         tokio::time::timeout(CONNECT_TIMEOUT, transport.connect(addr, Alpn::Pair, None))
             .await
             .map_err(|_| TransportError::TimedOut)??;
+    if negotiated_alpn(&conn) == Some(Alpn::PairV1) {
+        // The host runs Hyphen 0.1.x: nothing is sent, the user is told.
+        tracing::info!(host = %host.short(), "pairing: the host runs Hyphen 0.1.x");
+        conn.close(CLOSE_INCOMPATIBLE.into(), b"outdated version");
+        return Err(PairError::OutdatedPeer.into());
+    }
     let result = async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(|_| PairError::Io)?;
         pairing::join_handshake(&mut recv, &mut send, code, me, name, host).await

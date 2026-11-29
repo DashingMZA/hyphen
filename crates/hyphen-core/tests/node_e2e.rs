@@ -16,7 +16,7 @@ use hyphen_core::clipboard::{
 };
 use hyphen_core::config::{Config, FileTransfer};
 use hyphen_core::identity::{DeviceId, Identity};
-use hyphen_core::membership::{Membership, MembershipError};
+use hyphen_core::membership::{entry_id, EntryId, Membership, MembershipError};
 use hyphen_core::node::{Applied, Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use hyphen_core::pairing::PairError;
 use hyphen_core::store::PlainProtector;
@@ -25,7 +25,8 @@ use hyphen_core::transfer::fetch::MAX_REQUEST_FRAME;
 use hyphen_core::transfer::receive::offer_dir_name;
 use hyphen_core::transfer::{FetchFailure, MAX_TRANSFER_BYTES};
 use hyphen_core::transport::{
-    Alpn, Transport, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
+    raw, Alpn, Transport, ALPN_PAIR, ALPN_PAIR_V1, ALPN_SYNC, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER,
+    CLOSE_PAIRING_CLOSED, CLOSE_REVOKED,
 };
 use hyphen_proto::v1::{
     envelope::Body, fetch_request::Item, Envelope, FetchRequest, Hello, MembershipSync, Offer,
@@ -342,31 +343,56 @@ async fn one_unknown_identity_holds_one_presentation_slot() {
     assert!(conn.close_reason().is_none(), "second identity refused");
 }
 
-/// `n` well-signed Adds of the group `gid` by an outsider (no Add makes it a
-/// member): they change nothing but each costs a signature check.
-fn outsider_padding(gid: &[u8], n: usize) -> Vec<SignedEntry> {
+/// `entry` signed as Hyphen 0.2.0 signs membership entries (`hyphen-entry/2`).
+fn v2_signed(identity: &Identity, entry: &hyphen_proto::v1::Entry) -> SignedEntry {
+    signed_with(b"hyphen-entry/2", identity, entry)
+}
+
+/// `entry` signed as Hyphen 0.1.x signed membership entries (`hyphen-entry/1`).
+fn old_signed(identity: &Identity, entry: &hyphen_proto::v1::Entry) -> SignedEntry {
+    signed_with(b"hyphen-entry/1", identity, entry)
+}
+
+fn signed_with(
+    context: &[u8],
+    identity: &Identity,
+    entry: &hyphen_proto::v1::Entry,
+) -> SignedEntry {
     use prost::Message;
+    let payload = entry.encode_to_vec();
+    let mut msg = context.to_vec();
+    msg.extend_from_slice(&payload);
+    SignedEntry {
+        signature: identity.sign(&msg).to_vec(),
+        signer: identity.device_id().0.to_vec(),
+        payload,
+    }
+}
+
+/// `n` well-signed Adds of the group `gid` by an outsider (no Add makes it a
+/// member): they change nothing but each costs a signature check. They form one
+/// chain after `after` (each names the previous one), so they add one head only.
+fn outsider_padding(gid: &[u8], after: EntryId, n: usize) -> Vec<SignedEntry> {
     let x = Identity::generate("outsider");
+    let mut parent = after;
     (0..n)
         .map(|i| {
             let mut subject = [0x5Au8; 32];
             subject[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            let payload = hyphen_proto::v1::Entry {
-                group_id: gid.to_vec(),
-                created_ms: 100 + i as u64,
-                kind: Some(hyphen_proto::v1::entry::Kind::Add(hyphen_proto::v1::Add {
-                    subject: subject.to_vec(),
-                    subject_name: "p".into(),
-                })),
-            }
-            .encode_to_vec();
-            let mut msg = b"hyphen-entry/1".to_vec();
-            msg.extend_from_slice(&payload);
-            SignedEntry {
-                signature: x.sign(&msg).to_vec(),
-                signer: x.device_id().0.to_vec(),
-                payload,
-            }
+            let signed = v2_signed(
+                &x,
+                &hyphen_proto::v1::Entry {
+                    group_id: gid.to_vec(),
+                    created_ms: 100 + i as u64,
+                    kind: Some(hyphen_proto::v1::entry::Kind::Add(hyphen_proto::v1::Add {
+                        subject: subject.to_vec(),
+                        subject_name: "p".into(),
+                    })),
+                    parents: vec![parent.to_vec()],
+                },
+            );
+            parent = entry_id(&signed);
+            signed
         })
         .collect()
 }
@@ -387,7 +413,11 @@ async fn present_then(
     let conn = silent_conn(&raw, a).await;
     let (mut send, _recv) = conn.open_bi().await.unwrap();
     let mut entries = log.entries();
-    entries.extend(outsider_padding(&log.group_id().unwrap(), padding));
+    entries.extend(outsider_padding(
+        &log.group_id().unwrap(),
+        log.heads()[0],
+        padding,
+    ));
     hyphen_proto::write_frame(&mut send, &sync_env(entries))
         .await
         .unwrap();
@@ -400,7 +430,7 @@ async fn present_then(
 fn hello_named(name: String) -> Envelope {
     Envelope {
         body: Some(Body::Hello(Hello {
-            proto_major: 1,
+            proto_major: hyphen_proto::PROTO_MAJOR,
             proto_minor: 1,
             device_name: name,
             clock: 0,
@@ -545,6 +575,271 @@ async fn pair_alpn_is_refused_when_no_code_is_shown() {
     assert_eq!(close_code(err), CLOSE_PAIRING_CLOSED);
 }
 
+// --- The break with Hyphen 0.1.x (ALPNs, old group set aside) ---
+
+/// A raw QUIC client presenting `identity` and offering only `alpns` (another
+/// version's client); the endpoint must outlive the connection.
+async fn raw_client(
+    addr: SocketAddr,
+    identity: &Identity,
+    alpns: &[&[u8]],
+) -> (quinn::Endpoint, Result<quinn::Connection, ConnectionError>) {
+    let mut endpoint = quinn::Endpoint::client(localhost()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(raw::client_config(
+        identity, alpns,
+    ))));
+    let conn = endpoint.connect(addr, raw::SERVER_NAME).unwrap().await;
+    (endpoint, conn)
+}
+
+/// A raw QUIC server presenting `identity` and accepting only `alpns`.
+fn raw_server(identity: &Identity, alpns: &[&[u8]]) -> quinn::Endpoint {
+    quinn::Endpoint::server(raw::server_config(identity, alpns), localhost()).unwrap()
+}
+
+/// True if the peer opened a stream on `conn` before it closed.
+async fn any_stream_opened(conn: quinn::Connection) -> bool {
+    tokio::select! {
+        bi = conn.accept_bi() => bi.is_ok(),
+        uni = conn.accept_uni() => uni.is_ok(),
+    }
+}
+
+#[tokio::test]
+async fn old_version_joiner_is_refused_and_reported() {
+    use hyphen_core::pairing::MAX_ATTEMPTS;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (a, _ca, _da) = spawn("a").await;
+    let mut events = a.events();
+    let code = a.open_pairing().await.unwrap();
+    let old = Identity::generate("old");
+    let (_ep, conn) = raw_client(a.local_addr(), &old, &[ALPN_PAIR_V1]).await;
+    let conn = conn.expect("hyphen-pair/1 is still negotiated, to be recognised");
+    let streams = tokio::spawn(any_stream_opened(conn.clone()));
+    let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("connection not closed");
+    assert_eq!(close_code(err), CLOSE_INCOMPATIBLE);
+    assert!(!streams.await.unwrap(), "the node opened a stream");
+    expect_event(&mut events, Duration::from_secs(3), |e| {
+        *e == NodeEvent::OutdatedPairingAttempt
+    })
+    .await;
+    // 50 more in a row: no second notice for this window.
+    for _ in 0..50 {
+        let (_ep, conn) = raw_client(a.local_addr(), &old, &[ALPN_PAIR_V1]).await;
+        let conn = conn.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("connection not closed");
+        assert_eq!(close_code(err), CLOSE_INCOMPATIBLE);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(ev) = events.try_recv() {
+        assert_ne!(ev, NodeEvent::OutdatedPairingAttempt, "a second notice");
+    }
+    // No attempt was consumed.
+    assert_eq!(a.pairing_attempts_left().await, Some(MAX_ATTEMPTS));
+    // A real joiner pairs with the same code while 20 old clients reconnect.
+    let stop = Arc::new(AtomicBool::new(false));
+    let addr = a.local_addr();
+    let mut noise = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let stop = stop.clone();
+        let old = Identity::generate("old");
+        noise.spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                let (_ep, conn) = raw_client(addr, &old, &[ALPN_PAIR_V1]).await;
+                if let Ok(conn) = conn {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                }
+            }
+        });
+    }
+    let (b, _cb, _db) = spawn("b").await;
+    let joined = b.join(a.local_addr(), code.as_str()).await;
+    stop.store(true, Ordering::SeqCst);
+    while noise.join_next().await.is_some() {}
+    joined.unwrap();
+    assert!(a.members().await.iter().any(|m| m.info.id == b.device_id()));
+}
+
+#[tokio::test]
+async fn joining_an_old_version_host_is_reported() {
+    let host = Identity::generate("old-host");
+    // The server ALPN list of Hyphen 0.1.x.
+    let server = raw_server(&host, &[b"hyphen/1", ALPN_PAIR_V1]);
+    let addr = server.local_addr().unwrap();
+    let accepted = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let opened = any_stream_opened(conn).await;
+        (opened, server)
+    });
+    let (b, _cb, _db) = spawn("b").await;
+    let r = b.join(addr, "123456").await;
+    assert!(
+        matches!(r, Err(NodeError::Pair(PairError::OutdatedPeer))),
+        "{r:?}"
+    );
+    let (opened, _server) = tokio::time::timeout(Duration::from_secs(5), accepted)
+        .await
+        .expect("connection not closed by the joiner")
+        .unwrap();
+    assert!(!opened, "the joiner opened a stream");
+    assert!(b.members().await.is_empty());
+}
+
+#[tokio::test]
+async fn new_peers_negotiate_the_v2_protocols() {
+    assert_eq!(ALPN_SYNC, b"hyphen/2");
+    assert_eq!(ALPN_PAIR, b"hyphen-pair/2");
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    for node in [&a, &b] {
+        let seen = node.negotiated_alpns().await;
+        assert!(seen.contains(&ALPN_PAIR), "{seen:?}");
+        assert!(seen.contains(&ALPN_SYNC), "{seen:?}");
+        assert!(
+            seen.iter().all(|p| *p == ALPN_SYNC || *p == ALPN_PAIR),
+            "{seen:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn old_version_member_fails_at_the_handshake() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
+    let b_id = b.device_id();
+    b.shutdown().await;
+    eventually(Duration::from_secs(5), || async {
+        !connected_to(&a, b_id).await
+    })
+    .await;
+    let identity = Identity::load_or_create(db.path(), &PlainProtector, "b").unwrap();
+    assert_eq!(identity.device_id(), b_id);
+    let (_ep, conn) = raw_client(a.local_addr(), &identity, &[b"hyphen/1"]).await;
+    match conn {
+        Err(_) => {}
+        // TLS 1.3: the client may finish first; the refusal then arrives as a close.
+        Ok(conn) => {
+            let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+                .await
+                .expect("connection kept open");
+            assert!(
+                matches!(
+                    err,
+                    ConnectionError::TransportError(_) | ConnectionError::ConnectionClosed(_)
+                ),
+                "{err:?}"
+            );
+        }
+    }
+    // The node is unaffected: the real b connects again.
+    let (b, _cb) = start_at("b", db.path(), localhost(), config("b")).await;
+    b.add_manual_peer(a.local_addr()).await;
+    eventually(Duration::from_secs(5), || connected_to(&a, b_id)).await;
+}
+
+/// A 0.1.x `membership.pb` for {a, b} in `dir` (entries signed under
+/// `hyphen-entry/1`), and a `config.toml` that disables sharing with `a`. Returns
+/// the bytes of the old file.
+fn old_group_dir(dir: &Path, a: &Identity, b: &Identity) -> Vec<u8> {
+    use hyphen_proto::v1::{entry::Kind, Add, Entry, Genesis};
+    use prost::Message;
+    let gid = vec![7u8; 16];
+    let genesis = old_signed(
+        a,
+        &Entry {
+            group_id: gid.clone(),
+            created_ms: 1,
+            kind: Some(Kind::Genesis(Genesis {
+                founder_name: "a".into(),
+            })),
+            parents: Vec::new(),
+        },
+    );
+    let add = old_signed(
+        a,
+        &Entry {
+            group_id: gid,
+            created_ms: 2,
+            kind: Some(Kind::Add(Add {
+                subject: b.device_id().0.to_vec(),
+                subject_name: "b".into(),
+            })),
+            parents: Vec::new(),
+        },
+    );
+    let bytes = MembershipSync {
+        entries: vec![genesis, add],
+    }
+    .encode_to_vec();
+    std::fs::write(dir.join("membership.pb"), &bytes).unwrap();
+    let mut cfg = config("b");
+    cfg.disabled_peers = vec![a.device_id().to_hex()];
+    cfg.save(dir).unwrap();
+    bytes
+}
+
+#[tokio::test]
+async fn old_group_is_reported_at_first_start() {
+    let db = tempfile::tempdir().unwrap();
+    let ia = Identity::generate("a");
+    let ib = Identity::load_or_create(db.path(), &PlainProtector, "b").unwrap();
+    let old_bytes = old_group_dir(db.path(), &ia, &ib);
+    let (b, _cb) = start_at("b", db.path(), localhost(), Config::load(db.path())).await;
+    assert_eq!(b.device_id(), ib.device_id());
+    assert!(b.members().await.is_empty(), "the old group was read");
+    assert!(b.old_group_closed().await);
+    assert!(!db.path().join("membership.pb").exists());
+    assert_eq!(
+        std::fs::read(db.path().join("membership-0.1.pb.old")).unwrap(),
+        old_bytes
+    );
+    assert!(b.config().await.disabled_peers.is_empty());
+    assert!(
+        Config::load(db.path()).disabled_peers.is_empty(),
+        "not saved"
+    );
+    // A new group: the old one is forgotten.
+    b.open_pairing().await.unwrap();
+    assert!(!b.old_group_closed().await);
+    assert!(!db.path().join("membership-0.1.pb.old").exists());
+    b.shutdown().await;
+    let (b, _cb) = start_at("b", db.path(), localhost(), Config::load(db.path())).await;
+    assert!(!b.old_group_closed().await);
+    assert_eq!(b.members().await.len(), 1);
+}
+
+#[tokio::test]
+async fn old_group_is_reported_when_the_rename_fails() {
+    let db = tempfile::tempdir().unwrap();
+    let ia = Identity::generate("a");
+    let ib = Identity::load_or_create(db.path(), &PlainProtector, "b").unwrap();
+    let old_bytes = old_group_dir(db.path(), &ia, &ib);
+    // A directory where the old file would be set aside: the rename fails.
+    std::fs::create_dir(db.path().join("membership-0.1.pb.old")).unwrap();
+    let (b, _cb) = start_at("b", db.path(), localhost(), Config::load(db.path())).await;
+    assert!(b.members().await.is_empty(), "the old group was read");
+    // What the app shows its notification and banner for.
+    assert!(b.old_group_closed().await);
+    assert_eq!(
+        std::fs::read(db.path().join("membership.pb")).unwrap(),
+        old_bytes,
+        "the old file was changed"
+    );
+    assert!(b.config().await.disabled_peers.is_empty());
+    assert!(
+        Config::load(db.path()).disabled_peers.is_empty(),
+        "not saved"
+    );
+}
+
 #[tokio::test]
 async fn incompatible_major_version_is_refused() {
     let (a, _ca, _da) = spawn("a").await;
@@ -564,7 +859,7 @@ async fn incompatible_major_version_is_refused() {
     let (mut send, _recv) = conn.open_bi().await.unwrap();
     let hello = Envelope {
         body: Some(Body::Hello(Hello {
-            proto_major: 2,
+            proto_major: hyphen_proto::PROTO_MAJOR + 1,
             proto_minor: 0,
             device_name: "b".into(),
             clock: 0,
@@ -664,7 +959,7 @@ async fn revocation_closes_a_peer_that_stops_reading() {
     let (mut send, _recv) = conn.open_bi().await.unwrap();
     let hello = Envelope {
         body: Some(Body::Hello(Hello {
-            proto_major: 1,
+            proto_major: hyphen_proto::PROTO_MAJOR,
             proto_minor: 0,
             device_name: "c".into(),
             clock: 0,
@@ -706,7 +1001,7 @@ async fn offers_from_revoked_peer_are_refused() {
     let (mut send, _recv) = conn.open_bi().await.unwrap();
     let hello = Envelope {
         body: Some(Body::Hello(Hello {
-            proto_major: 1,
+            proto_major: hyphen_proto::PROTO_MAJOR,
             proto_minor: 1,
             device_name: "c".into(),
             clock: 0,
@@ -763,7 +1058,11 @@ async fn revocation_learned_at_the_entry_cap_is_enforced() {
     let mut log = Membership::create_group(&ids[0], "a", 1);
     log.add(&ids[0], ids[1].device_id(), "b", 2).unwrap();
     log.add(&ids[0], ids[2].device_id(), "c", 3).unwrap();
-    let padding = outsider_padding(&log.group_id().unwrap(), MAX_ENTRIES - log.entries().len());
+    let padding = outsider_padding(
+        &log.group_id().unwrap(),
+        log.heads()[0],
+        MAX_ENTRIES - log.entries().len(),
+    );
     log.merge(padding);
     assert_eq!(log.entries().len(), MAX_ENTRIES);
     for dir in &dirs {
@@ -1064,7 +1363,7 @@ async fn leaving_erases_the_log_but_keeps_the_identity() {
     let b_id = b.device_id();
     b.leave_group().await.unwrap();
     assert!(b.members().await.is_empty());
-    assert!(!db.path().join("membership.pb").exists());
+    assert!(!db.path().join("group.pb").exists());
     eventually(Duration::from_secs(3), || async {
         !connected_to(&a, b_id).await
     })
@@ -1107,7 +1406,7 @@ impl hyphen_core::store::Protector for BrokenProtector {
 #[tokio::test]
 async fn unreadable_identity_of_a_group_member_fails_start() {
     let (a, _ca, da) = spawn("a").await;
-    a.open_pairing().await.unwrap(); // creates the group: membership.pb exists
+    a.open_pairing().await.unwrap(); // creates the group: group.pb exists
     let a_id = a.device_id();
     a.shutdown().await;
     let opts = NodeOptions {
@@ -1156,7 +1455,7 @@ async fn dropping_every_handle_stops_the_node() {
 #[tokio::test]
 async fn deleted_identity_of_a_group_member_fails_start() {
     let (a, _ca, da) = spawn("a").await;
-    a.open_pairing().await.unwrap(); // creates the group: membership.pb exists
+    a.open_pairing().await.unwrap(); // creates the group: group.pb exists
     a.shutdown().await;
     std::fs::remove_file(da.path().join("identity.key")).unwrap();
     std::fs::remove_file(da.path().join("identity.crt")).unwrap();
@@ -1215,7 +1514,7 @@ async fn disk_error_on_the_host_is_reported_as_internal_not_wrong_code() {
     let (b, _cb, _db) = spawn("b").await;
     let code = a.open_pairing().await.unwrap();
     // The host can no longer save its log: a directory now sits where it goes.
-    let log = da.path().join("membership.pb");
+    let log = da.path().join("group.pb");
     std::fs::remove_file(&log).unwrap();
     std::fs::create_dir(&log).unwrap();
     let r = b.join(a.local_addr(), code.as_str()).await;
@@ -1412,7 +1711,7 @@ async fn legacy_peer_gets_text_only_offers() {
     let (mut send, _recv) = conn.open_bi().await.unwrap();
     let hello = Envelope {
         body: Some(Body::Hello(Hello {
-            proto_major: 1,
+            proto_major: hyphen_proto::PROTO_MAJOR,
             proto_minor: 1,
             device_name: "c".into(),
             clock: 0,
@@ -2218,7 +2517,7 @@ async fn raw_member_with(
     let (mut send, _recv) = conn.open_bi().await.unwrap();
     let hello = Envelope {
         body: Some(Body::Hello(Hello {
-            proto_major: 1,
+            proto_major: hyphen_proto::PROTO_MAJOR,
             proto_minor: minor,
             device_name: "c".into(),
             clock,
@@ -3437,7 +3736,7 @@ async fn a_member_cannot_pile_up_connections() {
     let c_id = identity.device_id();
     let hello = Envelope {
         body: Some(Body::Hello(Hello {
-            proto_major: 1,
+            proto_major: hyphen_proto::PROTO_MAJOR,
             proto_minor: 1,
             device_name: "c".into(),
             clock: 0,
@@ -3578,7 +3877,7 @@ async fn a_standby_expires_from_when_it_last_became_one() {
     a.set_standby_timeout(timeout).await;
     let hello = Envelope {
         body: Some(Body::Hello(Hello {
-            proto_major: 1,
+            proto_major: hyphen_proto::PROTO_MAJOR,
             proto_minor: 1,
             device_name: "c".into(),
             clock: 0,

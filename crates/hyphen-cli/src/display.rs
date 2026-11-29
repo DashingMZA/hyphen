@@ -48,6 +48,21 @@ pub const INVALID_CONFIG: &str = "Attention : config.toml est illisible ou mal f
      fichier ne sera pas modifié et le partage démarre en pause. Corrigez-le ou supprimez-le, \
      puis tapez `resume` : le fichier est alors relu et ses réglages appliqués.";
 
+/// Shown at start while a Hyphen 0.1.x group is set aside and no group exists.
+pub const OLD_GROUP_NOTICE: &str = "Hyphen 0.2.0 utilise un nouveau format de groupe, \
+     incompatible avec les versions 0.1. Votre ancien groupe n'est plus utilisé sur cette \
+     machine. Mettez à jour Hyphen sur toutes vos machines, puis créez un nouveau groupe sur \
+     l'une d'elles et ajoutez-y les autres (`add`, puis `join` sur chacune).";
+
+/// A Hyphen 0.1.x machine tried to pair while the code was open.
+pub const OUTDATED_PAIRING_ATTEMPT: &str = "Une machine utilisant une version antérieure de \
+     Hyphen (0.1) a tenté de rejoindre le groupe. Mettez-la à jour en 0.2.0, puis recommencez \
+     l'appairage.";
+
+/// `join` reached a machine that runs Hyphen 0.1.x.
+pub const OUTDATED_PEER: &str = "L'autre machine utilise une version antérieure de Hyphen \
+     (0.1). Mettez-la à jour en 0.2.0, puis recommencez l'appairage.";
+
 /// Text shown by `reset-identity` before asking for confirmation.
 pub const RESET_WARNING: &str = "\
 Attention : cette machine va quitter son groupe et recevoir une nouvelle identité.
@@ -133,6 +148,7 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
             format!("Collage impossible : {}", paste_reason(*failure))
         }
         NodeEvent::ReceptionFailed { image, failure } => reception_failed(*image, *failure),
+        NodeEvent::OutdatedPairingAttempt => OUTDATED_PAIRING_ATTEMPT.to_string(),
     }
 }
 
@@ -215,6 +231,7 @@ pub fn describe_error(error: &NodeError) -> String {
                  un nouveau code."
                     .to_string()
             }
+            PairError::OutdatedPeer => OUTDATED_PEER.to_string(),
         },
         NodeError::Transport(e) => format!("Erreur réseau : {e}"),
         // Already a complete French message.
@@ -420,13 +437,32 @@ mod tests {
     }
 
     #[test]
+    fn hyphen_0_1_machines_and_groups_are_named() {
+        assert_eq!(
+            describe_error(&NodeError::Pair(PairError::OutdatedPeer)),
+            "L'autre machine utilise une version antérieure de Hyphen (0.1). Mettez-la à jour \
+             en 0.2.0, puis recommencez l'appairage."
+        );
+        assert_eq!(
+            describe_event(&NodeEvent::OutdatedPairingAttempt, |_| String::new()),
+            "Une machine utilisant une version antérieure de Hyphen (0.1) a tenté de rejoindre \
+             le groupe. Mettez-la à jour en 0.2.0, puis recommencez l'appairage."
+        );
+        assert!(OLD_GROUP_NOTICE.starts_with(
+            "Hyphen 0.2.0 utilise un nouveau format de groupe, incompatible avec les versions \
+             0.1. Votre ancien groupe n'est plus utilisé sur cette machine."
+        ));
+        assert!(OLD_GROUP_NOTICE.contains("`add`"));
+    }
+
+    #[test]
     fn unreadable_identity_is_explained_in_french() {
         let e = NodeError::Io(std::io::Error::other(
             hyphen_core::identity::UnreadableIdentity,
         ));
         let text = describe_error(&e);
         assert!(text.starts_with("identité illisible"), "{text}");
-        assert!(text.contains("membership.pb"), "{text}");
+        assert!(text.contains("group.pb"), "{text}");
     }
 
     #[test]

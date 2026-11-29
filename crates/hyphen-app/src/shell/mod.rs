@@ -277,6 +277,10 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
                 if matches!(event, NodeEvent::MemberJoined { .. }) {
                     tray::notify_window(&app);
                 }
+                // The « Ajouter une machine » page shows it too.
+                if event == NodeEvent::OutdatedPairingAttempt {
+                    tray::notify_window_outdated_pairing(&app);
+                }
             }
             Err(RecvError::Lagged(missed)) => {
                 tracing::info!(missed, "node events missed (no notification for them)");

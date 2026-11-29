@@ -700,6 +700,7 @@ fn any_signed_entries() -> impl Strategy<Value = Vec<SignedEntry>> {
     let seeds = g.log.entries();
     let members = g.members.clone();
     let group_id = g.log.group_id().unwrap().to_vec();
+    let head = g.log.heads()[0].to_vec();
     let member_id = move || prop::sample::select(members.clone()).prop_map(|d| d.0.to_vec());
     let random = (
         prop::collection::vec(any::<u8>(), 0..128),
@@ -746,6 +747,7 @@ fn any_signed_entries() -> impl Strategy<Value = Vec<SignedEntry>> {
                         subject,
                         keeps: vec![],
                     })),
+                    parents: vec![head.clone()],
                 }
                 .encode_to_vec(),
                 signer,

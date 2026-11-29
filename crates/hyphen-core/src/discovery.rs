@@ -20,8 +20,10 @@ pub const SERVICE_TYPE: &str = "_hyphen._udp.local.";
 
 /// Longest DNS label, in bytes (RFC 1035).
 const MAX_LABEL: usize = 63;
-/// Protocol version advertised in the TXT record and the only one accepted.
-const TXT_VERSION: &str = "1";
+/// Protocol version advertised in the TXT record and the only one accepted: Hyphen
+/// 0.2.0 advertises "2" (0.1.x advertised "1" and accepts only "1", so neither
+/// version dials the other).
+const TXT_VERSION: &str = "2";
 /// Upper bound on remembered announcements, so a hostile LAN cannot grow the table forever.
 const MAX_PEERS: usize = 256;
 /// Addresses kept per device.
@@ -121,10 +123,9 @@ fn apply_resolved(
     port: u16,
     ipv4s: &[Ipv4Addr],
 ) -> Option<DiscoveredPeer> {
-    // An absent "v" is tolerated; anything but "1" (including no value) is not.
-    match version {
-        None | Some(Some(b"1")) => {}
-        Some(_) => return None,
+    // Only "2": an absent "v", "1" (Hyphen 0.1.x) or any other value is skipped.
+    if version != Some(Some(TXT_VERSION.as_bytes())) {
+        return None;
     }
     if port == 0 {
         return None;
@@ -538,7 +539,7 @@ mod tests {
         SocketAddr::new(IpAddr::V4(ip(last)), port)
     }
 
-    /// Resolves `fullname` claiming `id`, with TXT v=1 and the given IPv4s.
+    /// Resolves `fullname` claiming `id`, with TXT v=2 and the given IPv4s.
     fn resolve(
         t: &mut PeerTable,
         fullname: &str,
@@ -550,7 +551,7 @@ mod tests {
             t,
             &ME,
             fullname,
-            Some(Some(b"1")),
+            Some(Some(b"2")),
             Some(&id.to_hex()),
             "pc",
             port,
@@ -568,16 +569,22 @@ mod tests {
     }
 
     #[test]
-    fn version_other_than_1_is_skipped_but_absent_is_accepted() {
+    fn only_version_2_announcements_are_used() {
         let mut t = PeerTable::default();
         let hex = PEER.to_hex();
         let mut go = |v: Option<Option<&[u8]>>| {
             apply_resolved(&mut t, &ME, "a._x", v, Some(&hex), "pc", 1, &[ip(1)])
         };
-        assert!(go(Some(Some(b"2"))).is_none());
+        assert!(go(Some(Some(b"1"))).is_none(), "Hyphen 0.1.x");
+        assert!(go(None).is_none(), "absent");
+        assert!(go(Some(Some(b"3"))).is_none());
         assert!(go(Some(None)).is_none(), "present without a value");
         assert!(go(Some(Some(b"\xff\xfe"))).is_none());
-        assert!(go(None).is_some());
+        assert!(go(Some(Some(b"2"))).is_some());
+        assert_eq!(
+            txt_properties(&PEER),
+            vec![("id", PEER.to_hex()), ("v", "2".to_string())]
+        );
     }
 
     #[test]
@@ -598,7 +605,8 @@ mod tests {
         let p = resolve(&mut t, "a._x", &PEER, 47600, &[Ipv4Addr::LOCALHOST, ll]).unwrap();
         assert_eq!(p.addrs, vec![SocketAddr::new(IpAddr::V4(ll), 47600)]);
         // Bad id.
-        let r = apply_resolved(&mut t, &ME, "b._x", None, Some("zz"), "pc", 1, &[ip(1)]);
+        let v2: Option<Option<&[u8]>> = Some(Some(b"2"));
+        let r = apply_resolved(&mut t, &ME, "b._x", v2, Some("zz"), "pc", 1, &[ip(1)]);
         assert!(r.is_none());
     }
 
@@ -710,7 +718,16 @@ mod tests {
         let mut t = PeerTable::default();
         let hex = PEER.to_hex();
         for (full, name) in [("a._x", "old"), ("b._x", "new")] {
-            apply_resolved(&mut t, &ME, full, None, Some(&hex), name, 1, &[ip(1)]);
+            apply_resolved(
+                &mut t,
+                &ME,
+                full,
+                Some(Some(b"2")),
+                Some(&hex),
+                name,
+                1,
+                &[ip(1)],
+            );
         }
         assert_eq!(t.snapshot()[0].name, "new");
     }

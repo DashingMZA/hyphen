@@ -3,6 +3,16 @@
 //!
 //! `accept` performs no membership check: deciding whether a peer is allowed is the
 //! caller's job.
+//!
+//! ALPNs (Hyphen 0.2.0): `hyphen/2` (sync) and `hyphen-pair/2` (pairing). Hyphen
+//! 0.1.x spoke `hyphen/1` and `hyphen-pair/1`: a 0.1.x machine therefore fails at the
+//! TLS handshake (no common ALPN) and never presents a log or pairs. The one
+//! exception is `hyphen-pair/1`, which the server still lists, last, and a joiner
+//! still offers, last, only to recognise an old machine and tell the user: such a
+//! connection is closed at once on both sides, nothing is sent or read on it
+//! ([`Alpn::PairV1`]). `hyphen/1` is never listed. The server picks the first of its
+//! own protocols that the client offers, so two 0.2.0 machines always negotiate
+//! the `/2` protocols.
 
 use std::fmt;
 use std::io;
@@ -19,21 +29,29 @@ use tokio::sync::{mpsc, Mutex};
 use crate::identity::{device_id_from_cert, DeviceId, Identity};
 use crate::tls;
 
-pub const ALPN_SYNC: &[u8] = b"hyphen/1";
-pub const ALPN_PAIR: &[u8] = b"hyphen-pair/1";
+pub const ALPN_SYNC: &[u8] = b"hyphen/2";
+pub const ALPN_PAIR: &[u8] = b"hyphen-pair/2";
+/// Pairing ALPN of Hyphen 0.1.x: recognised only to tell the user, never spoken.
+pub const ALPN_PAIR_V1: &[u8] = b"hyphen-pair/1";
+
+/// Server ALPN list, in order of preference (never `hyphen/1`).
+const SERVER_ALPNS: &[&[u8]] = &[ALPN_SYNC, ALPN_PAIR, ALPN_PAIR_V1];
 
 /// Application protocol negotiated on a connection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Alpn {
     Sync,
     Pair,
+    /// `hyphen-pair/1`: a Hyphen 0.1.x machine. Closed at once, nothing exchanged.
+    PairV1,
 }
 
 impl Alpn {
-    fn as_bytes(self) -> &'static [u8] {
+    pub fn as_bytes(self) -> &'static [u8] {
         match self {
             Alpn::Sync => ALPN_SYNC,
             Alpn::Pair => ALPN_PAIR,
+            Alpn::PairV1 => ALPN_PAIR_V1,
         }
     }
 
@@ -41,9 +59,27 @@ impl Alpn {
         match b {
             ALPN_SYNC => Some(Alpn::Sync),
             ALPN_PAIR => Some(Alpn::Pair),
+            ALPN_PAIR_V1 => Some(Alpn::PairV1),
             _ => None,
         }
     }
+
+    /// What a client connecting for `self` offers: a joiner also offers
+    /// `hyphen-pair/1`, last, to recognise a 0.1.x host; sync offers `hyphen/2` only.
+    fn client_offer(self) -> &'static [&'static [u8]] {
+        match self {
+            Alpn::Sync => &[ALPN_SYNC],
+            Alpn::Pair => &[ALPN_PAIR, ALPN_PAIR_V1],
+            Alpn::PairV1 => &[ALPN_PAIR_V1],
+        }
+    }
+}
+
+/// The application protocol negotiated on `conn` (`None` if it is not ours).
+pub fn negotiated_alpn(conn: &quinn::Connection) -> Option<Alpn> {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<HandshakeData>().ok())
+        .and_then(|d| d.protocol.as_deref().and_then(Alpn::from_bytes))
 }
 
 /// Application close codes.
@@ -116,6 +152,20 @@ pub struct Transport {
     endpoint: quinn::Endpoint,
     key: Arc<CertifiedKey>,
     incoming: Mutex<mpsc::Receiver<Incoming>>,
+    /// ALPNs negotiated so far, both directions (tests).
+    #[cfg(feature = "test-util")]
+    negotiated: Negotiated,
+}
+
+#[cfg(feature = "test-util")]
+type Negotiated = Arc<std::sync::Mutex<Vec<&'static [u8]>>>;
+
+#[cfg(feature = "test-util")]
+fn record(negotiated: &Negotiated, alpn: Alpn) {
+    negotiated
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(alpn.as_bytes());
 }
 
 fn transport_config() -> Arc<quinn::TransportConfig> {
@@ -142,7 +192,7 @@ impl Transport {
     pub fn bind(identity: &Identity, addr: SocketAddr) -> Result<Self, TransportError> {
         let key = tls::certified_key(identity.cert_der(), &identity.private_key_pkcs8())
             .map_err(tls_error)?;
-        let crypto = tls::server_config(key.clone(), &[ALPN_SYNC, ALPN_PAIR]).map_err(tls_error)?;
+        let crypto = tls::server_config(key.clone(), SERVER_ALPNS).map_err(tls_error)?;
         let crypto = QuicServerConfig::try_from(crypto)
             .map_err(|e| TransportError::Bind(io::Error::other(e)))?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -150,12 +200,31 @@ impl Transport {
         let endpoint = quinn::Endpoint::server(server, addr).map_err(TransportError::Bind)?;
 
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
-        tokio::spawn(accept_loop(endpoint.clone(), tx));
+        #[cfg(feature = "test-util")]
+        let negotiated = Negotiated::default();
+        tokio::spawn(accept_loop(
+            endpoint.clone(),
+            tx,
+            #[cfg(feature = "test-util")]
+            negotiated.clone(),
+        ));
         Ok(Self {
             endpoint,
             key,
             incoming: Mutex::new(rx),
+            #[cfg(feature = "test-util")]
+            negotiated,
         })
+    }
+
+    /// Test helper: the ALPN of every connection negotiated so far, accepted or
+    /// dialed, in order.
+    #[cfg(feature = "test-util")]
+    pub fn negotiated_alpns(&self) -> Vec<&'static [u8]> {
+        self.negotiated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -172,14 +241,18 @@ impl Transport {
 
     /// Connects to `addr`. If `expected` is given, the handshake fails with
     /// [`TransportError::UnexpectedPeer`] unless the server is that device.
+    ///
+    /// For [`Alpn::Pair`] the client also offers `hyphen-pair/1`, last: the caller
+    /// checks [`negotiated_alpn`] and treats [`Alpn::PairV1`] as a 0.1.x host.
     pub async fn connect(
         &self,
         addr: SocketAddr,
         alpn: Alpn,
         expected: Option<DeviceId>,
     ) -> Result<(quinn::Connection, DeviceId), TransportError> {
-        let (crypto, mismatch) = tls::client_config(self.key.clone(), alpn.as_bytes(), expected)
-            .map_err(|e| TransportError::Connect(e.to_string()))?;
+        let (crypto, mismatch) =
+            tls::client_config(self.key.clone(), alpn.client_offer(), expected)
+                .map_err(|e| TransportError::Connect(e.to_string()))?;
         let crypto = QuicClientConfig::try_from(crypto)
             .map_err(|e| TransportError::Connect(e.to_string()))?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -201,6 +274,10 @@ impl Transport {
             // Unreachable with a correct verifier; kept as a second line of defense.
             conn.close(0u32.into(), b"");
             return Err(TransportError::UnexpectedPeer);
+        }
+        #[cfg(feature = "test-util")]
+        if let Some(alpn) = negotiated_alpn(&conn) {
+            record(&self.negotiated, alpn);
         }
         Ok((conn, peer))
     }
@@ -224,14 +301,22 @@ impl Drop for Transport {
     }
 }
 
-async fn accept_loop(endpoint: quinn::Endpoint, tx: mpsc::Sender<Incoming>) {
+async fn accept_loop(
+    endpoint: quinn::Endpoint,
+    tx: mpsc::Sender<Incoming>,
+    #[cfg(feature = "test-util")] negotiated: Negotiated,
+) {
     while let Some(incoming) = endpoint.accept().await {
         let tx = tx.clone();
+        #[cfg(feature = "test-util")]
+        let negotiated = negotiated.clone();
         // Each handshake runs on its own task so a slow peer does not block others.
         tokio::spawn(async move {
             let remote = incoming.remote_address();
             match handshake(incoming).await {
                 Ok(inc) => {
+                    #[cfg(feature = "test-util")]
+                    record(&negotiated, inc.alpn);
                     tracing::debug!(%remote, peer = %inc.peer.short(), alpn = ?inc.alpn, "incoming connection");
                     // Never wait for room: a slow consumer must not pin an unbounded
                     // number of handshaked connections in these tasks.
@@ -256,11 +341,7 @@ async fn handshake(incoming: quinn::Incoming) -> Result<Incoming, TransportError
     let conn = incoming
         .await
         .map_err(|e| TransportError::Connect(e.to_string()))?;
-    let alpn = conn
-        .handshake_data()
-        .and_then(|d| d.downcast::<HandshakeData>().ok())
-        .and_then(|d| d.protocol.as_deref().and_then(Alpn::from_bytes));
-    let Some(alpn) = alpn else {
+    let Some(alpn) = negotiated_alpn(&conn) else {
         conn.close(0u32.into(), b"");
         return Err(TransportError::Connect("no supported ALPN".into()));
     };
@@ -269,6 +350,36 @@ async fn handshake(incoming: quinn::Incoming) -> Result<Incoming, TransportError
         return Err(TransportError::NoPeerCertificate);
     };
     Ok(Incoming { conn, peer, alpn })
+}
+
+/// Test helpers: raw TLS configurations built on this crate's verifiers, so that
+/// tests can play another version's client or server (any ALPN list).
+#[cfg(feature = "test-util")]
+pub mod raw {
+    use super::*;
+
+    /// Client configuration presenting `identity` and offering `alpns`.
+    pub fn client_config(identity: &Identity, alpns: &[&[u8]]) -> QuicClientConfig {
+        let key = tls::certified_key(identity.cert_der(), &identity.private_key_pkcs8())
+            .expect("identity key and certificate match");
+        let (crypto, _) = tls::client_config(key, alpns, None).expect("TLS 1.3 client config");
+        QuicClientConfig::try_from(crypto).expect("QUIC-capable client config")
+    }
+
+    /// Server configuration presenting `identity` and accepting `alpns`.
+    pub fn server_config(identity: &Identity, alpns: &[&[u8]]) -> quinn::ServerConfig {
+        let key = tls::certified_key(identity.cert_der(), &identity.private_key_pkcs8())
+            .expect("identity key and certificate match");
+        let crypto = tls::server_config(key, alpns).expect("TLS 1.3 server config");
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(crypto).expect("QUIC-capable server config"),
+        ));
+        server.transport_config(transport_config());
+        server
+    }
+
+    /// The TLS server name every Hyphen client uses.
+    pub const SERVER_NAME: &str = super::SERVER_NAME;
 }
 
 /// Device id from the certificate the peer presented (already checked by the verifier).
@@ -326,6 +437,32 @@ mod tests {
         assert_eq!(peer, ib.device_id());
         assert_eq!(inc.peer, ia.device_id());
         assert_eq!(inc.alpn, Alpn::Pair);
+    }
+
+    #[tokio::test]
+    async fn v2_alpns_are_preferred_and_hyphen_1_is_never_spoken() {
+        assert_eq!(
+            SERVER_ALPNS,
+            [&b"hyphen/2"[..], b"hyphen-pair/2", b"hyphen-pair/1"]
+        );
+        assert_eq!(Alpn::Sync.client_offer(), [&b"hyphen/2"[..]]);
+        assert_eq!(
+            Alpn::Pair.client_offer(),
+            [&b"hyphen-pair/2"[..], b"hyphen-pair/1"]
+        );
+        // A 0.2.0 joiner offering both gets hyphen-pair/2 from a 0.2.0 server.
+        let (ta, _ia, tb, _ib) = pair().await;
+        let addr = tb.local_addr();
+        let accept = tokio::spawn(async move { (tb.accept().await.unwrap(), tb) });
+        let (conn, _) = ta.connect(addr, Alpn::Pair, None).await.unwrap();
+        assert_eq!(negotiated_alpn(&conn), Some(Alpn::Pair));
+        let (inc, tb) = accept.await.unwrap();
+        assert_eq!(inc.alpn, Alpn::Pair);
+        // A 0.1.x sync client (hyphen/1 only) fails the handshake.
+        let mut old = crate::tls::tests::raw_client_config(Some(ta.key.clone()));
+        old.alpn_protocols = vec![b"hyphen/1".to_vec()];
+        assert!(raw_client_is_refused(addr, old).await);
+        drop(tb);
     }
 
     #[tokio::test]

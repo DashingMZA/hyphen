@@ -34,6 +34,18 @@ This first version is deliberately limited:
 
 Clipboard content never appears in the logs. Copies made from known password managers (KeePass, KeePassXC, 1Password, Bitwarden; the list can be edited in the settings or in `config.toml`) are not shared.
 
+## Upgrading from 0.1.x
+
+Hyphen 0.2.0 uses a new group format and cannot talk to 0.1.0 or 0.1.1: a 0.1.x machine can neither connect to a 0.2.0 machine nor pair with it (both sides say that the other machine runs an older version).
+
+After the update, each machine leaves its old group: the old group file is kept aside in the data folder (`membership-0.1.pb.old`, never read again) and a notification and a banner say so. To share the clipboard again:
+
+1. update Hyphen on every machine of the group;
+2. on one of them, create a new group by adding a machine (**Ajouter une machine** ("Add a machine"), or `add`);
+3. on each of the others, join it (**Rejoindre un groupe** ("Join a group"), or `join`).
+
+Machine identities are kept: there is no need to reset them. The set-aside file is deleted once the machine belongs to a new group.
+
 ## Building
 
 You need the stable Rust toolchain (MSVC target):

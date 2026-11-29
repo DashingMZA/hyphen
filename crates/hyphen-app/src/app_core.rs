@@ -190,6 +190,13 @@ impl AppCore {
             .then_some(CONFIG_PAUSED)
     }
 
+    /// A Hyphen 0.1.x group was set aside on this machine and no group exists yet:
+    /// the start-up notification ([`crate::messages::OLD_GROUP_NOTICE`]) and the
+    /// window's banner are shown while it is true.
+    pub async fn old_group_closed(&self) -> bool {
+        self.shared.node.old_group_closed().await
+    }
+
     pub async fn settings(&self, updates_locked: bool) -> SettingsView {
         let config = self.shared.node.config().await;
         settings_view(&config, self.in_group().await, updates_locked)

@@ -219,7 +219,7 @@ impl fmt::Display for UnreadableIdentity {
             "identité illisible : la clé de cette machine ne peut pas être lue (autre compte \
              Windows, ou fichiers copiés depuis un autre PC ?). Elle n'a pas été remplacée, car \
              cette machine appartient à un groupe. Pour repartir de zéro, supprimez \
-             `membership.pb` dans le dossier des données puis relancez hyphen : une nouvelle \
+             `group.pb` dans le dossier des données puis relancez hyphen : une nouvelle \
              identité sera créée et la machine devra être appairée de nouveau.",
         )
     }

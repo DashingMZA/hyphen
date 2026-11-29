@@ -52,6 +52,24 @@ pub const NEARBY_GONE: &str = "Cette machine n'est plus visible sur le réseau :
 /// The window sent arguments that could not be read.
 pub const BAD_REQUEST: &str = "Demande invalide : rouvrez la fenêtre et réessayez.";
 
+/// Notification at the first start of 0.2.0 on a machine of a 0.1.x group (once
+/// per run, while that old group is set aside and no new group exists).
+pub const OLD_GROUP_NOTICE: &str = "Hyphen 0.2.0 utilise un nouveau format de groupe, \
+     incompatible avec les versions 0.1. Votre ancien groupe n'est plus utilisé sur cette \
+     machine. Mettez à jour Hyphen sur toutes vos machines, puis créez un nouveau groupe sur \
+     l'une d'elles et ajoutez-y les autres (Ajouter une machine).";
+/// Banner of the window while the old group is set aside and no new group exists
+/// (the window holds its own copy, `ui/app.js`).
+pub const OLD_GROUP_BANNER: &str = "Ancien groupe (Hyphen 0.1) fermé : mettez à jour chaque \
+     machine, puis créez un nouveau groupe ou rejoignez-en un.";
+/// A Hyphen 0.1.x machine tried to pair while the code was shown.
+pub const OUTDATED_PAIRING_ATTEMPT: &str = "Une machine utilisant une version antérieure de \
+     Hyphen (0.1) a tenté de rejoindre le groupe. Mettez-la à jour en 0.2.0, puis recommencez \
+     l'appairage.";
+/// Joining a machine that runs Hyphen 0.1.x.
+pub const OUTDATED_PEER: &str = "L'autre machine utilise une version antérieure de Hyphen \
+     (0.1). Mettez-la à jour en 0.2.0, puis recommencez l'appairage.";
+
 /// The per-user Run value could not be reconciled with the setting (the error
 /// itself goes to the logs, by kind only).
 pub const AUTOSTART_NOT_CHANGED: &str = "Démarrage automatique non modifié.";
@@ -109,6 +127,7 @@ pub fn describe_error(error: &NodeError) -> String {
                 "Appairage échoué : erreur interne sur l'autre machine (le code était correct). \
                  {NEW_CODE}"
             ),
+            PairError::OutdatedPeer => OUTDATED_PEER.to_string(),
         },
         NodeError::Transport(e) => match e {
             TransportError::TimedOut => "Aucune réponse de l'autre machine : vérifiez la règle \
@@ -275,6 +294,7 @@ pub fn toast_for(
             named(id)
         ),
         NodeEvent::Received { from } => format!("Contenu reçu de {}.", named(from)),
+        NodeEvent::OutdatedPairingAttempt => OUTDATED_PAIRING_ATTEMPT.to_string(),
         NodeEvent::PeerConnected(_)
         | NodeEvent::PeerDisconnected(_)
         | NodeEvent::Skipped(SkipReason::RateLimited(_))
@@ -376,6 +396,37 @@ mod tests {
         for e in &all {
             assert!(!describe_error(e).contains('`'), "{e:?}");
         }
+    }
+
+    #[test]
+    fn texts_of_the_break_with_0_1() {
+        assert_eq!(
+            OLD_GROUP_NOTICE,
+            "Hyphen 0.2.0 utilise un nouveau format de groupe, incompatible avec les versions \
+             0.1. Votre ancien groupe n'est plus utilisé sur cette machine. Mettez à jour \
+             Hyphen sur toutes vos machines, puis créez un nouveau groupe sur l'une d'elles et \
+             ajoutez-y les autres (Ajouter une machine)."
+        );
+        assert_eq!(
+            OLD_GROUP_BANNER,
+            "Ancien groupe (Hyphen 0.1) fermé : mettez à jour chaque machine, puis créez un \
+             nouveau groupe ou rejoignez-en un."
+        );
+        let attempt = "Une machine utilisant une version antérieure de Hyphen (0.1) a tenté de \
+                       rejoindre le groupe. Mettez-la à jour en 0.2.0, puis recommencez \
+                       l'appairage.";
+        assert_eq!(OUTDATED_PAIRING_ATTEMPT, attempt);
+        assert_eq!(
+            body(NodeEvent::OutdatedPairingAttempt).as_deref(),
+            Some(attempt)
+        );
+        let peer = "L'autre machine utilise une version antérieure de Hyphen (0.1). Mettez-la à \
+                    jour en 0.2.0, puis recommencez l'appairage.";
+        assert_eq!(OUTDATED_PEER, peer);
+        assert_eq!(
+            describe_error(&NodeError::Pair(PairError::OutdatedPeer)),
+            peer
+        );
     }
 
     fn id(n: u8) -> DeviceId {

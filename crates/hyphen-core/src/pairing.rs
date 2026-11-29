@@ -1,13 +1,13 @@
 //! Pairing of a new machine with a group member, by a 6-digit code (SPAKE2).
 //!
-//! Protocol, on one bidirectional stream of a `hyphen-pair/1` connection (new machine
+//! Protocol, on one bidirectional stream of a `hyphen-pair/2` connection (new machine
 //! N is SPAKE2 side A, member M side B; identities are the 32-byte device ids taken
 //! from the TLS certificates, which binds the session key to both certificates):
 //!
 //! 1. N → M: `PairStart { spake, device_name }`
 //! 2. M → N: `PairReply { spake }`
-//! 3. N → M: `PairConfirm { confirm = HMAC-SHA256(K, "hyphen-pair/1 confirm A") }`
-//! 4. M → N: `PairResult { ok, confirm = HMAC-SHA256(K, "hyphen-pair/1 confirm B"), entries }`
+//! 3. N → M: `PairConfirm { confirm = HMAC-SHA256(K, "hyphen-pair/2 confirm A") }`
+//! 4. M → N: `PairResult { ok, confirm = HMAC-SHA256(K, "hyphen-pair/2 confirm B"), entries }`
 //!    (a refusal is `ok: false` with a `reason`: wrong code, revoked, group full,
 //!    window closed or expired, too many attempts, internal error on the member)
 //!
@@ -46,8 +46,8 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// hold a pairing open forever.
 pub const PAIR_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
-const CONFIRM_A: &[u8] = b"hyphen-pair/1 confirm A";
-const CONFIRM_B: &[u8] = b"hyphen-pair/1 confirm B";
+const CONFIRM_A: &[u8] = b"hyphen-pair/2 confirm A";
+const CONFIRM_B: &[u8] = b"hyphen-pair/2 confirm B";
 const CODE_LEN: usize = 6;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -140,6 +140,8 @@ pub enum PairError {
     /// The member accepted the code but failed on its side (e.g. cannot save its
     /// log): not a wrong code.
     Internal,
+    /// The host negotiated `hyphen-pair/1`: it runs Hyphen 0.1.x. Nothing was sent.
+    OutdatedPeer,
 }
 
 impl fmt::Display for PairError {
@@ -153,6 +155,7 @@ impl fmt::Display for PairError {
             PairError::Revoked => "this machine was revoked from the group",
             PairError::GroupFull => "the group is full",
             PairError::Internal => "internal error on the host machine",
+            PairError::OutdatedPeer => "the other machine runs Hyphen 0.1",
         })
     }
 }
@@ -175,7 +178,9 @@ pub fn reason_of(e: PairError) -> u32 {
         PairError::Expired => REASON_WINDOW_CLOSED,
         PairError::TooManyAttempts => REASON_TOO_MANY_ATTEMPTS,
         PairError::Internal => REASON_INTERNAL,
-        PairError::WrongCode | PairError::Protocol | PairError::Io => REASON_GENERIC,
+        PairError::WrongCode | PairError::Protocol | PairError::Io | PairError::OutdatedPeer => {
+            REASON_GENERIC
+        }
     }
 }
 
@@ -720,6 +725,17 @@ mod tests {
         assert_eq!(reason_of(PairError::Io), REASON_GENERIC);
         assert_eq!(error_of_reason(999), PairError::WrongCode);
         assert_eq!(reason_of(PairError::Internal), 5);
+    }
+
+    #[test]
+    fn confirmations_use_the_v2_labels() {
+        assert_eq!(CONFIRM_A, b"hyphen-pair/2 confirm A");
+        assert_eq!(CONFIRM_B, b"hyphen-pair/2 confirm B");
+        // The tags are keyed with these exact labels.
+        let key = [7u8; 32];
+        let tag = confirm_tag(&key, CONFIRM_A);
+        assert!(verify_confirm(&key, b"hyphen-pair/2 confirm A", &tag));
+        assert!(!verify_confirm(&key, b"hyphen-pair/1 confirm A", &tag));
     }
 
     #[tokio::test]

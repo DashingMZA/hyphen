@@ -34,6 +34,9 @@ pub const STATE_EVENT: &str = "hyphen://etat";
 /// a save never writes back the defaults it showed.
 pub const SETTINGS_EVENT: &str = "hyphen://reglages";
 
+/// Event sent to the settings window when a Hyphen 0.1.x machine tried to pair.
+pub const OUTDATED_PAIRING_EVENT: &str = "hyphen://ancienne-version";
+
 /// What the tray currently shows.
 #[derive(PartialEq)]
 struct Shown {
@@ -227,4 +230,14 @@ fn show_notice(app: &AppHandle, body: &str) {
 /// Tells the settings window, if open, to reload its state.
 pub fn notify_window(app: &AppHandle) {
     let _ = app.emit_to(WINDOW_LABEL, STATE_EVENT, ());
+}
+
+/// Tells the settings window, if open, that a Hyphen 0.1.x machine tried to pair
+/// (payload: the French text, shown on the « Ajouter une machine » page).
+pub fn notify_window_outdated_pairing(app: &AppHandle) {
+    let _ = app.emit_to(
+        WINDOW_LABEL,
+        OUTDATED_PAIRING_EVENT,
+        crate::messages::OUTDATED_PAIRING_ATTEMPT,
+    );
 }

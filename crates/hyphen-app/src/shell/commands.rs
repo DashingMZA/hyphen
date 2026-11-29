@@ -27,6 +27,7 @@ pub const COMMANDS: &[&str] = &[
     "join",
     "leave_group",
     "reset_identity",
+    "old_group_closed",
     "app_info",
 ];
 
@@ -206,6 +207,13 @@ pub async fn reset_identity(app: AppHandle, core: State<'_, AppCore>) -> Result<
     Ok(())
 }
 
+/// A Hyphen 0.1.x group was set aside and no group exists yet: the window shows its
+/// banner.
+#[tauri::command]
+pub async fn old_group_closed(core: State<'_, AppCore>) -> Result<bool, String> {
+    Ok(core.old_group_closed().await)
+}
+
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
@@ -234,6 +242,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         join,
         leave_group,
         reset_identity,
+        old_group_closed,
         app_info,
     ]
 }

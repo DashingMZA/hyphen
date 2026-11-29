@@ -12,7 +12,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use crate::app_core::AppCore;
 use crate::deskflow;
-use crate::messages::{toast_for, ReceivedLimiter, Toast, ToastBudget, TITLE};
+use crate::messages::{toast_for, ReceivedLimiter, Toast, ToastBudget, OLD_GROUP_NOTICE, TITLE};
 
 /// Bound on the per-run sets and caches below (the group has 10 machines).
 const MAX_TRACKED: usize = 256;
@@ -86,6 +86,7 @@ fn kind(event: &NodeEvent) -> &'static str {
         NodeEvent::IncompatiblePeer(_) => "incompatible_peer",
         NodeEvent::TransferFailed(_) => "transfer_failed",
         NodeEvent::ReceptionFailed { .. } => "reception_failed",
+        NodeEvent::OutdatedPairingAttempt => "outdated_pairing_attempt",
     }
 }
 
@@ -156,12 +157,20 @@ pub async fn notify(
 }
 
 /// Once at start: says why sharing is paused when `config.toml` was unreadable
-/// (the tray shows the paused state and « Reprendre »). A failure is logged.
+/// (the tray shows the paused state and « Reprendre »), and that a 0.1.x group
+/// was set aside (once per run, while no new group exists). A failure is logged.
 pub async fn startup_notice(app: AppHandle, core: AppCore) {
-    let Some(body) = core.startup_notice().await else {
-        return;
-    };
-    tracing::warn!("config.toml unreadable: sharing paused at start");
+    if let Some(body) = core.startup_notice().await {
+        tracing::warn!("config.toml unreadable: sharing paused at start");
+        show_start_notice(&app, body);
+    }
+    if core.old_group_closed().await {
+        tracing::info!("0.1.x group set aside: the user is told to create a new group");
+        show_start_notice(&app, OLD_GROUP_NOTICE);
+    }
+}
+
+fn show_start_notice(app: &AppHandle, body: &str) {
     let shown = app.notification().builder().title(TITLE).body(body).show();
     if let Err(e) = shown {
         tracing::warn!(error = %e, "cannot show the start-up notice");

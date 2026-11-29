@@ -7,7 +7,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- Hyphen 0.2.0 uses a new group format and cannot talk to 0.1.0 or 0.1.1, and 0.1.x installs
+  are offered this update automatically: update all machines of a group, then create a new
+  group and pair them again. Each machine sets its old group aside at its first start (machine
+  identities are kept) and says so; see "Upgrading from 0.1.x" in the README.
+
 ### Security
+
+- Group entries are signed under a new context, name the entries they build on (their
+  parents) and are identified by a hash of their content; the protocol version (2), the
+  network protocol names (`hyphen/2`, `hyphen-pair/2`) and the discovery announcement change
+  with them, so a 0.1.x machine fails at the connection and its entries never verify. A 0.1.x
+  machine trying to pair is recognised and named on both sides.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

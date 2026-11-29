@@ -21,12 +21,17 @@
     join: (target, code) => invoke("join", { target, code }),
     leaveGroup: () => invoke("leave_group"),
     resetIdentity: () => invoke("reset_identity"),
+    oldGroupClosed: () => invoke("old_group_closed"),
     appInfo: () => invoke("app_info"),
   };
   const EVENT_PAGE = "hyphen://page";
   const EVENT_ETAT = "hyphen://etat";
   // The settings in use were replaced (a resume read the repaired config.toml).
   const EVENT_REGLAGES = "hyphen://reglages";
+  // A Hyphen 0.1.x machine tried to pair (payload: the text to show).
+  const EVENT_ANCIENNE_VERSION = "hyphen://ancienne-version";
+  // Shown while a 0.1.x group is set aside and no new group exists.
+  const OLD_GROUP_BANNER = "Ancien groupe (Hyphen 0.1) fermé : mettez à jour chaque machine, puis créez un nouveau groupe ou rejoignez-en un.";
 
   const SECTIONS = ["reglages", "machines", "ajouter", "rejoindre", "a-propos"];
   const NEARBY_EVERY_MS = 3000;
@@ -376,6 +381,8 @@
     knownMembers = known;
     try {
       const p = await api.openPairing();
+      // A group may have just been created: the old group is forgotten.
+      refreshOldGroup();
       if (stale()) return;
       $("ajouter-code").textContent = p.code;
       pairingDeadline = Date.now() + p.expiresInSecs * 1000;
@@ -499,6 +506,7 @@
     banner("rejoindre-banniere", "Connexion en cours…", "info");
     try {
       await api.join(target, code);
+      refreshOldGroup();
       $("code").value = "";
       banner("rejoindre-banniere", "Cette machine a rejoint le groupe.", "ok");
     } catch (e) {
@@ -546,9 +554,26 @@
     if (settingsLoaded) banner("reglages-banniere", "Réglages relus depuis config.toml.", "info");
   }
 
+  /** The old-group banner, shown while the node says so (not announced again). */
+  async function refreshOldGroup() {
+    try {
+      const closed = await api.oldGroupClosed();
+      const box = $("ancien-groupe");
+      box.textContent = closed ? OLD_GROUP_BANNER : "";
+      box.hidden = !closed;
+    } catch (e) {
+      // Leave the banner as it is: the next state change asks again.
+    }
+  }
+
   function onEtat() {
+    refreshOldGroup();
     if (current === "machines") loadMembers();
     else if (current === "ajouter") checkNewMembers();
+  }
+
+  function onAncienneVersion(event) {
+    if (current === "ajouter") banner("ajouter-banniere", String(event.payload), "erreur");
   }
 
   function start() {
@@ -576,6 +601,8 @@
     }).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
     T.event.listen(EVENT_ETAT, onEtat).catch((e) => banner("machines-banniere", errorText(e), "erreur"));
     T.event.listen(EVENT_REGLAGES, onReglages).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
+    T.event.listen(EVENT_ANCIENNE_VERSION, onAncienneVersion).catch((e) => banner("ajouter-banniere", errorText(e), "erreur"));
+    refreshOldGroup();
     fromHash();
   }
 

@@ -93,6 +93,22 @@ async fn unreadable_config_starts_paused_with_a_notice() {
     assert_eq!(b.startup_notice().await, None);
 }
 
+/// A 0.1.x group file is set aside at start (never read) and reported until a new
+/// group exists; a fresh data folder reports nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_group_is_reported_until_a_new_group_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("membership.pb"), b"a 0.1.x log").unwrap();
+    let a = start("a", dir.path()).await;
+    assert!(a.old_group_closed().await);
+    assert!(!a.status().await.in_group);
+    a.open_pairing().await.unwrap();
+    assert!(!a.old_group_closed().await);
+    let fresh = tempfile::tempdir().unwrap();
+    let b = start("b", fresh.path()).await;
+    assert!(!b.old_group_closed().await);
+}
+
 /// A10 follow-up: resuming reads the repaired `config.toml` (the window must reload
 /// its settings); another port in it asks for the restart, as a settings save does.
 #[tokio::test(flavor = "multi_thread")]

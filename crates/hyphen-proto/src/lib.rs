@@ -11,7 +11,8 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/hyphen.v1.rs"));
 }
 
-pub const PROTO_MAJOR: u32 = 1;
+/// Major 2 is Hyphen 0.2.0 (new group format); it shares nothing with major 1 (0.1.x).
+pub const PROTO_MAJOR: u32 = 2;
 pub const PROTO_MINOR: u32 = 3;
 /// First minor version whose peers understand `Offer.html`, `rtf`, `png`.
 pub const RICH_FORMATS_MINOR: u32 = 2;
@@ -543,7 +544,7 @@ mod tests {
                 RICH_FORMATS_MINOR,
                 FILE_TRANSFER_MINOR
             ),
-            (1, 3, 2, 3)
+            (2, 3, 2, 3)
         );
     }
     #[test]
@@ -742,6 +743,13 @@ mod tests {
     fn version_rule() {
         assert!(versions_compatible(1, 1));
         assert!(!versions_compatible(1, 2));
+    }
+
+    #[test]
+    fn proto_major_is_2() {
+        assert_eq!(PROTO_MAJOR, 2);
+        assert_eq!(PROTO_MINOR, 3);
+        assert!(!versions_compatible(2, 1));
     }
 
     /// Property tests of the framing (plan 4, Task 11). No file is written and no

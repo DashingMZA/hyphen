@@ -1,13 +1,45 @@
 //! Signed, replicated log of group membership.
 //!
-//! The log is an unordered set of signed entries (`Genesis`, `Add`, `Revoke`).
-//! Every peer-supplied entry is validated (lengths, payload decoding, signature
-//! over `b"hyphen-entry/1" || payload`) before it is stored, and the derived state
-//! is a pure function of the stored set, so the result never depends on merge order.
+//! The log is a set of signed entries (`Genesis`, `Add`, `Revoke`, `Checkpoint`).
+//! Every peer-supplied entry is validated (lengths, payload decoding, parents,
+//! signature) before it is stored, and the derived state is a pure function of
+//! the stored set, so the result never depends on merge order.
+//!
+//! ## Format (Hyphen 0.2.0, file `group.pb`)
+//!
+//! - An entry is a `SignedEntry { payload, signer, signature }` whose signature is
+//!   Ed25519 over `b"hyphen-entry/2" || payload`. Hyphen 0.1.x signed over
+//!   `b"hyphen-entry/1" || payload`: the two contexts differ, so no 0.1.x entry
+//!   verifies here and no entry of ours verifies in 0.1.x, even when the same device
+//!   key signed both. This is the security boundary of the break with 0.1.x: an old
+//!   peer can never inject an entry, whatever else it does.
+//! - Its id is `blake3(b"hyphen-entry-id/2" || signer (32 bytes) || payload)`
+//!   ([`entry_id`]): the signature is not hashed, so an id names one signed content,
+//!   and the domain differs from every other hash of the payload.
+//! - `Entry.parents` names the ids of the heads its signer saw ([`Membership::heads`]):
+//!   none for the Genesis, 1 to [`MAX_PARENTS`] distinct 32-byte ids otherwise; any
+//!   other entry is dropped by `check`. The payload bound
+//!   ([`MAX_ENTRY_PAYLOAD_BYTES`]) is unchanged: an entry carries its own content
+//!   first (a name, say), then as many parents as fit. When the heads do not all
+//!   fit, a chain of `Checkpoint`s is signed first (each names up to
+//!   [`MAX_PARENTS`] ids, the previous link first) and the entry names only the
+//!   last link: never a silent subset of the heads. A local operation signs the
+//!   chain and its entry together and merges them in one `merge` call.
+//! - A `Checkpoint` names its parents and changes nothing else.
+//! - The 0.1.x log file (`membership.pb`) is never read: at start the node renames
+//!   it to `membership-0.1.pb.old` ([`Membership::set_aside_old_file`]), so the app
+//!   can tell "old group" from "corrupt file" and tell the user to create a new
+//!   group; it is deleted once a new group exists.
+//!
+//! ## Evaluation
+//!
+//! Parents are checked for shape only and do not take part in the evaluation below
+//! yet; Checkpoints have no effect on it.
 //!
 //! The group is defined by the first Genesis known (on an empty log: the smallest
 //! valid Genesis by full entry key); its signer is the founder. Entries of other
-//! groups, and any other Genesis, are ignored. Validity is stratified and grounded:
+//! groups, and any other Genesis, are ignored. Validity is stratified and grounded
+//! (Checkpoints play no part):
 //!
 //! 1. `A` = closure from the founder over all stored `Add`s whose signer is in `A`
 //!    (revocations ignored in this step).
@@ -22,7 +54,8 @@
 //! There is no iteration to a fixed point: each step uses only the previous ones.
 //!
 //! Bounds: at most [`MAX_ENTRIES`] entries are stored, Revokes included (the Genesis
-//! is always kept; ineffective entries are dropped first, then Adds, largest entry
+//! is always kept; ineffective entries, Checkpoints included, are dropped first,
+//! then Adds, largest entry
 //! key first, then Revokes, see `enforce_entry_cap`), and at most
 //! [`MAX_MEMBERS`] are active: the founder, then the members whose earliest valid
 //! Add has the smallest entry key. The member bound is order independent. Past
@@ -47,7 +80,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
-use hyphen_proto::v1::{entry::Kind, Add, Entry, Genesis, MembershipSync, Revoke, SignedEntry};
+use hyphen_proto::v1::{
+    entry::Kind, Add, Checkpoint, Entry, Genesis, MembershipSync, Revoke, SignedEntry,
+};
 use prost::Message;
 
 use crate::identity::{verify, DeviceId, Identity};
@@ -76,8 +111,33 @@ pub const MAX_LOG_BYTES: usize = MAX_ENTRIES * (1 + 2 + MAX_SIGNED_ENTRY_BYTES) 
 const _: () = assert!(MAX_LOG_BYTES <= 1024 * 1024);
 const _: () = assert!(MAX_LOG_BYTES < hyphen_proto::MAX_FRAME_LEN);
 
-const SIGN_CONTEXT: &[u8] = b"hyphen-entry/1";
-const FILE_NAME: &str = "membership.pb";
+/// Signature context of every entry (Hyphen 0.2.0; 0.1.x used `hyphen-entry/1`).
+const SIGN_CONTEXT: &[u8] = b"hyphen-entry/2";
+/// Domain of [`entry_id`].
+const ID_CONTEXT: &[u8] = b"hyphen-entry-id/2";
+/// The log file of this version.
+pub const FILE_NAME: &str = "group.pb";
+/// 0.1.x log: never read.
+pub const OLD_FILE_NAME: &str = "membership.pb";
+/// Where a 0.1.x log is set aside, unread.
+pub const OLD_FILE_SET_ASIDE: &str = "membership-0.1.pb.old";
+
+/// Id of an entry: see [`entry_id`].
+pub type EntryId = [u8; 32];
+/// Most parents an entry names.
+pub const MAX_PARENTS: usize = 14;
+/// Encoded size of one parent in an `Entry`: tag, length (32) and the id.
+const PARENT_FIELD_BYTES: usize = 1 + 1 + 32;
+
+/// `blake3(b"hyphen-entry-id/2" || signer (32 bytes) || payload)`; the signature
+/// is not hashed.
+pub fn entry_id(e: &SignedEntry) -> EntryId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ID_CONTEXT);
+    hasher.update(&e.signer);
+    hasher.update(&e.payload);
+    *hasher.finalize().as_bytes()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemberInfo {
@@ -143,12 +203,23 @@ enum Parsed {
         subject: DeviceId,
         keeps: BTreeSet<DeviceId>,
     },
+    Checkpoint,
 }
 
-/// An entry whose signature, lengths and payload have been checked.
+/// A stored entry other than the Genesis.
+#[derive(Clone, Debug)]
+struct Stored {
+    id: EntryId,
+    parents: Vec<EntryId>,
+    parsed: Parsed,
+}
+
+/// An entry whose signature, lengths, parents and payload have been checked.
 struct Checked {
     key: EntryKey,
+    id: EntryId,
     group_id: GroupId,
+    parents: Vec<EntryId>,
     parsed: Parsed,
 }
 
@@ -158,6 +229,7 @@ struct Group {
     founder: DeviceId,
     founder_name: String,
     genesis: EntryKey,
+    genesis_id: EntryId,
 }
 
 /// State derived from the entry set.
@@ -176,8 +248,11 @@ struct Derived {
 pub struct Membership {
     group: Option<Group>,
     /// Entries of `group` other than its Genesis.
-    entries: BTreeMap<EntryKey, Parsed>,
+    entries: BTreeMap<EntryKey, Stored>,
     derived: Derived,
+    /// `merge` calls so far (tests: a local operation merges once).
+    #[cfg(test)]
+    merge_calls: usize,
 }
 
 /// Decodes and checks one peer-supplied entry. Never panics; `None` means dropped.
@@ -212,12 +287,14 @@ fn check(e: &SignedEntry) -> Option<Checked> {
                 .map(|k| DeviceId::from_slice(k))
                 .collect::<Option<_>>()?,
         },
+        Kind::Checkpoint(Checkpoint {}) => Parsed::Checkpoint,
     };
     if let Parsed::Genesis { founder_name: name } | Parsed::Add { name, .. } = &parsed {
         if name.len() > MAX_NAME_BYTES {
             return None;
         }
     }
+    let parents = checked_parents(&entry.parents, matches!(parsed, Parsed::Genesis { .. }))?;
     Some(Checked {
         key: EntryKey {
             created_ms: entry.created_ms,
@@ -225,9 +302,37 @@ fn check(e: &SignedEntry) -> Option<Checked> {
             signer,
             signature: e.signature.clone(),
         },
+        id: entry_id(e),
         group_id,
+        parents,
         parsed,
     })
+}
+
+/// The parents of an entry if they follow the rules: none for a Genesis, 1 to
+/// [`MAX_PARENTS`] otherwise, each exactly 32 bytes, no duplicate.
+fn checked_parents(raw: &[Vec<u8>], genesis: bool) -> Option<Vec<EntryId>> {
+    let allowed = if genesis { 0..=0 } else { 1..=MAX_PARENTS };
+    if !allowed.contains(&raw.len()) {
+        return None;
+    }
+    let parents: Vec<EntryId> = raw
+        .iter()
+        .map(|p| EntryId::try_from(p.as_slice()).ok())
+        .collect::<Option<_>>()?;
+    let distinct: BTreeSet<&EntryId> = parents.iter().collect();
+    (distinct.len() == parents.len()).then_some(parents)
+}
+
+/// Most parents `entry` (encoded without them) can name and stay within
+/// [`MAX_ENTRY_PAYLOAD_BYTES`], at most [`MAX_PARENTS`].
+fn parent_room(entry: &Entry) -> usize {
+    let base = entry.encoded_len();
+    (MAX_ENTRY_PAYLOAD_BYTES.saturating_sub(base) / PARENT_FIELD_BYTES).min(MAX_PARENTS)
+}
+
+fn parent_bytes(ids: &[EntryId]) -> Vec<Vec<u8>> {
+    ids.iter().map(|id| id.to_vec()).collect()
 }
 
 /// `name` cut to at most [`MAX_NAME_BYTES`] on a character boundary, so that an
@@ -268,6 +373,7 @@ impl Membership {
                 kind: Some(Kind::Genesis(Genesis {
                     founder_name: bounded_name(founder_name).to_string(),
                 })),
+                parents: Vec::new(),
             },
         );
         Self::from_entries(vec![genesis])
@@ -279,10 +385,10 @@ impl Membership {
         m
     }
 
-    /// Loads `membership.pb` from `dir`.
+    /// Loads `group.pb` ([`FILE_NAME`]) from `dir`; a 0.1.x `membership.pb` is never read.
     ///
     /// Missing file → `Ok(empty)`. Undecodable content (or entries yielding no
-    /// valid group) → the file is quarantined (`membership.pb.corrupt-<unix ms>`) and
+    /// valid group) → the file is quarantined (`group.pb.corrupt-<unix ms>`) and
     /// `Ok(empty)` is returned. Any other I/O error, including a failed
     /// quarantine, is returned so that a later `save` cannot destroy the file.
     pub fn load(dir: &Path) -> io::Result<Self> {
@@ -312,12 +418,33 @@ impl Membership {
         dir.join(FILE_NAME).symlink_metadata().is_ok()
     }
 
-    /// Deletes `membership.pb` from `dir` (a missing file is not an error).
+    /// Deletes `group.pb` from `dir` (a missing file is not an error).
     pub fn delete(dir: &Path) -> io::Result<()> {
-        match std::fs::remove_file(dir.join(FILE_NAME)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        remove_if_present(&dir.join(FILE_NAME))
+    }
+
+    /// Renames the 0.1.x log [`OLD_FILE_NAME`] to [`OLD_FILE_SET_ASIDE`] (replacing
+    /// an earlier one) without reading it. `Ok(true)` if a file was set aside now,
+    /// `Ok(false)` if there was none.
+    pub fn set_aside_old_file(dir: &Path) -> io::Result<bool> {
+        match std::fs::rename(dir.join(OLD_FILE_NAME), dir.join(OLD_FILE_SET_ASIDE)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
         }
+    }
+
+    /// [`OLD_FILE_NAME`] or [`OLD_FILE_SET_ASIDE`] exists (neither is read): true
+    /// even when the rename failed, so the old group is always reported.
+    pub fn old_file_present(dir: &Path) -> bool {
+        [OLD_FILE_NAME, OLD_FILE_SET_ASIDE]
+            .iter()
+            .any(|name| dir.join(name).symlink_metadata().is_ok())
+    }
+
+    /// Deletes [`OLD_FILE_SET_ASIDE`] (a missing file is not an error).
+    pub fn delete_set_aside_old_file(dir: &Path) -> io::Result<()> {
+        remove_if_present(&dir.join(OLD_FILE_SET_ASIDE))
     }
 
     pub fn save(&self, dir: &Path) -> io::Result<()> {
@@ -339,6 +466,10 @@ impl Membership {
     }
 
     pub fn merge(&mut self, entries: Vec<SignedEntry>) -> MergeOutcome {
+        #[cfg(test)]
+        {
+            self.merge_calls += 1;
+        }
         // Entries already stored (identical payload, signer and signature) are
         // skipped before their signature check: peers resend their full log on
         // every connection, so only new entries cost a verification.
@@ -391,6 +522,7 @@ impl Membership {
                     founder: c.key.signer,
                     founder_name: founder_name.clone(),
                     genesis: c.key.clone(),
+                    genesis_id: c.id,
                 });
         }
         let Some(group) = &self.group else {
@@ -403,7 +535,12 @@ impl Membership {
             if c.group_id != group.id || matches!(c.parsed, Parsed::Genesis { .. }) {
                 continue;
             }
-            if self.entries.insert(c.key.clone(), c.parsed).is_none() {
+            let stored = Stored {
+                id: c.id,
+                parents: c.parents,
+                parsed: c.parsed,
+            };
+            if self.entries.insert(c.key.clone(), stored).is_none() {
                 inserted.insert(c.key);
             }
         }
@@ -463,18 +600,18 @@ impl Membership {
         if self.derived.active.len() >= MAX_MEMBERS {
             return Err(MembershipError::GroupFull);
         }
-        let entry = sign(
+        self.sign_on_heads(
             identity,
-            &Entry {
+            Entry {
                 group_id: group_id.to_vec(),
                 created_ms: now_ms,
                 kind: Some(Kind::Add(Add {
                     subject: subject.0.to_vec(),
                     subject_name: bounded_name(name).to_string(),
                 })),
+                parents: Vec::new(),
             },
         );
-        self.merge(vec![entry]);
         Ok(())
     }
 
@@ -508,19 +645,73 @@ impl Membership {
             })
             .map(|&(_, s)| s)
             .collect();
-        let entry = sign(
+        self.sign_on_heads(
             identity,
-            &Entry {
+            Entry {
                 group_id: group_id.to_vec(),
                 created_ms: now_ms,
                 kind: Some(Kind::Revoke(Revoke {
                     subject: subject.0.to_vec(),
                     keeps: keeps.iter().map(|k| k.0.to_vec()).collect(),
                 })),
+                parents: Vec::new(),
             },
         );
-        self.merge(vec![entry]);
         Ok(())
+    }
+
+    /// Entries a new entry builds on: every stored entry with no stored child
+    /// (Genesis included), in id order. Empty without a group.
+    pub fn heads(&self) -> Vec<EntryId> {
+        let Some(group) = &self.group else {
+            return Vec::new();
+        };
+        let named: BTreeSet<&EntryId> = self.entries.values().flat_map(|s| &s.parents).collect();
+        let ids: BTreeSet<EntryId> = std::iter::once(group.genesis_id)
+            .chain(self.entries.values().map(|s| s.id))
+            .filter(|id| !named.contains(id))
+            .collect();
+        ids.into_iter().collect()
+    }
+
+    /// Signs the chain of checkpoints that names every head (each link names up to
+    /// [`MAX_PARENTS`] ids, the previous link of the chain first), merges it in
+    /// one `merge` call and returns it. Atomic: nothing is signed on an error.
+    pub fn checkpoint(
+        &mut self,
+        identity: &Identity,
+        now_ms: u64,
+    ) -> Result<Vec<SignedEntry>, MembershipError> {
+        let group_id = self.group_id().ok_or(MembershipError::NoGroup)?;
+        if !self.is_active(&identity.device_id()) {
+            return Err(MembershipError::NotMember);
+        }
+        let chain = checkpoint_chain(identity, &group_id[..], now_ms, &self.heads());
+        self.merge(chain.clone());
+        Ok(chain)
+    }
+
+    /// Signs `entry` (without parents yet) on the current heads and merges it, in
+    /// one `merge` call with the checkpoint chain it needs when the heads do not
+    /// fit in it (the entry then names only the chain's last link). Returns every
+    /// entry signed.
+    fn sign_on_heads(&mut self, identity: &Identity, mut entry: Entry) -> Vec<SignedEntry> {
+        let heads = self.heads();
+        // At least one: a name is at most MAX_NAME_BYTES and a Revoke keeps at most
+        // MAX_MEMBERS machines, which leaves room for 3 parents or more.
+        let room = parent_room(&entry).max(1);
+        let mut signed = if heads.len() <= room {
+            entry.parents = parent_bytes(&heads);
+            Vec::new()
+        } else {
+            let chain = checkpoint_chain(identity, &entry.group_id, entry.created_ms, &heads);
+            let last = chain.last().map(entry_id).into_iter().collect::<Vec<_>>();
+            entry.parents = parent_bytes(&last);
+            chain
+        };
+        signed.push(sign(identity, &entry));
+        self.merge(signed.clone());
+        signed
     }
 
     /// Keeps at most `MAX_ENTRIES` stored entries (Genesis included), Revokes
@@ -558,7 +749,7 @@ impl Membership {
         let adds = self
             .entries
             .iter()
-            .filter_map(|(key, parsed)| match parsed {
+            .filter_map(|(key, stored)| match &stored.parsed {
                 Parsed::Add { subject, .. } => Some((key.signer, *subject)),
                 _ => None,
             });
@@ -586,29 +777,26 @@ impl Membership {
                         !valid_adds.contains(&(key.signer, *subject))
                             && (!signers.contains(subject) || reachable_by_valid.contains(subject))
                     }
+                    // Checkpoints have no effect on the evaluation yet.
+                    Parsed::Checkpoint => true,
                     Parsed::Genesis { .. } => false,
                 }
         };
-        let ineffective_oldest_first = self.entries.iter().filter(|(k, p)| ineffective(k, p));
+        let parsed = || self.entries.iter().map(|(k, s)| (k, &s.parsed));
+        let ineffective_oldest_first = parsed().filter(|(k, p)| ineffective(k, p));
         let is_add = |p: &Parsed| matches!(p, Parsed::Add { .. });
         let is_valid_add = |k: &EntryKey, p: &Parsed| match p {
             Parsed::Add { subject, .. } => valid_adds.contains(&(k.signer, *subject)),
             _ => false,
         };
-        let invalid_adds_largest_first = self
-            .entries
-            .iter()
+        let invalid_adds_largest_first = parsed()
             .rev()
             .filter(|(k, p)| is_add(p) && !is_valid_add(k, p) && !ineffective(k, p));
-        let valid_adds_largest_first = self
-            .entries
-            .iter()
+        let valid_adds_largest_first = parsed()
             .rev()
             .filter(|(k, p)| is_valid_add(k, p) && !ineffective(k, p));
-        let revokes_oldest_first = self
-            .entries
-            .iter()
-            .filter(|(k, p)| matches!(p, Parsed::Revoke { .. }) && !ineffective(k, p));
+        let revokes_oldest_first =
+            parsed().filter(|(k, p)| matches!(p, Parsed::Revoke { .. }) && !ineffective(k, p));
         let mut surplus: Vec<EntryKey> = Vec::with_capacity(excess);
         for (key, _) in ineffective_oldest_first
             .chain(invalid_adds_largest_first)
@@ -641,11 +829,11 @@ impl Membership {
         // Stored adds and revokes, in entry order (created_ms, then full key).
         let mut adds: Vec<(DeviceId, DeviceId, &str)> = Vec::new();
         let mut revokes: Vec<(DeviceId, DeviceId, &BTreeSet<DeviceId>)> = Vec::new();
-        for (key, parsed) in &self.entries {
-            match parsed {
+        for (key, stored) in &self.entries {
+            match &stored.parsed {
                 Parsed::Add { subject, name } => adds.push((key.signer, *subject, name)),
                 Parsed::Revoke { subject, keeps } => revokes.push((key.signer, *subject, keeps)),
-                Parsed::Genesis { .. } => {}
+                Parsed::Genesis { .. } | Parsed::Checkpoint => {}
             }
         }
 
@@ -733,6 +921,47 @@ impl Membership {
     }
 }
 
+/// Checkpoints signed by `identity` that name every id of `heads`, in order: the
+/// first link names up to [`MAX_PARENTS`] of them, each next link names the
+/// previous one first, then up to `MAX_PARENTS - 1` more. One link at least.
+fn checkpoint_chain(
+    identity: &Identity,
+    group_id: &[u8],
+    now_ms: u64,
+    heads: &[EntryId],
+) -> Vec<SignedEntry> {
+    let mut chain: Vec<SignedEntry> = Vec::new();
+    let mut rest = heads;
+    loop {
+        let mut parents: Vec<EntryId> = chain.last().map(entry_id).into_iter().collect();
+        let take = rest.len().min(MAX_PARENTS - parents.len());
+        parents.extend_from_slice(&rest[..take]);
+        rest = &rest[take..];
+        let link = sign(
+            identity,
+            &Entry {
+                group_id: group_id.to_vec(),
+                created_ms: now_ms,
+                kind: Some(Kind::Checkpoint(Checkpoint {})),
+                parents: parent_bytes(&parents),
+            },
+        );
+        // A Checkpoint with MAX_PARENTS parents takes at most 507 bytes.
+        debug_assert!(link.payload.len() <= MAX_ENTRY_PAYLOAD_BYTES);
+        chain.push(link);
+        if rest.is_empty() {
+            return chain;
+        }
+    }
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Members reachable from `founder` through `(signer, subject)` edges.
 fn closure(
     founder: DeviceId,
@@ -758,7 +987,7 @@ fn closure(
 mod tests {
     use super::*;
     use crate::identity::Identity;
-    use hyphen_proto::v1::{entry::Kind, Add, Entry, Genesis, Revoke, SignedEntry};
+    use hyphen_proto::v1::{entry::Kind, Add, Checkpoint, Entry, Genesis, Revoke, SignedEntry};
     use prost::Message;
 
     fn ids() -> (Identity, Identity, Identity, Identity) {
@@ -769,6 +998,428 @@ mod tests {
             Identity::generate("pc-d"),
         )
     }
+
+    // --- Helpers signing raw entries (also used by the causal-rule tests) ---
+
+    fn signed_with(context: &[u8], identity: &Identity, entry: &Entry) -> SignedEntry {
+        let payload = entry.encode_to_vec();
+        let mut msg = context.to_vec();
+        msg.extend_from_slice(&payload);
+        SignedEntry {
+            payload,
+            signer: identity.device_id().0.to_vec(),
+            signature: identity.sign(&msg).to_vec(),
+        }
+    }
+
+    /// `entry` signed as this version signs (`hyphen-entry/2`).
+    fn v2_signed(identity: &Identity, entry: &Entry) -> SignedEntry {
+        signed_with(b"hyphen-entry/2", identity, entry)
+    }
+
+    /// `entry` signed as Hyphen 0.1.x signed (`hyphen-entry/1`).
+    fn old_signed(identity: &Identity, entry: &Entry) -> SignedEntry {
+        signed_with(b"hyphen-entry/1", identity, entry)
+    }
+
+    fn ids_of(parents: &[&SignedEntry]) -> Vec<Vec<u8>> {
+        parents.iter().map(|p| entry_id(p).to_vec()).collect()
+    }
+
+    fn v2_add(
+        signer: &Identity,
+        gid: &GroupId,
+        ms: u64,
+        subject: &Identity,
+        parents: &[&SignedEntry],
+    ) -> SignedEntry {
+        v2_signed(
+            signer,
+            &Entry {
+                group_id: gid.to_vec(),
+                created_ms: ms,
+                kind: Some(Kind::Add(Add {
+                    subject: subject.device_id().0.to_vec(),
+                    subject_name: "n".into(),
+                })),
+                parents: ids_of(parents),
+            },
+        )
+    }
+
+    fn v2_revoke_raw(
+        signer: &Identity,
+        gid: &GroupId,
+        ms: u64,
+        subject: [u8; 32],
+        keeps: &[&Identity],
+        parents: &[&SignedEntry],
+    ) -> SignedEntry {
+        v2_signed(
+            signer,
+            &Entry {
+                group_id: gid.to_vec(),
+                created_ms: ms,
+                kind: Some(Kind::Revoke(Revoke {
+                    subject: subject.to_vec(),
+                    keeps: keeps.iter().map(|k| k.device_id().0.to_vec()).collect(),
+                })),
+                parents: ids_of(parents),
+            },
+        )
+    }
+
+    fn v2_revoke(
+        signer: &Identity,
+        gid: &GroupId,
+        ms: u64,
+        subject: &Identity,
+        parents: &[&SignedEntry],
+    ) -> SignedEntry {
+        v2_revoke_raw(signer, gid, ms, subject.device_id().0, &[], parents)
+    }
+
+    /// A Revoke with `keeps` (v0.1.1 rules; removed with `keeps`).
+    fn v2_revoke_keeping(
+        signer: &Identity,
+        gid: &GroupId,
+        ms: u64,
+        subject: &Identity,
+        keeps: &[&Identity],
+        parents: &[&SignedEntry],
+    ) -> SignedEntry {
+        v2_revoke_raw(signer, gid, ms, subject.device_id().0, keeps, parents)
+    }
+
+    fn v2_checkpoint(
+        signer: &Identity,
+        gid: &GroupId,
+        ms: u64,
+        parents: &[&SignedEntry],
+    ) -> SignedEntry {
+        v2_signed(
+            signer,
+            &Entry {
+                group_id: gid.to_vec(),
+                created_ms: ms,
+                kind: Some(Kind::Checkpoint(Checkpoint {})),
+                parents: ids_of(parents),
+            },
+        )
+    }
+
+    fn decoded(e: &SignedEntry) -> Entry {
+        Entry::decode(e.payload.as_slice()).unwrap()
+    }
+
+    fn parents_of(e: &SignedEntry) -> Vec<EntryId> {
+        decoded(e)
+            .parents
+            .iter()
+            .map(|p| EntryId::try_from(p.as_slice()).unwrap())
+            .collect()
+    }
+
+    /// The stored Add of `subject`.
+    fn add_of(m: &Membership, subject: &Identity) -> SignedEntry {
+        let subject = subject.device_id().0.to_vec();
+        m.entries()
+            .into_iter()
+            .find(|e| matches!(decoded(e).kind, Some(Kind::Add(a)) if a.subject == subject))
+            .expect("no Add of the subject")
+    }
+
+    fn active_set(m: &Membership) -> BTreeSet<DeviceId> {
+        m.active_members().into_iter().map(|x| x.id).collect()
+    }
+
+    /// A group founded by `a`, plus the given entries (the closure gets the group
+    /// id and the Genesis), loaded in both orders.
+    fn build(
+        a: &Identity,
+        extra: impl FnOnce(&GroupId, &SignedEntry) -> Vec<SignedEntry>,
+    ) -> Membership {
+        let base = Membership::create_group(a, "pc-a", 1);
+        let gid = base.group_id().unwrap();
+        let genesis = base.entries().remove(0);
+        let mut all = base.entries();
+        all.extend(extra(&gid, &genesis));
+        let forward = Membership::from_entries(all.clone());
+        let backward = Membership::from_entries(all.into_iter().rev().collect());
+        assert_eq!(forward.active_members(), backward.active_members());
+        forward
+    }
+
+    // --- 0.2.0 format: ids, parents, checkpoints, the break with 0.1.x ---
+
+    #[test]
+    fn new_entries_carry_parents() {
+        let (a, b, c, _) = ids();
+        let mut m = Membership::create_group(&a, "pc-a", 1);
+        let genesis = m.entries().remove(0);
+        assert!(decoded(&genesis).parents.is_empty());
+        assert_eq!(m.heads(), vec![entry_id(&genesis)]);
+        m.add(&a, b.device_id(), "pc-b", 2).unwrap();
+        let add_b = add_of(&m, &b);
+        assert_eq!(parents_of(&add_b), vec![entry_id(&genesis)]);
+        m.add(&a, c.device_id(), "pc-c", 3).unwrap();
+        let add_c = add_of(&m, &c);
+        assert_eq!(parents_of(&add_c), vec![entry_id(&add_b)]);
+        assert_eq!(m.heads(), vec![entry_id(&add_c)]);
+        // The parents survive a reload.
+        let reloaded = Membership::from_entries(m.entries());
+        assert_eq!(reloaded.heads(), m.heads());
+    }
+
+    #[test]
+    fn entry_id_ignores_the_signature_and_is_domain_separated() {
+        let (a, ..) = ids();
+        let e = Membership::create_group(&a, "pc-a", 1).entries().remove(0);
+        let mut other_signature = e.clone();
+        other_signature.signature[0] ^= 1;
+        assert_eq!(entry_id(&e), entry_id(&other_signature));
+        let mut v2 = b"hyphen-entry-id/2".to_vec();
+        v2.extend_from_slice(&e.signer);
+        v2.extend_from_slice(&e.payload);
+        assert_eq!(entry_id(&e), *blake3::hash(&v2).as_bytes());
+        assert_ne!(entry_id(&e), *blake3::hash(&e.payload).as_bytes());
+        let mut v1 = b"hyphen-entry-id/1".to_vec();
+        v1.extend_from_slice(&e.signer);
+        v1.extend_from_slice(&e.payload);
+        assert_ne!(entry_id(&e), *blake3::hash(&v1).as_bytes());
+        // The signer is part of the id.
+        let (b, ..) = ids();
+        let resigned = v2_signed(&b, &decoded(&e));
+        assert_ne!(entry_id(&e), entry_id(&resigned));
+    }
+
+    #[test]
+    fn parent_rules_are_enforced() {
+        let (a, b, ..) = ids();
+        let m = Membership::create_group(&a, "pc-a", 1);
+        let g = m.group_id().unwrap();
+        let genesis = m.entries().remove(0);
+        let add_entry = |parents: Vec<Vec<u8>>| Entry {
+            group_id: g.to_vec(),
+            created_ms: 2,
+            kind: Some(Kind::Add(Add {
+                subject: b.device_id().0.to_vec(),
+                subject_name: "pc-b".into(),
+            })),
+            parents,
+        };
+        let distinct = |n: u8| (0..n).map(|i| vec![i; 32]).collect::<Vec<_>>();
+        let gid_parent = vec![entry_id(&genesis).to_vec()];
+        let refused = vec![
+            v2_signed(&a, &add_entry(distinct(15))),
+            v2_signed(&a, &add_entry(vec![vec![1; 31]])),
+            v2_signed(&a, &add_entry(vec![vec![1; 32], vec![1; 32]])),
+            v2_signed(&a, &add_entry(Vec::new())),
+            v2_revoke(&a, &g, 3, &b, &[]),
+            v2_checkpoint(&a, &g, 4, &[]),
+        ];
+        for e in refused {
+            let mut copy = m.clone();
+            let out = copy.merge(vec![e]);
+            assert_eq!(out, MergeOutcome::default());
+            assert_eq!(copy.entries(), m.entries());
+        }
+        // A Genesis with a parent defines no group.
+        let genesis_with_parent = v2_signed(
+            &b,
+            &Entry {
+                group_id: vec![9; 16],
+                created_ms: 1,
+                kind: Some(Kind::Genesis(Genesis {
+                    founder_name: "pc-b".into(),
+                })),
+                parents: gid_parent.clone(),
+            },
+        );
+        assert_eq!(
+            Membership::from_entries(vec![genesis_with_parent]).group_id(),
+            None
+        );
+        // The bounds themselves (15 parents never fit the payload bound anyway).
+        assert!(checked_parents(&distinct(15), false).is_none());
+        assert!(checked_parents(&distinct(14), false).is_some());
+        assert!(checked_parents(&[], false).is_none());
+        assert!(checked_parents(&[], true).is_some());
+        assert!(checked_parents(&gid_parent, true).is_none());
+        // The same Add with one valid parent is stored.
+        let mut ok = m.clone();
+        ok.merge(vec![v2_signed(&a, &add_entry(gid_parent))]);
+        assert!(ok.is_active(&b.device_id()));
+    }
+
+    #[test]
+    fn old_signatures_never_verify_and_ours_never_verify_as_old() {
+        let (a, b, ..) = ids();
+        let m = Membership::create_group(&a, "pc-a", 1);
+        let g = m.group_id().unwrap();
+        let genesis = m.entries().remove(0);
+        let old_genesis = old_signed(&a, &decoded(&genesis));
+        assert_eq!(old_genesis.payload, genesis.payload, "same payload bytes");
+        assert_eq!(Membership::from_entries(vec![old_genesis]).group_id(), None);
+        let valid_add = v2_add(&a, &g, 2, &b, &[&genesis]);
+        let old_add = old_signed(&a, &decoded(&valid_add));
+        assert_eq!(old_add.payload, valid_add.payload);
+        let mut merged = m.clone();
+        assert_eq!(merged.merge(vec![old_add]), MergeOutcome::default());
+        assert!(!merged.is_active(&b.device_id()));
+        assert_eq!(merged.entries(), m.entries());
+        // Ours, checked as 0.1.x checks.
+        for e in [&genesis, &valid_add] {
+            let mut msg = b"hyphen-entry/1".to_vec();
+            msg.extend_from_slice(&e.payload);
+            assert!(!verify(&a.device_id(), &msg, &e.signature));
+        }
+        // The control: the v2 Add is accepted.
+        merged.merge(vec![valid_add]);
+        assert!(merged.is_active(&b.device_id()));
+    }
+
+    /// A group {h, b, c} whose log has 40 heads: 40 concurrent checkpoints of h,
+    /// each signed on its own copy of one state.
+    fn forty_heads() -> (Membership, Identity, Identity) {
+        let (h, b, c, _) = ids();
+        let mut m = Membership::create_group(&h, "pc-h", 1);
+        m.add(&h, b.device_id(), "pc-b", 2).unwrap();
+        m.add(&h, c.device_id(), "pc-c", 3).unwrap();
+        let base = m.clone();
+        for i in 0..40 {
+            let mut copy = base.clone();
+            let chain = copy.checkpoint(&h, 100 + i).unwrap();
+            assert_eq!(chain.len(), 1);
+            m.merge(chain);
+        }
+        assert_eq!(m.heads().len(), 40);
+        (m, h, b)
+    }
+
+    #[test]
+    fn entries_fit_the_payload_bound() {
+        let (mut m, h, b) = forty_heads();
+        let heads: BTreeSet<EntryId> = m.heads().into_iter().collect();
+        let before: BTreeSet<EntryId> = m.entries().iter().map(entry_id).collect();
+        m.revoke(&h, b.device_id(), 500).unwrap();
+        assert!(!m.is_active(&b.device_id()));
+        for e in m.entries() {
+            assert!(e.payload.len() <= MAX_ENTRY_PAYLOAD_BYTES);
+            assert!(parents_of(&e).len() <= MAX_PARENTS);
+        }
+        let new: BTreeMap<EntryId, SignedEntry> = m
+            .entries()
+            .into_iter()
+            .map(|e| (entry_id(&e), e))
+            .filter(|(id, _)| !before.contains(id))
+            .collect();
+        let revoke = new
+            .values()
+            .find(|e| matches!(decoded(e).kind, Some(Kind::Revoke(_))))
+            .unwrap()
+            .clone();
+        let revoke_parents = parents_of(&revoke);
+        assert_eq!(revoke_parents.len(), 1, "only the last link");
+        // Walking the chain back reaches every head.
+        let mut reached: BTreeSet<EntryId> = BTreeSet::new();
+        let mut stack = revoke_parents;
+        while let Some(id) = stack.pop() {
+            match new.get(&id) {
+                Some(link) => {
+                    assert!(matches!(decoded(link).kind, Some(Kind::Checkpoint(_))));
+                    stack.extend(parents_of(link));
+                }
+                None => {
+                    reached.insert(id);
+                }
+            }
+        }
+        assert_eq!(reached, heads);
+        assert_eq!(
+            new.len(),
+            1 + 3,
+            "three links (14 + 13 + 13) and the Revoke"
+        );
+        assert_eq!(m.heads(), vec![entry_id(&revoke)]);
+    }
+
+    #[test]
+    fn checkpoint_is_one_merge() {
+        let (mut m, h, _) = forty_heads();
+        let calls = m.merge_calls;
+        let chain = m.checkpoint(&h, 900).unwrap();
+        assert_eq!(m.merge_calls - calls, 1);
+        assert_eq!(chain.len(), 3);
+        assert_eq!(m.heads(), vec![entry_id(chain.last().unwrap())]);
+        // The links name the previous one first.
+        assert_eq!(parents_of(&chain[1])[0], entry_id(&chain[0]));
+        assert_eq!(parents_of(&chain[2])[0], entry_id(&chain[1]));
+        // Without a group, or by a non-member: an error, nothing signed.
+        let (x, ..) = ids();
+        assert_eq!(
+            Membership::empty().checkpoint(&x, 1),
+            Err(MembershipError::NoGroup)
+        );
+        let entries = m.entries();
+        assert_eq!(m.checkpoint(&x, 1), Err(MembershipError::NotMember));
+        assert_eq!(m.entries(), entries);
+    }
+
+    #[test]
+    fn old_membership_file_is_set_aside_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(OLD_FILE_NAME);
+        std::fs::write(&old, b"not a log").unwrap();
+        assert!(Membership::old_file_present(dir.path()));
+        assert!(Membership::set_aside_old_file(dir.path()).unwrap());
+        assert_eq!(
+            std::fs::read(dir.path().join(OLD_FILE_SET_ASIDE)).unwrap(),
+            b"not a log"
+        );
+        assert!(!old.exists());
+        assert!(Membership::old_file_present(dir.path()));
+        assert_eq!(Membership::load(dir.path()).unwrap().group_id(), None);
+        let names = |d: &Path| -> Vec<String> {
+            std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(dir.path()), vec![OLD_FILE_SET_ASIDE.to_string()]);
+        assert!(!Membership::set_aside_old_file(dir.path()).unwrap());
+        // A later set-aside replaces the earlier one.
+        std::fs::write(&old, b"again").unwrap();
+        assert!(Membership::set_aside_old_file(dir.path()).unwrap());
+        assert_eq!(
+            std::fs::read(dir.path().join(OLD_FILE_SET_ASIDE)).unwrap(),
+            b"again"
+        );
+        Membership::delete_set_aside_old_file(dir.path()).unwrap();
+        assert!(names(dir.path()).is_empty());
+        assert!(!Membership::old_file_present(dir.path()));
+        Membership::delete_set_aside_old_file(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn the_log_file_is_group_pb() {
+        let (a, ..) = ids();
+        let dir = tempfile::tempdir().unwrap();
+        Membership::create_group(&a, "pc-a", 1)
+            .save(dir.path())
+            .unwrap();
+        assert!(dir.path().join("group.pb").exists());
+        assert!(!dir.path().join("membership.pb").exists());
+        assert!(Membership::is_stored(dir.path()));
+        // A 0.1.x file alone is not a stored log.
+        let old = tempfile::tempdir().unwrap();
+        std::fs::write(old.path().join("membership.pb"), b"x").unwrap();
+        assert!(!Membership::is_stored(old.path()));
+        Membership::delete(dir.path()).unwrap();
+        assert!(!Membership::is_stored(dir.path()));
+    }
+
+    // --- v0.1.1 rules (evaluation unchanged), entries re-signed with parents ---
 
     #[test]
     fn founder_is_active() {
@@ -892,16 +1543,14 @@ mod tests {
     #[test]
     fn corrupted_log_is_quarantined() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("membership.pb"), [0xff; 40]).unwrap();
+        std::fs::write(dir.path().join("group.pb"), [0xff; 40]).unwrap();
         assert_eq!(Membership::load(dir.path()).unwrap().group_id(), None);
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(
-            names
-                .iter()
-                .any(|n| n.starts_with("membership.pb.corrupt-")),
+            names.iter().any(|n| n.starts_with("group.pb.corrupt-")),
             "{names:?}"
         );
     }
@@ -920,22 +1569,12 @@ mod tests {
 
     // --- Additional hardening tests (beyond the brief) ---
 
-    fn sign_entry(identity: &Identity, entry: &Entry) -> SignedEntry {
-        let payload = entry.encode_to_vec();
-        let mut msg = b"hyphen-entry/1".to_vec();
-        msg.extend_from_slice(&payload);
-        SignedEntry {
-            payload,
-            signer: identity.device_id().0.to_vec(),
-            signature: identity.sign(&msg).to_vec(),
-        }
-    }
-
     #[test]
     fn malformed_entries_are_dropped_without_panic() {
         let (a, b, ..) = ids();
         let mut m = Membership::create_group(&a, "pc-a", 1);
         let gid = m.group_id().unwrap().to_vec();
+        let parent = vec![entry_id(&m.entries()[0]).to_vec()];
         let bad_subject = Entry {
             group_id: gid.clone(),
             created_ms: 2,
@@ -943,6 +1582,7 @@ mod tests {
                 subject: vec![1; 31],
                 subject_name: "x".into(),
             })),
+            parents: parent.clone(),
         };
         let bad_keeps = Entry {
             group_id: gid.clone(),
@@ -951,11 +1591,13 @@ mod tests {
                 subject: b.device_id().0.to_vec(),
                 keeps: vec![vec![0; 3]],
             })),
+            parents: parent.clone(),
         };
         let no_kind = Entry {
             group_id: gid.clone(),
             created_ms: 2,
             kind: None,
+            parents: parent.clone(),
         };
         let bad_group = Entry {
             group_id: vec![0; 15],
@@ -963,17 +1605,18 @@ mod tests {
             kind: Some(Kind::Genesis(Genesis {
                 founder_name: "x".into(),
             })),
+            parents: Vec::new(),
         };
         let mut entries: Vec<SignedEntry> = [bad_subject, bad_keeps, no_kind, bad_group]
             .iter()
-            .map(|e| sign_entry(&a, e))
+            .map(|e| v2_signed(&a, e))
             .collect();
         entries.push(SignedEntry {
             payload: vec![0xff; 20],
             signer: a.device_id().0.to_vec(),
             signature: vec![0; 64],
         });
-        let mut short_signer = sign_entry(
+        let mut short_signer = v2_signed(
             &a,
             &Entry {
                 group_id: gid,
@@ -982,6 +1625,7 @@ mod tests {
                     subject: b.device_id().0.to_vec(),
                     subject_name: "pc-b".into(),
                 })),
+                parents: parent,
             },
         );
         short_signer.signer.pop();
@@ -998,26 +1642,31 @@ mod tests {
         let mut m = Membership::create_group(&a, "pc-a", 10);
         let gid = m.group_id().unwrap().to_vec();
         // c forges an earlier Genesis for a's group id, then adds d.
-        let forged = [
-            Entry {
+        let forged_genesis = v2_signed(
+            &c,
+            &Entry {
                 group_id: gid.clone(),
                 created_ms: 0,
                 kind: Some(Kind::Genesis(Genesis {
                     founder_name: "evil".into(),
                 })),
+                parents: Vec::new(),
             },
-            Entry {
+        );
+        let forged_add = v2_signed(
+            &c,
+            &Entry {
                 group_id: gid,
                 created_ms: 1,
                 kind: Some(Kind::Add(Add {
                     subject: d.device_id().0.to_vec(),
                     subject_name: "pc-d".into(),
                 })),
+                parents: ids_of(&[&forged_genesis]),
             },
-        ];
-        let entries: Vec<SignedEntry> = forged.iter().map(|e| sign_entry(&c, e)).collect();
+        );
         // c's Add is stored (ineffective), so the entry set changes, not membership.
-        let out = m.merge(entries);
+        let out = m.merge(vec![forged_genesis, forged_add]);
         assert!(out.joined.is_empty() && out.revoked.is_empty());
         assert!(!m.is_active(&c.device_id()));
         assert!(!m.is_active(&d.device_id()));
@@ -1051,18 +1700,9 @@ mod tests {
         let mut m = Membership::create_group(&a, "pc-a", 1);
         m.add(&a, b.device_id(), "pc-b", 2).unwrap();
         m.add(&b, c.device_id(), "pc-c", 3).unwrap();
-        let gid = m.group_id().unwrap().to_vec();
-        let rogue = sign_entry(
-            &c,
-            &Entry {
-                group_id: gid,
-                created_ms: 4,
-                kind: Some(Kind::Revoke(Revoke {
-                    subject: b.device_id().0.to_vec(),
-                    keeps: vec![],
-                })),
-            },
-        );
+        let gid = m.group_id().unwrap();
+        let add_c = add_of(&m, &c);
+        let rogue = v2_revoke(&c, &gid, 4, &b, &[&add_c]);
         let mut all = m.entries();
         all.push(rogue);
         let forward = Membership::from_entries(all.clone());
@@ -1073,67 +1713,16 @@ mod tests {
 
     // --- Fix round 1: grounded validity rules ---
 
-    fn active_set(m: &Membership) -> BTreeSet<DeviceId> {
-        m.active_members().into_iter().map(|x| x.id).collect()
-    }
-
-    fn add_e(signer: &Identity, gid: &GroupId, ms: u64, subject: &Identity) -> SignedEntry {
-        sign_entry(
-            signer,
-            &Entry {
-                group_id: gid.to_vec(),
-                created_ms: ms,
-                kind: Some(Kind::Add(Add {
-                    subject: subject.device_id().0.to_vec(),
-                    subject_name: "n".into(),
-                })),
-            },
-        )
-    }
-
-    fn revoke_e(
-        signer: &Identity,
-        gid: &GroupId,
-        ms: u64,
-        subject: &Identity,
-        keeps: &[&Identity],
-    ) -> SignedEntry {
-        sign_entry(
-            signer,
-            &Entry {
-                group_id: gid.to_vec(),
-                created_ms: ms,
-                kind: Some(Kind::Revoke(Revoke {
-                    subject: subject.device_id().0.to_vec(),
-                    keeps: keeps.iter().map(|k| k.device_id().0.to_vec()).collect(),
-                })),
-            },
-        )
-    }
-
-    /// A group founded by `a`, plus the given entries, loaded in both orders.
-    fn build(a: &Identity, extra: impl FnOnce(&GroupId) -> Vec<SignedEntry>) -> Membership {
-        let base = Membership::create_group(a, "pc-a", 1);
-        let gid = base.group_id().unwrap();
-        let mut all = base.entries();
-        all.extend(extra(&gid));
-        let forward = Membership::from_entries(all.clone());
-        let backward = Membership::from_entries(all.into_iter().rev().collect());
-        assert_eq!(forward.active_members(), backward.active_members());
-        forward
-    }
-
     #[test]
     fn self_revoke_with_keeps_cannot_admit_outsiders() {
         let (a, b, r, evil) = ids();
-        let m = build(&a, |g| {
-            vec![
-                add_e(&a, g, 2, &b),
-                add_e(&a, g, 3, &r),
-                revoke_e(&a, g, 4, &r, &[]),
-                revoke_e(&r, g, 5, &r, &[&evil]),
-                add_e(&r, g, 6, &evil),
-            ]
+        let m = build(&a, |g, gen| {
+            let add_b = v2_add(&a, g, 2, &b, &[gen]);
+            let add_r = v2_add(&a, g, 3, &r, &[&add_b]);
+            let revoke_r = v2_revoke(&a, g, 4, &r, &[&add_r]);
+            let self_revoke = v2_revoke_keeping(&r, g, 5, &r, &[&evil], &[&revoke_r]);
+            let add_evil = v2_add(&r, g, 6, &evil, &[&self_revoke]);
+            vec![add_b, add_r, revoke_r, self_revoke, add_evil]
         });
         assert!(!m.is_active(&evil.device_id()));
         assert!(!m.is_active(&r.device_id()));
@@ -1147,17 +1736,17 @@ mod tests {
     fn revoked_machines_cannot_keep_each_other() {
         let (a, b, r1, r2) = ids();
         let (e1, e2) = (Identity::generate("e1"), Identity::generate("e2"));
-        let m = build(&a, |g| {
+        let m = build(&a, |g, gen| {
             vec![
-                add_e(&a, g, 2, &b),
-                add_e(&a, g, 3, &r1),
-                add_e(&a, g, 4, &r2),
-                revoke_e(&a, g, 5, &r1, &[]),
-                revoke_e(&a, g, 6, &r2, &[]),
-                revoke_e(&r1, g, 7, &r2, &[&e2]),
-                revoke_e(&r2, g, 8, &r1, &[&e1]),
-                add_e(&r1, g, 9, &e1),
-                add_e(&r2, g, 10, &e2),
+                v2_add(&a, g, 2, &b, &[gen]),
+                v2_add(&a, g, 3, &r1, &[gen]),
+                v2_add(&a, g, 4, &r2, &[gen]),
+                v2_revoke(&a, g, 5, &r1, &[gen]),
+                v2_revoke(&a, g, 6, &r2, &[gen]),
+                v2_revoke_keeping(&r1, g, 7, &r2, &[&e2], &[gen]),
+                v2_revoke_keeping(&r2, g, 8, &r1, &[&e1], &[gen]),
+                v2_add(&r1, g, 9, &e1, &[gen]),
+                v2_add(&r2, g, 10, &e2, &[gen]),
             ]
         });
         assert!(!m.is_active(&e1.device_id()));
@@ -1173,13 +1762,8 @@ mod tests {
         let (a, c, ..) = ids();
         let ga = Membership::create_group(&a, "pc-a", 1).entries().remove(0);
         // The same Genesis payload re-signed by another key is a distinct valid Genesis.
-        let mut msg = b"hyphen-entry/1".to_vec();
-        msg.extend_from_slice(&ga.payload);
-        let gc = SignedEntry {
-            payload: ga.payload.clone(),
-            signer: c.device_id().0.to_vec(),
-            signature: c.sign(&msg).to_vec(),
-        };
+        let gc = v2_signed(&c, &decoded(&ga));
+        assert_eq!(gc.payload, ga.payload);
         let x = Membership::from_entries(vec![ga.clone(), gc.clone()]);
         let y = Membership::from_entries(vec![gc, ga]);
         let expected = a.device_id().min(c.device_id());
@@ -1192,14 +1776,14 @@ mod tests {
     fn revoked_machine_is_never_reinstated() {
         let (a, b, c, r) = ids();
         let x = Identity::generate("x");
-        let m = build(&a, |g| {
+        let m = build(&a, |g, gen| {
             vec![
-                add_e(&a, g, 2, &b),
-                add_e(&a, g, 3, &c),
-                add_e(&b, g, 4, &r),
-                add_e(&c, g, 5, &x),
-                revoke_e(&x, g, 6, &r, &[]),
-                revoke_e(&r, g, 7, &c, &[]),
+                v2_add(&a, g, 2, &b, &[gen]),
+                v2_add(&a, g, 3, &c, &[gen]),
+                v2_add(&b, g, 4, &r, &[gen]),
+                v2_add(&c, g, 5, &x, &[gen]),
+                v2_revoke(&x, g, 6, &r, &[gen]),
+                v2_revoke(&r, g, 7, &c, &[gen]),
             ]
         });
         assert_eq!(
@@ -1212,15 +1796,15 @@ mod tests {
     fn circular_adds_are_not_grounded() {
         let (a, p, b, c) = ids();
         let (x, y) = (Identity::generate("x"), Identity::generate("y"));
-        let m = build(&a, |g| {
+        let m = build(&a, |g, gen| {
             vec![
-                add_e(&a, g, 2, &p),
-                add_e(&p, g, 3, &b),
-                add_e(&b, g, 4, &c),
-                add_e(&b, g, 5, &x),
-                add_e(&x, g, 6, &y),
-                add_e(&y, g, 7, &x),
-                revoke_e(&c, g, 8, &p, &[]),
+                v2_add(&a, g, 2, &p, &[gen]),
+                v2_add(&p, g, 3, &b, &[gen]),
+                v2_add(&b, g, 4, &c, &[gen]),
+                v2_add(&b, g, 5, &x, &[gen]),
+                v2_add(&x, g, 6, &y, &[gen]),
+                v2_add(&y, g, 7, &x, &[gen]),
+                v2_revoke(&c, g, 8, &p, &[gen]),
             ]
         });
         assert_eq!(active_set(&m), BTreeSet::from([a.device_id()]));
@@ -1246,13 +1830,23 @@ mod tests {
         let e = Identity::generate("e");
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
+        let gen = base.entries().remove(0);
         let batch1 = {
             let mut v = base.entries();
-            v.extend([add_e(&a, &g, 2, &b), add_e(&a, &g, 3, &c)]);
+            v.extend([
+                v2_add(&a, &g, 2, &b, &[&gen]),
+                v2_add(&a, &g, 3, &c, &[&gen]),
+            ]);
             v
         };
-        let batch2 = vec![add_e(&b, &g, 4, &d), revoke_e(&a, &g, 5, &b, &[&d])];
-        let batch3 = vec![add_e(&b, &g, 6, &e), add_e(&c, &g, 7, &e)];
+        let batch2 = vec![
+            v2_add(&b, &g, 4, &d, &[&gen]),
+            v2_revoke_keeping(&a, &g, 5, &b, &[&d], &[&gen]),
+        ];
+        let batch3 = vec![
+            v2_add(&b, &g, 6, &e, &[&gen]),
+            v2_add(&c, &g, 7, &e, &[&gen]),
+        ];
         let mut x = Membership::from_entries(batch1.clone());
         x.merge(batch2.clone());
         x.merge(batch3.clone());
@@ -1277,9 +1871,9 @@ mod tests {
     fn load_reports_non_notfound_errors() {
         let dir = tempfile::tempdir().unwrap();
         // A directory in place of the file: reading it fails with an error other than NotFound.
-        std::fs::create_dir(dir.path().join("membership.pb")).unwrap();
+        std::fs::create_dir(dir.path().join("group.pb")).unwrap();
         assert!(Membership::load(dir.path()).is_err());
-        assert!(dir.path().join("membership.pb").exists());
+        assert!(dir.path().join("group.pb").exists());
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(Membership::load(empty.path()).unwrap().group_id(), None);
     }
@@ -1289,16 +1883,17 @@ mod tests {
         let (a, b, c, d) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
+        let gen = base.entries().remove(0);
         let mut extra = vec![
-            add_e(&a, &g, 2, &b),
-            add_e(&a, &g, 3, &c),
-            add_e(&a, &g, 4, &d),
+            v2_add(&a, &g, 2, &b, &[&gen]),
+            v2_add(&a, &g, 3, &c, &[&gen]),
+            v2_add(&a, &g, 4, &d, &[&gen]),
         ];
         // Many re-adds of b, the largest keys of all (created late).
         for ms in 0..(MAX_ENTRIES as u64 + 100) {
-            extra.push(add_e(&a, &g, 1_000 + ms, &b));
+            extra.push(v2_add(&a, &g, 1_000 + ms, &b, &[&gen]));
         }
-        let revoke = revoke_e(&a, &g, 1_000_000, &c, &[]);
+        let revoke = v2_revoke(&a, &g, 1_000_000, &c, &[&gen]);
         extra.push(revoke.clone());
         let mut all = base.entries();
         all.extend(extra);
@@ -1324,7 +1919,7 @@ mod tests {
         let gid = g.to_vec();
         let has_add_at = |ms: u64| {
             forward.entries().iter().any(|e| {
-                let entry = Entry::decode(e.payload.as_slice()).unwrap();
+                let entry = decoded(e);
                 entry.group_id == gid
                     && entry.created_ms == ms
                     && matches!(entry.kind, Some(Kind::Add(_)))
@@ -1334,28 +1929,15 @@ mod tests {
         assert!(!has_add_at(last_kept + 1));
     }
 
-    fn revoke_of_raw(signer: &Identity, gid: &GroupId, ms: u64, subject: [u8; 32]) -> SignedEntry {
-        sign_entry(
-            signer,
-            &Entry {
-                group_id: gid.to_vec(),
-                created_ms: ms,
-                kind: Some(Kind::Revoke(Revoke {
-                    subject: subject.to_vec(),
-                    keeps: vec![],
-                })),
-            },
-        )
-    }
-
     #[test]
     fn revokes_count_in_the_entry_cap() {
         let (a, b, c, _) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
-        let add_b = add_e(&a, &g, 2, &b);
-        let add_c = add_e(&a, &g, 3, &c);
-        let revoke_b = revoke_e(&a, &g, 4, &b, &[]);
+        let gen = base.entries().remove(0);
+        let add_b = v2_add(&a, &g, 2, &b, &[&gen]);
+        let add_c = v2_add(&a, &g, 3, &c, &[&gen]);
+        let revoke_b = v2_revoke(&a, &g, 4, &b, &[&gen]);
         let mut all = base.entries();
         all.extend([add_b, add_c, revoke_b.clone()]);
         // A flood of revokes of machines that were never added.
@@ -1363,7 +1945,7 @@ mod tests {
         for i in 0..flood {
             let mut subject = [0xEE; 32];
             subject[..8].copy_from_slice(&i.to_be_bytes());
-            all.push(revoke_of_raw(&a, &g, 10 + i, subject));
+            all.push(v2_revoke_raw(&a, &g, 10 + i, subject, &[], &[&gen]));
         }
         let forward = Membership::from_entries(all.clone());
         let backward = Membership::from_entries(all.iter().rev().cloned().collect());
@@ -1384,7 +1966,7 @@ mod tests {
         let kept_ms: BTreeSet<u64> = forward
             .entries()
             .iter()
-            .map(|e| Entry::decode(e.payload.as_slice()).unwrap().created_ms)
+            .map(|e| decoded(e).created_ms)
             .collect();
         assert!(kept_ms.contains(&2) && kept_ms.contains(&3));
         assert!(!kept_ms.contains(&(10 + unknown_dropped as u64 - 1)));
@@ -1400,7 +1982,8 @@ mod tests {
         let (a, b, _, x) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
-        let add_b = add_e(&a, &g, 2, &b);
+        let gen = base.entries().remove(0);
+        let add_b = v2_add(&a, &g, 2, &b, &[&gen]);
         let mut all = base.entries();
         all.push(add_b.clone());
         // x is in no Add: its entries count for nothing, whatever their keys.
@@ -1408,8 +1991,8 @@ mod tests {
             let mut subject = [0xAB; 32];
             subject[..8].copy_from_slice(&i.to_be_bytes());
             let fake = Identity::generate("f");
-            all.push(add_e(&x, &g, 1_000_000 + i, &fake));
-            all.push(revoke_of_raw(&x, &g, 1_000_000 + i, subject));
+            all.push(v2_add(&x, &g, 1_000_000 + i, &fake, &[&gen]));
+            all.push(v2_revoke_raw(&x, &g, 1_000_000 + i, subject, &[], &[&gen]));
         }
         let m = Membership::from_entries(all);
         assert_eq!(m.entries().len(), MAX_ENTRIES);
@@ -1425,16 +2008,17 @@ mod tests {
         let (a, r, m, _) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
-        let add_r_m = add_e(&r, &g, 3, &m); // invalid once r is revoked
-        let add_a_m = add_e(&a, &g, 7, &m); // valid path to m
+        let gen = base.entries().remove(0);
+        let add_r_m = v2_add(&r, &g, 3, &m, &[&gen]); // invalid once r is revoked
+        let add_a_m = v2_add(&a, &g, 7, &m, &[&gen]); // valid path to m
         let mut all = base.entries();
         all.extend([
-            add_e(&a, &g, 2, &r),
+            v2_add(&a, &g, 2, &r, &[&gen]),
             add_r_m.clone(),
-            revoke_e(&a, &g, 4, &r, &[]),
+            v2_revoke(&a, &g, 4, &r, &[&gen]),
             add_a_m.clone(),
             // m signs something, so r -> m is not dropped for "signs nothing".
-            revoke_of_raw(&m, &g, 8, [0x42; 32]),
+            v2_revoke_raw(&m, &g, 8, [0x42; 32], &[], &[&gen]),
         ]);
         // Exactly one entry over the cap, from an outsider (newer keys).
         let outsider = Identity::generate("o");
@@ -1442,7 +2026,7 @@ mod tests {
         for i in 0..room as u64 {
             let mut subject = [0x33; 32];
             subject[..8].copy_from_slice(&i.to_be_bytes());
-            all.push(revoke_of_raw(&outsider, &g, 100 + i, subject));
+            all.push(v2_revoke_raw(&outsider, &g, 100 + i, subject, &[], &[&gen]));
         }
         let before = Membership::from_entries(all.clone());
         let log = before.entries();
@@ -1458,14 +2042,15 @@ mod tests {
         let (a, r, m, x) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
-        let add_a_m = add_e(&a, &g, 1_000_000_000, &m); // valid, the largest key
-        let revoke_x = revoke_e(&m, &g, 6, &x, &[]);
+        let gen = base.entries().remove(0);
+        let add_a_m = v2_add(&a, &g, 1_000_000_000, &m, &[&gen]); // valid, the largest key
+        let revoke_x = v2_revoke(&m, &g, 6, &x, &[&gen]);
         let mut all = base.entries();
         all.extend([
-            add_e(&a, &g, 2, &r),
-            add_e(&a, &g, 3, &x),
-            add_e(&r, &g, 4, &m),
-            revoke_e(&a, &g, 5, &r, &[]),
+            v2_add(&a, &g, 2, &r, &[&gen]),
+            v2_add(&a, &g, 3, &x, &[&gen]),
+            v2_add(&r, &g, 4, &m, &[&gen]),
+            v2_revoke(&a, &g, 5, &r, &[&gen]),
             add_a_m.clone(),
             revoke_x.clone(),
         ]);
@@ -1475,8 +2060,8 @@ mod tests {
         let z = Identity::generate("z");
         for i in 0..520u64 {
             let s = Identity::generate("s");
-            all.push(add_e(&r, &g, 100 + i, &s));
-            all.push(add_e(&s, &g, 100 + i, &z));
+            all.push(v2_add(&r, &g, 100 + i, &s, &[&gen]));
+            all.push(v2_add(&s, &g, 100 + i, &z, &[&gen]));
         }
         let capped = Membership::from_entries(all);
         assert_eq!(capped.entries().len(), MAX_ENTRIES);
@@ -1491,15 +2076,16 @@ mod tests {
         let (a, r, m, x) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
-        let add_r_m = add_e(&r, &g, 3, &m);
-        let revoke_x = revoke_e(&m, &g, 5, &x, &[]);
+        let gen = base.entries().remove(0);
+        let add_r_m = v2_add(&r, &g, 3, &m, &[&gen]);
+        let revoke_x = v2_revoke(&m, &g, 5, &x, &[&gen]);
         let mut all = base.entries();
         all.extend([
-            add_e(&a, &g, 2, &r),
+            v2_add(&a, &g, 2, &r, &[&gen]),
             add_r_m.clone(), // invalid once r is revoked, but keeps m in A
-            add_e(&a, &g, 4, &x),
+            v2_add(&a, &g, 4, &x, &[&gen]),
             revoke_x.clone(), // m revokes the compromised x: counts while m is in A
-            revoke_e(&a, &g, 6, &r, &[]),
+            v2_revoke(&a, &g, 6, &r, &[&gen]),
         ]);
         let before = Membership::from_entries(all.clone());
         assert!(!before.is_active(&x.device_id()) && !before.is_active(&r.device_id()));
@@ -1508,7 +2094,7 @@ mod tests {
         for i in 0..(MAX_ENTRIES as u64 + 20) {
             let mut subject = [0x31; 32];
             subject[..8].copy_from_slice(&i.to_be_bytes());
-            all.push(revoke_of_raw(&outsider, &g, 100 + i, subject));
+            all.push(v2_revoke_raw(&outsider, &g, 100 + i, subject, &[], &[&gen]));
         }
         let m_log = Membership::from_entries(all);
         assert_eq!(m_log.entries().len(), MAX_ENTRIES);
@@ -1526,19 +2112,20 @@ mod tests {
         let (a, b, r, c) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
-        let add_c = add_e(&a, &g, 5_000_000, &c); // newest key of all
+        let gen = base.entries().remove(0);
+        let add_c = v2_add(&a, &g, 5_000_000, &c, &[&gen]); // newest key of all
         let mut all = base.entries();
         all.extend([
-            add_e(&a, &g, 2, &b),
-            add_e(&a, &g, 3, &r),
-            revoke_e(&a, &g, 4, &r, &[]),
+            v2_add(&a, &g, 2, &b, &[&gen]),
+            v2_add(&a, &g, 3, &r, &[&gen]),
+            v2_revoke(&a, &g, 4, &r, &[&gen]),
             add_c.clone(),
         ]);
         // r, revoked, still signs Adds with the smallest keys: all invalid.
         for i in 0..(MAX_ENTRIES as u64 + 20) {
             let mut subject = [0x77; 32];
             subject[..8].copy_from_slice(&i.to_be_bytes());
-            all.push(sign_entry(
+            all.push(v2_signed(
                 &r,
                 &Entry {
                     group_id: g.to_vec(),
@@ -1547,6 +2134,7 @@ mod tests {
                         subject: subject.to_vec(),
                         subject_name: "f".into(),
                     })),
+                    parents: ids_of(&[&gen]),
                 },
             ));
         }
@@ -1564,9 +2152,10 @@ mod tests {
         let (a, b, ..) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
-        let add_b = add_e(&a, &g, 2, &b);
+        let gen = base.entries().remove(0);
+        let add_b = v2_add(&a, &g, 2, &b, &[&gen]);
         // b revokes the founder.
-        let revoke_a = revoke_e(&b, &g, 3, &a, &[&b]); // keeps itself
+        let revoke_a = v2_revoke_keeping(&b, &g, 3, &a, &[&b], &[&add_b]); // keeps itself
         let mut all = base.entries();
         all.extend([add_b.clone(), revoke_a.clone()]);
         let before = Membership::from_entries(all.clone());
@@ -1575,7 +2164,7 @@ mod tests {
         for i in 0..(MAX_ENTRIES as u64 + 50) {
             let mut subject = [0xCD; 32];
             subject[..8].copy_from_slice(&i.to_be_bytes());
-            all.push(revoke_of_raw(&b, &g, 10 + i, subject));
+            all.push(v2_revoke_raw(&b, &g, 10 + i, subject, &[], &[&add_b]));
         }
         let m = Membership::from_entries(all);
         assert_eq!(m.entries().len(), MAX_ENTRIES);
@@ -1590,7 +2179,8 @@ mod tests {
         let (a, b, ..) = ids();
         let mut m = Membership::create_group(&a, "pc-a", 1);
         let g = m.group_id().unwrap();
-        m.merge(vec![add_e(&a, &g, 2, &b)]);
+        let gen = m.entries().remove(0);
+        m.merge(vec![v2_add(&a, &g, 2, &b, &[&gen])]);
         let log = m.entries();
         assert_eq!(m.merge(log.clone()), MergeOutcome::default());
         assert_eq!(m.entries(), log);
@@ -1606,8 +2196,8 @@ mod tests {
         let (a, b, ..) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
-        let add_b = add_e(&a, &g, 2, &b);
         let genesis = base.entries();
+        let add_b = v2_add(&a, &g, 2, &b, &[&genesis[0]]);
         // In one batch, the position of the Genesis does not matter.
         let mut before = genesis.clone();
         before.insert(0, add_b.clone());
@@ -1635,12 +2225,12 @@ mod tests {
         let (a, ..) = ids();
         let others: Vec<Identity> = (0..12).map(|_| Identity::generate("x")).collect();
         // Added out of order: created_ms decides, not the position in the log.
-        let m = build(&a, |g| {
+        let m = build(&a, |g, gen| {
             others
                 .iter()
                 .enumerate()
                 .rev()
-                .map(|(i, o)| add_e(&a, g, 2 + i as u64, o))
+                .map(|(i, o)| v2_add(&a, g, 2 + i as u64, o, &[gen]))
                 .collect()
         });
         let expected: BTreeSet<DeviceId> = std::iter::once(a.device_id())
@@ -1655,14 +2245,14 @@ mod tests {
         let (a, b, ..) = ids();
         let others: Vec<Identity> = (0..12).map(|_| Identity::generate("x")).collect();
         // b (added by a) adds everyone else with timestamps before its own add.
-        let m = build(&a, |g| {
-            let mut v = vec![add_e(&a, g, 500, &b)];
-            v.extend(
-                others
-                    .iter()
-                    .enumerate()
-                    .map(|(i, o)| add_e(&b, g, 2 + i as u64, o)),
-            );
+        let m = build(&a, |g, gen| {
+            let add_b = v2_add(&a, g, 500, &b, &[gen]);
+            let mut v: Vec<SignedEntry> = others
+                .iter()
+                .enumerate()
+                .map(|(i, o)| v2_add(&b, g, 2 + i as u64, o, &[&add_b]))
+                .collect();
+            v.push(add_b);
             v
         });
         assert!(m.is_active(&a.device_id()));
@@ -1676,17 +2266,21 @@ mod tests {
         let (a, b, c, x) = ids();
         let base = Membership::create_group(&a, "pc-a", 1);
         let g = base.group_id().unwrap();
+        let gen = base.entries().remove(0);
         let mut all = base.entries();
-        all.extend([add_e(&a, &g, 2, &b), add_e(&a, &g, 3, &c)]);
+        all.extend([
+            v2_add(&a, &g, 2, &b, &[&gen]),
+            v2_add(&a, &g, 3, &c, &[&gen]),
+        ]);
         // Ineffective padding (an outsider's revokes) up to exactly the cap.
         for i in 0..(MAX_ENTRIES - all.len()) as u64 {
             let mut subject = [0x21; 32];
             subject[..8].copy_from_slice(&i.to_be_bytes());
-            all.push(revoke_of_raw(&x, &g, 100 + i, subject));
+            all.push(v2_revoke_raw(&x, &g, 100 + i, subject, &[], &[&gen]));
         }
         let mut m = Membership::from_entries(all);
         assert_eq!(m.entries().len(), MAX_ENTRIES);
-        let revoke_c = revoke_e(&a, &g, 5_000, &c, &[]);
+        let revoke_c = v2_revoke(&a, &g, 5_000, &c, &[&gen]);
         let out = m.merge(vec![revoke_c.clone()]);
         // Same length, different content: a change, and c is revoked.
         assert_eq!(m.entries().len(), MAX_ENTRIES);
@@ -1707,9 +2301,10 @@ mod tests {
         let base = Membership::create_group(&a, "pc-a", 1);
         assert!(empty.merge(base.entries()).changed, "adopting a group");
         let g = base.group_id().unwrap();
+        let gen = base.entries().remove(0);
         let mut m = Membership::from_entries(base.entries());
-        assert!(m.merge(vec![add_e(&a, &g, 2, &b)]).changed);
-        assert!(!m.merge(vec![add_e(&a, &g, 2, &b)]).changed);
+        assert!(m.merge(vec![v2_add(&a, &g, 2, &b, &[&gen])]).changed);
+        assert!(!m.merge(vec![v2_add(&a, &g, 2, &b, &[&gen])]).changed);
         let other = Membership::create_group(&b, "pc-b", 1);
         assert!(!m.merge(other.entries()).changed);
     }
@@ -1727,7 +2322,7 @@ mod tests {
         prost::encoding::encode_varint(n as u64, &mut payload);
         payload.extend_from_slice(&vec![0x55; n]);
         assert_eq!(payload.len(), len);
-        let mut msg = b"hyphen-entry/1".to_vec();
+        let mut msg = b"hyphen-entry/2".to_vec();
         msg.extend_from_slice(&payload);
         SignedEntry {
             payload,
@@ -1736,7 +2331,13 @@ mod tests {
         }
     }
 
-    fn named_add(gid: &GroupId, ms: u64, subject: &Identity, name: String) -> Entry {
+    fn named_add(
+        gid: &GroupId,
+        ms: u64,
+        subject: &Identity,
+        name: String,
+        parent: &SignedEntry,
+    ) -> Entry {
         Entry {
             group_id: gid.to_vec(),
             created_ms: ms,
@@ -1744,6 +2345,7 @@ mod tests {
                 subject: subject.device_id().0.to_vec(),
                 subject_name: name,
             })),
+            parents: ids_of(&[parent]),
         }
     }
 
@@ -1752,12 +2354,16 @@ mod tests {
         let (a, b, c, d) = ids();
         let mut m = Membership::create_group(&a, "pc-a", 1);
         let g = m.group_id().unwrap();
-        let huge = sign_entry(&a, &named_add(&g, 2, &b, "x".repeat(4 * 1024 * 1024)));
-        let long = sign_entry(
+        let gen = m.entries().remove(0);
+        let huge = v2_signed(&a, &named_add(&g, 2, &b, "x".repeat(4 * 1024 * 1024), &gen));
+        let long = v2_signed(
             &a,
-            &named_add(&g, 3, &c, "é".repeat(MAX_NAME_BYTES / 2 + 1)),
+            &named_add(&g, 3, &c, "é".repeat(MAX_NAME_BYTES / 2 + 1), &gen),
         );
-        let max = sign_entry(&a, &named_add(&g, 4, &d, "é".repeat(MAX_NAME_BYTES / 2)));
+        let max = v2_signed(
+            &a,
+            &named_add(&g, 4, &d, "é".repeat(MAX_NAME_BYTES / 2), &gen),
+        );
         m.merge(vec![huge, long, max.clone()]);
         assert!(!m.is_active(&b.device_id()), "multi-MiB name accepted");
         assert!(
@@ -1770,12 +2376,12 @@ mod tests {
         let (e, f) = (Identity::generate("e"), Identity::generate("f"));
         let over = padded_entry(
             &a,
-            &named_add(&g, 5, &e, "e".into()),
+            &named_add(&g, 5, &e, "e".into(), &gen),
             MAX_ENTRY_PAYLOAD_BYTES + 1,
         );
         let at = padded_entry(
             &a,
-            &named_add(&g, 6, &f, "f".into()),
+            &named_add(&g, 6, &f, "f".into(), &gen),
             MAX_ENTRY_PAYLOAD_BYTES,
         );
         m.merge(vec![over, at]);
@@ -1785,7 +2391,7 @@ mod tests {
         );
         assert!(m.is_active(&f.device_id()));
         // An oversized Genesis defines no group.
-        let genesis = sign_entry(
+        let genesis = v2_signed(
             &b,
             &Entry {
                 group_id: vec![9; 16],
@@ -1793,99 +2399,115 @@ mod tests {
                 kind: Some(Kind::Genesis(Genesis {
                     founder_name: "g".repeat(MAX_NAME_BYTES + 1),
                 })),
+                parents: Vec::new(),
             },
         );
         assert_eq!(Membership::from_entries(vec![genesis]).group_id(), None);
     }
 
     #[test]
-    fn local_entries_are_bounded_too() {
-        let (a, b, ..) = ids();
-        let mut m = Membership::create_group(&a, &"é".repeat(MAX_NAME_BYTES), 1);
-        m.add(&a, b.device_id(), &"n".repeat(10 * MAX_NAME_BYTES), 2)
-            .unwrap();
-        assert!(m.is_active(&a.device_id()) && m.is_active(&b.device_id()));
-        assert!(m
-            .active_members()
-            .iter()
-            .all(|i| i.name.len() <= MAX_NAME_BYTES));
-    }
-
-    #[test]
-    fn a_log_at_the_cap_with_maximal_entries_fits_in_one_frame() {
-        use hyphen_proto::v1::{envelope::Body, Envelope};
-        let (a, ..) = ids();
-        let genesis = padded_entry(
-            &a,
-            &Entry {
-                group_id: vec![7; 16],
-                created_ms: u64::MAX,
-                kind: Some(Kind::Genesis(Genesis {
-                    founder_name: "é".repeat(MAX_NAME_BYTES / 2),
-                })),
-            },
-            MAX_ENTRY_PAYLOAD_BYTES,
-        );
-        let g: GroupId = [7; 16];
-        let mut all = vec![genesis];
-        for i in 0..MAX_ENTRIES as u64 {
-            let s = Identity::generate("s");
-            let add = named_add(&g, u64::MAX - 1 - i, &s, "é".repeat(MAX_NAME_BYTES / 2));
-            all.push(padded_entry(&a, &add, MAX_ENTRY_PAYLOAD_BYTES));
-        }
-        let m = Membership::from_entries(all);
-        assert_eq!(m.entries().len(), MAX_ENTRIES);
-        assert!(m
-            .entries()
-            .iter()
-            .all(|e| e.payload.len() == MAX_ENTRY_PAYLOAD_BYTES));
-        let env = Envelope {
-            body: Some(Body::Membership(MembershipSync {
-                entries: m.entries(),
-            })),
-        };
-        let len = env.encoded_len();
-        // MAX_LOG_BYTES itself is checked at compile time (1 MiB, frame cap).
-        assert!(len <= MAX_LOG_BYTES, "{len} > {MAX_LOG_BYTES}");
-    }
-
-    #[test]
-    fn a_member_cannot_grow_the_log_past_one_frame() {
-        use hyphen_proto::v1::{envelope::Body, Envelope};
-        let (a, ..) = ids();
-        let mut m = Membership::create_group(&a, "pc-a", 1);
-        let g = m.group_id().unwrap();
-        // Signed Adds whose names add up to more than a frame.
-        let name = "n".repeat(hyphen_proto::MAX_FRAME_LEN / (MAX_ENTRIES - 1) + 1);
-        let flood: Vec<SignedEntry> = (0..MAX_ENTRIES as u64 - 1)
-            .map(|i| {
-                sign_entry(
-                    &a,
-                    &named_add(&g, 2 + i, &Identity::generate("s"), name.clone()),
-                )
-            })
-            .collect();
-        m.merge(flood);
-        let len = Envelope {
-            body: Some(Body::Membership(MembershipSync {
-                entries: m.entries(),
-            })),
-        }
-        .encoded_len();
-        assert!(len <= MAX_LOG_BYTES, "log of {len} bytes accepted");
-    }
-
-    #[test]
-    fn add_of_active_member_is_noop() {
-        let (a, b, ..) = ids();
+    fn an_add_with_the_longest_name_still_names_its_heads() {
+        // A name of MAX_NAME_BYTES leaves room for a few parents only: more heads
+        // go through a checkpoint chain, never a subset of them.
+        let (a, b, c, _) = ids();
         let mut m = Membership::create_group(&a, "pc-a", 1);
         m.add(&a, b.device_id(), "pc-b", 2).unwrap();
-        let n = m.entries().len();
-        m.add(&a, b.device_id(), "pc-b", 3).unwrap();
-        assert_eq!(m.entries().len(), n);
+        let base = m.clone();
+        for i in 0..6 {
+            let mut copy = base.clone();
+            m.merge(copy.checkpoint(&a, 10 + i).unwrap());
+        }
+        let heads: BTreeSet<EntryId> = m.heads().into_iter().collect();
+        assert_eq!(heads.len(), 6);
+        let name = "n".repeat(MAX_NAME_BYTES);
+        let calls = m.merge_calls;
+        m.add(&a, c.device_id(), &name, 20).unwrap();
+        assert_eq!(m.merge_calls - calls, 1);
+        let add_c = add_of(&m, &c);
+        assert!(add_c.payload.len() <= MAX_ENTRY_PAYLOAD_BYTES);
+        let room = parent_room(&Entry {
+            parents: Vec::new(),
+            ..decoded(&add_c)
+        });
+        assert!((1..6).contains(&room), "{room}");
+        let parents = parents_of(&add_c);
+        assert_eq!(parents.len(), 1);
+        let link = m
+            .entries()
+            .into_iter()
+            .find(|e| entry_id(e) == parents[0])
+            .unwrap();
+        assert!(matches!(decoded(&link).kind, Some(Kind::Checkpoint(_))));
         assert_eq!(
-            Membership::empty().add(&a, b.device_id(), "pc-b", 1),
-            Err(MembershipError::NoGroup)
+            parents_of(&link).into_iter().collect::<BTreeSet<_>>(),
+            heads
         );
+        assert!(m.is_active(&c.device_id()));
+    }
+
+    /// Property tests of the entry decoder (`check`): peer-supplied bytes never
+    /// make it panic, and what it accepts follows the parent rules.
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn config() -> proptest::test_runner::Config {
+            proptest::test_runner::Config {
+                cases: 256,
+                failure_persistence: None,
+                ..Default::default()
+            }
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            #[test]
+            fn check_never_panics_on_arbitrary_bytes(
+                payload in prop::collection::vec(any::<u8>(), 0..600),
+                signer in prop::collection::vec(any::<u8>(), 0..40),
+                signature in prop::collection::vec(any::<u8>(), 0..70),
+            ) {
+                let _ = check(&SignedEntry { payload, signer, signature });
+            }
+
+            /// Well-signed entries with arbitrary parents: accepted iff the parent
+            /// rules hold (and the payload fits).
+            #[test]
+            fn signed_entries_follow_the_parent_rules(
+                parents in prop::collection::vec(
+                    prop::collection::vec(any::<u8>(), 30..34), 0..16),
+                kind in 0u8..4,
+            ) {
+                let key = Identity::generate("p");
+                let kind = match kind {
+                    0 => Kind::Genesis(Genesis { founder_name: "g".into() }),
+                    1 => Kind::Add(Add { subject: vec![7; 32], subject_name: "n".into() }),
+                    2 => Kind::Revoke(Revoke { subject: vec![7; 32], keeps: Vec::new() }),
+                    _ => Kind::Checkpoint(Checkpoint {}),
+                };
+                let genesis = matches!(kind, Kind::Genesis(_));
+                let entry = Entry {
+                    group_id: vec![1; 16],
+                    created_ms: 1,
+                    kind: Some(kind),
+                    parents: parents.clone(),
+                };
+                let signed = v2_signed(&key, &entry);
+                let fits = signed.payload.len() <= MAX_ENTRY_PAYLOAD_BYTES;
+                let distinct: BTreeSet<&Vec<u8>> = parents.iter().collect();
+                let rules = parents.iter().all(|p| p.len() == 32)
+                    && distinct.len() == parents.len()
+                    && if genesis { parents.is_empty() } else { (1..=MAX_PARENTS).contains(&parents.len()) };
+                let checked = check(&signed);
+                prop_assert_eq!(checked.is_some(), fits && rules);
+                if let Some(c) = checked {
+                    prop_assert_eq!(c.id, entry_id(&signed));
+                    prop_assert_eq!(c.parents.len(), parents.len());
+                }
+                // Never under the 0.1.x context.
+                prop_assert!(check(&old_signed(&key, &entry)).is_none());
+            }
+        }
     }
 }

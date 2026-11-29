@@ -207,6 +207,23 @@ fn the_window_reloads_settings_replaced_from_outside() {
     assert!(tray.contains(r#"pub const SETTINGS_EVENT: &str = "hyphen://reglages";"#));
 }
 
+/// A 0.1.x group set aside: the window asks the node and shows the banner text,
+/// and shows on its pairing page the text the shell sends when a 0.1.x machine
+/// tried to pair.
+#[test]
+fn the_window_reports_the_old_group_and_old_joiners() {
+    let js = read("ui/app.js");
+    assert!(js.contains(r#"invoke("old_group_closed")"#));
+    assert!(js.contains(hyphen_app::messages::OLD_GROUP_BANNER));
+    assert!(js.contains(r#"const EVENT_ANCIENNE_VERSION = "hyphen://ancienne-version";"#));
+    assert!(js.contains("T.event.listen(EVENT_ANCIENNE_VERSION, onAncienneVersion)"));
+    let tray = read("src/shell/tray.rs");
+    assert!(
+        tray.contains(r#"pub const OUTDATED_PAIRING_EVENT: &str = "hyphen://ancienne-version";"#)
+    );
+    assert!(read("ui/index.html").contains(r#"<p id="ancien-groupe" class="banner" hidden></p>"#));
+}
+
 #[test]
 fn scanners_catch_what_they_should() {
     assert_eq!(
