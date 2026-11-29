@@ -243,8 +243,13 @@ pub struct SyncEngine {
     /// is reported done, a local copy replaces it, or its expiry runs. Its expiry is
     /// honoured even when a newer offer became current meanwhile: that offer's write
     /// may still be in flight or have failed without touching the clipboard (A's text
-    /// would otherwise stay forever). `ExpireText` only removes that offer's own
-    /// content (the adapter checks the origin).
+    /// would otherwise stay forever). It is set on every `WriteDone`, even when that
+    /// offer is no longer current (withdrawn by `reconfigure`, or a local copy held
+    /// during the write and judged at its report, which then clears it): safe, since
+    /// `ExpireText` only removes that offer's own content (the adapter checks the
+    /// exact origin). `reconfigure` keeps it when the expiry is switched off, like
+    /// the current offer: an expiry already armed still runs, one never armed never
+    /// comes.
     written: Option<OfferId>,
     /// Our offer whose on-demand parts the node serves (last `Serve` not yet
     /// followed by `StopServing`).
@@ -397,7 +402,9 @@ impl SyncEngine {
     /// Panics in debug if `cfg.me` differs.
     pub fn reconfigure(&mut self, cfg: SyncConfig) -> Vec<SyncEffect> {
         debug_assert!(cfg.me == self.cfg.me, "reconfigure cannot change identity");
-        // Expiries already armed were armed under the old settings.
+        // Expiries already armed were armed under the old settings: they still run
+        // (current, `written`, `unsettled` and `withdrawn` are kept whatever the new
+        // `text_expiry`).
         let expiry_was_on = self.cfg.text_expiry.is_some();
         self.cfg = checked(cfg);
         let mut effects = Vec::new();
@@ -454,6 +461,29 @@ impl SyncEngine {
 
     pub fn unsettled_remote_offer(&self) -> Option<OfferId> {
         self.unsettled
+    }
+
+    /// Every received offer whose text may still sit on the clipboard and is due to
+    /// expire: the live one, one whose write timed out, the one last written (a newer
+    /// offer's write may have failed) and one withdrawn by `reconfigure`. Without
+    /// duplicates. The node expires them all at shutdown; the adapter only removes
+    /// the one the clipboard actually holds (exact origin).
+    pub fn expirable_remote_offers(&self) -> Vec<OfferId> {
+        let mut offers = Vec::with_capacity(4);
+        for offer in [
+            self.live_remote_offer(),
+            self.unsettled,
+            self.written,
+            self.withdrawn,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !offers.contains(&offer) {
+                offers.push(offer);
+            }
+        }
+        offers
     }
 
     /// The clipboard no longer holds the current offer (the user copied something else).
@@ -3354,6 +3384,74 @@ mod tests {
         assert_eq!(
             e.reconfigure(config_with(|c| c.disabled_peers = HashSet::from([PEER_LO]))),
             vec![]
+        );
+    }
+
+    #[test]
+    fn expirable_offers_cover_every_text_that_may_remain() {
+        let text_and_image = || {
+            let mut o = remote(WALL + 10, "t");
+            o.image = Some(wire_image(3 * MIB as u64, 1));
+            o
+        };
+        // Live.
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        assert_eq!(e.expirable_remote_offers(), vec![a]);
+        // Written, then a newer write failed: both (the adapter keeps to the origin).
+        e.handle(SyncInput::WriteDone { offer: a, seq: 5 }, t0(), WALL);
+        let b = written_offer(&remote_from(&mut e, PEER_LO, remote(2, "b")));
+        e.handle(
+            SyncInput::WriteFailed {
+                offer: b,
+                outcome_unknown: false,
+            },
+            t0(),
+            WALL,
+        );
+        assert_eq!(e.expirable_remote_offers(), vec![b, a]);
+        // A local copy replaces them: nothing.
+        e.handle(SyncInput::Local(local(7, "mine")), t0(), WALL);
+        assert_eq!(e.expirable_remote_offers(), vec![]);
+        // Withdrawn while its write is in flight: still due to expire.
+        let mut e = engine();
+        let o = on_demand_offer(&remote_from(&mut e, PEER_LO, text_and_image()));
+        e.reconfigure(config_with(|c| c.text_only = true));
+        assert_eq!(e.live_remote_offer(), None);
+        assert_eq!(e.expirable_remote_offers(), vec![o]);
+        // Timed out, then replaced by a local copy: still due.
+        let mut e = engine();
+        let a = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "a")));
+        e.handle(SyncInput::Local(local(10, "mine")), t0(), WALL);
+        e.handle(
+            SyncInput::WriteFailed {
+                offer: a,
+                outcome_unknown: true,
+            },
+            t0(),
+            WALL,
+        );
+        assert_eq!(e.expirable_remote_offers(), vec![a]);
+    }
+
+    #[test]
+    fn echo_numbered_above_the_reported_write_is_dropped_by_its_origin() {
+        // The Windows adapter reports the number read in its own session; Windows
+        // raises it again at CloseClipboard, so the echo carries a greater one. It is
+        // still our own write: recognized by its origin, neither shared nor a reason
+        // to cancel the expiry.
+        let mut e = engine();
+        let offer = written_offer(&remote_from(&mut e, PEER_LO, remote(1, "yo")));
+        e.handle(SyncInput::WriteDone { offer, seq: 42 }, t0(), WALL);
+        let echo = ClipboardSnapshot {
+            origin: Some(offer),
+            ..local(45, "yo")
+        };
+        assert_eq!(e.handle(SyncInput::Local(echo), t0(), WALL), vec![]);
+        assert_eq!(e.live_remote_offer(), Some(offer));
+        assert_eq!(
+            e.handle(SyncInput::ExpiryDue(offer), t0(), WALL),
+            vec![SyncEffect::ExpireText { offer }]
         );
     }
 

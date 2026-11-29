@@ -343,10 +343,13 @@ async fn remote_write_is_tagged_and_excluded_from_history() {
 /// clipboard, so it can never be that of a copy made by another application right
 /// after `CloseClipboard` (the engine would drop that copy as older than its write).
 /// The race itself cannot be forced from outside the adapter; what is checked is that
-/// the number predates the close: Windows synthesizes CF_TEXT / CF_OEMTEXT /
-/// CF_LOCALE when a session that set CF_UNICODETEXT closes, which raises the number
-/// (by 3 on Windows 11), so a number read after closing equals the echo's and one
-/// read in the session is below it. A foreign copy then is always above it.
+/// the number predates the close. `reported < echo.seq` relies on behaviour observed
+/// on Windows 11, not documented: the number rises again when a session that set
+/// CF_UNICODETEXT closes (by 3, presumably CF_TEXT / CF_OEMTEXT / CF_LOCALE being
+/// synthesized), so a number read after closing equals the echo's and one read in
+/// the session is below it. That assertion is what fails on a read after closing;
+/// the last one (a foreign copy numbered above the report) holds either way and does
+/// not prove the fix alone.
 #[tokio::test]
 #[ignore]
 async fn remote_write_reports_a_sequence_read_before_closing() {

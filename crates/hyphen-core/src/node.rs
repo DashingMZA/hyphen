@@ -1509,16 +1509,10 @@ impl State {
         if self.config.text_expiry().is_none() {
             return;
         }
-        // The live offer, and one whose write timed out (it may have landed): each is
-        // removed only if it is what the clipboard holds.
-        let mut offers: Vec<OfferId> = [
-            self.engine.live_remote_offer(),
-            self.engine.unsettled_remote_offer(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        offers.dedup();
+        // The live offer, one whose write timed out (it may have landed), the one last
+        // written (a newer write may have failed) and a withdrawn one: each is removed
+        // only if it is what the clipboard holds.
+        let offers = self.engine.expirable_remote_offers();
         if offers.is_empty() {
             return;
         }

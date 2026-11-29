@@ -981,6 +981,36 @@ async fn shutdown_clears_live_received_text_only() {
 }
 
 #[tokio::test]
+async fn shutdown_clears_received_text_left_by_a_failed_write() {
+    // x is written; y replaces it logically but its write fails without touching the
+    // clipboard: x is still there, and quitting must still remove it.
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let mut events = b.events();
+    let a_id = a.device_id();
+    ca.copy_text("x");
+    expect_event(&mut events, Duration::from_secs(2), |e| {
+        *e == NodeEvent::Received { from: a_id }
+    })
+    .await;
+    assert_eq!(cb.current_text().as_deref(), Some("x"));
+    cb.hold_writes(true);
+    ca.copy_text("y");
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    cb.fail_writes(Some(std::io::ErrorKind::InvalidData));
+    cb.hold_writes(false);
+    eventually(Duration::from_secs(2), || async {
+        cb.writes_waiting() == 0
+    })
+    .await;
+    assert_eq!(cb.current_text().as_deref(), Some("x"));
+    b.shutdown().await;
+    assert_eq!(cb.current_text(), None, "received text left after quit");
+}
+
+#[tokio::test]
 async fn start_clears_leftover_received_text_only() {
     let leftover = FakeClipboard::new();
     let content = hyphen_core::clipboard::ClipboardContent::from_text("left by a crash");
