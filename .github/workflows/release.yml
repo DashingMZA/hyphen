@@ -79,7 +79,20 @@ jobs:
             if ($lines[$j] -match '^## \[' -or $lines[$j] -match '^\[[^\]]+\]: ') { break }
             $lines[$j]
           }
-          $notes = (@($body) -join "`n").Trim()
+          # The file is wrapped at 100 columns, but a Release body shows every newline as a
+          # line break: join each continuation line to the line above it. New paragraphs,
+          # list items, headings, quotes, tables and code blocks are left as they are.
+          $out = [System.Collections.Generic.List[string]]::new()
+          $fence = $false
+          foreach ($l in @($body)) {
+            if ($l -match '^\s*```') { $fence = -not $fence; $out.Add($l); continue }
+            $prev = if ($out.Count) { $out[$out.Count - 1] } else { '' }
+            if (-not $fence -and $l.Trim() -and $l -notmatch '^\s*([-*+] |\d+\. |#|>|\|)' -and
+                $prev.Trim() -and $prev -notmatch '^\s*(#|\||```)') {
+              $out[$out.Count - 1] = $prev.TrimEnd() + ' ' + $l.Trim()
+            } else { $out.Add($l) }
+          }
+          $notes = ($out -join "`n").Trim()
           if (-not $notes) { throw "CHANGELOG.md section '$head' is empty." }
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -Path $notesFile -Value $notes -Encoding utf8
