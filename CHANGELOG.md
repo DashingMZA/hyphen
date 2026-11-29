@@ -25,8 +25,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Windows user's Hyphen, has its own message naming the port.
 - Copied files and folders are walked, hashed and served relative to opened folder handles
   (`NtCreateFile` relative to the parent folder, one name at a time, never following a link):
-  a folder renamed or replaced by a junction after the copy can no longer redirect what is
-  read, and a folder listing stops at the entry cap while it is being enumerated.
+  on a local disk, a folder renamed or replaced by a junction after the copy can no longer
+  redirect what is read, and a folder listing stops at the entry cap while it is being
+  enumerated. On a network share the file and folder identity checks and the receiver's
+  BLAKE3 check still apply.
 
 ### Changed
 

@@ -1,8 +1,11 @@
 //! Handle-relative file primitives: a folder is opened once, then every name
 //! below it is opened relative to that folder's handle (`NtCreateFile` with
 //! `OBJECT_ATTRIBUTES { RootDirectory = folder handle, ObjectName = one
-//! component }`), so that a folder renamed or replaced by a junction after it
-//! was opened can never redirect what is opened through it. Windows only.
+//! component }`), so that on a local volume a folder renamed or replaced by a
+//! junction after it was opened can never redirect what is opened through it.
+//! On a network share (SMB) the redirector turns a relative open back into a
+//! full path on the server, so callers there rely on identity checks instead.
+//! Windows only.
 //!
 //! Every relative open is case-insensitive (`OBJ_CASE_INSENSITIVE`, as Win32
 //! opens are), synchronous (`FILE_SYNCHRONOUS_IO_NONALERT`, so the handle works
@@ -30,11 +33,11 @@ use ::windows::Win32::Foundation::{
     OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use ::windows::Win32::Storage::FileSystem::{
-    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
     FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE,
 };
 use ::windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -174,7 +177,9 @@ impl Dir {
     ) -> io::Result<Option<B>> {
         // u64 elements: the entries are 8-byte aligned in the buffer.
         let mut buf = vec![0u64; LIST_BUF_BYTES / 8];
-        let mut class = FileIdBothDirectoryRestartInfo;
+        // The "full" class (no short name, no file id): the most widely supported
+        // by third-party file systems, and it carries the reparse tag.
+        let mut class = FileFullDirectoryRestartInfo;
         loop {
             // SAFETY: the handle is open for the lifetime of `self`; `buf` is
             // writable for the length passed.
@@ -193,10 +198,16 @@ impl Dir {
                 }
                 return Err(e);
             }
-            class = FileIdBothDirectoryInfo;
+            class = FileFullDirectoryInfo;
             let bytes = LIST_BUF_BYTES;
             let base = buf.as_ptr().cast::<u8>();
-            let name_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+            let name_at = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+            // The call does not say how many bytes it wrote: the kernel chains
+            // whole entries through `NextEntryOffset` inside the length passed.
+            // Every read below is checked against the whole buffer (zeroed, so
+            // initialised even past the last entry) and `off` only grows, so a
+            // malformed chain can at worst end the listing with `InvalidData`,
+            // never read outside `buf` or loop forever.
             let mut off = 0usize;
             loop {
                 if off + name_at > bytes {
@@ -204,11 +215,11 @@ impl Dir {
                 }
                 // SAFETY: `off + name_at <= bytes`: the fixed part of the
                 // entry lies inside `buf`; it may be unaligned in principle.
-                let info: FILE_ID_BOTH_DIR_INFO = unsafe {
-                    let mut info = FILE_ID_BOTH_DIR_INFO::default();
+                let info: FILE_FULL_DIR_INFO = unsafe {
+                    let mut info = FILE_FULL_DIR_INFO::default();
                     std::ptr::copy_nonoverlapping(
                         base.add(off),
-                        (&mut info as *mut FILE_ID_BOTH_DIR_INFO).cast::<u8>(),
+                        (&mut info as *mut FILE_FULL_DIR_INFO).cast::<u8>(),
                         name_at,
                     );
                     info
@@ -232,7 +243,7 @@ impl Dir {
                         name: OsString::from_wide(&wide),
                         attributes: info.FileAttributes,
                         // For a reparse point the EA size field holds its tag
-                        // (FILE_ID_BOTH_DIR_INFORMATION, NtQueryDirectoryFile).
+                        // (FILE_FULL_DIR_INFORMATION, NtQueryDirectoryFile).
                         reparse_tag: info.EaSize,
                         size: u64::try_from(info.EndOfFile).unwrap_or(0),
                     };
@@ -339,8 +350,9 @@ fn nt_result(status: NTSTATUS) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(code as i32))
 }
 
-/// A `windows` error as an `io::Error` carrying the Win32 code.
-fn win_error(e: ::windows::core::Error) -> io::Error {
+/// A `windows` error as an `io::Error` carrying the Win32 code (so that
+/// `kind()` and `raw_os_error()` mean what they do for std errors).
+pub(crate) fn win_error(e: ::windows::core::Error) -> io::Error {
     let hr = e.code().0 as u32;
     // HRESULT_FROM_WIN32: 0x8007_xxxx carries the Win32 code in the low word.
     if hr & 0xFFFF_0000 == 0x8007_0000 {

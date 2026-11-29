@@ -7,10 +7,21 @@
 //! recorded); everything below is opened relative to the handle of the folder
 //! that holds it ([`Dir`]), one component at a time and without following.
 //! A folder is listed through its own handle and its children are opened
-//! through that same handle, so neither the walk nor the serve ever resolves
-//! a path component twice: a folder renamed or replaced by a junction after
-//! it was opened cannot redirect what is read through it. The serve re-walks
-//! from the anchor and checks the identity of every folder on the way.
+//! through that same handle, so on a local volume neither the walk nor the
+//! serve ever resolves a path component twice: a folder renamed or replaced
+//! by a junction after it was opened cannot redirect what is read through it.
+//! The serve re-walks from the anchor and checks the identity of every folder
+//! on the way. On a network share (SMB) the redirector rebuilds full paths
+//! from relative opens, so there the guarantee rests on the identity checks
+//! (folders and files) and, in the end, on the receiver's BLAKE3 check.
+//!
+//! Open handles: during a scan, each folder holding files stays open until
+//! its last file is hashed (at most one handle per folder, `MAX_ENTRIES` in
+//! all, only for the time of the scan). Handles share delete, so the folder
+//! can still be renamed or deleted meanwhile, but depending on the file system
+//! and Windows version a deleted folder may linger as a pending deletion (its
+//! name not reusable) until the scan closes its handle. Nothing stays open
+//! between the scan and the serve, nor after a serve.
 #![cfg(windows)]
 
 #[cfg(test)]
@@ -33,7 +44,7 @@ use ::windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
 };
 
-use super::handle::{Dir, Listed};
+use super::handle::{win_error, Dir, Listed};
 use super::manifest::{name_allowed, EntryKind, FileEntry, FileManifest, ManifestError};
 use super::{MAX_DEPTH, MAX_ENTRIES, MAX_REL_PATH_UNITS, MAX_TRANSFER_BYTES};
 
@@ -235,7 +246,8 @@ fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt>
             .and_then(|n| n.to_str())
             .ok_or(FilesRefusal::Unsupported)?
             .to_owned();
-        if !top_names.insert(name.to_uppercase()) {
+        // A name we would refuse anyway is never opened.
+        if !name_allowed(&name) || !top_names.insert(name.to_uppercase()) {
             return Err(FilesRefusal::Unsupported.into());
         }
         let parent = path.parent().ok_or(FilesRefusal::Unsupported)?;
@@ -824,18 +836,6 @@ fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
 fn file_id_info(file: &File) -> io::Result<FILE_ID_INFO> {
     // SAFETY: `FILE_ID_INFO` is the structure of `FileIdInfo`.
     unsafe { query(file, FileIdInfo) }
-}
-
-/// A `windows` error as an `io::Error` carrying the Win32 code (so that
-/// `kind()` and `raw_os_error()` mean what they do for std errors).
-fn win_error(e: ::windows::core::Error) -> io::Error {
-    let hr = e.code().0 as u32;
-    // HRESULT_FROM_WIN32: 0x8007_xxxx carries the Win32 code in the low word.
-    if hr & 0xFFFF_0000 == 0x8007_0000 {
-        io::Error::from_raw_os_error((hr & 0xFFFF) as i32)
-    } else {
-        io::Error::from(e)
-    }
 }
 
 /// The file system does not support the `FileIdInfo` class.
@@ -1496,6 +1496,81 @@ mod tests {
             assert_eq!(served_content(s).is_none(), below, "{swap:?} {:?}", s.rel);
         }
         assert!(!all_unchanged(&got));
+    }
+
+    /// How a folder is put back in place, keeping every file the same file.
+    #[derive(Clone, Copy, Debug)]
+    enum SameFiles {
+        /// A junction to the original folder, renamed away.
+        JunctionToOriginal,
+        /// A new real folder whose files are hard links to the original ones.
+        HardLinks,
+    }
+
+    /// Recreates the tree `from` at `to` with folders made anew and every
+    /// file a hard link to the original (same file id, size and time).
+    fn link_tree(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                link_tree(&e.path(), &target);
+            } else {
+                fs::hard_link(e.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// Scans `tmp/D` (`f.txt`, `sub/g.txt`), renames `tmp/<swap>` away and
+    /// puts back in its place `how`: every path now reaches the very same
+    /// files (identity, size and time unchanged), only the folder `<swap>` is
+    /// not the one scanned. Files below it must be refused, the others served.
+    fn swapped_keeping_the_files(swap: &[&str], how: SameFiles) {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("D");
+        fs::create_dir_all(d.join("sub")).unwrap();
+        fs::write(d.join("f.txt"), "f").unwrap();
+        fs::write(d.join("sub").join("g.txt"), "g").unwrap();
+        let got = scan(std::slice::from_ref(&d)).unwrap();
+        assert_eq!(got.sources.len(), 2);
+
+        let victim = swap.iter().fold(tmp.path().to_path_buf(), |p, c| p.join(c));
+        let away = victim.with_file_name("away");
+        fs::rename(&victim, &away).unwrap();
+        match how {
+            SameFiles::JunctionToOriginal => junction::create(&away, &victim).unwrap(),
+            SameFiles::HardLinks => link_tree(&away, &victim),
+        }
+        for s in &got.sources {
+            // By path, the file is exactly the one scanned.
+            let f = File::open(&s.path).unwrap();
+            let m = f.metadata().unwrap();
+            assert_eq!(
+                (identity(&f).unwrap(), m.len(), m.modified().unwrap()),
+                (s.identity, s.size, s.modified)
+            );
+            let below = s.rel.iter().zip(swap).all(|(a, b)| a == b);
+            assert_eq!(
+                served_content(s).is_none(),
+                below,
+                "{swap:?} {how:?} {:?}",
+                s.rel
+            );
+        }
+        assert!(!all_unchanged(&got));
+    }
+
+    #[test]
+    fn folder_swapped_for_a_junction_to_itself_is_refused() {
+        swapped_keeping_the_files(&["D"], SameFiles::JunctionToOriginal);
+        swapped_keeping_the_files(&["D", "sub"], SameFiles::JunctionToOriginal);
+    }
+
+    #[test]
+    fn folder_rebuilt_with_hard_links_is_refused() {
+        swapped_keeping_the_files(&["D"], SameFiles::HardLinks);
+        swapped_keeping_the_files(&["D", "sub"], SameFiles::HardLinks);
     }
 
     #[test]
