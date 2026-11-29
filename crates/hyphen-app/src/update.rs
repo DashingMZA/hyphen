@@ -155,6 +155,32 @@ pub fn install_gate(p: UpdatePolicy) -> Result<(), Option<&'static str>> {
     }
 }
 
+/// Why [`gated_download`] gave nothing to install.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GateOutcome<E> {
+    /// The policy or the setting forbids the install (`Some`: toast text, see
+    /// [`install_gate`]).
+    Refused(Option<&'static str>),
+    /// The download or its verification failed.
+    Failed(E),
+}
+
+/// The download of the click, between two reads of the policy and the setting: the
+/// first before the download, the second after it (it may last minutes) and
+/// immediately before the caller stops the node and installs. `policy` reads both
+/// afresh at each call.
+pub async fn gated_download<B, E, P, PF, D>(policy: P, download: D) -> Result<B, GateOutcome<E>>
+where
+    P: Fn() -> PF,
+    PF: std::future::Future<Output = UpdatePolicy>,
+    D: std::future::Future<Output = Result<B, E>>,
+{
+    install_gate(policy().await).map_err(GateOutcome::Refused)?;
+    let bytes = download.await.map_err(GateOutcome::Failed)?;
+    install_gate(policy().await).map_err(GateOutcome::Refused)?;
+    Ok(bytes)
+}
+
 /// The « À propos » status line; `ready`: the version found and verified. The
 /// policy, then the setting, win over a ready update.
 pub fn status_text(p: UpdatePolicy, ready: Option<&str>) -> String {
@@ -368,5 +394,64 @@ mod tests {
             install_gate(update_policy(false, None, None, true)),
             Err(None)
         );
+    }
+
+    /// A policy that answers `answers` in turn (the last one repeats) and counts its reads.
+    fn scripted(
+        answers: &'static [UpdatePolicy],
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        impl Fn() -> std::future::Ready<UpdatePolicy>,
+    ) {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let read = move || {
+            let i = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(answers[i.min(answers.len() - 1)])
+        };
+        (reads, read)
+    }
+
+    #[tokio::test]
+    async fn install_proceeds_when_still_enabled_after_the_download() {
+        let (reads, policy) = scripted(&[UpdatePolicy::Enabled]);
+        let out = gated_download(policy, async { Ok::<_, ()>(vec![1u8, 2]) }).await;
+        assert_eq!(out, Ok(vec![1, 2]));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn install_is_refused_when_policy_turns_on_during_the_download() {
+        let (_, policy) = scripted(&[UpdatePolicy::Enabled, UpdatePolicy::DisabledByPolicy]);
+        let out = gated_download(policy, async { Ok::<_, ()>(vec![1u8]) }).await;
+        assert_eq!(out, Err(GateOutcome::Refused(Some(BLOCKED_BY_POLICY))));
+    }
+
+    #[tokio::test]
+    async fn install_is_refused_when_setting_is_unticked_during_the_download() {
+        let (_, policy) = scripted(&[UpdatePolicy::Enabled, UpdatePolicy::DisabledBySetting]);
+        let out = gated_download(policy, async { Ok::<_, ()>(vec![1u8]) }).await;
+        assert_eq!(out, Err(GateOutcome::Refused(None)));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_downloaded_when_already_disabled_at_the_click() {
+        let (reads, policy) = scripted(&[UpdatePolicy::DisabledByPolicy]);
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let out = gated_download(policy, async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, ()>(vec![1u8])
+        })
+        .await;
+        assert_eq!(out, Err(GateOutcome::Refused(Some(BLOCKED_BY_POLICY))));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_reported_as_such() {
+        let (_, policy) = scripted(&[UpdatePolicy::Enabled]);
+        let out = gated_download(policy, async { Err::<Vec<u8>, _>("boom") }).await;
+        assert_eq!(out, Err(GateOutcome::Failed("boom")));
     }
 }

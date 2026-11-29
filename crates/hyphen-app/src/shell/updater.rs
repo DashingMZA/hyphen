@@ -13,9 +13,9 @@ use tauri_plugin_updater::{Error, Update, Updater, UpdaterExt};
 use crate::app_core::AppCore;
 use crate::shell::{message_box, tray};
 use crate::update::{
-    build_source, current_policy, install_gate, is_https, policy_disables, ready_toast,
-    status_text, UpdatePolicy, UpdateSource, CHECK_DELAY, CHECK_INTERVAL, DOWNLOAD_FAILED,
-    INSTALL_FAILED,
+    build_source, current_policy, gated_download, is_https, policy_disables, ready_toast,
+    status_text, GateOutcome, UpdatePolicy, UpdateSource, CHECK_DELAY, CHECK_INTERVAL,
+    DOWNLOAD_FAILED, INSTALL_FAILED,
 };
 
 /// Bound on each request (manifest, then installer).
@@ -240,26 +240,33 @@ pub async fn install(app: &AppHandle, core: &AppCore) {
     let Some(update) = take_ready(app) else {
         return;
     };
-    let setting = core.node().config().await.updates_enabled;
-    if let Err(text) = install_gate(current_policy(setting, true)) {
-        tracing::info!(policy = text.is_some(), "update install refused");
-        if let Some(text) = text {
-            toast(app, text);
-        }
-        tray::refresh(app, core).await;
-        return;
-    }
+    // The offer is gone from the menu from now on, whatever the outcome.
     tray::refresh(app, core).await;
-    if let Err(kind) = require_https_download(&update) {
-        tracing::warn!(kind, version = %update.version, "update download url is not https");
-        toast(app, DOWNLOAD_FAILED);
-        return;
-    }
-    // Before the node stops: a failure leaves the application running.
-    let bytes = match download_verified(&update).await {
+    // Setting and policy are read before the download and again after it (it may
+    // last minutes), right before the node stops: turned off meanwhile, nothing is
+    // installed. Before the node stops, a failure leaves the application running.
+    let download = async {
+        require_https_download(&update).map_err(|kind| {
+            tracing::warn!(kind, version = %update.version, "update download url is not https");
+        })?;
+        download_verified(&update)
+            .await
+            .map_err(|e| log_refused(&e, &update.version))
+    };
+    let policy = || async {
+        let setting = core.node().config().await.updates_enabled;
+        current_policy(setting, true)
+    };
+    let bytes = match gated_download(policy, download).await {
         Ok(bytes) => bytes,
-        Err(e) => {
-            log_refused(&e, &update.version);
+        Err(GateOutcome::Refused(text)) => {
+            tracing::info!(policy = text.is_some(), "update install refused");
+            if let Some(text) = text {
+                toast(app, text);
+            }
+            return;
+        }
+        Err(GateOutcome::Failed(())) => {
             toast(app, DOWNLOAD_FAILED);
             return;
         }
