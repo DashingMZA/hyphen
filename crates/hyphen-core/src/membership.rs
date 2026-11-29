@@ -83,9 +83,15 @@
 //!    `W` reaching it with the smallest id among those whose signer is admitted
 //!    (founder: the Genesis name, `None`); `introducer_revoked` = its introducer is
 //!    in `revoked(W)`.
-//! 4. *Revoked only grows.* `revoked(W)` is a union over the stored Revokes and `W`
-//!    only grows until saturation, so nothing ever removes a device from it, and a
-//!    device in it is never active (rule 6 covers saturation).
+//! 4. *Revoked only grows, until saturation.* `revoked(W)` is a union over the
+//!    stored Revokes and `W` only grows while the log is not saturated, so until
+//!    then nothing removes a device from it, and a device in it is never active.
+//!    Saturation is the exception: the kept prefix (rule 6) may lack Revokes that
+//!    were stored before, so `revoked()` can shrink at that moment, and a saturated
+//!    log may show fewer revocations than an unsaturated replica. Nobody is active
+//!    in a saturated log, so this revives no one; but a consumer must check
+//!    `is_saturated()` before drawing any conclusion from a revocation appearing
+//!    or disappearing.
 //! 5. *Ids and order.* `entries()` is in id order; the topological order of a merge
 //!    breaks ties by id (smallest first); on an empty log the group is the valid
 //!    Genesis with the smallest id.
@@ -128,7 +134,8 @@
 //!   merged) whatever prefix it kept; which prefix does not converge, and nothing
 //!   depends on it.
 //! - (ii) **Never back, never added by a revoked or a never-admitted key.** A device
-//!   in `revoked(W)` stays there (rule 4) and is never active. A device is active
+//!   in `revoked(W)` stays there while the log is not saturated (rule 4) and is
+//!   never active; a saturated log has no active member at all. A device is active
 //!   only if reached from `F` by a chain of sound Adds of valid entries. A key never
 //!   named by a valid Add is never reached; its own entries are invalid (it is
 //!   active, or admitted, in no past) and never stored. An Add by `s` is sound only
@@ -1134,7 +1141,10 @@ impl Membership {
     }
 
     /// Subjects of the stored Revokes (`revoked(W)`, rule 4), for `add`'s check
-    /// and the UI.
+    /// and the UI. It only grows while the log is not saturated; a saturated log's
+    /// kept prefix may lack stored Revokes (nobody is active then), so check
+    /// [`Membership::is_saturated`] before drawing any conclusion from a
+    /// revocation appearing or disappearing.
     pub fn revoked(&self) -> BTreeSet<DeviceId> {
         self.derived.revoked.clone()
     }
@@ -1178,9 +1188,10 @@ impl Membership {
         self.sign_local(identity, now_ms, Some(entry)).map(|_| ())
     }
 
-    /// Signs a Revoke of `subject` (rule 8). `NotMember` unless both machines are
-    /// active, `SelfRevoke` for this machine, `LastPeer` with two members left,
-    /// `LogFull` if the log is saturated or the entries would not fit.
+    /// Signs a Revoke of `subject` (rule 8). In this order: `LogFull` if the log is
+    /// saturated; `NotMember` unless this machine is active; `SelfRevoke` for this
+    /// machine; `NotMember` unless the subject is active; `LastPeer` with two
+    /// members left; `LogFull` if the entries would not fit.
     pub fn revoke(
         &mut self,
         identity: &Identity,
@@ -1198,6 +1209,12 @@ impl Membership {
         if subject == me {
             return Err(MembershipError::SelfRevoke);
         }
+        if !self.is_active(&subject) {
+            return Err(MembershipError::NotMember);
+        }
+        if self.derived.active.len() <= 2 {
+            return Err(MembershipError::LastPeer);
+        }
         let entry = Entry {
             group_id: group_id.to_vec(),
             created_ms: now_ms,
@@ -1206,15 +1223,8 @@ impl Membership {
             })),
             parents: Vec::new(),
         };
-        if self.entries.len() + self.signing_count(Some(&entry)) > MAX_ENTRIES {
-            return Err(MembershipError::LogFull);
-        }
-        if !self.is_active(&subject) {
-            return Err(MembershipError::NotMember);
-        }
-        if self.derived.active.len() <= 2 {
-            return Err(MembershipError::LastPeer);
-        }
+        // The entry cap (LogFull) is checked in `sign_local`, before anything is
+        // signed.
         self.sign_local(identity, now_ms, Some(entry)).map(|_| ())
     }
 
@@ -3357,8 +3367,19 @@ mod tests {
     #[test]
     fn checkpoint_near_the_cap_fails_without_signing() {
         use std::time::Duration;
-        let (h, m) = concurrent_checkpoints(999);
-        assert_eq!(m.heads().len(), 999);
+        // `aB=H:+B[g]`, `aC=H:+C[aB]` and 997 concurrent `cᵢ=H:CP[aC]`: 1 000
+        // entries, 997 heads, three members (so that a real member can be revoked).
+        let h = Identity::generate("h");
+        let (b, c) = (Identity::generate("b"), Identity::generate("c"));
+        let (_, gid, g) = founded(&h);
+        let add_b = v2_add(&h, &gid, 2, &b, &[&g]);
+        let add_c = v2_add(&h, &gid, 3, &c, &[&add_b]);
+        let mut all = vec![g, add_b, add_c.clone()];
+        all.extend((0..997).map(|i| v2_checkpoint(&h, &gid, 10 + i, &[&add_c])));
+        let m = Membership::from_entries(all);
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        assert_eq!(m.heads().len(), 997);
+        assert_eq!(chain_shape(997).len(), 77);
         let entries = m.entries();
         let (result, mut m, h) = within(Duration::from_secs(1), move || {
             let mut m = m;
@@ -3373,8 +3394,17 @@ mod tests {
             Err(MembershipError::LogFull)
         );
         assert_eq!(
-            m.revoke(&h, x.device_id(), 1),
+            m.revoke(&h, b.device_id(), 1),
             Err(MembershipError::LogFull)
+        );
+        // The refusals that need no chain come first, as before the cap.
+        assert_eq!(
+            m.revoke(&h, x.device_id(), 1),
+            Err(MembershipError::NotMember)
+        );
+        assert_eq!(
+            m.revoke(&h, h.device_id(), 1),
+            Err(MembershipError::SelfRevoke)
         );
         assert_eq!(m.entries(), entries);
         // 900 heads: 70 links fit.
@@ -3417,7 +3447,8 @@ mod tests {
     /// A quarter of the parent picks come from the oldest tenth of the pool
     /// (backdated), a quarter from the 8 newest entries (long chains, large pasts);
     /// Revokes with large pasts target the first five members, so that the other
-    /// five stay active in pasts full of Revokes (the costly evaluations).
+    /// five stay active in pasts full of Revokes (the costly evaluations). Three
+    /// Checkpoints in four merge current heads.
     fn random_branches(
         members: &[Identity],
         gid: &GroupId,
@@ -3430,10 +3461,19 @@ mod tests {
         const BASE_PAST: usize = 9; // g, a₁ … a₈ below pool[0]
         let words = (pool.len() + n).div_ceil(64);
         let mut out = Vec::with_capacity(n);
+        // Pool entries no other pool entry names yet.
+        let mut heads: Vec<usize> = (0..pool.len()).collect();
         for _ in 0..n {
             let revoke = rng.below(10) < 4;
             let mut parents: BTreeSet<usize> = BTreeSet::new();
+            // Most Checkpoints merge current heads, as members do: the branches
+            // keep joining, so late pasts cover most of the log.
+            let merging = !revoke && rng.below(4) != 0;
             for _ in 0..1 + rng.below(4) {
+                if merging {
+                    parents.insert(heads[rng.below(heads.len())]);
+                    continue;
+                }
                 for _ in 0..8 {
                     let i = match rng.below(4) {
                         0 => rng.below(pool.len().div_ceil(10)),
@@ -3484,6 +3524,8 @@ mod tests {
             } else {
                 v2_checkpoint(&members[rng.below(10)], gid, *ms, &refs)
             };
+            heads.retain(|h| !parents.contains(h));
+            heads.push(pool.len());
             pool.push(Built {
                 entry: entry.clone(),
                 mask,
@@ -3582,6 +3624,105 @@ mod tests {
         assert!(small.is_saturated());
         assert_eq!(small_cost.ordered, MAX_STORED_ENTRIES, "{small_cost:?}");
 
+        // The worst case: the Genesis and 1 000 validly signed Revokes of an
+        // outsider, each naming 13 parents: the heads of the stored log that cover
+        // the largest past, then other stored entries. None is valid, so the pass never stops early and every one
+        // costs a full evaluation of `active` on a past of about 1 000 entries.
+        let log = m.entries();
+        let mut chosen: Vec<EntryId> = Vec::new();
+        let mut covered: BTreeSet<EntryId> = BTreeSet::new();
+        let closures: Vec<(EntryId, BTreeSet<EntryId>)> = m
+            .heads()
+            .into_iter()
+            .map(|h| {
+                let e = log.iter().find(|e| entry_id(e) == h).unwrap();
+                (h, closure_in(&log, e).iter().map(entry_id).collect())
+            })
+            .collect();
+        for _ in 0..13.min(closures.len()) {
+            let (h, c) = closures
+                .iter()
+                .filter(|(h, _)| !chosen.contains(h))
+                .max_by_key(|(_, c)| c.difference(&covered).count())
+                .unwrap();
+            chosen.push(*h);
+            covered.extend(c.iter().copied());
+        }
+        let heads_named = chosen.len();
+        // Fewer than 13 heads: other stored entries fill the 13 parents.
+        for e in &log {
+            if chosen.len() == 13 {
+                break;
+            }
+            if !chosen.contains(&entry_id(e)) {
+                chosen.push(entry_id(e));
+            }
+        }
+        assert_eq!(chosen.len(), 13);
+        assert!(
+            covered.len() >= 900,
+            "pasts of only {} entries",
+            covered.len()
+        );
+        let outsider = Identity::generate("outsider");
+        let mut flood = vec![log
+            .iter()
+            .find(|e| decoded(e).parents.is_empty())
+            .unwrap()
+            .clone()];
+        for i in 0..MAX_ENTRIES {
+            let e = v2_signed(
+                &outsider,
+                &Entry {
+                    group_id: gid.to_vec(),
+                    created_ms: 50_000 + i as u64,
+                    kind: Some(Kind::Revoke(Revoke {
+                        subject: members[i % 10].device_id().0.to_vec(),
+                    })),
+                    parents: parent_bytes(&chosen),
+                },
+            );
+            assert!(e.payload.len() <= MAX_ENTRY_PAYLOAD_BYTES);
+            flood.push(e);
+        }
+        assert!(crate::wire::frame_within_caps(
+            &hyphen_proto::v1::Envelope {
+                body: Some(hyphen_proto::v1::envelope::Body::Membership(
+                    MembershipSync {
+                        entries: flood.clone()
+                    }
+                )),
+            }
+            .encode_to_vec()
+        ));
+        let mut worst = m.clone();
+        let started = Instant::now();
+        let outcome = worst.merge(flood);
+        let worst_time = started.elapsed();
+        let worst_cost = worst.last_cost;
+        assert!(!outcome.changed && !worst.is_saturated());
+        assert_eq!(worst.entries(), log);
+        assert!(worst_cost.evaluations > MAX_ENTRIES, "{worst_cost:?}");
+        println!(
+            "full_adversarial_log ({}): stored log plus 1 000 invalid outsider Revokes naming \
+             {} parents ({heads_named} heads; pasts of {} entries) in {worst_time:?} ({} entries \
+             ordered, {} evaluations, {} operations)",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            chosen.len(),
+            covered.len(),
+            worst_cost.ordered,
+            worst_cost.evaluations,
+            worst_cost.operations,
+        );
+        assert!(
+            worst_time <= Duration::from_secs(3) * time_scale(),
+            "merge took {worst_time:?}"
+        );
+
         let started = Instant::now();
         m.merge(frame);
         let merge_time = started.elapsed();
@@ -3619,10 +3760,12 @@ mod tests {
 
     /// Property tests of the causal rules over random scripts: 6 identities
     /// (founder + 5) building concurrent branches on 3 replicas, plus 2 keys that
-    /// no honest signer ever adds.
+    /// no honest signer ever adds. Every state is compared with a naive reference
+    /// evaluator written from the definition, independent of the bitset code.
     mod causal_properties {
         use super::*;
         use proptest::prelude::*;
+        use proptest::strategy::ValueTree;
 
         const HONEST: usize = 6;
         const KEYS: usize = 8;
@@ -3643,7 +3786,7 @@ mod tests {
             Fork { from: usize, to: usize },
             /// Replica `to` merges the full log of replica `from`.
             Sync { from: usize, to: usize },
-            /// `signer` signs an entry on the heads of `replica` (at most 14 of them).
+            /// `signer` signs an entry on the heads of `replica` (as many as fit).
             Sign {
                 replica: usize,
                 signer: usize,
@@ -3672,23 +3815,45 @@ mod tests {
             prop_oneof![
                 1 => (0..3usize, 0..3usize).prop_map(|(from, to)| Op::Fork { from, to }),
                 2 => (0..3usize, 0..3usize).prop_map(|(from, to)| Op::Sync { from, to }),
-                6 => (0..3usize, 0..KEYS, 0..3u8, 0..KEYS).prop_map(|(replica, signer, kind, subject)| {
+                6 => (0..3usize, 0..2 * KEYS, 0..3u8, 0..KEYS).prop_map(|(replica, signer, kind, subject)| {
                     Op::Sign { replica, signer, kind, subject }
                 }),
-                2 => (0..3usize, 0..KEYS, 0..3u8, 0..KEYS, any::<usize>()).prop_map(
+                3 => (0..3usize, 0..2 * KEYS, 0..3u8, 0..KEYS, any::<usize>()).prop_map(
                     |(replica, signer, kind, subject, pick)| Op::Stale { replica, signer, kind, subject, pick }
                 ),
-                1 => (0..3usize, 0..KEYS, 0..3u8, 0..KEYS, any::<u8>()).prop_map(
+                1 => (0..3usize, 0..2 * KEYS, 0..3u8, 0..KEYS, any::<u8>()).prop_map(
                     |(replica, signer, kind, subject, seed)| Op::Dangling { replica, signer, kind, subject, seed }
                 ),
             ]
         }
 
+        fn script() -> impl Strategy<Value = Vec<Op>> {
+            prop::collection::vec(op(), 1..40)
+        }
+
+        /// What a script exercised, counted on the replicas while it ran.
+        #[derive(Clone, Copy, Debug, Default)]
+        struct Coverage {
+            signed: usize,
+            /// Signed entries the replica did not store (invalid on their past).
+            refused: usize,
+            /// Stored entries naming an older entry that was not a head.
+            backdated: usize,
+            /// Entries signed by a key already revoked on that replica, and how
+            /// many of them were stored (valid on an older past).
+            by_revoked_signer: usize,
+            by_revoked_signer_stored: usize,
+            /// Merges after which a replica had several heads (concurrent branches).
+            concurrent: usize,
+        }
+
         /// What a script produced.
         struct Run {
             keys: Vec<Identity>,
+            genesis: SignedEntry,
             logs: Vec<Vec<SignedEntry>>,
             signed: Vec<SignedEntry>,
+            coverage: Coverage,
         }
 
         fn run(script: &[Op]) -> Run {
@@ -3697,41 +3862,52 @@ mod tests {
                 .collect();
             let founder = Membership::create_group(&keys[0], "k0", 1);
             let gid = founder.group_id().unwrap();
+            let genesis = founder.entries().remove(0);
             let mut replicas = [founder.clone(), founder.clone(), founder];
             let mut signed = Vec::new();
             let mut archived: Vec<Vec<SignedEntry>> = Vec::new();
+            let mut coverage = Coverage::default();
             let mut ms = 10;
-            let entry =
-                |signer: usize, kind: u8, subject: usize, ms: u64, parents: Vec<Vec<u8>>| {
-                    // Honest keys only ever add honest keys.
-                    let subject = if signer < HONEST {
-                        subject % HONEST
-                    } else {
-                        subject
-                    };
-                    let kind = match kind {
-                        0 => Kind::Add(Add {
-                            subject: keys[subject].device_id().0.to_vec(),
-                            subject_name: "n".into(),
-                        }),
-                        1 => Kind::Revoke(Revoke {
-                            subject: keys[subject].device_id().0.to_vec(),
-                        }),
-                        _ => Kind::Checkpoint(Checkpoint {}),
-                    };
-                    v2_signed(
-                        &keys[signer],
-                        &Entry {
-                            group_id: gid.to_vec(),
-                            created_ms: ms,
-                            kind: Some(kind),
-                            parents,
-                        },
-                    )
+            // The entry without parents yet.
+            let unsigned = |signer: usize, kind: u8, subject: usize, ms: u64| {
+                // Honest keys only ever add honest keys.
+                let subject = if signer < HONEST {
+                    subject % HONEST
+                } else {
+                    subject
                 };
+                let kind = match kind {
+                    0 => Kind::Add(Add {
+                        subject: keys[subject].device_id().0.to_vec(),
+                        subject_name: "n".into(),
+                    }),
+                    1 => Kind::Revoke(Revoke {
+                        subject: keys[subject].device_id().0.to_vec(),
+                    }),
+                    _ => Kind::Checkpoint(Checkpoint {}),
+                };
+                Entry {
+                    group_id: gid.to_vec(),
+                    created_ms: ms,
+                    kind: Some(kind),
+                    parents: Vec::new(),
+                }
+            };
+            // Half the picks (`< KEYS`) name a member active on that replica, so that
+            // scripts build real branches; the others any key (revoked, never
+            // admitted, or one of the two outsiders).
+            let pick_signer = |replica: &Membership, pick: usize| {
+                if pick >= KEYS {
+                    return pick - KEYS;
+                }
+                let active: Vec<usize> = (0..KEYS)
+                    .filter(|&k| replica.is_active(&keys[k].device_id()))
+                    .collect();
+                active.get(pick % active.len().max(1)).copied().unwrap_or(0)
+            };
             for op in script {
                 ms += 1;
-                let (replica, e) = match *op {
+                let (replica, signer, entry, backdated) = match *op {
                     Op::Fork { from, to } => {
                         // The overwritten log is still delivered (it was a replica's).
                         archived.push(replicas[to].entries());
@@ -3741,6 +3917,7 @@ mod tests {
                     Op::Sync { from, to } => {
                         let log = replicas[from].entries();
                         replicas[to].merge(log);
+                        coverage.concurrent += usize::from(replicas[to].heads().len() > 1);
                         continue;
                     }
                     Op::Sign {
@@ -3749,10 +3926,13 @@ mod tests {
                         kind,
                         subject,
                     } => {
+                        let signer = pick_signer(&replicas[replica], signer);
+                        let mut entry = unsigned(signer, kind, subject, ms);
+                        // As many heads as fit the payload bound for this kind.
                         let mut heads = replicas[replica].heads();
-                        heads.truncate(MAX_PARENTS);
-                        let parents = heads.iter().map(|h| h.to_vec()).collect();
-                        (replica, entry(signer, kind, subject, ms, parents))
+                        heads.truncate(parent_room(&entry).max(1));
+                        entry.parents = parent_bytes(&heads);
+                        (replica, signer, entry, false)
                     }
                     Op::Stale {
                         replica,
@@ -3762,8 +3942,12 @@ mod tests {
                         pick,
                     } => {
                         let log = replicas[replica].entries();
-                        let parent = entry_id(&log[pick % log.len()]).to_vec();
-                        (replica, entry(signer, kind, subject, ms, vec![parent]))
+                        let parent = entry_id(&log[pick % log.len()]);
+                        let backdated = !replicas[replica].heads().contains(&parent);
+                        let signer = pick_signer(&replicas[replica], signer);
+                        let mut entry = unsigned(signer, kind, subject, ms);
+                        entry.parents = parent_bytes(&[parent]);
+                        (replica, signer, entry, backdated)
                     }
                     Op::Dangling {
                         replica,
@@ -3772,20 +3956,39 @@ mod tests {
                         subject,
                         seed,
                     } => {
-                        let parent = blake3::hash(&[seed]).as_bytes().to_vec();
-                        (replica, entry(signer, kind, subject, ms, vec![parent]))
+                        let signer = pick_signer(&replicas[replica], signer);
+                        let mut entry = unsigned(signer, kind, subject, ms);
+                        entry.parents = vec![blake3::hash(&[seed]).as_bytes().to_vec()];
+                        (replica, signer, entry, false)
                     }
                 };
+                let e = v2_signed(&keys[signer], &entry);
+                assert!(
+                    e.payload.len() <= MAX_ENTRY_PAYLOAD_BYTES,
+                    "a script entry is oversized"
+                );
+                let revoked_signer = replicas[replica]
+                    .revoked()
+                    .contains(&keys[signer].device_id());
                 signed.push(e.clone());
-                replicas[replica].merge(vec![e]);
+                replicas[replica].merge(vec![e.clone()]);
+                let stored = replicas[replica].entries().contains(&e);
+                coverage.signed += 1;
+                coverage.refused += usize::from(!stored);
+                coverage.backdated += usize::from(stored && backdated);
+                coverage.by_revoked_signer += usize::from(revoked_signer);
+                coverage.by_revoked_signer_stored += usize::from(revoked_signer && stored);
+                coverage.concurrent += usize::from(replicas[replica].heads().len() > 1);
             }
             Run {
                 keys,
+                genesis,
                 logs: archived
                     .into_iter()
                     .chain(replicas.iter().map(Membership::entries))
                     .collect(),
                 signed,
+                coverage,
             }
         }
 
@@ -3832,40 +4035,318 @@ mod tests {
             run.logs.iter().flatten().cloned().collect()
         }
 
+        #[derive(Clone, Copy, PartialEq)]
+        enum RefKind {
+            Genesis,
+            Add(DeviceId),
+            Revoke(DeviceId),
+            Checkpoint,
+        }
+
+        /// Naive evaluation straight from the definition (plan, Task 8): pasts as
+        /// explicit sets, soundness as "every Revoke of the signer in P has the Add
+        /// in its past", the least admitted set by iteration, validity of each entry
+        /// on its own past. It shares only the entry decoder (`check`) with the
+        /// production code.
+        struct Reference {
+            founder: DeviceId,
+            genesis: EntryId,
+            entries: BTreeMap<EntryId, (DeviceId, Vec<EntryId>, RefKind)>,
+            pasts: BTreeMap<EntryId, Option<BTreeSet<EntryId>>>,
+            valid: BTreeMap<EntryId, bool>,
+        }
+
+        /// The state the rules give: stored ids, active members, revoked devices.
+        #[derive(Debug, PartialEq)]
+        struct State {
+            stored: BTreeSet<EntryId>,
+            active: BTreeSet<DeviceId>,
+            revoked: BTreeSet<DeviceId>,
+        }
+
+        impl Reference {
+            fn new(genesis: &SignedEntry, all: &[SignedEntry]) -> Self {
+                let g = check(genesis).unwrap();
+                let mut entries = BTreeMap::new();
+                for e in all {
+                    let Some(c) = check(e) else { continue };
+                    if c.group_id != g.group_id {
+                        continue;
+                    }
+                    let kind = match c.stored.parsed {
+                        Parsed::Genesis { .. } => RefKind::Genesis,
+                        Parsed::Add { subject, .. } => RefKind::Add(subject),
+                        Parsed::Revoke { subject } => RefKind::Revoke(subject),
+                        Parsed::Checkpoint => RefKind::Checkpoint,
+                    };
+                    entries.insert(c.id, (c.stored.signer, c.stored.parents, kind));
+                }
+                Reference {
+                    founder: g.stored.signer,
+                    genesis: g.id,
+                    entries,
+                    pasts: BTreeMap::new(),
+                    valid: BTreeMap::new(),
+                }
+            }
+
+            /// `past(id)`, or `None` if an ancestor is missing.
+            fn past(&mut self, id: &EntryId) -> Option<BTreeSet<EntryId>> {
+                if let Some(p) = self.pasts.get(id) {
+                    return p.clone();
+                }
+                let parents = self.entries.get(id)?.1.clone();
+                let mut past = BTreeSet::new();
+                let mut complete = true;
+                for p in &parents {
+                    match self.past(p) {
+                        Some(pp) if self.entries.contains_key(p) => {
+                            past.extend(pp);
+                            past.insert(*p);
+                        }
+                        _ => complete = false,
+                    }
+                }
+                let result = complete.then_some(past);
+                self.pasts.insert(*id, result.clone());
+                result
+            }
+
+            /// Every Revoke in `set` whose subject is `a`'s signer has `a` in its past.
+            fn sound(&mut self, a: &EntryId, set: &BTreeSet<EntryId>) -> bool {
+                let signer = self.entries[a].0;
+                let revokes: Vec<EntryId> = set
+                    .iter()
+                    .filter(|r| self.entries[*r].2 == RefKind::Revoke(signer))
+                    .copied()
+                    .collect();
+                revokes
+                    .iter()
+                    .all(|r| self.past(r).is_some_and(|p| p.contains(a)))
+            }
+
+            /// `(active(set), revoked(set))`.
+            fn active(
+                &mut self,
+                set: &BTreeSet<EntryId>,
+            ) -> (BTreeSet<DeviceId>, BTreeSet<DeviceId>) {
+                let revoked: BTreeSet<DeviceId> = set
+                    .iter()
+                    .filter_map(|e| match self.entries[e].2 {
+                        RefKind::Revoke(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                let adds: Vec<EntryId> = set
+                    .iter()
+                    .filter(|e| matches!(self.entries[*e].2, RefKind::Add(_)))
+                    .copied()
+                    .collect();
+                let sound_ids: Vec<EntryId> =
+                    adds.into_iter().filter(|a| self.sound(a, set)).collect();
+                let sound: Vec<(DeviceId, DeviceId)> = sound_ids
+                    .iter()
+                    .filter_map(|a| match self.entries[a] {
+                        (s, _, RefKind::Add(t)) => Some((s, t)),
+                        _ => None,
+                    })
+                    .collect();
+                let mut admitted = BTreeSet::from([self.founder]);
+                loop {
+                    let before = admitted.len();
+                    for (s, t) in &sound {
+                        if admitted.contains(s) {
+                            admitted.insert(*t);
+                        }
+                    }
+                    if admitted.len() == before {
+                        break;
+                    }
+                }
+                let active = admitted.difference(&revoked).copied().collect();
+                (active, revoked)
+            }
+
+            fn is_valid(&mut self, id: &EntryId) -> bool {
+                if let Some(&v) = self.valid.get(id) {
+                    return v;
+                }
+                let v = self.compute_valid(id);
+                self.valid.insert(*id, v);
+                v
+            }
+
+            fn compute_valid(&mut self, id: &EntryId) -> bool {
+                let Some((signer, parents, kind)) = self.entries.get(id).cloned() else {
+                    return false;
+                };
+                if *id == self.genesis {
+                    return true;
+                }
+                if !parents.iter().all(|p| self.is_valid(p)) {
+                    return false;
+                }
+                let Some(past) = self.past(id) else {
+                    return false;
+                };
+                if past.len() > MAX_ENTRIES {
+                    return false;
+                }
+                match kind {
+                    RefKind::Genesis => false,
+                    RefKind::Checkpoint => {
+                        signer == self.founder
+                            || past
+                                .iter()
+                                .any(|e| self.entries[e].2 == RefKind::Add(signer))
+                    }
+                    RefKind::Add(_) => {
+                        let (active, _) = self.active(&past);
+                        active.contains(&signer) && active.len() < MAX_MEMBERS
+                    }
+                    RefKind::Revoke(_) => self.active(&past).0.contains(&signer),
+                }
+            }
+
+            fn state(&mut self) -> State {
+                let ids: Vec<EntryId> = self.entries.keys().copied().collect();
+                let stored: BTreeSet<EntryId> =
+                    ids.into_iter().filter(|id| self.is_valid(id)).collect();
+                assert!(stored.len() <= MAX_ENTRIES, "the scripts never saturate");
+                let (active, revoked) = if stored.is_empty() {
+                    (BTreeSet::new(), BTreeSet::new())
+                } else {
+                    self.active(&stored)
+                };
+                State {
+                    stored,
+                    active,
+                    revoked,
+                }
+            }
+
+            /// Stored Adds that are not sound in the stored set.
+            fn unsound_adds(&mut self) -> usize {
+                let stored = self.state().stored;
+                let adds: Vec<EntryId> = stored
+                    .iter()
+                    .filter(|e| matches!(self.entries[*e].2, RefKind::Add(_)))
+                    .copied()
+                    .collect();
+                adds.iter().filter(|a| !self.sound(a, &stored)).count()
+            }
+        }
+
+        fn state_of(m: &Membership) -> State {
+            State {
+                stored: m.entries().iter().map(entry_id).collect(),
+                active: active_set(m),
+                revoked: m.revoked(),
+            }
+        }
+
+        fn reference(run: &Run, entries: &[SignedEntry]) -> State {
+            Reference::new(&run.genesis, entries).state()
+        }
+
+        /// The scripts really exercise what the properties are about: concurrent
+        /// branches, backdated entries, entries of revoked signers (stored when valid
+        /// on an older past), refused entries and unsound admissions.
+        #[test]
+        fn causal_scripts_cover_the_interesting_cases() {
+            let mut runner = proptest::test_runner::TestRunner::deterministic();
+            let strategy = script();
+            let mut total = Coverage::default();
+            let mut scripts_with = [0usize; 6];
+            let mut unsound = 0;
+            let cases = 64;
+            for _ in 0..cases {
+                let script = strategy.new_tree(&mut runner).unwrap().current();
+                let run = run(&script);
+                let c = run.coverage;
+                let all: Vec<SignedEntry> = union(&run)
+                    .into_iter()
+                    .chain(run.signed.iter().cloned())
+                    .collect();
+                let u = Reference::new(&run.genesis, &all).unsound_adds();
+                for (k, n) in [
+                    c.concurrent,
+                    c.backdated,
+                    c.by_revoked_signer,
+                    c.by_revoked_signer_stored,
+                    c.refused,
+                    u,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    scripts_with[k] += usize::from(n > 0);
+                }
+                unsound += u;
+                total.signed += c.signed;
+                total.refused += c.refused;
+                total.backdated += c.backdated;
+                total.by_revoked_signer += c.by_revoked_signer;
+                total.by_revoked_signer_stored += c.by_revoked_signer_stored;
+                total.concurrent += c.concurrent;
+            }
+            println!(
+                "causal scripts ({cases}): {} entries signed, {} refused ({}%), {} backdated \
+                 stored, {} by revoked signers ({} stored), {} merges with concurrent heads, \
+                 {unsound} unsound stored Adds; scripts with each [concurrent, backdated, \
+                 by revoked, by revoked stored, refused, unsound]: {scripts_with:?}",
+                total.signed,
+                total.refused,
+                100 * total.refused / total.signed.max(1),
+                total.backdated,
+                total.by_revoked_signer,
+                total.by_revoked_signer_stored,
+                total.concurrent,
+            );
+            for (k, n) in scripts_with.iter().enumerate() {
+                assert!(*n >= cases / 8, "category {k} in only {n} scripts");
+            }
+            let stored = total.signed - total.refused;
+            assert!(
+                stored * 5 >= total.signed,
+                "fewer than 20% of the entries stored"
+            );
+            assert!(total.refused * 5 >= total.signed, "fewer than 20% refused");
+        }
+
         proptest! {
             #![proptest_config(config())]
 
             #[test]
-            fn any_delivery_order_gives_the_same_state(
-                script in prop::collection::vec(op(), 1..40),
-                seed in any::<u64>(),
-            ) {
+            fn any_delivery_order_gives_the_same_state(script in script(), seed in any::<u64>()) {
                 let run = run(&script);
-                let expected = Membership::from_entries(union(&run));
+                let all: Vec<SignedEntry> =
+                    union(&run).into_iter().chain(run.signed.iter().cloned()).collect();
+                let expected = reference(&run, &all);
+                let from_union = Membership::from_entries(union(&run));
+                prop_assert_eq!(&state_of(&from_union), &expected);
                 // Entries that no replica stored are invalid in any set.
-                let with_junk = Membership::from_entries(
-                    union(&run).into_iter().chain(run.signed.iter().cloned()).collect(),
-                );
-                prop_assert_eq!(with_junk.entries(), expected.entries());
+                let with_junk = Membership::from_entries(all);
+                prop_assert_eq!(with_junk.entries(), from_union.entries());
                 let mut m = Membership::empty();
                 for batch in deliveries(&run, seed) {
                     m.merge(batch);
                 }
-                prop_assert_eq!(m.active_members(), expected.active_members());
-                prop_assert_eq!(m.revoked(), expected.revoked());
-                prop_assert_eq!(m.entries(), expected.entries());
+                prop_assert_eq!(&state_of(&m), &expected);
+                prop_assert_eq!(m.active_members(), from_union.active_members());
+                prop_assert_eq!(m.entries(), from_union.entries());
             }
 
             #[test]
-            fn revoked_devices_stay_revoked(
-                script in prop::collection::vec(op(), 1..40),
-                seed in any::<u64>(),
-            ) {
+            fn revoked_devices_stay_revoked(script in script(), seed in any::<u64>()) {
                 let run = run(&script);
                 let mut m = Membership::empty();
+                let mut delivered: Vec<SignedEntry> = Vec::new();
                 let mut revoked = BTreeSet::new();
                 for batch in deliveries(&run, seed) {
+                    delivered.extend(batch.iter().cloned());
                     m.merge(batch);
+                    prop_assert_eq!(&state_of(&m), &reference(&run, &delivered));
                     prop_assert!(m.revoked().is_superset(&revoked));
                     revoked = m.revoked();
                     for member in m.active_members() {
@@ -3875,10 +4356,7 @@ mod tests {
             }
 
             #[test]
-            fn never_admitted_keys_never_become_active(
-                script in prop::collection::vec(op(), 1..40),
-                seed in any::<u64>(),
-            ) {
+            fn never_admitted_keys_never_become_active(script in script(), seed in any::<u64>()) {
                 let run = run(&script);
                 let outsiders: Vec<DeviceId> =
                     run.keys[HONEST..].iter().map(Identity::device_id).collect();
@@ -3898,6 +4376,7 @@ mod tests {
                 }
                 let all = Membership::from_entries(run.signed.clone());
                 prop_assert!(!theirs(&all.entries()));
+                prop_assert_eq!(&state_of(&all), &reference(&run, &run.signed));
             }
         }
     }
