@@ -116,7 +116,7 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
         }
         NodeEvent::Skipped(SkipReason::SourceUnresponsive) => {
             "Copie pas encore partagée : un disque ou un partage réseau ne répond pas. Elle le \
-             sera dès qu'il répondra, sauf si vous copiez autre chose entre-temps."
+             sera dès qu'il répondra, sauf si le presse-papiers change d'ici là."
                 .to_string()
         }
         NodeEvent::Skipped(SkipReason::RateLimited(id)) => format!(
@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::SourceUnresponsive), name),
             "Copie pas encore partagée : un disque ou un partage réseau ne répond pas. Elle le \
-             sera dès qu'il répondra, sauf si vous copiez autre chose entre-temps."
+             sera dès qu'il répondra, sauf si le presse-papiers change d'ici là."
         );
     }
 

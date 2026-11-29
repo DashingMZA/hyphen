@@ -242,7 +242,7 @@ pub fn toast_for(
         }
         NodeEvent::Skipped(SkipReason::SourceUnresponsive) => {
             "Copie pas encore partagée : un disque ou un partage réseau ne répond pas. Elle le \
-             sera dès qu'il répondra, sauf si vous copiez autre chose entre-temps."
+             sera dès qu'il répondra, sauf si le presse-papiers change d'ici là."
                 .to_string()
         }
         NodeEvent::MemberJoined {
@@ -464,7 +464,7 @@ mod tests {
             body(NodeEvent::Skipped(SkipReason::SourceUnresponsive)),
             some(
                 "Copie pas encore partagée : un disque ou un partage réseau ne répond pas. Elle \
-                 le sera dès qu'il répondra, sauf si vous copiez autre chose entre-temps."
+                 le sera dès qu'il répondra, sauf si le presse-papiers change d'ici là."
             )
         );
         let joined = |via, sharing_enabled| NodeEvent::MemberJoined {

@@ -67,7 +67,8 @@ use crate::membership::{MemberInfo, Membership, MembershipError, MergeOutcome};
 use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
 use crate::store::Protector;
 use crate::sync::{
-    offer_for_minor, RemoteParts, Served, SkipReason, SyncConfig, SyncEffect, SyncEngine, SyncInput,
+    offer_for_minor, LocalCopy, RemoteParts, Served, SkipReason, SyncConfig, SyncEffect,
+    SyncEngine, SyncInput,
 };
 use crate::transfer::fetch::{
     fetch_files, fetch_image, parse_request, read_request, refuse, serve_stream, FetchStatus,
@@ -570,6 +571,7 @@ impl Node {
             msg_tx.clone(),
             clipboard.image_gate(),
             Arc::clone(&delivering),
+            PREPARATIONS_NOTICE_DELAY,
         ));
         tasks.spawn(clipboard_worker(
             Arc::clone(&clipboard),
@@ -912,9 +914,14 @@ enum Msg {
     Incoming(Incoming),
     /// A local snapshot, with its delivery token (dropped once handled).
     Clip(ClipboardSnapshot, Delivery),
-    /// The cap on preparations is reached and a local copy waits (once per episode).
-    PreparationsStuck,
-    /// Look again whether the held immediate write can go (see inish_immediate).
+    /// A local copy has waited `PREPARATIONS_NOTICE_DELAY` at the cap on
+    /// preparations. `told` (once per episode) was set by the forwarder: the central
+    /// task clears it when it says nothing, so that a later copy is still reported.
+    PreparationsStuck {
+        copy: LocalCopy,
+        told: Arc<AtomicBool>,
+    },
+    /// Look again whether the held immediate write can go (see `State::finish_immediate`).
     RetryImmediate,
     WriteDone {
         offer: OfferId,
@@ -1616,8 +1623,14 @@ impl State {
                 self.feed(SyncInput::Local(snapshot));
                 drop(delivery);
             }
-            Msg::PreparationsStuck => {
-                self.emit(NodeEvent::Skipped(SkipReason::SourceUnresponsive));
+            Msg::PreparationsStuck { copy, told } => {
+                // The notice promises a share: only for a copy the engine would
+                // share now.
+                if self.engine.would_share(&copy) {
+                    self.emit(NodeEvent::Skipped(SkipReason::SourceUnresponsive));
+                } else {
+                    told.store(false, Ordering::SeqCst);
+                }
             }
             Msg::RetryImmediate => self.finish_immediate(),
             Msg::WriteDone { offer, seq } => {
@@ -3685,6 +3698,9 @@ impl Drop for ImagePermit {
 /// cannot be interrupted and keeps a blocking-pool thread until it returns. At the
 /// cap, the newest copy that needs a preparation waits for a job to end.
 const MAX_PREPARATIONS: usize = 4;
+/// How long a copy waits at the cap before the user is told: the jobs just cancelled
+/// usually end within milliseconds.
+const PREPARATIONS_NOTICE_DELAY: Duration = Duration::from_secs(2);
 
 /// The preparation jobs alive. Only the forwarder starts them, so a count it finds
 /// below the cap cannot rise before it starts one.
@@ -3741,6 +3757,23 @@ impl Drop for Snapshots {
     }
 }
 
+/// The notice about a copy held at the cap on preparations.
+#[derive(Clone, Copy)]
+enum Notice {
+    /// Due at this time, if this copy, or a newer one in its place, still waits.
+    Due(tokio::time::Instant),
+    /// Its time came for this very copy.
+    Past,
+}
+
+impl Notice {
+    /// What a newer copy taking another's place keeps: the time a notice is still
+    /// due at, so that copying again does not put it off.
+    fn inherited(notice: Option<Notice>) -> Option<Notice> {
+        notice.filter(|n| matches!(n, Notice::Due(_)))
+    }
+}
+
 /// Hands local snapshots to the central task, in order. A local image or file list is
 /// first prepared on the blocking pool (image normalized to PNG, files scanned and
 /// hashed). Only the newest change matters (last copy wins): before a snapshot is
@@ -3754,8 +3787,12 @@ impl Drop for Snapshots {
 /// At most [`MAX_PREPARATIONS`] jobs are alive. At the cap, the newest snapshot that
 /// needs one is held, whole, until a job ends; any later change replaces it (even a
 /// deferred one, which frees the gate a waiting image holds), and one that needs no
-/// preparation is forwarded at once. The central task is told that a copy waits, once
-/// until a preparation starts again.
+/// preparation is forwarded at once. A wait still going on after `notice_delay`
+/// (the jobs just cancelled usually end long before) is reported to the central task,
+/// once until a preparation starts again; it tells the user only if the engine would
+/// share that copy. The held copy keeps its delivery token, so a received immediate
+/// write ready meanwhile may be held for it, up to `IMMEDIATE_DEADLINE` (see
+/// `State::finish_immediate`), as for a preparation that is slow to end.
 ///
 /// Every snapshot taken from the adapter's channel carries a [`Delivery`] token
 /// (counted in `delivering`) until the central task has handled it, or until it is
@@ -3765,6 +3802,7 @@ async fn forward_clipboard(
     tx: mpsc::UnboundedSender<Msg>,
     gate: Option<Arc<ImageGate>>,
     delivering: Arc<AtomicUsize>,
+    notice_delay: Duration,
 ) {
     let mut snapshots = Snapshots {
         rx,
@@ -3773,17 +3811,17 @@ async fn forward_clipboard(
     let mut next = None;
     // Preparation jobs still running, the current one included.
     let jobs = Arc::new(Preparations::default());
-    // The user was told that a copy waits at the cap.
-    let mut told = false;
+    // The user was told that a copy waits at the cap (see `Msg::PreparationsStuck`).
+    let told = Arc::new(AtomicBool::new(false));
     loop {
         // Each snapshot gets its permit as soon as it leaves the channel (no await in
         // between), so an abort at any point still releases the gate.
-        let (mut snapshot, mut permit, mut delivery) = match next.take() {
+        let (mut snapshot, mut permit, mut delivery, mut notice) = match next.take() {
             Some(held) => held,
             None => match snapshots.rx.recv().await {
                 Some(s) => {
                     let permit = ImagePermit::of(&gate, &s);
-                    (s, permit, Delivery::start(&delivering))
+                    (s, permit, Delivery::start(&delivering), None)
                 }
                 None => break,
             },
@@ -3795,6 +3833,7 @@ async fn forward_clipboard(
                 permit = ImagePermit::of(&gate, &newer);
                 snapshot = newer;
                 delivery = Delivery::start(&delivering);
+                notice = Notice::inherited(notice);
             }
         }
         if snapshot.image_deferred {
@@ -3802,28 +3841,42 @@ async fn forward_clipboard(
         }
         if snapshot.needs_preparation() {
             if jobs.alive.load(Ordering::SeqCst) >= MAX_PREPARATIONS {
-                if !told {
-                    told = true;
-                    tracing::warn!(
-                        alive = MAX_PREPARATIONS,
-                        "clipboard preparations at the cap; the latest copy waits \
-                         (slow or unresponsive disk?)"
-                    );
-                    if tx.send(Msg::PreparationsStuck).is_err() {
-                        break;
-                    }
-                }
+                let held = *notice
+                    .get_or_insert_with(|| Notice::Due(tokio::time::Instant::now() + notice_delay));
+                let due = match held {
+                    Notice::Due(at) => Some(at),
+                    Notice::Past => None,
+                };
                 // Held until a job ends or a newer change replaces it; the loop's
                 // top then takes whichever it is, and anything queued behind. With
-                // the channel closed, only the end of a job is awaited.
+                // the channel closed, only the end of a job and the notice remain.
                 next = Some(tokio::select! {
-                    () = jobs.ended.notified() => (snapshot, permit, delivery),
+                    () = jobs.ended.notified() => (snapshot, permit, delivery, notice),
                     Some(newer) = snapshots.rx.recv() => {
                         // The new token first: the count never drops to zero here.
                         let newer_delivery = Delivery::start(&delivering);
                         drop((snapshot, permit, delivery));
                         let permit = ImagePermit::of(&gate, &newer);
-                        (newer, permit, newer_delivery)
+                        (newer, permit, newer_delivery, Notice::inherited(notice))
+                    }
+                    () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)),
+                        if due.is_some() =>
+                    {
+                        if !told.swap(true, Ordering::SeqCst) {
+                            tracing::warn!(
+                                alive = MAX_PREPARATIONS,
+                                "clipboard preparations at the cap; the latest copy waits \
+                                 (slow or unresponsive disk?)"
+                            );
+                            let stuck = Msg::PreparationsStuck {
+                                copy: LocalCopy::of(&snapshot),
+                                told: Arc::clone(&told),
+                            };
+                            if tx.send(stuck).is_err() {
+                                break;
+                            }
+                        }
+                        (snapshot, permit, delivery, Some(Notice::Past))
                     }
                 });
                 continue;
@@ -3831,7 +3884,7 @@ async fn forward_clipboard(
             // A preparation starts, so the cap is no longer holding copies back:
             // the next one to wait is told again. (This also ends the episode when
             // the waiting copy was replaced by one that needed no preparation.)
-            told = false;
+            told.store(false, Ordering::SeqCst);
             // Set when this job is superseded, or when the forwarder stops (abort).
             let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
             let flag = Arc::clone(&cancel.0);
@@ -3850,7 +3903,7 @@ async fn forward_clipboard(
                     newer = snapshots.rx.recv(), if open => match newer {
                         Some(newer) => {
                             let permit = ImagePermit::of(&gate, &newer);
-                            next = Some((newer, permit, Delivery::start(&delivering)));
+                            next = Some((newer, permit, Delivery::start(&delivering), None));
                             // Not awaited: the job stops soon and frees its own image,
                             // permit and file list; the newer change goes on at once.
                             drop(job);
@@ -4537,7 +4590,7 @@ mod tests {
             snaps_tx.send(image_snapshot(seq, 8, "t")).unwrap();
         }
         drop(snaps_tx);
-        forward_clipboard(snaps_rx, tx, None, Default::default()).await;
+        forward_clipboard(snaps_rx, tx, None, Default::default(), SOON).await;
         let out = forwarded(&mut rx);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].seq, 5);
@@ -4561,7 +4614,7 @@ mod tests {
             })
             .unwrap();
         drop(snaps_tx);
-        forward_clipboard(snaps_rx, tx, None, Arc::clone(&delivering)).await;
+        forward_clipboard(snaps_rx, tx, None, Arc::clone(&delivering), SOON).await;
         // Sent but not handled yet: still counted.
         let mut held = Vec::new();
         while let Ok(msg) = rx.try_recv() {
@@ -4588,6 +4641,7 @@ mod tests {
             tx,
             Some(gate.clone()),
             Default::default(),
+            SOON,
         ));
         // Very compressible: about 1.5 s to normalize unoptimized.
         snaps_tx.send(image_snapshot(1, 3072, "img")).unwrap();
@@ -4636,7 +4690,13 @@ mod tests {
         std::fs::create_dir(&blocked).unwrap();
         let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None, Default::default()));
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            SOON,
+        ));
         // The scan of this folder blocks until it is cancelled (test hook).
         snaps_tx
             .send(ClipboardSnapshot {
@@ -4693,7 +4753,7 @@ mod tests {
         drop(rx); // the central task is gone: the first send fails
         fake.copy_text("t");
         fake.copy(image_snapshot(5, 8, "img")); // takes the gate, stays queued
-        forward_clipboard(snaps, tx, Some(gate.clone()), Default::default()).await;
+        forward_clipboard(snaps, tx, Some(gate.clone()), Default::default(), SOON).await;
         assert!(gate.acquire_or_defer(), "gate left held by a queued image");
         gate.release();
         // A copy after the forwarder is gone frees the gate too.
@@ -4756,6 +4816,9 @@ mod tests {
         }
     }
 
+    /// A short notice delay, for the tests that wait for the notice or ignore it.
+    const SOON: Duration = Duration::from_millis(50);
+
     /// What the forwarder sends next: `Some(seq)` for a snapshot, `None` for the
     /// notice that a copy waits at the cap.
     async fn next_sent(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Option<u32> {
@@ -4764,7 +4827,7 @@ mod tests {
             .expect("nothing sent");
         match sent {
             Some(Msg::Clip(s, _)) => Some(s.seq),
-            Some(Msg::PreparationsStuck) => None,
+            Some(Msg::PreparationsStuck { .. }) => None,
             Some(_) => panic!("unexpected message"),
             None => panic!("forwarder stopped"),
         }
@@ -4800,6 +4863,7 @@ mod tests {
             tx,
             Some(gate.clone()),
             Arc::clone(&delivering),
+            SOON,
         ));
         stick_four(&snaps_tx, root).await;
         assert!(rx.try_recv().is_err(), "nothing to say below the cap");
@@ -4854,7 +4918,13 @@ mod tests {
         let _release = ReleaseStuck(root.to_path_buf());
         let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None, Default::default()));
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            SOON,
+        ));
         stick_four(&snaps_tx, root).await;
         snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
         assert_eq!(next_sent(&mut rx).await, None);
@@ -4892,6 +4962,7 @@ mod tests {
             tx,
             Some(gate.clone()),
             Default::default(),
+            SOON,
         ));
         stick_four(&snaps_tx, root).await;
         assert!(gate.acquire_or_defer());
@@ -4925,7 +4996,13 @@ mod tests {
         let _release = ReleaseStuck(root.to_path_buf());
         let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let forward = tokio::spawn(forward_clipboard(snaps_rx, tx, None, Default::default()));
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            SOON,
+        ));
         stick_four(&snaps_tx, root).await;
         snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
         assert_eq!(next_sent(&mut rx).await, None);
@@ -4959,7 +5036,7 @@ mod tests {
         .await;
         // It may have waited a moment for the slot, silently or with a new notice.
         while let Ok(msg) = rx.try_recv() {
-            assert!(matches!(msg, Msg::PreparationsStuck));
+            assert!(matches!(msg, Msg::PreparationsStuck { .. }));
         }
         snaps_tx.send(stuck_snapshot(root, 12)).unwrap();
         assert_eq!(next_sent(&mut rx).await, None, "a new episode is told");
@@ -4968,18 +5045,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stuck_disk_is_reported_to_the_user() {
-        use crate::clipboard::fake::FakeClipboard;
-        use crate::transfer::source::stuck_scans;
+    async fn the_notice_waits_for_the_delay_and_a_replaced_copy_keeps_its_time() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("copied");
-        let release = ReleaseStuck(root.clone());
-        let clipboard = FakeClipboard::new();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let delay = scaled(Duration::from_secs(2));
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            delay,
+        ));
+        stick_four(&snaps_tx, root).await;
+
+        let waiting_since = Instant::now();
+        snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
+        tokio::time::sleep(delay / 2).await;
+        assert!(rx.try_recv().is_err(), "told before the delay");
+        // A newer copy takes the place of the waiting one: the wait goes on.
+        snaps_tx.send(stuck_snapshot(root, 6)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, None);
+        let after = waiting_since.elapsed();
+        assert!(after >= delay, "{after:?}");
+        // Counted again from the newer copy, it would be one and a half delays.
+        assert!(after < delay + delay / 2, "{after:?}");
+        forward.abort();
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_ends_before_the_delay_is_not_reported() {
+        use crate::transfer::source::{release_stuck, stuck_scans};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let delay = scaled(Duration::from_secs(1));
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            delay,
+        ));
+        stick_four(&snaps_tx, root).await;
+
+        // A slot frees: the waiting copy starts.
+        snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(stuck_scans(root), 4, "the fifth waits");
+        release_stuck(&root.join("1"));
+        until("the waiting copy never started", || {
+            stuck_scans(&root.join("5")) == 1
+        })
+        .await;
+        tokio::time::sleep(delay * 2).await;
+        assert!(rx.try_recv().is_err(), "told although the copy started");
+
+        // A copy that needs no preparation replaces the waiting one.
+        snaps_tx.send(stuck_snapshot(root, 6)).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        snaps_tx.send(text_snapshot(7)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, Some(7));
+        tokio::time::sleep(delay * 2).await;
+        assert!(rx.try_recv().is_err(), "told although nothing waits");
+        forward.abort();
+    }
+
+    /// A node over a fake clipboard, in no group.
+    async fn lone_node(
+        data_dir: PathBuf,
+        config: Config,
+    ) -> (NodeHandle, Arc<crate::clipboard::fake::FakeClipboard>) {
+        let clipboard = crate::clipboard::fake::FakeClipboard::new();
         let node = Node::start(NodeOptions {
-            data_dir: tmp.path().join("data"),
+            data_dir,
             config: Config {
                 device_name: "a".to_string(),
-                ..Config::default()
+                ..config
             },
             bind: "127.0.0.1:0".parse().unwrap(),
             port_overridden: false,
@@ -4989,19 +5135,113 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut events = node.events();
-        for seq in 1..=5 {
-            clipboard.copy(stuck_snapshot(&root, seq));
-            if seq <= 4 {
-                let own = root.join(seq.to_string());
-                until("the scan never started", || stuck_scans(&own) == 1).await;
-            }
+        (node, clipboard)
+    }
+
+    /// [`stick_four`] through a node's clipboard.
+    async fn stick_four_copies(clipboard: &crate::clipboard::fake::FakeClipboard, root: &Path) {
+        for seq in 1..=4 {
+            clipboard.copy(stuck_snapshot(root, seq));
+            let own = root.join(seq.to_string());
+            until("the scan never started", || {
+                crate::transfer::source::stuck_scans(&own) == 1
+            })
+            .await;
         }
-        let event = tokio::time::timeout(scaled(Duration::from_secs(5)), events.recv())
+    }
+
+    async fn expect_told(events: &mut broadcast::Receiver<NodeEvent>) {
+        let bound = PREPARATIONS_NOTICE_DELAY + scaled(Duration::from_secs(5));
+        let event = tokio::time::timeout(bound, events.recv())
             .await
             .expect("the user is not told")
             .unwrap();
         assert_eq!(event, NodeEvent::Skipped(SkipReason::SourceUnresponsive));
+    }
+
+    /// Nothing is reported, well after the notice was due.
+    async fn expect_not_told(events: &mut broadcast::Receiver<NodeEvent>) {
+        tokio::time::sleep(PREPARATIONS_NOTICE_DELAY + scaled(Duration::from_secs(1))).await;
+        assert_eq!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stuck_disk_is_reported_to_the_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("copied");
+        let release = ReleaseStuck(root.clone());
+        let (node, clipboard) = lone_node(tmp.path().join("data"), Config::default()).await;
+        let mut events = node.events();
+        stick_four_copies(&clipboard, &root).await;
+        clipboard.copy(stuck_snapshot(&root, 5));
+        expect_told(&mut events).await;
+        drop(release);
+        node.shutdown().await;
+    }
+
+    // In the three tests below, the notice held back must not use up the episode:
+    // the next copy that would be shared is reported.
+
+    #[tokio::test]
+    async fn no_notice_while_paused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("copied");
+        let release = ReleaseStuck(root.clone());
+        let (node, clipboard) = lone_node(tmp.path().join("data"), Config::default()).await;
+        let mut events = node.events();
+        node.set_paused(true).await.unwrap();
+        stick_four_copies(&clipboard, &root).await;
+        clipboard.copy(stuck_snapshot(&root, 5));
+        expect_not_told(&mut events).await;
+        node.set_paused(false).await.unwrap();
+        clipboard.copy(stuck_snapshot(&root, 6));
+        expect_told(&mut events).await;
+        drop(release);
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_notice_for_an_excluded_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("copied");
+        let release = ReleaseStuck(root.clone());
+        let config = Config {
+            excluded_apps: vec!["Secret.exe".to_string()],
+            ..Config::default()
+        };
+        let (node, clipboard) = lone_node(tmp.path().join("data"), config).await;
+        let mut events = node.events();
+        stick_four_copies(&clipboard, &root).await;
+        let mut excluded = stuck_snapshot(&root, 5);
+        excluded.owner_exe = Some("secret.exe".to_string());
+        clipboard.copy(excluded);
+        expect_not_told(&mut events).await;
+        clipboard.copy(stuck_snapshot(&root, 6));
+        expect_told(&mut events).await;
+        drop(release);
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_notice_for_files_in_text_only_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("copied");
+        let release = ReleaseStuck(root.clone());
+        let config = Config {
+            text_only: true,
+            ..Config::default()
+        };
+        let (node, clipboard) = lone_node(tmp.path().join("data"), config).await;
+        let mut events = node.events();
+        stick_four_copies(&clipboard, &root).await;
+        clipboard.copy(stuck_snapshot(&root, 5));
+        expect_not_told(&mut events).await;
+        // An image with text still waits for its preparation, and its text is shared.
+        clipboard.copy(image_snapshot(6, 8, "text"));
+        expect_told(&mut events).await;
         drop(release);
         node.shutdown().await;
     }
