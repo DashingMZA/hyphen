@@ -3088,3 +3088,67 @@ async fn an_old_pairing_cannot_add_its_joiner_to_a_new_group() {
         "the old pairing added its joiner to the new group"
     );
 }
+
+/// Multiplier for wall-clock bounds (`HYPHEN_TEST_TIME_SCALE`, at least 1).
+fn time_scale() -> u32 {
+    std::env::var("HYPHEN_TEST_TIME_SCALE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// An unused standby connection is closed once its deadline passes, counted from
+/// when it last became a standby: one promoted then made a standby again is not
+/// closed at its first deadline.
+#[tokio::test]
+async fn a_standby_expires_from_when_it_last_became_one() {
+    let s = time_scale();
+    let timeout = Duration::from_secs(4) * s;
+    let ((a, _ca, _da), (raw, conn0, identity), _offers) = raw_member(1).await;
+    let c_id = identity.device_id();
+    a.set_standby_timeout(timeout).await;
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 1,
+            device_name: "c".into(),
+            clock: 0,
+        })),
+    };
+    // conn1 in use, conn0 its standby.
+    let (conn1, _send1) = raw_conn_with(&raw, &a, &hello).await;
+    eventually(Duration::from_secs(3), || async {
+        a.connection_count(c_id).await == 2
+    })
+    .await;
+    let t0 = Instant::now();
+    tokio::time::sleep(Duration::from_secs(2) * s).await;
+    // conn1 goes: conn0 is in use again, then a standby again behind conn2.
+    conn1.close(0u32.into(), b"");
+    eventually(Duration::from_secs(3), || async {
+        a.connection_count(c_id).await == 1
+    })
+    .await;
+    let (_conn2, _send2) = raw_conn_with(&raw, &a, &hello).await;
+    eventually(Duration::from_secs(3), || async {
+        a.connection_count(c_id).await == 2
+    })
+    .await;
+    // Past its first deadline, before its second one.
+    tokio::time::sleep(
+        (t0 + timeout + Duration::from_secs(1) * s).saturating_duration_since(Instant::now()),
+    )
+    .await;
+    assert!(
+        conn0.close_reason().is_none(),
+        "closed at the deadline of an earlier standby"
+    );
+    // Its own deadline closes it; conn2 stays in use.
+    let err = tokio::time::timeout(timeout * 2, conn0.closed())
+        .await
+        .expect("standby never closed");
+    assert_eq!(close_code(err), hyphen_core::transport::CLOSE_DUPLICATE);
+    assert_eq!(a.connection_count(c_id).await, 1);
+    assert!(connected_to(&a, c_id).await);
+}

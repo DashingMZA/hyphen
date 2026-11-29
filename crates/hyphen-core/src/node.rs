@@ -573,6 +573,7 @@ impl Node {
             early_frames: HashMap::new(),
             peers: HashMap::new(),
             standby: HashMap::new(),
+            standby_timeout: STANDBY_TIMEOUT,
             window: None,
             window_gen: 0,
             pairing_busy: false,
@@ -763,6 +764,14 @@ impl NodeHandle {
         self.request(|reply| Cmd::HoldServes(held, reply)).await;
     }
 
+    /// Test helper: replaces `STANDBY_TIMEOUT` for the standby connections (an
+    /// existing one too: its deadline counts from when it became a standby).
+    #[cfg(feature = "test-util")]
+    pub async fn set_standby_timeout(&self, timeout: Duration) {
+        self.request(|reply| Cmd::SetStandbyTimeout(timeout, reply))
+            .await;
+    }
+
     /// Test helper: open connections to `peer` (established, standby and
     /// awaiting `Hello`).
     #[cfg(feature = "test-util")]
@@ -835,6 +844,8 @@ enum Cmd {
     #[cfg(feature = "test-util")]
     HoldServes(bool, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
+    SetStandbyTimeout(Duration, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
     DownloadsDone(oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
     LoopTurns(oneshot::Sender<u64>),
@@ -871,10 +882,6 @@ enum Msg {
     },
     ConnClosed {
         peer: DeviceId,
-        gen: u64,
-    },
-    /// `STANDBY_TIMEOUT` elapsed since connection `gen` became a standby.
-    StandbyExpired {
         gen: u64,
     },
     PairAdd {
@@ -1171,6 +1178,8 @@ struct ConnInfo {
     proto_minor: u32,
     /// Fetch streams of this connection being handled (shared with its reader).
     serves: Arc<Mutex<ServeTasks>>,
+    /// When it last became a standby (`add_standby`); `None` otherwise.
+    standby_since: Option<Instant>,
 }
 
 impl ConnInfo {
@@ -1277,6 +1286,8 @@ struct State {
     /// are accepted; nothing is sent on them. At most `MAX_STANDBY_PER_PEER` per
     /// peer, each for at most `STANDBY_TIMEOUT` (see [`State::add_standby`]).
     standby: HashMap<u64, ConnInfo>,
+    /// `STANDBY_TIMEOUT` (shorter in tests, `set_standby_timeout`).
+    standby_timeout: Duration,
     window: Option<PairingWindow>,
     window_gen: u64,
     pairing_busy: bool,
@@ -1412,7 +1423,8 @@ impl State {
     /// The central loop. Nothing wakes it periodically: dials sleep until the next
     /// one is due, recomputed every turn (every change that can make a dial due —
     /// a connection closing, a dial ending, a manual peer, a membership change — is
-    /// handled here; mDNS changes arrive through `found`).
+    /// handled here; mDNS changes arrive through `found`). Standby connections
+    /// expire the same way, at the oldest one's deadline.
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
         let mut found = self.discovery.as_ref().map(Discovery::subscribe);
         loop {
@@ -1421,6 +1433,7 @@ impl State {
             // fires (any other wake ends this turn and recomputes it).
             let candidates = self.dial_candidates();
             let due = self.next_dial_due(&candidates);
+            let standby_due = self.next_standby_due();
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(Msg::Cmd(Cmd::Shutdown(reply))) => {
@@ -1435,6 +1448,7 @@ impl State {
                     }
                 },
                 () = sleep_until_due(due) => self.start_due_dials(candidates),
+                () = sleep_until_due(standby_due) => self.expire_standbys(),
                 changed = discovery_changed(&mut found) => {
                     if !changed {
                         found = None; // the daemon stopped
@@ -1558,13 +1572,6 @@ impl State {
             Msg::Dialed { target, result } => self.on_dialed(target, result),
             Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
             Msg::ConnClosed { peer, gen } => self.on_conn_closed(peer, gen),
-            Msg::StandbyExpired { gen } => {
-                if let Some(c) = self.standby.remove(&gen) {
-                    tracing::debug!(peer = %c.peer.short(), "unused standby connection closed");
-                    c.abort_serves();
-                    c.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
-                }
-            }
             Msg::PairAdd {
                 peer,
                 name,
@@ -1717,6 +1724,11 @@ impl State {
             #[cfg(feature = "test-util")]
             Cmd::ServesStarted(reply) => {
                 let _ = reply.send(self.serves_started);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::SetStandbyTimeout(timeout, reply) => {
+                self.standby_timeout = timeout;
+                let _ = reply.send(());
             }
             #[cfg(feature = "test-util")]
             Cmd::HoldServes(held, reply) => {
@@ -2499,8 +2511,9 @@ impl State {
             .filter(|(_, c)| c.peer == peer && c.conn.close_reason().is_none())
             .map(|(gen, _)| *gen)
             .max();
-        if let Some(c) = standby.and_then(|gen| self.standby.remove(&gen)) {
+        if let Some(mut c) = standby.and_then(|gen| self.standby.remove(&gen)) {
             tracing::debug!(peer = %peer.short(), "standby connection now in use");
+            c.standby_since = None;
             self.peers.insert(peer, c);
             return;
         }
@@ -2985,6 +2998,7 @@ impl State {
                 admitted,
                 proto_minor: 0,
                 serves,
+                standby_since: None,
             },
         );
     }
@@ -3115,9 +3129,11 @@ impl State {
 
     /// Keeps `conn` as a standby of its peer, bounded (C4): at most
     /// `MAX_STANDBY_PER_PEER` per peer (the oldest goes first), each closed after
-    /// `STANDBY_TIMEOUT` if still unused.
-    fn add_standby(&mut self, conn: ConnInfo) {
+    /// `standby_timeout` (`STANDBY_TIMEOUT`) if still unused (`expire_standbys`).
+    fn add_standby(&mut self, mut conn: ConnInfo) {
         let (peer, gen) = (conn.peer, conn.gen);
+        // Since now, even for a connection that was a standby before.
+        conn.standby_since = Some(Instant::now());
         self.standby.insert(gen, conn);
         let mut gens: Vec<u64> = self
             .standby
@@ -3134,12 +3150,36 @@ impl State {
                 c.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
             }
         }
-        if self.standby.contains_key(&gen) {
-            let tx = self.msg_tx.clone();
-            self.tasks.spawn(async move {
-                tokio::time::sleep(STANDBY_TIMEOUT).await;
-                let _ = tx.send(Msg::StandbyExpired { gen });
-            });
+    }
+
+    /// When the oldest standby reaches `standby_timeout`; `None` without standby.
+    fn next_standby_due(&self) -> Option<Instant> {
+        self.standby
+            .values()
+            .filter_map(|c| c.standby_since)
+            .min()
+            .map(|since| since + self.standby_timeout)
+    }
+
+    /// Closes (`CLOSE_DUPLICATE`) every standby unused for `standby_timeout`.
+    fn expire_standbys(&mut self) {
+        let now = Instant::now();
+        let timeout = self.standby_timeout;
+        let expired: Vec<u64> = self
+            .standby
+            .iter()
+            .filter(|(_, c)| {
+                c.standby_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= timeout)
+            })
+            .map(|(g, _)| *g)
+            .collect();
+        for g in expired {
+            if let Some(c) = self.standby.remove(&g) {
+                tracing::debug!(peer = %c.peer.short(), "unused standby connection closed");
+                c.abort_serves();
+                c.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+            }
         }
     }
 
