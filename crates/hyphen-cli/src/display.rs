@@ -207,6 +207,8 @@ pub fn describe_error(error: &NodeError) -> String {
         // Already a complete French message.
         NodeError::Io(e) if is_unreadable_identity(e) => e.to_string(),
         e @ NodeError::Io(_) if e.is_rename_pending() => RENAME_PENDING.to_string(),
+        // Its text is the complete French message.
+        NodeError::Io(e) if error.is_join_cancelled() => e.to_string(),
         NodeError::Io(e) => format!("Erreur : {e}"),
     }
 }
@@ -304,6 +306,12 @@ mod tests {
             "Hyphen est déjà lancé sur cette machine (application ou autre hyphen). \
              Utilisez --data-dir pour une seconde instance de test."
         );
+    }
+
+    #[test]
+    fn a_cancelled_join_is_shown_as_is() {
+        let e = NodeError::Io(std::io::Error::other(hyphen_core::node::JoinCancelled));
+        assert!(describe_error(&e).starts_with("Appairage annulé"));
     }
 
     #[test]
