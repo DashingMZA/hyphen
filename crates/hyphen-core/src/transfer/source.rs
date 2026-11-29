@@ -1,18 +1,30 @@
 //! Source side of a file transfer: walks and hashes what the user copied,
 //! never following a link or junction, and checks before serving that a file
 //! has not changed since the copy. Windows only.
+//!
+//! Handle-relative: the parent folder of each copied item (its *anchor*) is
+//! opened by path (following a redirected folder is fine: its identity is
+//! recorded); everything below is opened relative to the handle of the folder
+//! that holds it ([`Dir`]), one component at a time and without following.
+//! A folder is listed through its own handle and its children are opened
+//! through that same handle, so neither the walk nor the serve ever resolves
+//! a path component twice: a folder renamed or replaced by a junction after
+//! it was opened cannot redirect what is read through it. The serve re-walks
+//! from the anchor and checks the identity of every folder on the way.
 #![cfg(windows)]
 
 #[cfg(test)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, Metadata};
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::ops::ControlFlow;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use ::windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE};
@@ -21,6 +33,7 @@ use ::windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
 };
 
+use super::handle::{Dir, Listed};
 use super::manifest::{name_allowed, EntryKind, FileEntry, FileManifest, ManifestError};
 use super::{MAX_DEPTH, MAX_ENTRIES, MAX_REL_PATH_UNITS, MAX_TRANSFER_BYTES};
 
@@ -54,9 +67,31 @@ impl fmt::Debug for FileIdentity {
     }
 }
 
+/// The folder that holds a copied (top-level) item, as opened at copy time:
+/// its path (followed if it is redirected) and the identity of the folder
+/// the path led to.
+#[derive(Clone, PartialEq)]
+pub struct Anchor {
+    pub path: PathBuf,
+    pub identity: FileIdentity,
+}
+
+impl fmt::Debug for Anchor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Anchor(..)")
+    }
+}
+
 /// Source file captured at copy time, aligned with `manifest.files()`.
 #[derive(Clone, PartialEq)]
 pub struct SourceFile {
+    pub anchor: Arc<Anchor>,
+    /// Components from the anchor; `rel[0]` is the copied item's name.
+    pub rel: Vec<String>,
+    /// Identity of each folder `rel[..rel.len() - 1]`, at scan time.
+    pub dirs: Vec<FileIdentity>,
+    /// `anchor.path` joined with `rel`: where the file was copied from, for
+    /// bookkeeping only (it is never opened by path).
     pub path: PathBuf,
     pub size: u64,
     pub modified: SystemTime,
@@ -90,12 +125,13 @@ impl fmt::Debug for LocalFiles {
 /// Walks the dropped paths (CF_HDROP order), refuses what cannot be shared, then hashes.
 /// Blocking: call it on the blocking pool.
 ///
-/// Links and junctions are refused wherever they are, never followed. Folders
+/// Links and junctions are refused wherever they are, never followed (only
+/// the folder holding a dropped item may be reached through one). Folders
 /// are walked depth-first, entries sorted by name. Every entry is counted,
 /// and every file size added, as soon as it is listed, across the whole
-/// walk: it stops with `TooLarge` the moment a cap is passed, before any
-/// hashing. Empty folders, hidden and system files are kept, as Explorer
-/// copies them.
+/// walk: it stops with `TooLarge` the moment a cap is passed, during the
+/// enumeration and before any hashing. Empty folders, hidden and system
+/// files are kept, as Explorer copies them.
 pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
     scan_cancellable(paths, &AtomicBool::new(false))
         .expect("a scan without a set cancel flag always ends")
@@ -135,6 +171,10 @@ fn check(cancel: &AtomicBool) -> Result<(), Halt> {
     }
 }
 
+fn unsupported<E>(_: E) -> FilesRefusal {
+    FilesRefusal::Unsupported
+}
+
 /// Test hook: a scan reaching an entry with this name waits until it is
 /// cancelled (at most 10 s, then goes on).
 #[cfg(test)]
@@ -163,6 +203,19 @@ fn test_block(abs: &Path, name: &str, cancel: &AtomicBool) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Directory entries listed on this thread (tests only).
+    static LISTED: Cell<usize> = const { Cell::new(0) };
+    /// Called with a folder's components once it is listed, before any of
+    /// its children is opened (tests only).
+    pub(crate) static AFTER_LIST: RefCell<AfterList> = const { RefCell::new(None) };
+}
+
+/// See [`AFTER_LIST`].
+#[cfg(test)]
+type AfterList = Option<Box<dyn FnMut(&[String])>>;
+
 fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt> {
     let mut walk = Walk {
         cancel,
@@ -172,6 +225,8 @@ fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt>
         total: 0,
     };
     let mut top_names = HashSet::with_capacity(paths.len());
+    // Dropped items usually share their folder: each anchor is opened once.
+    let mut anchors: Vec<(&Path, Arc<Anchor>, Arc<Dir>)> = Vec::new();
     let mut top = Vec::with_capacity(paths.len());
     for path in paths {
         check(cancel)?;
@@ -183,12 +238,37 @@ fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt>
         if !top_names.insert(name.to_uppercase()) {
             return Err(FilesRefusal::Unsupported.into());
         }
-        let meta = fs::symlink_metadata(path).map_err(|_| FilesRefusal::Unsupported)?;
-        walk.admit(&meta)?;
-        top.push((path, meta, name));
+        let parent = path.parent().ok_or(FilesRefusal::Unsupported)?;
+        let (anchor, dir) = match anchors.iter().find(|a| a.0 == parent) {
+            Some((_, anchor, dir)) => (anchor.clone(), dir.clone()),
+            None => {
+                let dir = Dir::open_path(parent).map_err(unsupported)?;
+                let anchor = Arc::new(Anchor {
+                    path: parent.to_path_buf(),
+                    identity: identity(dir.as_file()).map_err(unsupported)?,
+                });
+                let dir = Arc::new(dir);
+                anchors.push((parent, anchor.clone(), dir.clone()));
+                (anchor, dir)
+            }
+        };
+        // Opened without following, folder or file: inspected, then walked
+        // or hashed through this same handle.
+        let file = dir
+            .open_file(OsStr::new(&name), false)
+            .map_err(unsupported)?;
+        let info = Info::of_handle(&file).map_err(unsupported)?;
+        walk.admit(&info)?;
+        top.push((anchor, dir, file, info, name));
     }
-    for (path, meta, name) in top {
-        walk.visit(path.clone(), &meta, &[], 0, name)?;
+    drop(anchors);
+    for (anchor, dir, file, info, name) in top {
+        let at = At {
+            anchor: &anchor,
+            parent: &dir,
+            dirs: &[],
+        };
+        walk.visit(at, Some(file), &info, &[], 0, name)?;
     }
 
     // The handle sizes are authoritative: the caps are checked again on them.
@@ -196,12 +276,29 @@ fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt>
     let mut sources = Vec::with_capacity(walk.files.len());
     let mut hashes = Vec::with_capacity(walk.files.len());
     let mut total = 0u64;
-    for path in walk.files {
+    for pending in walk.files {
         // `total <= MAX_TRANSFER_BYTES` always holds here.
-        let (hash, opened) = hash_file(&path, MAX_TRANSFER_BYTES - total, &mut buf, cancel)?;
+        let name = pending.rel.last().expect("a file has a name").clone();
+        let (hash, opened) = hash_file(
+            &pending.parent,
+            &name,
+            pending.opened,
+            MAX_TRANSFER_BYTES - total,
+            &mut buf,
+            cancel,
+        )?;
+        // This file's folder handle goes as soon as its last file is hashed.
+        drop(pending.parent);
         total += opened.size;
         hashes.push(hash);
+        let path = pending
+            .rel
+            .iter()
+            .fold(pending.anchor.path.clone(), |p, c| p.join(c));
         sources.push(SourceFile {
+            anchor: pending.anchor,
+            rel: pending.rel,
+            dirs: pending.dirs,
             path,
             size: opened.size,
             modified: opened.modified,
@@ -230,16 +327,49 @@ fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt>
 }
 
 /// Opens a source file for serving; `None` if its size, modification time or
-/// identity changed. Blocking: call it on the blocking pool.
+/// identity changed, or if any folder on its way changed. Blocking: call it
+/// on the blocking pool.
 ///
-/// The path is opened without following a link (`FILE_FLAG_OPEN_REPARSE_POINT`);
-/// a link, junction, unknown reparse point, non-file or cloud-only file is
-/// `None` (see [`handle_ok`]). Size, time and identity come from the opened
-/// handle. Serve at most `src.size` bytes from it. The identity check is
-/// best-effort off NTFS/ReFS (see [`FileIdentity`]); the receiver's BLAKE3
-/// check is what guarantees integrity.
+/// Re-walks from the anchor: the anchor path is opened (following, as at the
+/// scan) and must still be the same folder; then each folder is opened
+/// relative to the previous one without following, and must be a folder
+/// accepted by [`handle_ok`] with the identity recorded at the scan; the file
+/// is opened relative to the last folder without following. A link, junction,
+/// unknown reparse point, non-file or cloud-only file is `None` (see
+/// [`handle_ok`]). Size, time and identity come from the opened handle. Serve
+/// at most `src.size` bytes from it. The identity checks are best-effort off
+/// NTFS/ReFS (see [`FileIdentity`]); the receiver's BLAKE3 check is what
+/// guarantees integrity.
 pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
-    let Some(o) = open_plain(&src.path)? else {
+    let Some((name, folders)) = src.rel.split_last() else {
+        return Ok(None);
+    };
+    if folders.len() != src.dirs.len() {
+        return Ok(None);
+    }
+    let mut dir = match Dir::open_path(&src.anchor.path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if identity(dir.as_file())? != src.anchor.identity {
+        return Ok(None);
+    }
+    for (folder, want) in folders.iter().zip(&src.dirs) {
+        let opened = match dir.open_dir(OsStr::new(folder)) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if identity(opened.as_file())? != *want {
+            return Ok(None);
+        }
+        let Some(next) = enter(&dir, folder, opened)? else {
+            return Ok(None);
+        };
+        dir = next;
+    }
+    let Some(o) = open_plain(&dir, name, None)? else {
         return Ok(None);
     };
     if o.size != src.size || o.modified != src.modified || o.identity != src.identity {
@@ -257,10 +387,65 @@ pub fn all_unchanged(files: &LocalFiles) -> bool {
         .all(|s| matches!(open_unchanged(s), Ok(Some(_))))
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Directory entries listed by `read_dir` on this thread (tests only).
-    static LISTED: Cell<usize> = const { Cell::new(0) };
+/// What a listing (or, for a dropped item, its opened handle) says of an entry.
+struct Info {
+    attributes: u32,
+    tag: u32,
+    size: u64,
+}
+
+impl Info {
+    fn of_listed(l: &Listed) -> Info {
+        Info {
+            attributes: l.attributes,
+            tag: l.reparse_tag,
+            size: l.size,
+        }
+    }
+
+    fn of_handle(file: &File) -> io::Result<Info> {
+        let tag = attribute_tag(file)?;
+        Ok(Info {
+            attributes: tag.FileAttributes,
+            tag: tag.ReparseTag,
+            size: file.metadata()?.len(),
+        })
+    }
+
+    fn is_dir(&self) -> bool {
+        self.attributes & attrs::FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    /// A symbolic link, junction or any other name surrogate.
+    fn is_link(&self) -> bool {
+        self.attributes & attrs::FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && self.tag & attrs::NAME_SURROGATE_BIT != 0
+    }
+
+    /// Cloud-only or offline: reading it would download it first (F12).
+    fn not_on_disk(&self) -> bool {
+        self.attributes & attrs::NOT_ON_DISK != 0
+    }
+}
+
+/// Where an entry is: its anchor, the opened folder that holds it, and the
+/// identities of the folders from the anchor down to that one.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    anchor: &'a Arc<Anchor>,
+    parent: &'a Arc<Dir>,
+    dirs: &'a [FileIdentity],
+}
+
+/// A file listed by the walk, hashed once the whole walk passed the caps.
+struct Pending {
+    anchor: Arc<Anchor>,
+    /// The folder that holds it (kept open until the file is hashed).
+    parent: Arc<Dir>,
+    rel: Vec<String>,
+    dirs: Vec<FileIdentity>,
+    /// The handle a dropped file was inspected through, hashed through it.
+    opened: Option<File>,
 }
 
 /// Entries in manifest order (`Some(i)`: file `i` of `files`), the files,
@@ -268,44 +453,51 @@ thread_local! {
 struct Walk<'c> {
     cancel: &'c AtomicBool,
     entries: Vec<(Vec<String>, Option<usize>)>,
-    files: Vec<PathBuf>,
+    files: Vec<Pending>,
     listed: usize,
     total: u64,
 }
 
 impl Walk<'_> {
     /// Counts one listed entry (and its size for a file) against the caps.
-    fn admit(&mut self, meta: &Metadata) -> Result<(), FilesRefusal> {
+    fn admit(&mut self, info: &Info) -> Result<(), FilesRefusal> {
         self.listed += 1;
         if self.listed > MAX_ENTRIES {
             return Err(FilesRefusal::TooLarge);
         }
-        if meta.is_file() {
+        if !info.is_dir() {
             self.total = self
                 .total
-                .checked_add(meta.len())
+                .checked_add(info.size)
                 .filter(|&t| t <= MAX_TRANSFER_BYTES)
                 .ok_or(FilesRefusal::TooLarge)?;
         }
         Ok(())
     }
 
-    /// Adds `abs` (named `name`, below `parent` whose joined length is
-    /// `parent_units`, already admitted) and, for a folder, everything below it.
+    /// Adds the entry `name` of `at.parent` (below `parent` whose joined
+    /// length is `parent_units`, already admitted) and, for a folder,
+    /// everything below it. `opened`: the entry's no-follow handle, when the
+    /// caller already holds it (a dropped item).
     fn visit(
         &mut self,
-        abs: PathBuf,
-        meta: &Metadata,
+        at: At<'_>,
+        opened: Option<File>,
+        info: &Info,
         parent: &[String],
         parent_units: usize,
         name: String,
     ) -> Result<(), Halt> {
         #[cfg(test)]
-        test_block(&abs, &name, self.cancel);
+        {
+            let abs = parent
+                .iter()
+                .fold(at.anchor.path.clone(), |p, c| p.join(c))
+                .join(&name);
+            test_block(&abs, &name, self.cancel);
+        }
         check(self.cancel)?;
-        let ft = meta.file_type();
-        // Rust reports symbolic links and junctions both as `is_symlink`.
-        if ft.is_symlink() || !name_allowed(&name) {
+        if info.is_link() || !name_allowed(&name) {
             return Err(FilesRefusal::Unsupported.into());
         }
         let units = if parent.is_empty() {
@@ -319,58 +511,121 @@ impl Walk<'_> {
         let mut path = Vec::with_capacity(parent.len() + 1);
         path.extend_from_slice(parent);
         path.push(name);
+        let name = path.last().expect("just pushed");
 
-        if ft.is_dir() {
-            if not_on_disk(meta) || (is_reparse_point(meta) && !dir_handle_ok(&abs)) {
+        if !info.is_dir() {
+            if info.not_on_disk() {
                 return Err(FilesRefusal::Unsupported.into());
             }
-            self.entries.push((path.clone(), None));
-            let mut children = Vec::new();
-            for e in fs::read_dir(&abs).map_err(|_| FilesRefusal::Unsupported)? {
-                check(self.cancel)?;
+            self.entries.push((path.clone(), Some(self.files.len())));
+            self.files.push(Pending {
+                anchor: at.anchor.clone(),
+                parent: at.parent.clone(),
+                rel: path,
+                dirs: at.dirs.to_vec(),
+                opened,
+            });
+            return Ok(());
+        }
+
+        if info.not_on_disk() {
+            return Err(FilesRefusal::Unsupported.into());
+        }
+        let no_follow = match opened {
+            Some(file) => Dir::from_file(file),
+            None => at.parent.open_dir(OsStr::new(name)),
+        }
+        .map_err(unsupported)?;
+        let dir = enter(at.parent, name, no_follow)
+            .map_err(unsupported)?
+            .ok_or(FilesRefusal::Unsupported)?;
+        let id = identity(dir.as_file()).map_err(unsupported)?;
+        self.entries.push((path.clone(), None));
+
+        let mut children = Vec::new();
+        let stopped = dir
+            .for_each(|listed| {
+                if let Err(h) = check(self.cancel) {
+                    return ControlFlow::Break(h);
+                }
                 #[cfg(test)]
                 LISTED.with(|c| c.set(c.get() + 1));
-                let e = e.map_err(|_| FilesRefusal::Unsupported)?;
-                let child_name = e
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| FilesRefusal::Unsupported)?;
-                // On Windows this comes from the directory listing: no link is followed.
-                let child_meta = e.metadata().map_err(|_| FilesRefusal::Unsupported)?;
-                self.admit(&child_meta)?;
-                children.push((child_name, child_meta));
-            }
-            children.sort_by(|a, b| a.0.cmp(&b.0));
-            for (child_name, child_meta) in children {
-                let child_abs = abs.join(&child_name);
-                self.visit(child_abs, &child_meta, &path, units, child_name)?;
-            }
-            Ok(())
-        } else if ft.is_file() {
-            if not_on_disk(meta) {
-                return Err(FilesRefusal::Unsupported.into());
-            }
-            self.entries.push((path, Some(self.files.len())));
-            self.files.push(abs);
-            Ok(())
-        } else {
-            Err(FilesRefusal::Unsupported.into())
+                let info = Info::of_listed(&listed);
+                let Ok(child_name) = listed.name.into_string() else {
+                    return ControlFlow::Break(FilesRefusal::Unsupported.into());
+                };
+                if let Err(r) = self.admit(&info) {
+                    return ControlFlow::Break(r.into());
+                }
+                children.push((child_name, info));
+                ControlFlow::Continue(())
+            })
+            .map_err(unsupported)?;
+        if let Some(halt) = stopped {
+            return Err(halt);
         }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        #[cfg(test)]
+        AFTER_LIST.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(&path);
+            }
+        });
+
+        let dir = Arc::new(dir);
+        let mut dirs = Vec::with_capacity(at.dirs.len() + 1);
+        dirs.extend_from_slice(at.dirs);
+        dirs.push(id);
+        let below = At {
+            anchor: at.anchor,
+            parent: &dir,
+            dirs: &dirs,
+        };
+        for (child_name, child_info) in children {
+            self.visit(below, None, &child_info, &path, units, child_name)?;
+        }
+        Ok(())
     }
 }
 
-/// Hashes the file at `path`; returns its hash and what the opened handle
-/// says of it (size, time, identity). A handle size over `budget` (the bytes
-/// left under `MAX_TRANSFER_BYTES`: the file grew since it was listed) is
-/// `TooLarge`, before anything is read. A change during the read is `Unsupported`.
+/// The folder to list for `name` of `parent`, from its no-follow handle:
+/// `None` unless it is a folder accepted by [`handle_ok`]. A kept reparse
+/// point (a cloud folder) is listed through a handle that follows it
+/// (the filter shows its content), kept only if it is the same folder
+/// (identity) with its data on the disk.
+fn enter(parent: &Dir, name: &str, no_follow: Dir) -> io::Result<Option<Dir>> {
+    let tag = attribute_tag(no_follow.as_file())?;
+    if tag.FileAttributes & attrs::FILE_ATTRIBUTE_DIRECTORY == 0
+        || !handle_ok(tag.FileAttributes, tag.ReparseTag)
+    {
+        return Ok(None);
+    }
+    if tag.FileAttributes & attrs::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(Some(no_follow));
+    }
+    let checked = identity(no_follow.as_file())?;
+    let followed = parent.open_dir_follow(OsStr::new(name))?;
+    let after = attribute_tag(followed.as_file())?;
+    let same = after.FileAttributes & attrs::FILE_ATTRIBUTE_DIRECTORY != 0
+        && after.FileAttributes & attrs::NOT_ON_DISK == 0
+        && identity(followed.as_file())? == checked;
+    Ok(same.then_some(followed))
+}
+
+/// Hashes the file `name` of `dir` (through `opened` when given); returns its
+/// hash and what the opened handle says of it (size, time, identity). A
+/// handle size over `budget` (the bytes left under `MAX_TRANSFER_BYTES`: the
+/// file grew since it was listed) is `TooLarge`, before anything is read. A
+/// change during the read is `Unsupported`.
 fn hash_file(
-    path: &Path,
+    dir: &Dir,
+    name: &str,
+    opened: Option<File>,
     budget: u64,
     buf: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<([u8; blake3::OUT_LEN], Opened), Halt> {
-    let unsupported = |_| FilesRefusal::Unsupported;
-    let opened = open_plain(path)
+    let opened = open_plain(dir, name, opened)
         .map_err(unsupported)?
         .ok_or(FilesRefusal::Unsupported)?;
     let size = opened.size;
@@ -410,20 +665,24 @@ struct Opened {
     identity: FileIdentity,
 }
 
-/// Opens `path` for reading without following a link. `None` when the opened
+/// Opens `name` of `dir` for reading without following a link (or takes the
+/// no-follow handle `opened`, already open on it). `None` when the opened
 /// object is not a file or fails [`handle_ok`] (a redirecting or unknown
 /// reparse point, or data not on the disk). Attributes, reparse tag, size,
 /// time and identity all come from the opened handle, so nothing can be
 /// swapped in between.
 ///
 /// A kept reparse point (WOF, dedup, cloud file: see [`handle_ok`]) is read
-/// through a second handle opened WITHOUT `FILE_FLAG_OPEN_REPARSE_POINT`
+/// through a second handle opened WITHOUT `FILE_OPEN_REPARSE_POINT`
 /// ([`needs_data_handle`]): the no-follow handle bypasses the filter that
 /// rebuilds the data, and would read the raw (possibly sparse, all-zero)
 /// stream at its logical size. That handle must be the same file (identity),
 /// still a plain file with its data on the disk and the same size; else `None`.
-fn open_plain(path: &Path) -> io::Result<Option<Opened>> {
-    let file = open_no_follow(path)?;
+fn open_plain(dir: &Dir, name: &str, opened: Option<File>) -> io::Result<Option<Opened>> {
+    let file = match opened {
+        Some(file) => file,
+        None => dir.open_file(OsStr::new(name), false)?,
+    };
     let meta = file.metadata()?;
     let tag = attribute_tag(&file)?;
     if !meta.is_file() || !handle_ok(tag.FileAttributes, tag.ReparseTag) {
@@ -431,7 +690,7 @@ fn open_plain(path: &Path) -> io::Result<Option<Opened>> {
     }
     let identity = identity(&file)?;
     let file = if needs_data_handle(tag.FileAttributes) {
-        match open_data(path, identity, meta.len())? {
+        match open_data(dir, name, identity, meta.len())? {
             Some(data) => data,
             None => return Ok(None),
         }
@@ -452,10 +711,10 @@ fn needs_data_handle(attributes: u32) -> bool {
     attributes & attrs::FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Opens `path` normally (the filters apply) and keeps it only if it is the
-/// file `identity` already checked, a plain file of `size` bytes whose data is
-/// on the disk. A swap in between (even to a link, now followed) changes the
-/// identity: `None`.
+/// Opens `name` of `dir` normally (the filters apply) and keeps it only if it
+/// is the file `identity` already checked, a plain file of `size` bytes whose
+/// data is on the disk. A swap in between (even to a link, now followed)
+/// changes the identity: `None`.
 ///
 /// Residual window: the attribute checks (here and in `open_plain`) and the reads
 /// that follow are not atomic. A cloud file dehydrated meanwhile (it turns
@@ -463,24 +722,20 @@ fn needs_data_handle(attributes: u32) -> bool {
 /// the read itself, or the read may fail. Either way integrity holds: the bytes
 /// read are hashed at the scan, re-checked (size, time, identity) before serving,
 /// and verified against the BLAKE3 hash by the receiver.
-fn open_data(path: &Path, identity_checked: FileIdentity, size: u64) -> io::Result<Option<File>> {
-    let data = fs::OpenOptions::new().read(true).open(path)?;
+fn open_data(
+    dir: &Dir,
+    name: &str,
+    identity_checked: FileIdentity,
+    size: u64,
+) -> io::Result<Option<File>> {
+    use std::os::windows::fs::MetadataExt;
+    let data = dir.open_file(OsStr::new(name), true)?;
     let meta = data.metadata()?;
     let same = meta.is_file()
         && meta.len() == size
         && meta.file_attributes() & attrs::NOT_ON_DISK == 0
         && identity(&data)? == identity_checked;
     Ok(same.then_some(data))
-}
-
-/// A folder that is a reparse point (seen in its listing): opened without
-/// following it, and kept only if [`handle_ok`] (e.g. a OneDrive folder).
-fn dir_handle_ok(path: &Path) -> bool {
-    let Ok(file) = open_no_follow(path) else {
-        return false;
-    };
-    matches!(file.metadata(), Ok(m) if m.is_dir())
-        && matches!(attribute_tag(&file), Ok(t) if handle_ok(t.FileAttributes, t.ReparseTag))
 }
 
 /// Pure rule for an opened file or folder, from its attributes and reparse
@@ -513,6 +768,7 @@ fn handle_ok(attributes: u32, tag: u32) -> bool {
 mod attrs {
     use ::windows::Win32::Storage::FileSystem as fs;
 
+    pub const FILE_ATTRIBUTE_DIRECTORY: u32 = fs::FILE_ATTRIBUTE_DIRECTORY.0;
     pub const FILE_ATTRIBUTE_OFFLINE: u32 = fs::FILE_ATTRIBUTE_OFFLINE.0;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = fs::FILE_ATTRIBUTE_REPARSE_POINT.0;
     pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = fs::FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
@@ -522,8 +778,6 @@ mod attrs {
     pub const NOT_ON_DISK: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
         | FILE_ATTRIBUTE_RECALL_ON_OPEN
         | FILE_ATTRIBUTE_OFFLINE;
-    pub const OPEN_FLAGS: u32 =
-        fs::FILE_FLAG_OPEN_REPARSE_POINT.0 | fs::FILE_FLAG_BACKUP_SEMANTICS.0;
 
     // Reparse tags (WinNT.h). They live in the `Win32_System_SystemServices`
     // feature of `windows`, a large module not otherwise needed; and
@@ -617,30 +871,13 @@ fn identity(file: &File) -> io::Result<FileIdentity> {
     })
 }
 
-fn open_no_follow(path: &Path) -> io::Result<File> {
-    // BACKUP_SEMANTICS opens a directory (a junction put in place of the
-    // file) so that it can be inspected and refused rather than fail the open.
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(attrs::OPEN_FLAGS)
-        .open(path)
-}
-
-fn is_reparse_point(meta: &Metadata) -> bool {
-    meta.file_attributes() & attrs::FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-/// Cloud-only or offline: reading it would download it first (F12).
-fn not_on_disk(meta: &Metadata) -> bool {
-    meta.file_attributes() & attrs::NOT_ON_DISK != 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transfer::{MAX_ENTRIES, MAX_TRANSFER_BYTES};
     use std::fs;
     use std::io::Write as _;
+    use std::os::windows::fs::MetadataExt as _;
     use std::path::Path;
     use std::time::Duration;
 
@@ -695,9 +932,16 @@ mod tests {
         fs::write(&a, b"aaaa").unwrap();
         fs::write(&b, b"bbbb").unwrap();
         let id_a = identity(&File::open(&a).unwrap()).unwrap();
-        assert!(open_data(&a, id_a, 4).unwrap().is_some());
-        assert!(open_data(&b, id_a, 4).unwrap().is_none(), "another file");
-        assert!(open_data(&a, id_a, 5).unwrap().is_none(), "another size");
+        let dir = Dir::open_path(tmp.path()).unwrap();
+        assert!(open_data(&dir, "a", id_a, 4).unwrap().is_some());
+        assert!(
+            open_data(&dir, "b", id_a, 4).unwrap().is_none(),
+            "another file"
+        );
+        assert!(
+            open_data(&dir, "a", id_a, 5).unwrap().is_none(),
+            "another size"
+        );
     }
 
     #[test]
@@ -736,6 +980,19 @@ mod tests {
         fs::write(&note, "n").unwrap();
 
         let got = scan(&[photos.clone(), note.clone()]).unwrap();
+        let rels: Vec<_> = got.sources.iter().map(|s| s.rel.clone()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                p(&["Photos", "a.txt"]),
+                p(&["Photos", "b.txt"]),
+                p(&["note.txt"])
+            ]
+        );
+        assert_eq!(got.sources[0].dirs.len(), 1);
+        assert!(got.sources[2].dirs.is_empty());
+        assert!(Arc::ptr_eq(&got.sources[0].anchor, &got.sources[2].anchor));
+        assert_eq!(got.sources[0].anchor.path, tmp.path());
         assert_eq!(
             paths(&got),
             vec![
@@ -1104,12 +1361,13 @@ mod tests {
         // An empty buffer reads nothing: had the read come first, the short
         // count would give `Unsupported`, not `TooLarge`.
         let go = AtomicBool::new(false);
+        let dir = Dir::open_path(tmp.path()).unwrap();
         assert_eq!(
-            hash_file(&f, 9, &mut [], &go).err(),
+            hash_file(&dir, "grown.bin", None, 9, &mut [], &go).err(),
             Some(Halt::Refused(FilesRefusal::TooLarge))
         );
         let mut buf = vec![0u8; HASH_BUF];
-        let (hash, opened) = hash_file(&f, 10, &mut buf, &go).unwrap();
+        let (hash, opened) = hash_file(&dir, "grown.bin", None, 10, &mut buf, &go).unwrap();
         assert_eq!(&hash, blake3::hash(&[7u8; 10]).as_bytes());
         assert_eq!(opened.size, 10);
     }
@@ -1149,6 +1407,144 @@ mod tests {
         assert!(!dbg.contains(tmp_name), "{dbg}");
         assert!(!dbg.contains("f.txt"), "{dbg}");
         assert!(dbg.contains('3'), "{dbg}");
+    }
+
+    /// Runs `f` with the [`AFTER_LIST`] hook set to `hook` (on this thread).
+    fn with_after_list<R>(hook: impl FnMut(&[String]) + 'static, f: impl FnOnce() -> R) -> R {
+        AFTER_LIST.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let r = f();
+        AFTER_LIST.with(|h| *h.borrow_mut() = None);
+        r
+    }
+
+    /// Copies the tree `from` to `to` (files and folders), with the same
+    /// bytes and modification times.
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &target);
+            } else {
+                fs::copy(e.path(), &target).unwrap();
+                let modified = e.metadata().unwrap().modified().unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+        }
+    }
+
+    fn served_content(src: &SourceFile) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        open_unchanged(src).unwrap()?.read_to_end(&mut out).unwrap();
+        Some(out)
+    }
+
+    #[test]
+    fn parent_swapped_for_a_junction_after_listing_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, s) = (tmp.path().join("D"), tmp.path().join("S"));
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("f.txt"), "public").unwrap();
+        fs::create_dir(&s).unwrap();
+        fs::write(s.join("f.txt"), "secret").unwrap();
+        let swapped = std::rc::Rc::new(Cell::new(false));
+        let hook = {
+            let (d, s, swapped) = (d.clone(), s.clone(), swapped.clone());
+            move |rel: &[String]| {
+                if rel == ["D"] {
+                    fs::rename(&d, d.with_file_name("D.old")).unwrap();
+                    junction::create(&s, &d).unwrap();
+                    swapped.set(true);
+                }
+            }
+        };
+        let got = with_after_list(hook, || scan(std::slice::from_ref(&d))).unwrap();
+        assert!(swapped.get(), "the hook swapped the folder");
+        assert_eq!(fs::read(d.join("f.txt")).unwrap(), b"secret");
+        let (path, _, hash) = got.manifest.files().next().unwrap();
+        assert_eq!(path, p(&["D", "f.txt"]).as_slice());
+        assert_eq!(hash, blake3::hash(b"public").as_bytes());
+    }
+
+    /// Scans `tmp/D` (`f.txt`, `sub/g.txt`), then puts in place of `tmp/<swap>`
+    /// a junction to an identical copy: nothing may be served any more.
+    fn swapped_before_serving(swap: &[&str]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("D");
+        fs::create_dir_all(d.join("sub")).unwrap();
+        fs::write(d.join("f.txt"), "f").unwrap();
+        fs::write(d.join("sub").join("g.txt"), "g").unwrap();
+        let got = scan(std::slice::from_ref(&d)).unwrap();
+        assert_eq!(got.sources.len(), 2);
+        assert!(got.sources.iter().all(|s| served_content(s).is_some()));
+
+        let victim = swap.iter().fold(tmp.path().to_path_buf(), |p, c| p.join(c));
+        let copy = tmp.path().join("copy");
+        copy_tree(&victim, &copy);
+        fs::rename(&victim, victim.with_file_name("old")).unwrap();
+        junction::create(&copy, &victim).unwrap();
+        assert_eq!(fs::read(d.join("sub").join("g.txt")).unwrap(), b"g");
+        for s in &got.sources {
+            // Files below the swapped folder are refused, the others still served.
+            let below = s.rel.iter().zip(swap).all(|(a, b)| a == b);
+            assert_eq!(served_content(s).is_none(), below, "{swap:?} {:?}", s.rel);
+        }
+        assert!(!all_unchanged(&got));
+    }
+
+    #[test]
+    fn top_level_folder_swapped_before_serving_is_refused() {
+        swapped_before_serving(&["D"]);
+    }
+
+    #[test]
+    fn nested_folder_swapped_before_serving_is_refused() {
+        swapped_before_serving(&["D", "sub"]);
+    }
+
+    #[test]
+    fn anchor_reached_through_a_junction_still_scans_and_serves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir_all(real.join("D").join("sub")).unwrap();
+        fs::write(real.join("D").join("f.txt"), "f").unwrap();
+        fs::write(real.join("D").join("sub").join("g.txt"), "g").unwrap();
+        fs::write(real.join("top.txt"), "t").unwrap();
+        let j = tmp.path().join("J");
+        junction::create(&real, &j).unwrap();
+        let got = scan(&[j.join("D"), j.join("top.txt")]).unwrap();
+        let served: Vec<_> = got.sources.iter().map(served_content).collect();
+        assert_eq!(
+            served,
+            vec![
+                Some(b"f".to_vec()),
+                Some(b"g".to_vec()),
+                Some(b"t".to_vec())
+            ]
+        );
+        assert!(all_unchanged(&got));
+    }
+
+    #[test]
+    fn a_huge_folder_stops_at_the_cap_during_enumeration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let huge = tmp.path().join("huge");
+        fs::create_dir(&huge).unwrap();
+        for i in 0..MAX_ENTRIES + 500 {
+            fs::File::create(huge.join(format!("{i:05}"))).unwrap();
+        }
+        let (r, listed) = listed_by(std::slice::from_ref(&huge));
+        assert_eq!(r, Err(FilesRefusal::TooLarge));
+        // The folder itself is the first entry; the enumeration stops on the
+        // child that passes the cap.
+        assert!(listed <= MAX_ENTRIES + 1, "{listed}");
+        assert_eq!(listed, MAX_ENTRIES);
     }
 
     #[test]

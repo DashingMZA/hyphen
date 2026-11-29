@@ -2,6 +2,8 @@
 //! streams: the caps, the validated wire references and the failure kinds.
 
 pub mod fetch;
+#[cfg(windows)]
+pub(crate) mod handle;
 pub mod manifest;
 pub mod receive;
 pub mod source;
