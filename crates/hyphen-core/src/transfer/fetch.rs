@@ -355,11 +355,13 @@ where
     }
     .await;
     match received {
-        // `finish` fails only when a write failed or a file is missing: here every
-        // file of the manifest was written, so it cannot. It consumes `dir`, so
-        // no `discard` can follow; were it to fail, its drop removes the folder
-        // (in the background).
-        Ok(()) => dir.finish(),
+        // Every file of the manifest was written: `finish` fails only when a
+        // folder or file was replaced meanwhile (`Io`). It consumes `dir`, so no
+        // `discard` can follow; when it fails, its drop removes the folder. It
+        // walks the whole tree again: on the blocking pool.
+        Ok(()) => tokio::task::spawn_blocking(move || dir.finish())
+            .await
+            .unwrap_or(Err(FetchFailure::Io)),
         Err(e) => {
             dir.discard().await;
             Err(e)

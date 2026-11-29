@@ -34,9 +34,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   BLAKE3 check still apply.
 - Received files and folders are created relative to opened folder handles: once the receive
   folder is open, a folder of a download renamed or replaced by a junction while it is filled
-  can no longer redirect a write outside it. Each received file is created first, then its
-  Mark-of-the-Web is written on that very file before any of its data; a mark that cannot be
-  written still fails the download, and the file is removed at once.
+  can no longer redirect a write outside it, and before the files are put on the clipboard
+  every received folder and file must still be the one written (a folder or file replaced
+  meanwhile fails the download). Each received file is created first, then its
+  Mark-of-the-Web is written on that very file before any of its data, and no other program
+  can write it while it is received; a mark that cannot be written still fails the download,
+  and the file is removed at once.
 - Update downloads are bounded. The manifest (`latest.json`) is read up to 64 KiB and the
   installer, downloaded to a temporary file, up to 200 MiB: a larger answer is refused from its
   announced size, or as soon as the received bytes go past the cap, and nothing is installed.

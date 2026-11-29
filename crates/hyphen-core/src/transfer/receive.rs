@@ -10,20 +10,27 @@
 //! works. Every write is handle-relative (`transfer::handle`): `HyphenData`
 //! is opened without following, `recus` relative to its handle, the offer
 //! folder is created relative to `recus`'s handle and every manifest folder
-//! relative to its parent's handle, and those handles stay open while the
-//! folder is filled; each file is created relative to its folder's handle.
-//! Every folder and file is created exclusively, so a name that resolves to
-//! something already there (a case or 8.3 short-name alias) fails the whole
-//! download, which then removes the offer folder. Each file's Mark-of-the-Web
-//! (`:Zone.Identifier`) is created on the new file's own handle and written
-//! before any data byte.
+//! relative to its parent's handle; each file is created relative to its
+//! folder's handle. Only the offer folder and the chain of folders last used
+//! stay open (the manifest is pre-order); a folder reopened later is opened
+//! relative to its open parent, without following, and must be the folder
+//! made (file identity), else the download fails. Every folder and file is
+//! created exclusively, so a name that resolves to something already there (a
+//! case or 8.3 short-name alias) fails the whole download, which then removes
+//! the offer folder. Each file's Mark-of-the-Web (`:Zone.Identifier`) is
+//! created on the new file's own handle and written before any data byte;
+//! while a file is being written nobody else can write it.
 //!
 //! Threat model: every component a peer controls is created fresh by this
 //! module, and once `recus` is opened no path component is resolved again
 //! for a write: on a local volume, a folder renamed or replaced by a junction
 //! (by any local process) while the offer is filled can only move what is
 //! written along with the folder itself, never redirect a write outside the
-//! offer tree. The leftover removal before creation, the removals of
+//! offer tree. [`OfferDir::finish`] then walks the tree again from the offer
+//! folder's path, without following: every folder and file must still be the
+//! one made (identity), so the paths handed to the clipboard lead to what was
+//! written and marked (a later change is the same user's local processes'
+//! business). The leftover removal before creation, the removals of
 //! `release`/`discard` and the purges stay path-based: they rename and remove
 //! entries of `recus` without following links. On a network share the
 //! redirector resolves relative opens by path on the server, so there this
@@ -53,9 +60,12 @@
 //! (up to `MAX_ENTRIES` `create_dir`, or a `remove_dir_all`): from async code,
 //! call them inside `tokio::task::spawn_blocking`. [`OfferDir::write_next`]
 //! creates each file on the blocking pool and writes it through `tokio::fs`.
-//! A live `OfferDir` holds one open handle per folder of its manifest (at most
-//! `MAX_ENTRIES`); relative opens take one component each, so a long profile
-//! path plus a `MAX_REL_PATH_UNITS` relative path is fine.
+//! A live `OfferDir` holds at most `MAX_DEPTH` + 1 folder handles; relative
+//! opens take one component each, so a long profile path plus a
+//! `MAX_REL_PATH_UNITS` relative path is fine. A file creation already queued
+//! on the blocking pool when its `OfferDir` is cancelled can still run after
+//! it: it stays confined (relative to the folder handle it holds), is marked
+//! before any data, and what it leaves goes with the tombstone or the purges.
 //!
 //! Dropping an unfinished `OfferDir` closes its handles, renames its folder to
 //! a tombstone (one quick rename) and hands the removal of the tombstone to
@@ -78,7 +88,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::handle::{self, Dir};
+use super::handle::{self, Dir, Identity};
 use super::manifest::{EntryKind, FileManifest};
 use super::FetchFailure;
 use crate::clipboard::OfferId;
@@ -123,11 +133,16 @@ pub struct OfferDir {
     key: String,
     /// The same folder as an ordinary absolute path, for `finish`.
     shown: PathBuf,
-    /// The folders written into, open: `[0]` the offer folder, then one per manifest
-    /// folder (`folders` maps its path to its index). Every file is created relative to
-    /// its folder's handle. Dropped before any rename or removal of the offer folder.
-    handles: Vec<Arc<Dir>>,
-    folders: HashMap<Vec<String>, usize>,
+    /// The offer folder, open while it is filled (`None` once the handles are dropped).
+    offer: Option<Arc<Dir>>,
+    /// The folders last written into, open; out of `self` while a file is created on the
+    /// blocking pool (rebuilt from `offer` if that creation was cancelled).
+    chain: Option<Chain>,
+    /// Identity of the offer folder and of every manifest folder, as created.
+    offer_id: Option<Identity>,
+    folder_ids: HashMap<Vec<String>, Identity>,
+    /// Identity of every file written, in `manifest.files()` order.
+    file_ids: Vec<Identity>,
     manifest: FileManifest,
     /// Index into `manifest.files()` of the next file to write.
     next: usize,
@@ -148,6 +163,61 @@ impl fmt::Debug for OfferDir {
             .field("finished", &self.finished)
             .finish_non_exhaustive()
     }
+}
+
+/// The open folders from the offer folder down to the one last used. The manifest is
+/// pre-order, so consecutive entries share most of it: a folder is reopened only when
+/// the walk comes back to it, relative to its open parent, and must then still be the
+/// folder made (identity). At most `MAX_DEPTH` handles besides the offer folder's.
+struct Chain {
+    offer: Arc<Dir>,
+    /// Name and handle of each folder below the offer folder, outermost first.
+    dirs: Vec<(String, Arc<Dir>)>,
+}
+
+impl Chain {
+    fn new(offer: Arc<Dir>) -> Chain {
+        Chain {
+            offer,
+            dirs: Vec::new(),
+        }
+    }
+
+    /// The folder `path` (below the offer folder): the open prefix is kept, the rest
+    /// opened one component at a time relative to its parent, without following; the
+    /// folder opened for `path[..=j]` must have the identity `ids[j]` (else an error).
+    fn to(&mut self, path: &[String], ids: &[Identity]) -> io::Result<Arc<Dir>> {
+        let kept = self
+            .dirs
+            .iter()
+            .zip(path)
+            .take_while(|((name, _), p)| name == *p)
+            .count();
+        self.dirs.truncate(kept);
+        for (j, name) in path.iter().enumerate().skip(kept) {
+            let opened = self.last().open_dir(OsStr::new(name))?;
+            if Some(&handle::identity(opened.as_file())?) != ids.get(j) {
+                return Err(io::Error::other("a received folder was replaced"));
+            }
+            self.dirs.push((name.clone(), Arc::new(opened)));
+        }
+        Ok(self.last().clone())
+    }
+
+    fn last(&self) -> &Arc<Dir> {
+        self.dirs.last().map_or(&self.offer, |(_, d)| d)
+    }
+}
+
+/// The identities recorded for each prefix `path[..=j]` of a folder path.
+fn folder_ids(ids: &HashMap<Vec<String>, Identity>, path: &[String]) -> io::Result<Vec<Identity>> {
+    (1..=path.len())
+        .map(|k| {
+            ids.get(&path[..k])
+                .copied()
+                .ok_or_else(|| io::Error::other("folder not made"))
+        })
+        .collect()
 }
 
 impl OfferDir {
@@ -187,8 +257,11 @@ impl OfferDir {
             dir,
             key,
             shown: shown_root.join(&name),
-            handles: Vec::new(),
-            folders: HashMap::new(),
+            offer: None,
+            chain: None,
+            offer_id: None,
+            folder_ids: HashMap::new(),
+            file_ids: Vec::new(),
             manifest: manifest.clone(),
             next: 0,
             failed: false,
@@ -204,7 +277,7 @@ impl OfferDir {
     }
 
     /// Replaces any leftover by a fresh offer folder `name` in `root`, holding every
-    /// `Dir` entry, and keeps their handles.
+    /// `Dir` entry, and records their identities.
     fn make_tree(&mut self, root: &Dir, name: &OsStr) -> io::Result<()> {
         match fs::symlink_metadata(&self.dir) {
             Ok(_) => {
@@ -215,34 +288,27 @@ impl OfferDir {
             Err(e) => return Err(e),
         }
         // Made here, through these handles: plain folders by construction.
-        self.handles.push(Arc::new(root.create_dir(name)?));
+        let offer = Arc::new(root.create_dir(name)?);
+        self.offer_id = Some(handle::identity(offer.as_file())?);
+        self.offer = Some(offer.clone());
+        let mut chain = Chain::new(offer);
         for e in self.manifest.entries() {
             if e.kind != EntryKind::Dir {
                 continue;
             }
-            let (parent, last) = self.parent_of(&e.path)?;
-            let made = self.handles[parent].create_dir(OsStr::new(last))?;
-            self.folders.insert(e.path.clone(), self.handles.len());
-            self.handles.push(Arc::new(made));
+            let Some((last, up)) = e.path.split_last() else {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            };
+            let parent = chain.to(up, &folder_ids(&self.folder_ids, up)?)?;
+            let made = parent.create_dir(OsStr::new(last))?;
+            self.folder_ids
+                .insert(e.path.clone(), handle::identity(made.as_file())?);
+            chain.dirs.push((last.clone(), Arc::new(made)));
         }
+        self.chain = Some(chain);
         #[cfg(test)]
         tests::after_tree(&self.dir);
         Ok(())
-    }
-
-    /// The index in `handles` of the folder holding the entry `path`, and its last
-    /// component. The manifest lists every folder before its content.
-    fn parent_of<'p>(&self, path: &'p [String]) -> io::Result<(usize, &'p str)> {
-        let Some((last, up)) = path.split_last() else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        };
-        if up.is_empty() {
-            return Ok((0, last));
-        }
-        match self.folders.get(up) {
-            Some(&i) => Ok((i, last)),
-            None => Err(io::Error::other("folder not made")),
-        }
     }
 
     /// Takes the folder and its registry key out of `self` (which then owns nothing) and
@@ -270,15 +336,15 @@ impl OfferDir {
     /// Closes every folder handle (a handle open inside the offer folder would make its
     /// rename fail).
     fn drop_handles(&mut self) {
-        self.folders.clear();
-        self.handles.clear();
+        self.chain = None;
+        self.offer = None;
     }
 
     /// Writes the next file of `manifest.files()` from `bytes` (async, exactly `size` bytes):
     /// creates it exclusively relative to its folder's handle, writes its
     /// `Zone.Identifier` stream on it before any data byte, then the data, and checks
-    /// BLAKE3. Short read or hash mismatch -> `Corrupt`; any I/O error (the mark included)
-    /// -> `Io`.
+    /// BLAKE3. Short read or hash mismatch -> `Corrupt`; any I/O error (the mark included,
+    /// or a folder found replaced) -> `Io`.
     ///
     /// Never reads more than `size` bytes from `bytes`: with one stream for all the files,
     /// the caller checks the end of the stream after the last one. No file left -> `Corrupt`.
@@ -299,18 +365,42 @@ impl OfferDir {
             self.failed = true;
             return Err(FetchFailure::Corrupt);
         };
-        let Ok((parent, name)) = self.parent_of(&rel) else {
+        let fail_mark = self.take_fail_mark();
+        let chain = self
+            .chain
+            .take()
+            .or_else(|| self.offer.clone().map(Chain::new));
+        let ids = rel
+            .split_last()
+            .and_then(|(_, up)| folder_ids(&self.folder_ids, up).ok());
+        let (Some(mut chain), Some(ids)) = (chain, ids) else {
             self.failed = true;
             return Err(FetchFailure::Io);
         };
-        let target = Target {
-            parent: self.handles[parent].clone(),
-            name: OsString::from(name),
-            fail_mark: self.take_fail_mark(),
+        let created = tokio::task::spawn_blocking(move || {
+            let created = match rel.split_last() {
+                Some((name, up)) => chain
+                    .to(up, &ids)
+                    .and_then(|parent| create_marked(&parent, OsStr::new(name), fail_mark)),
+                None => Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            };
+            (chain, created)
+        })
+        .await;
+        let created = match created {
+            Ok((chain, created)) => {
+                self.chain = Some(chain);
+                created.map_err(|_| FetchFailure::Io)
+            }
+            Err(_) => Err(FetchFailure::Io),
         };
-        let written = write_file(target, size, &hash, bytes).await;
+        let written = match created {
+            Ok((file, id)) => write_data(file, size, &hash, bytes).await.map(|()| id),
+            Err(e) => Err(e),
+        };
         match written {
-            Ok(()) => {
+            Ok(id) => {
+                self.file_ids.push(id);
                 self.next += 1;
                 Ok(())
             }
@@ -325,9 +415,19 @@ impl OfferDir {
     ///
     /// The paths are ordinary absolute paths (no `\\?\`), under `root` as given to
     /// `create`. Files missing or a failed write -> `Corrupt`, and the folder is removed.
+    /// Before the paths are handed out, the tree they name is walked again from the
+    /// offer folder's path, without following anything: the offer folder, every folder
+    /// and every file must still be the one made here (identity). One renamed or
+    /// replaced (by a junction, a link or another file) since -> `Io`, and the folder is
+    /// removed: the clipboard never gets a path that leads elsewhere, or to a file
+    /// without its mark. Blocking (one open per entry).
     pub fn finish(mut self) -> Result<Vec<PathBuf>, FetchFailure> {
         if self.failed || self.next != self.manifest.files().count() {
             return Err(FetchFailure::Corrupt);
+        }
+        if let Err(e) = self.verify() {
+            tracing::warn!(kind = ?e.kind(), "a received folder or file changed before it was published");
+            return Err(FetchFailure::Io);
         }
         let entries = self.manifest.entries();
         let paths = self
@@ -340,6 +440,34 @@ impl OfferDir {
         self.dir = PathBuf::new(); // the folder stays
         live().retain(|k| *k != self.key);
         Ok(paths)
+    }
+
+    /// The check of [`OfferDir::finish`].
+    fn verify(&self) -> io::Result<()> {
+        let offer = Dir::open_path_no_follow(&self.dir)?;
+        if Some(handle::identity(offer.as_file())?) != self.offer_id {
+            return Err(io::Error::other("the offer folder was replaced"));
+        }
+        let mut chain = Chain::new(Arc::new(offer));
+        let mut files = self.file_ids.iter();
+        for e in self.manifest.entries() {
+            match e.kind {
+                EntryKind::Dir => {
+                    chain.to(&e.path, &folder_ids(&self.folder_ids, &e.path)?)?;
+                }
+                EntryKind::File { .. } => {
+                    let Some((last, up)) = e.path.split_last() else {
+                        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                    };
+                    let parent = chain.to(up, &folder_ids(&self.folder_ids, up)?)?;
+                    let file = parent.open_file(OsStr::new(last), false)?;
+                    if Some(&handle::identity(&file)?) != files.next() {
+                        return Err(io::Error::other("a received file was replaced"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Removes the folder of an unfinished `OfferDir` and waits until it is gone.
@@ -433,29 +561,16 @@ fn is_tombstone(name: &str) -> bool {
         && name.ends_with(TOMB_SUFFIX)
 }
 
-/// Where `write_file` creates a file: the name `name` in the open folder `parent`.
-struct Target {
-    parent: Arc<Dir>,
-    name: OsString,
-    /// Test hook: the mark fails.
-    fail_mark: bool,
-}
-
-/// Creates the file of `target` with its Mark-of-the-Web, then copies exactly `size`
-/// bytes from `bytes` while hashing them.
-async fn write_file<R: AsyncRead + Unpin>(
-    target: Target,
+/// Copies exactly `size` bytes from `bytes` into `file` (created and marked by
+/// [`create_marked`]) while hashing them.
+async fn write_data<R: AsyncRead + Unpin>(
+    file: fs::File,
     size: u64,
     hash: &[u8; blake3::OUT_LEN],
     bytes: &mut R,
 ) -> Result<(), FetchFailure> {
     let io = |_| FetchFailure::Io;
-    let file = tokio::task::spawn_blocking(move || create_marked(&target))
-        .await
-        .map_err(|_| FetchFailure::Io)?
-        .map_err(io)?;
     let mut file = tokio::fs::File::from_std(file);
-
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; usize::try_from(size).unwrap_or(WRITE_BUF).min(WRITE_BUF)];
     let mut remaining = size;
@@ -478,28 +593,35 @@ async fn write_file<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-/// Creates the file of `target` exclusively, then its `Zone.Identifier` stream relative
-/// to that file's handle (so on the very file created, whatever its name names by now),
-/// and writes the mark: the file holds no data byte before its mark (each write is
-/// synchronous, complete when it returns). A stream created first would itself make the
-/// name exist (NTFS then creates an empty file; `handle` tests). A mark that cannot be
-/// written (no ADS support: FAT, exFAT) fails the download and removes the file. Blocking.
-fn create_marked(target: &Target) -> io::Result<fs::File> {
-    let file = target.parent.create_file(&target.name)?;
+/// Creates the file `name` in `parent` exclusively, then its `Zone.Identifier` stream
+/// relative to that file's handle (so on the very file created, whatever its name names
+/// by now), and writes the mark: the file holds no data byte before its mark (each write
+/// is synchronous, complete when it returns). A stream created first would itself make
+/// the name exist (NTFS then creates an empty file; `handle` tests). While the file is
+/// open nobody else can write it. A mark that cannot be written (no ADS support: FAT,
+/// exFAT) fails the download and removes the file. Returns the file and its identity.
+/// Blocking.
+fn create_marked(parent: &Dir, name: &OsStr, fail_mark: bool) -> io::Result<(fs::File, Identity)> {
+    let file = parent.create_file(name)?;
     let marked = (|| {
-        if target.fail_mark {
+        if fail_mark {
             return Err(io::Error::other("test: the mark fails"));
         }
         let mut mark = handle::create_stream(&file, OsStr::new(ZONE_STREAM))?;
         io::Write::write_all(&mut mark, ZONE_IDENTIFIER.as_bytes())?;
-        io::Write::flush(&mut mark)
+        io::Write::flush(&mut mark)?;
+        handle::identity(&file)
     })();
-    if let Err(e) = marked {
-        // Removed when `file`, its last handle, closes below.
-        let _ = handle::delete_on_close(&file);
-        return Err(e);
+    match marked {
+        Ok(id) => Ok((file, id)),
+        Err(e) => {
+            // Removed when `file`, its only handle, closes on return.
+            if let Err(d) = handle::delete_on_close(&file) {
+                tracing::warn!(kind = ?d.kind(), "could not remove a received file left unmarked");
+            }
+            Err(e)
+        }
     }
-    Ok(file)
 }
 
 /// The offer folder name: 32 lowercase hex chars.
@@ -880,6 +1002,26 @@ mod tests {
         fs::read_to_string(s)
     }
 
+    /// Makes a junction `<offer>\<rel>` -> `target` once the tree is made, the
+    /// folder that was there moving to `<rel>.old`; returns whether it ran.
+    fn swap_after_tree(rel: &'static [&'static str], target: &Path) -> std::rc::Rc<Cell<bool>> {
+        let target = target.to_path_buf();
+        let swapped = std::rc::Rc::new(Cell::new(false));
+        let done = swapped.clone();
+        set_after_tree(move |offer| {
+            let mut at = offer.to_path_buf();
+            at.extend(rel);
+            let mut old = at.clone().into_os_string();
+            old.push(".old");
+            fs::rename(&at, &old).unwrap();
+            junction::create(&target, &at).unwrap();
+            done.set(true);
+        });
+        swapped
+    }
+
+    use std::cell::Cell;
+
     #[tokio::test]
     async fn subfolder_swapped_for_a_junction_during_download_stays_confined() {
         let tmp = tempfile::tempdir().unwrap();
@@ -887,26 +1029,78 @@ mod tests {
         let t = tmp.path().join("T");
         fs::create_dir(&t).unwrap();
         let m = FileManifest::new(vec![dir(&["d"]), file(&["d", "f"], b"data")]).unwrap();
-        let target = t.clone();
-        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
-        let done = swapped.clone();
-        set_after_tree(move |offer| {
-            fs::rename(offer.join("d"), offer.join("d.old")).unwrap();
-            junction::create(&target, offer.join("d")).unwrap();
-            done.set(true);
-        });
+        let swapped = swap_after_tree(&["d"], &t);
         let mut od = OfferDir::create(&root, O1, &m).unwrap();
         assert!(swapped.get(), "the hook did not run");
         od.write_next(&mut &b"data"[..]).await.unwrap();
-        od.finish().unwrap();
+        let base = root.join(offer_dir_name(O1));
+        let f = base.join("d.old").join("f");
+        assert_eq!(fs::read(&f).unwrap(), b"data");
+        assert_eq!(motw_of(&f).unwrap(), ZONE_IDENTIFIER);
+        // `<offer>\d` now leads to T: never handed to the clipboard.
+        assert_eq!(od.finish(), Err(FetchFailure::Io));
+        assert!(wait_gone(&base).await);
         assert_eq!(
             fs::read_dir(&t).unwrap().count(),
             0,
             "written through the junction"
         );
-        let f = root.join(offer_dir_name(O1)).join("d.old").join("f");
-        assert_eq!(fs::read(&f).unwrap(), b"data");
-        assert_eq!(motw_of(&f).unwrap(), ZONE_IDENTIFIER);
+    }
+
+    #[tokio::test]
+    async fn nested_folder_swapped_during_download_fails_the_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recus");
+        let t = tmp.path().join("T");
+        fs::create_dir(&t).unwrap();
+        let m = FileManifest::new(vec![
+            dir(&["d"]),
+            dir(&["d", "s"]),
+            file(&["d", "s", "f"], b"data"),
+            file(&["d", "g"], b"g"),
+        ])
+        .unwrap();
+        let swapped = swap_after_tree(&["d", "s"], &t);
+        let mut od = OfferDir::create(&root, O1, &m).unwrap();
+        assert!(swapped.get(), "the hook did not run");
+        od.write_next(&mut &b"data"[..]).await.unwrap();
+        od.write_next(&mut &b"g"[..]).await.unwrap();
+        let base = root.join(offer_dir_name(O1));
+        assert_eq!(
+            fs::read(base.join("d").join("s.old").join("f")).unwrap(),
+            b"data"
+        );
+        assert_eq!(od.finish(), Err(FetchFailure::Io));
+        assert!(wait_gone(&base).await);
+        assert_eq!(
+            fs::read_dir(&t).unwrap().count(),
+            0,
+            "written through the junction"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_reopened_for_a_write_must_be_the_one_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recus");
+        let t = tmp.path().join("T");
+        fs::create_dir(&t).unwrap();
+        // `e` is made last: `d` is reopened (not held) to write `d\f`.
+        let m =
+            FileManifest::new(vec![dir(&["d"]), dir(&["e"]), file(&["d", "f"], b"data")]).unwrap();
+        let swapped = swap_after_tree(&["d"], &t);
+        let mut od = OfferDir::create(&root, O1, &m).unwrap();
+        assert!(swapped.get(), "the hook did not run");
+        assert_eq!(
+            od.write_next(&mut &b"data"[..]).await,
+            Err(FetchFailure::Io)
+        );
+        od.discard().await;
+        assert_eq!(
+            fs::read_dir(&t).unwrap().count(),
+            0,
+            "written through the junction"
+        );
     }
 
     #[tokio::test]
@@ -917,7 +1111,7 @@ mod tests {
         fs::create_dir(&t).unwrap();
         let m = FileManifest::new(vec![file(&["b"], b"b")]).unwrap();
         let target = t.clone();
-        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let swapped = std::rc::Rc::new(Cell::new(false));
         let done = swapped.clone();
         set_after_tree(move |offer| {
             fs::rename(offer, offer.with_file_name("moved")).unwrap();
@@ -926,21 +1120,31 @@ mod tests {
         });
         let mut od = OfferDir::create(&root, O1, &m).unwrap();
         assert!(swapped.get(), "the hook did not run");
-        match od.write_next(&mut &b"b"[..]).await {
-            Ok(()) => {
-                od.finish().unwrap();
-                assert_eq!(fs::read(root.join("moved").join("b")).unwrap(), b"b");
-            }
-            Err(e) => {
-                assert_eq!(e, FetchFailure::Io);
-                drop(od);
-            }
-        }
+        // Written through the held handle, into the moved folder.
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        assert_eq!(fs::read(root.join("moved").join("b")).unwrap(), b"b");
+        // The offer folder's path leads to T: never handed to the clipboard.
+        assert_eq!(od.finish(), Err(FetchFailure::Io));
+        assert!(wait_gone(&root.join(offer_dir_name(O1))).await);
         assert_eq!(
             fs::read_dir(&t).unwrap().count(),
             0,
             "written through the junction"
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_replaced_after_writing_fails_the_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        // Same name, same bytes, but another file (without the mark).
+        fs::rename(base.join("b"), base.join("b.old")).unwrap();
+        fs::write(base.join("b"), b"b").unwrap();
+        assert_eq!(od.finish(), Err(FetchFailure::Io));
+        assert!(wait_gone(&base).await);
     }
 
     /// Reads from `inner`, after checking once, at its first read, that
