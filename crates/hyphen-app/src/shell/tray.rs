@@ -131,13 +131,19 @@ fn on_menu_event(app: &AppHandle, core: &AppCore, event: MenuEvent) {
             let (app, core) = (app.clone(), core.clone());
             tauri::async_runtime::spawn(async move {
                 match core.toggle_pause().await {
-                    Ok(paused) => tracing::info!(paused, "pause toggled from the tray"),
+                    Ok(toggled) => {
+                        tracing::info!(paused = toggled.paused, "pause toggled from the tray");
+                        if let Some(body) = toggled.restart {
+                            // The repaired config.toml names another port or device
+                            // name: restarted as after a settings save.
+                            tracing::info!("repaired settings need a restart");
+                            show_notice(&app, body);
+                            crate::shell::commands::restart_soon(&app, &core);
+                        }
+                    }
                     Err(body) => {
                         tracing::warn!("resume refused: config.toml still unreadable");
-                        let shown = app.notification().builder().title(TITLE).body(body).show();
-                        if let Err(e) = shown {
-                            tracing::warn!(error = %e, "cannot show the resume notice");
-                        }
+                        show_notice(&app, &body);
                     }
                 }
                 refresh(&app, &core).await;
@@ -201,6 +207,13 @@ pub async fn refresh(app: &AppHandle, core: &AppCore) {
         Err(e) => tracing::warn!(error = %e, "cannot update the tray icon"),
     }
     notify_window(app);
+}
+
+/// A notification about the pause item; a failure is logged.
+fn show_notice(app: &AppHandle, body: &str) {
+    if let Err(e) = app.notification().builder().title(TITLE).body(body).show() {
+        tracing::warn!(error = %e, "cannot show the pause notice");
+    }
 }
 
 /// Tells the settings window, if open, to reload its state.

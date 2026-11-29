@@ -25,8 +25,8 @@ use crate::command::{
 };
 use crate::display::{
     connect_message, describe_error, describe_event, format_code, format_peers, is_silent,
-    join_hint, nearby_empty_message, safe_name, stdin_error, ALREADY_RUNNING, HELP, INVALID_CONFIG,
-    RESET_WARNING,
+    join_hint, nearby_empty_message, safe_name, stdin_error, ALREADY_RUNNING, CONFIG_RELOADED,
+    HELP, INVALID_CONFIG, RESET_WARNING, RESTART_FOR_CONFIG,
 };
 use crate::input::ZeroizingLines;
 
@@ -346,11 +346,19 @@ impl Session {
                 self.confirm_reset = true;
             }
             Command::Pause => match self.node.set_paused(true).await {
-                Ok(()) => println!("Synchronisation en pause."),
+                Ok(_) => println!("Synchronisation en pause."),
                 Err(e) => println!("{}", describe_error(&e)),
             },
             Command::Resume => match self.node.set_paused(false).await {
-                Ok(()) => println!("Synchronisation reprise."),
+                Ok(reloaded) => {
+                    if reloaded.is_some() {
+                        println!("{CONFIG_RELOADED}");
+                    }
+                    if reloaded.is_some_and(|a| a.restart_required) {
+                        println!("{RESTART_FOR_CONFIG}");
+                    }
+                    println!("Synchronisation reprise.");
+                }
                 Err(e) => println!("{}", describe_error(&e)),
             },
             Command::Help => println!("{HELP}"),

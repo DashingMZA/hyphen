@@ -47,6 +47,19 @@ pub struct Status {
     pub members: Vec<MemberStatus>,
 }
 
+/// Outcome of [`AppCore::toggle_pause`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Toggled {
+    /// The new paused state.
+    pub paused: bool,
+    /// The resume read a repaired (or deleted) `config.toml` again and put it in
+    /// use: a settings window still shows the defaults and must reload.
+    pub settings_reloaded: bool,
+    /// That file's port or device name needs a restart (the shell restarts, as
+    /// after a settings save): the message to show.
+    pub restart: Option<&'static str>,
+}
+
 struct Shared {
     node: NodeHandle,
     data_dir: PathBuf,
@@ -134,16 +147,33 @@ impl AppCore {
         self.in_group_with(&members).await
     }
 
-    /// Returns the new paused state (the node's, never a copy of it). A resume the
-    /// node refuses (`config.toml` still unreadable: sharing stays paused) -> `Err`
-    /// with the French message to show.
-    pub async fn toggle_pause(&self) -> Result<bool, String> {
+    /// Returns the new paused state (the node's, never a copy of it), and whether a
+    /// resume read a repaired `config.toml` again. A resume the node refuses
+    /// (`config.toml` still unreadable: sharing stays paused) -> `Err` with the
+    /// French message to show.
+    pub async fn toggle_pause(&self) -> Result<Toggled, String> {
         let _toggling = self.shared.toggling.lock().await;
         let new = !self.shared.node.is_paused().await;
-        match self.shared.node.set_paused(new).await {
-            Ok(()) => Ok(new),
-            Err(e) => Err(describe_error(&e)),
+        let applied = self
+            .shared
+            .node
+            .set_paused(new)
+            .await
+            .map_err(|e| describe_error(&e))?;
+        let mut restart = None;
+        if applied.is_some_and(|a| a.restart_required) {
+            let port = self.shared.node.config().await.port;
+            restart = Some(if port != self.shared.start_port {
+                RESTART_FOR_PORT
+            } else {
+                RESTART_FOR_NAME
+            });
         }
+        Ok(Toggled {
+            paused: new,
+            settings_reloaded: applied.is_some(),
+            restart,
+        })
     }
 
     /// What to tell the user at start-up: `config.toml` was unreadable, so the node

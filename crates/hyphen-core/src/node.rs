@@ -732,9 +732,12 @@ impl NodeHandle {
 
     /// Pauses or resumes sharing. Resuming a node whose `config.toml` was invalid
     /// at start (`Config::invalid_on_disk`) first reads the file again: repaired (or
-    /// deleted), it is put in use like a settings change, then sharing resumes; still
-    /// invalid -> `Err` ([`NodeError::is_config_still_unreadable`]), still paused.
-    pub async fn set_paused(&self, paused: bool) -> Result<(), NodeError> {
+    /// deleted), it is put in use like a settings change, then sharing resumes, and
+    /// `Ok(Some(Applied))` tells whether a restart is required as for
+    /// [`NodeHandle::apply_config`] (a renamed device in a group included: see
+    /// `State::reload_config`); still invalid -> `Err`
+    /// ([`NodeError::is_config_still_unreadable`]), still paused. Otherwise `Ok(None)`.
+    pub async fn set_paused(&self, paused: bool) -> Result<Option<Applied>, NodeError> {
         self.request(|reply| Cmd::SetPaused(paused, reply))
             .await
             .unwrap_or_else(|| Err(stopped()))
@@ -858,7 +861,7 @@ enum Cmd {
     Revoke(DeviceId, oneshot::Sender<Result<(), NodeError>>),
     Leave(oneshot::Sender<Result<(), NodeError>>),
     ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
-    SetPaused(bool, oneshot::Sender<Result<(), NodeError>>),
+    SetPaused(bool, oneshot::Sender<Result<Option<Applied>, NodeError>>),
     IsPaused(oneshot::Sender<bool>),
     Config(oneshot::Sender<Config>),
     ApplyConfig(Box<Config>, oneshot::Sender<Result<Applied, NodeError>>),
@@ -1733,10 +1736,14 @@ impl State {
                 let _ = reply.send(self.commit_config(new));
             }
             Cmd::SetPaused(paused, reply) => {
+                let mut reloaded = None;
                 if !paused && self.config.invalid_on_disk {
-                    if let Err(e) = self.reload_config() {
-                        let _ = reply.send(Err(e));
-                        return;
+                    match self.reload_config() {
+                        Ok(applied) => reloaded = Some(applied),
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
                     }
                 }
                 self.paused = paused;
@@ -1746,7 +1753,7 @@ impl State {
                 if paused && self.remote.as_ref().is_some_and(|r| r.immediate) {
                     self.remote = None;
                 }
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(Ok(reloaded));
             }
             #[cfg(feature = "test-util")]
             Cmd::ConnectionCount(peer, reply) => {
@@ -1848,7 +1855,15 @@ impl State {
     /// (or deleted) -> put in use like a settings change, keeping what this run added
     /// to the node-owned lists (`manual_peers`, `disabled_peers`: saved then, best
     /// effort, since they could not be before).
-    fn reload_config(&mut self) -> Result<(), NodeError> {
+    ///
+    /// `restart_required` as for `apply_config`: the file's port or device name
+    /// differs from the ones in use since start. Unlike `apply_config`, a name
+    /// change is accepted while in a group: the running name is only the default
+    /// that replaced the unreadable file, and the file holds the name saved before
+    /// (renames are refused while in a group), exactly what a restart would load
+    /// without any check. It is used after the restart; until then pairing is
+    /// refused ([`NodeError::is_rename_pending`]), as after a rename.
+    fn reload_config(&mut self) -> Result<Applied, NodeError> {
         let loaded = Config::load(&self.data_dir);
         if loaded.invalid_on_disk {
             tracing::warn!("config.toml is still invalid: sharing stays paused");
@@ -1883,9 +1898,10 @@ impl State {
             text_expiry_override: self.config.text_expiry_override,
             ..new
         };
-        tracing::info!("config.toml read again: settings applied");
+        let restart_required = new.device_name != self.device_name || new.port != self.start_port;
+        tracing::info!(restart_required, "config.toml read again: settings applied");
         self.use_config(new);
-        Ok(())
+        Ok(Applied { restart_required })
     }
 
     /// Puts `new` in use: the sync engine is reconfigured and every effect it returns

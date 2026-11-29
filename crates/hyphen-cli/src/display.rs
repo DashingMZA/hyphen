@@ -217,6 +217,14 @@ pub fn describe_error(error: &NodeError) -> String {
 pub const CONFIG_STILL_PAUSED: &str = "config.toml est toujours illisible : le partage reste \
      en pause. Corrigez-le ou supprimez-le, puis tapez `resume`.";
 
+/// `resume` read the repaired (or deleted) `config.toml` again.
+pub const CONFIG_RELOADED: &str = "config.toml relu : ses réglages sont appliqués.";
+
+/// `resume` read a `config.toml` whose port or device name differs from the ones in
+/// use: they apply after a restart (pairing waits for it after a rename).
+pub const RESTART_FOR_CONFIG: &str = "Le nom ou le port de config.toml sera utilisé après un \
+     redémarrage de hyphen (quittez puis relancez-le).";
+
 /// `add` / `join` refused: a new device name waits for a restart.
 pub const RENAME_PENDING: &str =
     "Redémarrez Hyphen pour appliquer le nouveau nom avant d'appairer.";

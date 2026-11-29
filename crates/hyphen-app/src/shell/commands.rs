@@ -80,7 +80,7 @@ fn refuse_if_restarting(app: &AppHandle) -> Result<(), String> {
 }
 
 /// Restarts the application shortly (it reopens the settings), once.
-fn restart_soon(app: &AppHandle, core: &AppCore) {
+pub(crate) fn restart_soon(app: &AppHandle, core: &AppCore) {
     if let Some(guard) = app.try_state::<RestartGuard>() {
         if !guard.claim() {
             return;

@@ -2958,7 +2958,12 @@ async fn resuming_after_repairing_the_config_applies_it() {
     assert!(!b.config().await.text_only);
 
     std::fs::write(&path, "device_name = \"b\"\ntext_only = true\n").unwrap();
-    b.set_paused(false).await.unwrap();
+    assert_eq!(
+        b.set_paused(false).await.unwrap(),
+        Some(Applied {
+            restart_required: false
+        })
+    );
     assert!(!b.is_paused().await, "resume refused after the repair");
     let config = b.config().await;
     assert!(
@@ -2975,6 +2980,44 @@ async fn resuming_after_repairing_the_config_applies_it() {
     .unwrap();
     let saved = Config::load(dir.path());
     assert!(saved.text_only && saved.notify_received);
+    // Pausing and resuming again reads nothing.
+    assert_eq!(b.set_paused(true).await.unwrap(), None);
+    assert_eq!(b.set_paused(false).await.unwrap(), None);
+}
+
+/// A repaired `config.toml` naming this device otherwise (or another port) needs a
+/// restart, reported like a settings change; in a group too (the running name was
+/// only the default), and pairing waits for that restart.
+#[tokio::test]
+async fn a_repaired_config_with_another_name_requires_a_restart() {
+    let (a, _ca, _da) = spawn("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let (b, _cb) = start_at("b", dir.path(), localhost(), config("b")).await;
+    pair(&a, &b).await;
+    b.shutdown().await;
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let (b, _cb) = start_at(
+        "b",
+        dir.path(),
+        localhost(),
+        Config {
+            device_name: "b".into(),
+            ..Config::load(dir.path())
+        },
+    )
+    .await;
+    assert!(b.is_paused().await);
+    std::fs::write(&path, "device_name = \"pc-bureau\"\n").unwrap();
+    assert_eq!(
+        b.set_paused(false).await.unwrap(),
+        Some(Applied {
+            restart_required: true
+        })
+    );
+    assert!(!b.is_paused().await);
+    assert_eq!(b.config().await.device_name, "pc-bureau");
+    assert!(b.open_pairing().await.unwrap_err().is_rename_pending());
 }
 
 /// A host scripted by the test for `joiner`: it accepts the pairing and checks the
