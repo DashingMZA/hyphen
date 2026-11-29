@@ -18,6 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   limited to the local network, when that one is missing. The installation guide explains how
   to remove a broad rule and describes the risk of rich formats (HTML, RTF).
 
+### Changed
+
+- The command-line `--port` applies to that run only: later saves no longer write it into
+  `config.toml`, and a different port in `config.toml` no longer asks for a restart.
+
 ## [0.1.1] - 2026-11-29
 
 Security and correctness fixes from an adversarial review of 0.1.0. Update every machine of
