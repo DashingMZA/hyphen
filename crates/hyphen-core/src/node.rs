@@ -1301,7 +1301,8 @@ struct State {
     /// Remote writes sent to the clipboard worker and not yet reported, with their
     /// author (for `Received`); bounded (a write the worker skips is never reported).
     received: VecDeque<(OfferId, DeviceId)>,
-    /// The last remote offer whose write was sent to the clipboard worker.
+    /// The last remote offer whose write was sent to the clipboard worker (cleared
+    /// once that write is reported surely failed: the clipboard never held it).
     last_placed: Option<OfferId>,
     local_addr: SocketAddr,
     membership: Membership,
@@ -1619,6 +1620,15 @@ impl State {
                 self.write_reported(offer, false);
                 // The clipboard keeps what it held: so does the receive folder.
                 self.purge_on_write.take_if(|(o, _)| *o == offer);
+                // Surely not written: the next placement need not keep its folder for
+                // a landing that will never come (an unknown outcome still may land);
+                // that placement's purge removes it. Not purged right here: a local
+                // copy held for this report is judged in `feed` below (it may re-share
+                // received files, F13), and the clipboard may hold a local copy whose
+                // folders only a placement or broadcast decides about.
+                if !outcome_unknown && self.on_clipboard != Some(offer) {
+                    self.last_placed.take_if(|o| *o == offer);
+                }
                 self.feed(SyncInput::WriteFailed {
                     offer,
                     outcome_unknown,

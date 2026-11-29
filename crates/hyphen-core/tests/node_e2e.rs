@@ -1832,6 +1832,61 @@ async fn a_placement_keeps_the_folder_of_a_write_in_flight() {
     eventually(Duration::from_secs(3), || async { !folder.exists() }).await;
 }
 
+/// The folder of an offer whose write surely failed (the clipboard never held it)
+/// is not kept by the next placement: it goes at once, not after that next write.
+#[tokio::test]
+async fn the_folder_of_a_failed_write_goes_with_the_next_placement() {
+    let s = u64::from(time_scale());
+    let ((_a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    cb.hold_writes(true);
+    ca.copy_files(tree(src.path()));
+    eventually(Duration::from_secs(3 * s), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    let recus = db.path().join("recus");
+    let folders: Vec<PathBuf> = std::fs::read_dir(&recus)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    let folder = folders[0].clone();
+    // Its write fails without touching the clipboard.
+    cb.fail_writes(Some(std::io::ErrorKind::InvalidData));
+    cb.hold_writes(false);
+    eventually(Duration::from_secs(2 * s), || async {
+        cb.writes_waiting() == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cb.origin(), None);
+
+    // The next offer's write is held: its placement's purge already removed it.
+    cb.fail_writes(None);
+    cb.hold_writes(true);
+    ca.copy_text("b");
+    eventually(Duration::from_secs(2 * s), || async {
+        cb.writes_waiting() == 1
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(2 * s);
+    while folder.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let kept = folder.exists();
+    // Released before asserting: a held write would block the runtime's end.
+    cb.hold_writes(false);
+    assert!(
+        !kept,
+        "the folder of the failed write waited for the next write"
+    );
+    eventually(Duration::from_secs(2 * s), || async {
+        cb.current_text().as_deref() == Some("b")
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn immediate_mode_downloads_at_reception() {
     let ((a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;
