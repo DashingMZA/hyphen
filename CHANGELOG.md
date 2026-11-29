@@ -7,6 +7,38 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-29
+
+Security and correctness fixes from an adversarial review of 0.1.0. Update every machine of
+a group: 0.1.0 machines still accept membership entries that 0.1.1 refuses (oversized, only a
+malicious member can sign them), so a mixed group may disagree on such entries.
+
+### Security
+
+- A revocation learned while the group log is at its 1,000-entry cap is now saved, propagated
+  and enforced (it used to be applied in memory only); offers are never sent to a machine that
+  is no longer an active member.
+- Membership entries are bounded in bytes (payload 512 B, device names 256 B), so a member
+  cannot grow the log past one network frame and break the group.
+- A member can no longer pile up connections: at most one standby connection per machine,
+  closed after 30 s unused, and at most two incoming connections waiting for their greeting.
+- An unreadable `config.toml` starts Hyphen paused instead of sharing with default settings;
+  resuming reads the file again and applies it, or stays paused while it is still unreadable.
+
+### Fixed
+
+- Leaving the group or creating a new identity during a pairing cancels it; an old pairing can
+  no longer add its machine to a new group.
+- Received files: an older clean-up can no longer delete the folder of a newer, draining or
+  still-pasted offer.
+- A copy made right after Hyphen wrote received content is no longer missed (the clipboard
+  sequence number is read before the clipboard is closed).
+- Received text still expires when a newer write fails, when its expiry falls due before the
+  write is confirmed, and when Hyphen quits.
+- Updates: turning updates off (setting or `DisableUpdates` policy) during a download now
+  prevents the install; a check no longer offers the update being installed.
+- The command-line tool shows a cancelled pairing as its own message.
+
 ### Added
 
 - Open-source release: dual MIT OR Apache-2.0 license, contributing guide, security policy, code
@@ -29,5 +61,6 @@ First version.
 - Tray application with settings, notifications, autostart and signed automatic updates.
 - `hyphen` diagnostic command-line tool.
 
-[Unreleased]: https://github.com/jchable/hyphen/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jchable/hyphen/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/jchable/hyphen/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jchable/hyphen/releases/tag/v0.1.0
