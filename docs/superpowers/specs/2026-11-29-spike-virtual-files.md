@@ -136,6 +136,20 @@ Observations :
   de fil en cours de route.
 - Un collage de 100 Mo par fichiers virtuels seuls ne déclenche **aucun** rendu de `CF_HDROP`.
 
+## Mark-of-the-Web (essais du 29/11/2026, option `--zone`)
+
+L'Explorateur demande `ZoneIdentifier` (HGLOBAL) à chaque collage de fichiers virtuels.
+
+| Contenu servi | Fichier à la racine du collage | Fichier dans un dossier collé |
+|---|---|---|
+| Format absent (témoin) | pas de marque | pas de marque |
+| DWORD `3` (`URLZONE_INTERNET`) | **`[ZoneTransfer]` / `ZoneId=3`** | **pas de marque** |
+| Texte `[ZoneTransfer]\r\nZoneId=3\r\n` (ANSI) | pas de marque | pas de marque |
+
+Le format retenu est donc le DWORD de la zone. Mais l'Explorateur ne marque que les fichiers de premier
+niveau : un fichier reçu à l'intérieur d'un dossier n'est pas marqué (vérifié avec un dossier seul et avec une
+offre mêlant un fichier à la racine et un dossier). La v1, elle, marque tout fichier reçu.
+
 ## Conclusions
 
 1. **L'hybride « deux formats dans la même offre » ne tient pas.** Dès que `CF_HDROP` est annoncé,

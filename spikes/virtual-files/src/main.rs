@@ -68,8 +68,11 @@ struct Config {
     /// Octets par seconde.
     rate: f64,
     folder: bool,
+    mixed: bool,
     /// Refuse CF_HDROP quand l'appelant (appel COM entrant) est explorer.exe.
     hdrop_not_for_explorer: bool,
+    /// Contenu du format `ZoneIdentifier` (absent : format non proposé).
+    zone: Option<Vec<u8>>,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -86,7 +89,9 @@ fn parse_args() -> Config {
         size: 500 * 1024 * 1024,
         rate: 200.0 * 1_000_000.0 / 8.0,
         folder: false,
+        mixed: false,
         hdrop_not_for_explorer: false,
+        zone: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -118,7 +123,22 @@ fn parse_args() -> Config {
             "--size-mb" => c.size = val().parse::<u64>().expect("--size-mb <n>") * 1024 * 1024,
             "--rate-mbps" => c.rate = val().parse::<f64>().expect("--rate-mbps <n>") * 1_000_000.0 / 8.0,
             "--folder" => c.folder = true,
+            // Un fichier à la racine et un dossier qui contient un fichier.
+            "--mixed" => c.mixed = true,
             "--hdrop-not-for-explorer" => c.hdrop_not_for_explorer = true,
+            // dword:<n> | text:<n> (ANSI) | utf16:<n> : contenu du format ZoneIdentifier.
+            "--zone" => {
+                let v = val();
+                let (kind, n) = v.split_once(':').expect("--zone dword|text|utf16:<n>");
+                let n: u32 = n.parse().expect("--zone kind:<n>");
+                let text = format!("[ZoneTransfer]\r\nZoneId={n}\r\n");
+                c.zone = Some(match kind {
+                    "dword" => n.to_ne_bytes().to_vec(),
+                    "text" => text.into_bytes().into_iter().chain([0]).collect(),
+                    "utf16" => text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+                    k => panic!("--zone {k}:<n> inconnu"),
+                });
+            }
             other => panic!("argument inconnu : {other}"),
         }
     }
@@ -139,7 +159,13 @@ struct Item {
 fn items() -> Vec<Item> {
     let c = cfg();
     let mb = c.size / (1024 * 1024);
-    if c.folder {
+    if c.mixed {
+        vec![
+            Item { rel: "racine.txt".into(), dir: false, size: 1024 },
+            Item { rel: "HyphenSpike".into(), dir: true, size: 0 },
+            Item { rel: r"HyphenSpike\dedans.txt".into(), dir: false, size: 1024 },
+        ]
+    } else if c.folder {
         vec![
             Item { rel: "HyphenSpike".into(), dir: true, size: 0 },
             Item { rel: r"HyphenSpike\petit.txt".into(), dir: false, size: 1024 },
@@ -180,6 +206,7 @@ struct Ids {
     preferred_effect: u16,
     history: u16,
     cloud: u16,
+    zone: u16,
 }
 
 static IDS: OnceLock<Ids> = OnceLock::new();
@@ -222,6 +249,9 @@ fn offered_formats() -> Vec<FORMATETC> {
     v.push(fmt(i.preferred_effect, TYMED_HGLOBAL));
     v.push(fmt(i.history, TYMED_HGLOBAL));
     v.push(fmt(i.cloud, TYMED_HGLOBAL));
+    if c.zone.is_some() {
+        v.push(fmt(i.zone, TYMED_HGLOBAL));
+    }
     v
 }
 
@@ -383,6 +413,8 @@ impl IDataObject_Impl for DataObject_Impl {
             self.render_hdrop().and_then(|paths| alloc_global(&build_dropfiles(&paths))).map(medium)
         } else if cf == i.preferred_effect {
             alloc_global(&DROPEFFECT_COPY.0.to_ne_bytes()).map(medium)
+        } else if cf == i.zone {
+            alloc_global(cfg().zone.as_deref().unwrap_or_default()).map(medium)
         } else {
             // CanIncludeInClipboardHistory / CanUploadToCloudClipboard : DWORD 0.
             alloc_global(&0u32.to_ne_bytes()).map(medium)
@@ -731,6 +763,7 @@ fn main() -> windows::core::Result<()> {
             preferred_effect: register(CFSTR_PREFERREDDROPEFFECT),
             history: register(windows::core::w!("CanIncludeInClipboardHistory")),
             cloud: register(windows::core::w!("CanUploadToCloudClipboard")),
+            zone: register(windows::core::w!("ZoneIdentifier")),
         })
         .ok();
         if c.stream == StreamApt::Mta {
