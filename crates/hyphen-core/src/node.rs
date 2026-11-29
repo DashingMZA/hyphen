@@ -30,7 +30,8 @@
 //! Hyphen 0.1.x (see `membership.rs` and `transport.rs`): at start, a 0.1.x log
 //! (`membership.pb`) is set aside unread before the log is loaded, and
 //! `disabled_peers` (ids of that old group) is cleared when `config.toml` is
-//! readable; [`NodeHandle::old_group_closed`] reports the old group until a new
+//! readable and no 0.2.0 group exists (with one, it is kept: device ids survive
+//! the format change); [`NodeHandle::old_group_closed`] reports the old group until a new
 //! group exists (creating or joining one deletes the set-aside file). A
 //! connection negotiated with `hyphen-pair/1` is closed at once with
 //! `CLOSE_INCOMPATIBLE`, nothing read or sent, the pairing window untouched, and
@@ -534,11 +535,18 @@ impl Node {
         let me = identity.device_id();
         let membership = Membership::load(&data_dir)?;
         // `disabled_peers` holds ids of the old group: cleared (and saved) with a
-        // readable config, also at each start while a set-aside failed and no group
-        // exists (harmless: without a group it refers to nobody). An unreadable
-        // config is never touched.
-        let old_group = Membership::old_file_present(&data_dir) && membership.group_id().is_none();
-        if (set_aside || old_group) && !config.invalid_on_disk && !config.disabled_peers.is_empty()
+        // readable config, only while no group exists (also at each start while a
+        // set-aside failed: harmless, without a group it refers to nobody). With a
+        // 0.2.0 group present it is kept even if an old file was set aside now
+        // (a downgrade then upgrade round trip): device ids survive the format
+        // change, and clearing would silently share again with machines the user
+        // switched off. An unreadable config is never touched.
+        let no_group = membership.group_id().is_none();
+        let old_group = Membership::old_file_present(&data_dir) && no_group;
+        if (set_aside || old_group)
+            && no_group
+            && !config.invalid_on_disk
+            && !config.disabled_peers.is_empty()
         {
             config.disabled_peers.clear();
             if let Err(e) = config.save(&data_dir) {
@@ -3178,7 +3186,9 @@ impl State {
             Alpn::PairV1 => {
                 // A Hyphen 0.1.x joiner: closed at once, no stream opened or read.
                 // No SPAKE exchange starts, so the window, its code and its
-                // attempts are untouched.
+                // attempts are untouched. While a pairing is in progress the window
+                // is taken out (`self.window` is None), so such an attempt is
+                // closed without a notice, on purpose.
                 conn.close(CLOSE_INCOMPATIBLE.into(), b"outdated version");
                 let open = self
                     .window

@@ -2406,6 +2406,113 @@ mod tests {
     }
 
     #[test]
+    fn local_entries_are_bounded_too() {
+        let (a, b, ..) = ids();
+        let mut m = Membership::create_group(&a, &"é".repeat(MAX_NAME_BYTES), 1);
+        m.add(&a, b.device_id(), &"n".repeat(10 * MAX_NAME_BYTES), 2)
+            .unwrap();
+        assert!(m.is_active(&a.device_id()) && m.is_active(&b.device_id()));
+        assert!(m
+            .active_members()
+            .iter()
+            .all(|i| i.name.len() <= MAX_NAME_BYTES));
+        // Every entry we signed is one we accept, parents included.
+        for e in m.entries() {
+            assert!(e.payload.len() <= MAX_ENTRY_PAYLOAD_BYTES);
+            assert!(check(&e).is_some());
+        }
+    }
+
+    #[test]
+    fn a_log_at_the_cap_with_maximal_entries_fits_in_one_frame() {
+        use hyphen_proto::v1::{envelope::Body, Envelope};
+        let (a, ..) = ids();
+        let genesis = padded_entry(
+            &a,
+            &Entry {
+                group_id: vec![7; 16],
+                created_ms: u64::MAX,
+                kind: Some(Kind::Genesis(Genesis {
+                    founder_name: "é".repeat(MAX_NAME_BYTES / 2),
+                })),
+                parents: Vec::new(),
+            },
+            MAX_ENTRY_PAYLOAD_BYTES,
+        );
+        let g: GroupId = [7; 16];
+        let mut all = vec![genesis.clone()];
+        for i in 0..MAX_ENTRIES as u64 {
+            let s = Identity::generate("s");
+            let add = named_add(
+                &g,
+                u64::MAX - 1 - i,
+                &s,
+                "é".repeat(MAX_NAME_BYTES / 2),
+                &genesis,
+            );
+            all.push(padded_entry(&a, &add, MAX_ENTRY_PAYLOAD_BYTES));
+        }
+        let m = Membership::from_entries(all);
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        assert!(m
+            .entries()
+            .iter()
+            .all(|e| e.payload.len() == MAX_ENTRY_PAYLOAD_BYTES));
+        let env = Envelope {
+            body: Some(Body::Membership(MembershipSync {
+                entries: m.entries(),
+            })),
+        };
+        let len = env.encoded_len();
+        // MAX_LOG_BYTES itself is checked at compile time (1 MiB, frame cap).
+        assert!(len <= MAX_LOG_BYTES, "{len} > {MAX_LOG_BYTES}");
+    }
+
+    #[test]
+    fn a_member_cannot_grow_the_log_past_one_frame() {
+        use hyphen_proto::v1::{envelope::Body, Envelope};
+        let (a, ..) = ids();
+        let mut m = Membership::create_group(&a, "pc-a", 1);
+        let g = m.group_id().unwrap();
+        let gen = m.entries().remove(0);
+        // Signed Adds whose names add up to more than a frame.
+        let name = "n".repeat(hyphen_proto::MAX_FRAME_LEN / (MAX_ENTRIES - 1) + 1);
+        let flood: Vec<SignedEntry> = (0..MAX_ENTRIES as u64 - 1)
+            .map(|i| {
+                v2_signed(
+                    &a,
+                    &named_add(&g, 2 + i, &Identity::generate("s"), name.clone(), &gen),
+                )
+            })
+            .collect();
+        m.merge(flood);
+        let len = Envelope {
+            body: Some(Body::Membership(MembershipSync {
+                entries: m.entries(),
+            })),
+        }
+        .encoded_len();
+        assert!(len <= MAX_LOG_BYTES, "log of {len} bytes accepted");
+    }
+
+    #[test]
+    fn add_of_active_member_is_noop() {
+        let (a, b, ..) = ids();
+        let mut m = Membership::create_group(&a, "pc-a", 1);
+        m.add(&a, b.device_id(), "pc-b", 2).unwrap();
+        let n = m.entries().len();
+        let heads = m.heads();
+        m.add(&a, b.device_id(), "pc-b", 3).unwrap();
+        assert_eq!(m.entries().len(), n);
+        // Nothing signed: not even a checkpoint chain.
+        assert_eq!(m.heads(), heads);
+        assert_eq!(
+            Membership::empty().add(&a, b.device_id(), "pc-b", 1),
+            Err(MembershipError::NoGroup)
+        );
+    }
+
+    #[test]
     fn an_add_with_the_longest_name_still_names_its_heads() {
         // A name of MAX_NAME_BYTES leaves room for a few parents only: more heads
         // go through a checkpoint chain, never a subset of them.

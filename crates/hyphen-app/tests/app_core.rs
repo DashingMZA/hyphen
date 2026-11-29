@@ -107,6 +107,14 @@ async fn an_old_group_is_reported_until_a_new_group_exists() {
     let fresh = tempfile::tempdir().unwrap();
     let b = start("b", fresh.path()).await;
     assert!(!b.old_group_closed().await);
+    // The rename fails (a folder holds the set-aside name): still reported, so the
+    // start-up notification is shown.
+    let stuck = tempfile::tempdir().unwrap();
+    std::fs::write(stuck.path().join("membership.pb"), b"a 0.1.x log").unwrap();
+    std::fs::create_dir(stuck.path().join("membership-0.1.pb.old")).unwrap();
+    let c = start("c", stuck.path()).await;
+    assert!(c.old_group_closed().await);
+    assert!(stuck.path().join("membership.pb").exists());
 }
 
 /// A10 follow-up: resuming reads the repaired `config.toml` (the window must reload

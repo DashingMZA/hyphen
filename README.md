@@ -36,7 +36,7 @@ Clipboard content never appears in the logs. Copies made from known password man
 
 ## Upgrading from 0.1.x
 
-Hyphen 0.2.0 uses a new group format and cannot talk to 0.1.0 or 0.1.1: a 0.1.x machine can neither connect to a 0.2.0 machine nor pair with it (both sides say that the other machine runs an older version).
+Hyphen 0.2.0 uses a new group format and cannot talk to 0.1.0 or 0.1.1: a 0.1.x machine can neither connect to a 0.2.0 machine nor pair with it. When a pairing is attempted between the two, the 0.2.0 machine tells you that the other machine still runs 0.1.x (the 0.1.x machine only reports a failed pairing).
 
 After the update, each machine leaves its old group: the old group file is kept aside in the data folder (`membership-0.1.pb.old`, never read again) and a notification and a banner say so. To share the clipboard again:
 

@@ -816,6 +816,28 @@ async fn old_group_is_reported_at_first_start() {
     assert_eq!(b.members().await.len(), 1);
 }
 
+/// A 0.1.x file next to a 0.2.0 group (a downgrade then upgrade round trip):
+/// device ids survive the format change, so the sharing switched off for them
+/// stays off.
+#[tokio::test]
+async fn an_old_file_next_to_a_group_keeps_disabled_peers() {
+    let db = tempfile::tempdir().unwrap();
+    let (b, _cb) = start_at("b", db.path(), localhost(), config("b")).await;
+    b.open_pairing().await.unwrap();
+    let ib = Identity::load_or_create(db.path(), &PlainProtector, "b").unwrap();
+    b.shutdown().await;
+    let ia = Identity::generate("a");
+    old_group_dir(db.path(), &ia, &ib);
+    let off = vec![ia.device_id().to_hex()];
+    assert_eq!(Config::load(db.path()).disabled_peers, off);
+    let (b, _cb) = start_at("b", db.path(), localhost(), Config::load(db.path())).await;
+    assert_eq!(b.members().await.len(), 1, "the 0.2.0 group is kept");
+    assert!(!b.old_group_closed().await);
+    assert!(!db.path().join("membership.pb").exists(), "not set aside");
+    assert_eq!(b.config().await.disabled_peers, off);
+    assert_eq!(Config::load(db.path()).disabled_peers, off);
+}
+
 #[tokio::test]
 async fn old_group_is_reported_when_the_rename_fails() {
     let db = tempfile::tempdir().unwrap();
