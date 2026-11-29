@@ -584,6 +584,7 @@ impl Node {
             join_gen: 0,
             recus,
             purge_epoch: PurgeEpoch::default(),
+            placement_epoch: None,
             served: None,
             serving_total: 0,
             serving_by_peer: HashMap::new(),
@@ -1293,6 +1294,9 @@ struct State {
     /// Advanced whenever an offer replaces the clipboard content: a purge scheduled
     /// before then removes nothing more (C5).
     purge_epoch: PurgeEpoch,
+    /// While `feed` applies effects that replace the clipboard content: the epoch
+    /// before it advanced it (`place_on_demand` checks it moved past).
+    placement_epoch: Option<u64>,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
     served: Option<Arc<Served>>,
     /// Serves running, in all and per peer.
@@ -1338,6 +1342,19 @@ fn hold_immediate(local_pending: bool, held_for: Duration, max: Duration) -> Hol
 /// Most replaced offers kept for the pastes waiting on them (each holds a running
 /// download).
 const MAX_DRAINING: usize = MAX_SERVES_PER_PEER;
+
+/// The received folders a purge keeps: `primary`'s, and those of the replaced
+/// offers still answering pastes (`draining`): their download may finish while the
+/// purge runs, and the paste then gets their paths.
+fn purge_keep(primary: Option<OfferId>, draining: &[RemoteOffer]) -> Vec<OfferId> {
+    let mut keep: Vec<OfferId> = primary
+        .into_iter()
+        .chain(draining.iter().map(|r| r.offer))
+        .collect();
+    keep.sort_by_key(|o| o.0);
+    keep.dedup();
+    keep
+}
 
 /// Adds `remote` to `draining`; past `MAX_DRAINING` the oldest one is taken out
 /// and returned (dropping it answers its pastes `SourceGone`).
@@ -1803,6 +1820,7 @@ impl State {
             _ => None,
         };
         let effects = self.engine.handle(input, Instant::now(), now_ms());
+        let epoch_before = self.purge_epoch.current();
         // A new local copy or remote placement replaces the remote offer on the
         // clipboard (even when no purge runs, e.g. a re-copy spanning folders).
         let replaced = effects.iter().any(|e| {
@@ -1819,13 +1837,18 @@ impl State {
             // or the folders a re-copy now serves (C5).
             self.purge_epoch.advance();
         }
-        if let Some(keep) = self.purge_for(&effects) {
-            self.spawn_purge(keep);
-        }
+        // First: a replaced offer with pastes waiting moves to `draining`, whose
+        // folders the purge below keeps.
         if replaced {
             self.remote_replaced();
         }
+        if let Some(keep) = self.purge_for(&effects) {
+            self.spawn_purge(keep);
+        }
+        // `place_on_demand` checks the epoch was advanced for its placement (C5).
+        let outer = std::mem::replace(&mut self.placement_epoch, replaced.then_some(epoch_before));
         self.apply(effects, from);
+        self.placement_epoch = outer;
         // `immediat`: an offer that is no longer live (replaced, or its text expired
         // before its image arrived) is never written, so its download is abandoned
         // now rather than finishing for nothing. Nobody waits on it: no notice.
@@ -1997,14 +2020,16 @@ impl State {
         }
     }
 
-    /// Removes every received folder but `keep`'s, on the blocking pool, unless a
-    /// newer offer is placed first (`purge_epoch`).
+    /// Removes every received folder but `keep`'s and the drained offers' (see
+    /// [`purge_keep`]), on the blocking pool, unless a newer offer is placed first
+    /// (`purge_epoch`).
     fn spawn_purge(&mut self, keep: Option<OfferId>) {
         let root = self.recus.clone();
         let epoch = self.purge_epoch.clone();
         let ticket = epoch.current();
+        let keep = purge_keep(keep, &self.draining);
         self.tasks.spawn(async move {
-            let purge = move || purge_except_at(&root, keep, &epoch, ticket);
+            let purge = move || purge_except_at(&root, &keep, &epoch, ticket);
             match tokio::task::spawn_blocking(purge).await {
                 Ok(removed) => tracing::debug!(removed, "received folders purged"),
                 Err(e) => tracing::warn!(error = %e, "purge task failed"),
@@ -2061,6 +2086,14 @@ impl State {
         content: ClipboardContent,
         parts: RemoteParts,
     ) {
+        // C5: the purge epoch was advanced for this placement (in `feed`, before
+        // `apply`), so no purge scheduled earlier can remove the folder its
+        // downloads are about to create.
+        debug_assert!(
+            self.placement_epoch
+                .is_some_and(|before| self.purge_epoch.current() > before),
+            "an on-demand offer placed without advancing the purge epoch first"
+        );
         let immediate = self.config.file_transfer == FileTransfer::Immediat;
         let (files, image) = (parts.files.is_some(), parts.image.is_some());
         // The previous remote offer's downloads stop here (see `RemoteOffer::drop`).
@@ -4884,6 +4917,24 @@ mod tests {
         assert_eq!(waits[0].try_recv().unwrap(), Err(FetchFailure::SourceGone));
         // The others still wait.
         assert!(waits[1].try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn purges_keep_the_drained_offers() {
+        let (a, _rx_a) = drained(1);
+        let (c, _rx_c) = drained(3);
+        let draining = vec![a, c];
+        let b = OfferId([2; 16]);
+        assert_eq!(
+            purge_keep(Some(b), &draining),
+            vec![OfferId([1; 16]), b, OfferId([3; 16])]
+        );
+        // A local copy keeps nothing of its own, the drained offers still.
+        assert_eq!(
+            purge_keep(None, &draining),
+            vec![OfferId([1; 16]), OfferId([3; 16])]
+        );
+        assert_eq!(purge_keep(Some(b), &[]), vec![b]);
     }
 
     #[test]

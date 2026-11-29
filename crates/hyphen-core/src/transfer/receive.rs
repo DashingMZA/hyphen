@@ -490,22 +490,18 @@ impl PurgeEpoch {
     }
 }
 
-/// [`purge_except`] on behalf of `ticket`: stops as soon as `epoch` moved past it.
-/// The check is made under the `LIVE` lock right before each removal, the lock
+/// Removes every offer folder in `root` except those of `keep` (same rules as
+/// [`purge_except`]), on behalf of `ticket`: stops as soon as `epoch` moved past
+/// it. The check is made under the `LIVE` lock right before each removal, the lock
 /// [`OfferDir::finish`] takes to release a downloaded folder: a newer offer whose
 /// download finished (after the `advance` that preceded it) is never removed by a
 /// purge scheduled before it (C5). Blocking.
-pub fn purge_except_at(
-    root: &Path,
-    keep: Option<OfferId>,
-    epoch: &PurgeEpoch,
-    ticket: u64,
-) -> usize {
-    let keep = keep.map(offer_dir_name);
+pub fn purge_except_at(root: &Path, keep: &[OfferId], epoch: &PurgeEpoch, ticket: u64) -> usize {
+    let keep: Vec<String> = keep.iter().copied().map(offer_dir_name).collect();
     purge(
         root,
         || epoch.current() == ticket,
-        |name, _| keep.as_deref() != Some(name),
+        |name, _| !keep.iter().any(|k| k == name),
     )
 }
 
@@ -1018,17 +1014,33 @@ mod tests {
         od.write_next(&mut &b"b"[..]).await.unwrap();
         let published = od.finish().unwrap();
         // A's purge finally runs.
-        assert_eq!(purge_except_at(tmp.path(), Some(O1), &epoch, ticket_a), 0);
+        assert_eq!(purge_except_at(tmp.path(), &[O1], &epoch, ticket_a), 0);
         assert!(
             published.iter().all(|p| p.exists()),
             "B's files were removed"
         );
         // A purge with the current ticket still works.
+        assert_eq!(purge_except_at(tmp.path(), &[], &epoch, epoch.current()), 1);
+        assert!(!tmp.path().join(offer_dir_name(O2)).exists());
+    }
+
+    /// Every folder of `keep` stays (the current offer and the drained ones whose
+    /// pastes are still answered), the others go.
+    #[test]
+    fn a_purge_keeps_every_listed_offer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let o3 = OfferId([0x33; 16]);
+        for o in [O1, O2, o3] {
+            fs::create_dir(tmp.path().join(offer_dir_name(o))).unwrap();
+        }
+        let epoch = PurgeEpoch::default();
         assert_eq!(
-            purge_except_at(tmp.path(), None, &epoch, epoch.current()),
+            purge_except_at(tmp.path(), &[O1, o3], &epoch, epoch.current()),
             1
         );
+        assert!(tmp.path().join(offer_dir_name(O1)).exists());
         assert!(!tmp.path().join(offer_dir_name(O2)).exists());
+        assert!(tmp.path().join(offer_dir_name(o3)).exists());
     }
 
     #[test]
