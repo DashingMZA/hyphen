@@ -7,7 +7,7 @@ use std::time::Duration;
 use base64::Engine;
 use windows_registry::{Type, CURRENT_USER, LOCAL_MACHINE};
 
-/// The `latest.json` URL, set by the release build (`docs/publication.md`).
+/// The `latest.json` URL, set by the release build (`docs/releasing.md`).
 pub const BUILD_ENDPOINT: Option<&str> = option_env!("HYPHEN_UPDATE_ENDPOINT");
 /// The updater public key (content of `hyphen-updater.key.pub`), set by the release build.
 pub const BUILD_PUBKEY: Option<&str> = option_env!("HYPHEN_UPDATER_PUBKEY");

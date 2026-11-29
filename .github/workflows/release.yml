@@ -1,4 +1,4 @@
-# Publishes a signed Hyphen release when a tag v<version> is pushed (docs/publication.md).
+# Publishes a signed Hyphen release when a tag v<version> is pushed (docs/releasing.md).
 # Repository settings used:
 #   secrets.TAURI_SIGNING_PRIVATE_KEY, secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD  (updater key)
 #   vars.UPDATER_PUBKEY        content of hyphen-updater.key.pub
@@ -48,7 +48,7 @@ jobs:
           HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
         run: |
           if ($env:RELEASE_REPO -eq $env:GITHUB_REPOSITORY -and $env:REPO_PRIVATE -eq 'true') {
-            throw "This repository is private: installed apps could not download updates. Make it public, or set the variable RELEASE_REPO (public repository) and the secret RELEASE_TOKEN (docs/publication.md §0)."
+            throw "This repository is private: installed apps could not download updates. Make it public, or set the variable RELEASE_REPO (public repository) and the secret RELEASE_TOKEN (docs/releasing.md §0)."
           }
           if ($env:RELEASE_REPO -ne $env:GITHUB_REPOSITORY -and $env:HAS_RELEASE_TOKEN -ne 'true') {
             throw "RELEASE_REPO is set to $env:RELEASE_REPO but the secret RELEASE_TOKEN is missing."
@@ -68,7 +68,7 @@ jobs:
           if (-not (Test-Path $m)) { throw "makensis not found at $m" }
           "HYPHEN_MAKENSIS=$m" >> $env:GITHUB_ENV
 
-      # Before the update variables are set (docs/publication.md §4).
+      # Before the update variables are set (docs/releasing.md §4).
       - name: Tests
         env:
           HYPHEN_TEST_TIME_SCALE: '3'

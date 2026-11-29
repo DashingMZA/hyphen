@@ -1,43 +1,43 @@
-# Deskflow avec Hyphen
+# Deskflow with Hyphen
 
-Ce guide explique comment partager le clavier et la souris entre plusieurs PC avec Deskflow, tout en gardant Hyphen pour le presse-papiers.
+This guide explains how to share the keyboard and mouse between several PCs with Deskflow, while keeping Hyphen for the clipboard.
 
-## Pourquoi Deskflow
+## Why Deskflow
 
-Hyphen partage le presse-papiers, pas le clavier ni la souris. Pour utiliser un seul clavier et une seule souris sur plusieurs PC, la version 1.5 de Hyphen s'appuie sur un outil séparé : [Deskflow](https://github.com/deskflow/deskflow). Hyphen ne contient aucun code de partage du clavier ou de la souris : il ne lance pas Deskflow, ne le configure pas et ne modifie jamais ses réglages. Les deux programmes sont indépendants et se complètent.
+Hyphen shares the clipboard, not the keyboard or the mouse. To use a single keyboard and a single mouse on several PCs, Hyphen version 1.5 relies on a separate tool: [Deskflow](https://github.com/deskflow/deskflow). Hyphen contains no keyboard or mouse sharing code: it does not launch Deskflow, does not configure it and never changes its settings. The two programs are independent and complement each other.
 
-Les deux outils peuvent partager le presse-papiers. Il faut n'en garder qu'un seul pour cela : Hyphen (voir plus bas).
+Both tools can share the clipboard. Only one of them should do it: Hyphen (see below).
 
 ## Installation
 
-Installez Deskflow sur chaque PC concerné, depuis une source officielle :
+Install Deskflow on each PC involved, from an official source:
 
-- le site officiel de Deskflow, ou la page des versions du projet : <https://github.com/deskflow/deskflow/releases> ;
-- ou avec `winget search Deskflow`. Vérifiez l'identifiant du paquet et son éditeur dans le résultat avant d'installer (`winget install --id <identifiant>`), et ne l'installez que s'il correspond au projet Deskflow.
+- the official Deskflow website, or the project's releases page: <https://github.com/deskflow/deskflow/releases>;
+- or with `winget search Deskflow`. Check the package identifier and its publisher in the result before installing (`winget install --id <identifier>`), and only install it if it matches the Deskflow project.
 
-Utilisez la même version de Deskflow sur tous les PC.
+Use the same version of Deskflow on all PCs.
 
-## Rôles serveur et client
+## Server and client roles
 
-- Le **serveur** est le PC dont le clavier et la souris sont physiquement utilisés. Il tape sur les autres machines.
-- Les **clients** sont les autres PC : ils reçoivent le clavier et la souris du serveur.
+- The **server** is the PC whose keyboard and mouse are physically used. It types on the other machines.
+- The **clients** are the other PCs: they receive the keyboard and mouse from the server.
 
-Choisissez un seul serveur. Lancez Deskflow sur le serveur, choisissez « Serveur », puis lancez Deskflow sur chaque client, choisissez « Client » et indiquez l'adresse du serveur.
+Choose a single server. Launch Deskflow on the server, choose "Server", then launch Deskflow on each client, choose "Client" and enter the server's address.
 
-## TLS activé
+## TLS enabled
 
-Activez le chiffrement TLS dans les réglages de Deskflow, sur le serveur et sur les clients. Sans TLS, ce que vous tapez au clavier (mots de passe compris) circule en clair sur le réseau.
+Enable TLS encryption in the Deskflow settings, on the server and on the clients. Without TLS, what you type on the keyboard (passwords included) travels in clear text over the network.
 
-Au premier appairage, Deskflow affiche l'**empreinte du certificat** du serveur. Comparez cette empreinte sur les deux PC (celle affichée côté client et celle du serveur) : elles doivent être identiques. Si elles diffèrent, refusez la connexion : un autre appareil se fait peut-être passer pour le serveur. Ne validez une empreinte qu'après cette comparaison.
+On first pairing, Deskflow displays the server's **certificate fingerprint**. Compare this fingerprint on both PCs (the one shown on the client and the server's own): they must be identical. If they differ, refuse the connection: another device may be impersonating the server. Only accept a fingerprint after this comparison.
 
-## Partage du presse-papiers désactivé
+## Clipboard sharing disabled
 
-C'est le réglage le plus important. Si Deskflow et Hyphen partagent tous les deux le presse-papiers, chacun écrit dans le presse-papiers à la réception d'une copie et ils peuvent se renvoyer les copies sans fin.
+This is the most important setting. If Deskflow and Hyphen both share the clipboard, each one writes to the clipboard when it receives a copy and they can bounce copies back and forth endlessly.
 
-Désactivez-le **côté serveur Deskflow** :
+Disable it **on the Deskflow server**:
 
-- dans l'interface : Réglages du serveur, décochez « Partage du presse-papiers ». C'est la voie fiable : la case correspond à la clé `enableClipboard` du groupe `[server]` du fichier de réglages de Deskflow (`%APPDATA%\Deskflow\Deskflow.conf`, ou `C:\ProgramData\Deskflow\Deskflow.conf`), et le nom exact de cette clé peut changer d'une version à l'autre ;
-- ou, pour Synergy, Barrier et Input Leap, si vous utilisez un fichier de configuration du serveur, dans la section d'options :
+- in the interface: in the server settings, uncheck the clipboard sharing option. This is the reliable way: the checkbox maps to the `enableClipboard` key of the `[server]` group in the Deskflow settings file (`%APPDATA%\Deskflow\Deskflow.conf`, or `C:\ProgramData\Deskflow\Deskflow.conf`), and the exact name of this key may change from one version to another;
+- or, for Synergy, Barrier and Input Leap, if you use a server configuration file, in the options section:
 
 ```text
 section: options
@@ -45,30 +45,30 @@ section: options
 end
 ```
 
-L'option `clipboardSharing` d'un fichier de configuration texte vaut pour Synergy, Barrier et Input Leap ; avec Deskflow, passez par la case de l'interface.
+The `clipboardSharing` option of a text configuration file applies to Synergy, Barrier and Input Leap; with Deskflow, use the checkbox in the interface.
 
-Redémarrez le serveur Deskflow après le changement. Hyphen s'occupe alors seul du presse-papiers.
+Restart the Deskflow server after the change. Hyphen then handles the clipboard on its own.
 
-## Disposition des écrans
+## Screen layout
 
-Dans les réglages du serveur, placez les icônes des écrans comme le sont vos écrans sur le bureau : le PC serveur au centre, les autres à gauche, à droite, au-dessus ou au-dessous. Le nom de chaque icône doit être exactement le nom d'écran du client (visible dans ses réglages Deskflow). Faites ensuite sortir la souris par le bord de l'écran pour passer d'un PC à l'autre.
+In the server settings, place the screen icons the way your screens are arranged on your desk: the server PC in the centre, the others to the left, right, above or below. The name of each icon must be exactly the client's screen name (visible in its Deskflow settings). Then move the mouse off the edge of the screen to go from one PC to another.
 
-## Pare-feu
+## Firewall
 
-Deskflow écoute sur le port TCP **24800** par défaut (vérifiez le port dans ses réglages). Autorisez ce port sur le serveur **sur le profil réseau Privé seulement**, jamais sur le profil Public ni vers Internet : le port ne doit être joignable que depuis le réseau local. Si Windows demande l'autorisation au premier lancement, décochez « Réseaux publics ».
+Deskflow listens on TCP port **24800** by default (check the port in its settings). Allow this port on the server **on the Private network profile only**, never on the Public profile or towards the Internet: the port must only be reachable from the local network. If Windows asks for permission on first launch, uncheck "Public networks".
 
-Ne redirigez jamais ce port depuis votre box Internet.
+Never forward this port from your Internet router.
 
-## Le risque à connaître
+## The risk to be aware of
 
-Le serveur Deskflow peut taper au clavier et bouger la souris sur les autres machines : c'est une **prise de contrôle complète** de chaque client. Quiconque prend le contrôle du serveur, ou se fait passer pour lui auprès d'un client, peut agir comme vous sur ces PC. D'où les consignes ci-dessus : TLS activé, empreinte vérifiée, réseau local seulement, et un serveur protégé comme un accès complet (session verrouillée quand vous vous absentez, compte protégé).
+The Deskflow server can type on the keyboard and move the mouse on the other machines: it is a **full takeover** of each client. Anyone who takes control of the server, or impersonates it to a client, can act as you on those PCs. Hence the instructions above: TLS enabled, fingerprint verified, local network only, and a server protected like full access (session locked when you step away, protected account).
 
-## Mode service (seulement si nécessaire)
+## Service mode (only if necessary)
 
-Par défaut, Deskflow tourne dans votre session et ne peut pas agir sur l'écran de verrouillage ni sur les fenêtres de contrôle de compte d'utilisateur (UAC). Le « mode service » lève cette limite, mais il fait tourner Deskflow avec des privilèges élevés. N'activez pas ce mode s'il ne vous est pas indispensable.
+By default, Deskflow runs in your session and cannot act on the lock screen or on User Account Control (UAC) windows. "Service mode" lifts this limit, but it runs Deskflow with elevated privileges. Do not enable this mode unless you really need it.
 
-## Le rappel de Hyphen
+## Hyphen's reminder
 
-Si Hyphen détecte Deskflow (ou Synergy, Barrier, Input Leap) installé sur la machine, avec le partage du presse-papiers activé ou introuvable, il affiche **une seule fois** une notification qui vous rappelle de désactiver ce partage. Cette détection ne fait que lire les fichiers de réglages de ces outils et la liste des programmes installés sur la machine (registre Windows, dossiers de votre profil, `ProgramData` et Program Files) ; elle ne modifie rien.
+If Hyphen detects Deskflow (or Synergy, Barrier, Input Leap) installed on the machine, with clipboard sharing enabled or not found, it displays a notification **only once** reminding you to disable this sharing. This detection only reads these tools' settings files and the list of programs installed on the machine (Windows registry, folders in your profile, `ProgramData` and Program Files); it changes nothing.
 
-Pour revoir le rappel, arrêtez Hyphen, ouvrez `%LOCALAPPDATA%\HyphenData\config.toml`, mettez `deskflow_reminder_shown = false`, enregistrez, puis relancez Hyphen : le rappel peut s'afficher de nouveau, une trentaine de secondes après le démarrage, tant que le partage du presse-papiers de l'autre outil n'est pas désactivé.
+To see the reminder again, stop Hyphen, open `%LOCALAPPDATA%\HyphenData\config.toml`, set `deskflow_reminder_shown = false`, save, then restart Hyphen: the reminder may appear again, about thirty seconds after startup, as long as the other tool's clipboard sharing is not disabled.
