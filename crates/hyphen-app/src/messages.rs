@@ -127,6 +127,8 @@ pub fn describe_error(error: &NodeError) -> String {
         e if e.is_rename_pending() => RENAME_PENDING.to_string(),
         e if e.is_config_unreadable() => CONFIG_UNREADABLE.to_string(),
         e if e.is_stopped() => "Hyphen est en cours d'arrêt.".to_string(),
+        // Its text is the French message.
+        NodeError::Io(e) if error.is_join_cancelled() => e.to_string(),
         e if e.is_identity_reset() => "Nouvelle identité créée : Hyphen doit redémarrer \
              avant d'appairer cette machine."
             .to_string(),
@@ -569,6 +571,10 @@ mod tests {
         );
         assert!(describe_error(&io_of(io::Error::other(IdentityReset)))
             .starts_with("Nouvelle identité créée"));
+        assert!(
+            describe_error(&io_of(io::Error::other(hyphen_core::node::JoinCancelled)))
+                .starts_with("Appairage annulé")
+        );
         // Raw texts never reach the window.
         let secret = "détail-interne";
         for e in [

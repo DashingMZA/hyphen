@@ -2856,3 +2856,88 @@ async fn an_unreadable_config_starts_paused() {
     .await;
     assert!(!c.is_paused().await);
 }
+
+/// A host scripted by the test for `joiner`: it accepts the pairing and checks the
+/// code at once, then holds its answer (the group log admitting the joiner) until
+/// `go` fires. Returns the host address, the code, a signal once the code was
+/// checked, and `go`.
+async fn held_host() -> (
+    SocketAddr,
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use hyphen_core::pairing::{host_finish, host_handshake, PairingWindow};
+    let host = Identity::generate("h");
+    let raw = Transport::bind(&host, localhost()).unwrap();
+    let addr = raw.local_addr();
+    let mut window = PairingWindow::open(Instant::now());
+    let code = window.code().as_str().to_string();
+    let (checked_tx, checked_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let inc = raw.accept().await.unwrap();
+        let (mut send, mut recv) = inc.conn.accept_bi().await.unwrap();
+        let req = host_handshake(
+            &mut recv,
+            &mut send,
+            &mut window,
+            Instant::now(),
+            host.device_id(),
+            inc.peer,
+        )
+        .await
+        .unwrap();
+        let _ = checked_tx.send(());
+        let _ = go_rx.await;
+        let mut log = Membership::create_group(&host, "h", 1);
+        log.add(&host, inc.peer, "b", 2).unwrap();
+        let _ = host_finish(&mut send, &req, log.entries()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), inc.conn.closed()).await;
+    });
+    (addr, code, checked_rx, go_tx, task)
+}
+
+/// C7: leaving (or resetting the identity) while a join waits for its host's
+/// answer cancels that join: the log received afterwards is neither saved nor
+/// adopted.
+#[tokio::test]
+async fn leave_or_reset_during_a_pending_join_cancels_it() {
+    for reset in [false, true] {
+        let (b, _cb, db) = spawn("b").await;
+        let (addr, code, checked, go, host) = held_host().await;
+        let join = tokio::spawn({
+            let b = b.clone();
+            async move { b.join(addr, &code).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), checked)
+            .await
+            .expect("the host never checked the code")
+            .unwrap();
+        if reset {
+            b.reset_identity().await.unwrap();
+        } else {
+            b.leave_group().await.unwrap();
+        }
+        go.send(()).unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("join never answered")
+            .unwrap();
+        assert!(
+            r.as_ref().is_err_and(NodeError::is_join_cancelled),
+            "reset {reset}: join not cancelled: {r:?}"
+        );
+        assert!(
+            !Membership::is_stored(db.path()),
+            "reset {reset}: the received log was saved"
+        );
+        assert!(
+            b.members().await.iter().all(|m| m.is_self),
+            "reset {reset}: the received log was adopted"
+        );
+        let _ = host.await;
+        b.shutdown().await;
+    }
+}

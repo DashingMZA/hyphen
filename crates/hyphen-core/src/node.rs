@@ -294,6 +294,24 @@ impl fmt::Display for IdentityReset {
 
 impl std::error::Error for IdentityReset {}
 
+/// `join` cancelled: this machine left the group or reset its identity while the
+/// join waited for its host; nothing received was saved. Carried as
+/// `NodeError::Io`; see [`NodeError::is_join_cancelled`]. Its text is the French
+/// message shown to the user.
+#[derive(Debug)]
+pub struct JoinCancelled;
+
+impl fmt::Display for JoinCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "Appairage annulé : cette machine a quitté le groupe ou changé d'identité pendant \
+             l'appairage.",
+        )
+    }
+}
+
+impl std::error::Error for JoinCancelled {}
+
 /// Settings not saved: `config.toml` was invalid at start and is still there (it is
 /// never overwritten). Carried as `NodeError::Io` (`InvalidData`); see
 /// [`NodeError::is_config_unreadable`].
@@ -326,6 +344,11 @@ impl NodeError {
     /// Pairing refused until a restart puts the new identity in use.
     pub fn is_identity_reset(&self) -> bool {
         self.io_is::<IdentityReset>()
+    }
+
+    /// A join cancelled by a leave or an identity reset made while it ran.
+    pub fn is_join_cancelled(&self) -> bool {
+        self.io_is::<JoinCancelled>()
     }
 
     /// Settings refused because `config.toml` was invalid at start.
@@ -529,6 +552,7 @@ impl Node {
             manual_ids: HashMap::new(),
             protector,
             identity_reset: false,
+            join_gen: 0,
             recus,
             served: None,
             serving_total: 0,
@@ -837,6 +861,9 @@ enum Msg {
     },
     JoinDone {
         addr: SocketAddr,
+        /// `State::join_gen` when the join started: stale once a leave or an
+        /// identity reset ran meanwhile.
+        join_gen: u64,
         result: Result<Vec<SignedEntry>, NodeError>,
         reply: oneshot::Sender<Result<(), NodeError>>,
     },
@@ -1223,6 +1250,8 @@ struct State {
     protector: Arc<dyn Protector>,
     /// `reset_identity` ran: the stored identity is no longer the one in use.
     identity_reset: bool,
+    /// Bumped by `leave` (and so `reset_identity`): a join started before is stale.
+    join_gen: u64,
     /// Receive folder (`<data_dir>\recus`, absolute), the one value passed to
     /// `OfferDir::create` (through the fetches) and to the purges.
     recus: PathBuf,
@@ -1484,10 +1513,21 @@ impl State {
             Msg::Presented { gen, checked } => self.on_presented(gen, checked),
             Msg::JoinDone {
                 addr,
+                join_gen,
                 result,
                 reply,
             } => {
-                let _ = reply.send(result.and_then(|entries| self.finish_join(addr, entries)));
+                // A leave or an identity reset since the join started cancels it:
+                // nothing it received is saved or adopted (C7).
+                let result = if join_gen != self.join_gen {
+                    tracing::info!(
+                        "join cancelled: left the group or reset the identity meanwhile"
+                    );
+                    Err(NodeError::Io(io::Error::other(JoinCancelled)))
+                } else {
+                    result.and_then(|entries| self.finish_join(addr, entries))
+                };
+                let _ = reply.send(result);
             }
             Msg::FetchRequest {
                 peer,
@@ -2441,10 +2481,12 @@ impl State {
         let tx = self.msg_tx.clone();
         let me = self.me;
         let name = self.device_name.clone();
+        let join_gen = self.join_gen;
         self.tasks.spawn(async move {
             let result = join_remote(&transport, addr, &code, me, &name).await;
             let _ = tx.send(Msg::JoinDone {
                 addr,
+                join_gen,
                 result,
                 reply,
             });
@@ -2509,6 +2551,9 @@ impl State {
     }
 
     fn leave(&mut self) -> Result<(), NodeError> {
+        // A join still waiting for its host is cancelled (also by `reset_identity`,
+        // which leaves first), even if deleting the log fails below.
+        self.join_gen += 1;
         Membership::delete(&self.data_dir)?;
         self.close_all(0);
         self.membership = Membership::empty();
