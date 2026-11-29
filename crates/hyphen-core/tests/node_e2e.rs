@@ -2994,3 +2994,97 @@ async fn a_member_cannot_pile_up_connections() {
     assert!(n <= 4, "{n} connections of one member kept open");
     assert!(connected_to(&a, c_id).await);
 }
+
+/// Reads through `inner` but holds what it read until `open` fires; `arrived`
+/// fires once the first bytes are there.
+struct GatedReader<R> {
+    inner: R,
+    stash: Vec<u8>,
+    pos: usize,
+    arrived: Option<tokio::sync::oneshot::Sender<()>>,
+    open: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for GatedReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::task::Poll;
+        let this = &mut *self;
+        if let Some(open) = this.open.as_mut() {
+            if this.stash.is_empty() {
+                let mut tmp = [0u8; 4096];
+                let mut rb = tokio::io::ReadBuf::new(&mut tmp);
+                match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) if rb.filled().is_empty() => return Poll::Ready(Ok(())),
+                    Poll::Ready(Ok(())) => this.stash.extend_from_slice(rb.filled()),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+                if let Some(arrived) = this.arrived.take() {
+                    let _ = arrived.send(());
+                }
+            }
+            match std::pin::Pin::new(open).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => this.open = None,
+            }
+        }
+        if this.pos < this.stash.len() {
+            let n = buf.remaining().min(this.stash.len() - this.pos);
+            buf.put_slice(&this.stash[this.pos..this.pos + n]);
+            this.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+/// A host pairing still running when its machine leaves the group and creates a
+/// new one never adds its joiner to the new group.
+#[tokio::test]
+async fn an_old_pairing_cannot_add_its_joiner_to_a_new_group() {
+    use hyphen_core::pairing::{join_handshake, PairingCode};
+    let (a, _ca, _da) = spawn("a").await;
+    let code = a.open_pairing().await.unwrap();
+    let joiner = Identity::generate("j");
+    let j_id = joiner.device_id();
+    let raw = Transport::bind(&joiner, localhost()).unwrap();
+    let (conn, host) = raw.connect(a.local_addr(), Alpn::Pair, None).await.unwrap();
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (open, open_rx) = tokio::sync::oneshot::channel();
+    let mut gated = GatedReader {
+        inner: recv,
+        stash: Vec::new(),
+        pos: 0,
+        arrived: Some(arrived_tx),
+        open: Some(open_rx),
+    };
+    let code = PairingCode::parse(code.as_str()).unwrap();
+    let join = tokio::spawn(async move {
+        let r = join_handshake(&mut gated, &mut send, &code, j_id, "j", host).await;
+        drop(conn);
+        r
+    });
+    // The host answered the joiner's first message: its pairing task runs.
+    tokio::time::timeout(Duration::from_secs(5), arrived)
+        .await
+        .expect("no answer from the host")
+        .unwrap();
+    a.leave_group().await.unwrap();
+    a.open_pairing().await.unwrap(); // a new group
+    open.send(()).unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), join)
+        .await
+        .expect("the joiner never got an answer")
+        .unwrap();
+    assert!(r.is_err(), "the old pairing went through");
+    assert!(
+        !a.members().await.iter().any(|m| m.info.id == j_id),
+        "the old pairing added its joiner to the new group"
+    );
+}

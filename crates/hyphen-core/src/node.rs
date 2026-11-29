@@ -581,7 +581,7 @@ impl Node {
             manual_ids: HashMap::new(),
             protector,
             identity_reset: false,
-            join_gen: 0,
+            group_gen: 0,
             recus,
             purge_epoch: PurgeEpoch::default(),
             placement_epoch: None,
@@ -880,6 +880,8 @@ enum Msg {
     PairAdd {
         peer: DeviceId,
         name: String,
+        /// `State::group_gen` when the pairing connection was accepted.
+        group_gen: u64,
         reply: oneshot::Sender<Result<Vec<SignedEntry>, NodeError>>,
     },
     /// Always sent when a host pairing task ends (even by panic or abort).
@@ -896,9 +898,9 @@ enum Msg {
     },
     JoinDone {
         addr: SocketAddr,
-        /// `State::join_gen` when the join started: stale once a leave or an
+        /// `State::group_gen` when the join started: stale once a leave or an
         /// identity reset ran meanwhile.
-        join_gen: u64,
+        group_gen: u64,
         result: Result<Vec<SignedEntry>, NodeError>,
         reply: oneshot::Sender<Result<(), NodeError>>,
     },
@@ -1286,8 +1288,9 @@ struct State {
     protector: Arc<dyn Protector>,
     /// `reset_identity` ran: the stored identity is no longer the one in use.
     identity_reset: bool,
-    /// Bumped by `leave` (and so `reset_identity`): a join started before is stale.
-    join_gen: u64,
+    /// Bumped by `leave` (and so `reset_identity`): a join started before, or a
+    /// host pairing started for the group left, is stale.
+    group_gen: u64,
     /// Receive folder (`<data_dir>\recus`, absolute), the one value passed to
     /// `OfferDir::create` (through the fetches) and to the purges.
     recus: PathBuf,
@@ -1562,8 +1565,20 @@ impl State {
                     c.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
                 }
             }
-            Msg::PairAdd { peer, name, reply } => {
-                let result = self.add_member(peer, &name);
+            Msg::PairAdd {
+                peer,
+                name,
+                group_gen,
+                reply,
+            } => {
+                // A pairing started before a leave belongs to the group left: its
+                // joiner never enters the group created since (refused: Internal).
+                let result = if group_gen != self.group_gen {
+                    tracing::info!(peer = %peer.short(), "pairing of a group left refused");
+                    Err(MembershipError::NotMember.into())
+                } else {
+                    self.add_member(peer, &name)
+                };
                 self.pairing_added |= result.is_ok();
                 let _ = reply.send(result);
             }
@@ -1575,13 +1590,13 @@ impl State {
             Msg::Presented { gen, checked } => self.on_presented(gen, checked),
             Msg::JoinDone {
                 addr,
-                join_gen,
+                group_gen,
                 result,
                 reply,
             } => {
                 // A leave or an identity reset since the join started cancels it:
                 // nothing it received is saved or adopted (C7).
-                let result = if join_gen != self.join_gen {
+                let result = if group_gen != self.group_gen {
                     tracing::info!(
                         "join cancelled: left the group or reset the identity meanwhile"
                     );
@@ -2570,12 +2585,12 @@ impl State {
         let tx = self.msg_tx.clone();
         let me = self.me;
         let name = self.device_name.clone();
-        let join_gen = self.join_gen;
+        let group_gen = self.group_gen;
         self.tasks.spawn(async move {
             let result = join_remote(&transport, addr, &code, me, &name).await;
             let _ = tx.send(Msg::JoinDone {
                 addr,
-                join_gen,
+                group_gen,
                 result,
                 reply,
             });
@@ -2640,9 +2655,10 @@ impl State {
     }
 
     fn leave(&mut self) -> Result<(), NodeError> {
-        // A join still waiting for its host is cancelled (also by `reset_identity`,
-        // which leaves first), even if deleting the log fails below.
-        self.join_gen += 1;
+        // A join still waiting for its host is cancelled, and a host pairing still
+        // running can no longer add its joiner (also by `reset_identity`, which
+        // leaves first), even if deleting the log fails below.
+        self.group_gen += 1;
         Membership::delete(&self.data_dir)?;
         self.close_all(0);
         self.membership = Membership::empty();
@@ -2857,6 +2873,7 @@ impl State {
         self.pairing_added = false;
         let deadline = window.remaining(now).max(MIN_PAIRING_DEADLINE);
         let (me, tx, window_gen) = (self.me, self.msg_tx.clone(), self.window_gen);
+        let group_gen = self.group_gen;
         self.tasks.spawn(async move {
             let mut guard = PairGuard {
                 tx: tx.clone(),
@@ -2867,8 +2884,11 @@ impl State {
             let Some(window) = guard.window.as_mut() else {
                 return;
             };
-            let outcome =
-                tokio::time::timeout(deadline, host_pairing(&conn, window, me, peer, &tx)).await;
+            let outcome = tokio::time::timeout(
+                deadline,
+                host_pairing(&conn, window, (me, peer, group_gen), &tx),
+            )
+            .await;
             guard.paired = match outcome {
                 Ok(Ok(())) => true,
                 Ok(Err(e)) => {
@@ -4060,12 +4080,12 @@ async fn write_loop(
 }
 
 /// Host side of one pairing connection. Whether the machine was added to the
-/// log is tracked by the central task (`PairAdd`), not here.
+/// log is tracked by the central task (`PairAdd`), not here. `group_gen`:
+/// `State::group_gen` when the connection was accepted.
 async fn host_pairing(
     conn: &Connection,
     window: &mut PairingWindow,
-    me: DeviceId,
-    peer: DeviceId,
+    (me, peer, group_gen): (DeviceId, DeviceId, u64),
     tx: &mpsc::UnboundedSender<Msg>,
 ) -> Result<(), PairError> {
     let (mut send, mut recv) = tokio::time::timeout(PAIR_STEP_TIMEOUT, conn.accept_bi())
@@ -4079,6 +4099,7 @@ async fn host_pairing(
     tx.send(Msg::PairAdd {
         peer,
         name,
+        group_gen,
         reply: reply_tx,
     })
     .map_err(|_| PairError::Io)?;
