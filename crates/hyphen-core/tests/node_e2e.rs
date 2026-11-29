@@ -69,6 +69,7 @@ async fn start_with_clipboard(
             data_dir: dir.to_path_buf(),
             config: config.clone(),
             bind,
+            port_overridden: false,
             mdns: false,
             protector: Arc::new(PlainProtector),
             clipboard: clipboard.clone(),
@@ -1113,6 +1114,7 @@ async fn unreadable_identity_of_a_group_member_fails_start() {
         data_dir: da.path().to_path_buf(),
         config: config("a"),
         bind: localhost(),
+        port_overridden: false,
         mdns: false,
         protector: Arc::new(BrokenProtector),
         clipboard: FakeClipboard::new(),
@@ -1162,6 +1164,7 @@ async fn deleted_identity_of_a_group_member_fails_start() {
         data_dir: da.path().to_path_buf(),
         config: config("a"),
         bind: localhost(),
+        port_overridden: false,
         mdns: false,
         protector: Arc::new(PlainProtector),
         clipboard: FakeClipboard::new(),
@@ -3214,6 +3217,55 @@ async fn a_repaired_config_with_another_name_requires_a_restart() {
     assert!(!b.is_paused().await);
     assert_eq!(b.config().await.device_name, "pc-bureau");
     assert!(b.open_pairing().await.unwrap_err().is_rename_pending());
+}
+
+/// A port chosen for the run only (CLI `--port`) is kept by a restart: a port in
+/// `config.toml` that differs, read again at resume or set later, needs none; a new
+/// name still does.
+#[tokio::test]
+async fn an_overridden_port_never_requires_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let b = Node::start(NodeOptions {
+        data_dir: dir.path().to_path_buf(),
+        config: Config {
+            device_name: "b".into(),
+            ..Config::load(dir.path())
+        },
+        bind: localhost(),
+        port_overridden: true,
+        mdns: false,
+        protector: Arc::new(PlainProtector),
+        clipboard: FakeClipboard::new(),
+    })
+    .await
+    .unwrap();
+    std::fs::write(&path, "device_name = \"b\"\nport = 47611\n").unwrap();
+    assert_eq!(
+        b.set_paused(false).await.unwrap(),
+        Some(Applied {
+            restart_required: false
+        })
+    );
+    assert_eq!(b.config().await.port, 47_611);
+    let applied = b
+        .apply_config(Config {
+            port: 47_612,
+            ..b.config().await
+        })
+        .await
+        .unwrap();
+    assert!(!applied.restart_required);
+    assert_eq!(Config::load(dir.path()).port, 47_612);
+    let applied = b
+        .apply_config(Config {
+            device_name: "autre".into(),
+            ..b.config().await
+        })
+        .await
+        .unwrap();
+    assert!(applied.restart_required);
 }
 
 /// A host scripted by the test for `joiner`: it accepts the pairing and checks the

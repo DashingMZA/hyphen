@@ -151,6 +151,10 @@ pub struct NodeOptions {
     pub data_dir: PathBuf,
     pub config: Config,
     pub bind: SocketAddr,
+    /// `bind`'s port was chosen for this run only (the CLI's `--port`), not taken
+    /// from `config.port`: a restart keeps it, so a port change in the settings
+    /// never makes `restart_required`.
+    pub port_overridden: bool,
     pub mdns: bool,
     pub protector: Arc<dyn Protector>,
     pub clipboard: Arc<dyn Clipboard>,
@@ -476,6 +480,7 @@ impl Node {
             data_dir,
             config,
             bind,
+            port_overridden,
             mdns,
             protector,
             clipboard,
@@ -583,6 +588,7 @@ impl Node {
             data_dir,
             device_name: config.device_name.clone(),
             start_port: config.port,
+            port_overridden,
             #[cfg(feature = "test-util")]
             serve_hold: tokio::sync::watch::channel(false).0,
             disabled: config.disabled_peer_ids(),
@@ -776,7 +782,9 @@ impl NodeHandle {
     /// `deskflow_reminder_shown` and `invalid_on_disk`, saves `config.toml` (an error
     /// -> `Err(Io)`, nothing applied), then applies it live (sync engine, file
     /// transfer mode). `restart_required`: the port or the device name differs from
-    /// the ones in use since start (both are used after a restart). A name change
+    /// the ones in use since start (both are used after a restart; the port never
+    /// counts when it was given on the command line, see
+    /// [`NodeOptions::port_overridden`]). A name change
     /// while in a group -> `Err(Membership(AlreadyInGroup))`, nothing saved. While a
     /// new name waits for the restart, `open_pairing` and `join` are refused
     /// ([`NodeError::is_rename_pending`]).
@@ -1287,6 +1295,8 @@ struct State {
     device_name: String,
     /// `config.port` at start (what `restart_required` compares with).
     start_port: u16,
+    /// See [`NodeOptions::port_overridden`]: the port never needs a restart.
+    port_overridden: bool,
     /// Test hook: while `true`, granted serves wait before streaming.
     #[cfg(feature = "test-util")]
     serve_hold: tokio::sync::watch::Sender<bool>,
@@ -1833,12 +1843,19 @@ impl State {
         if renamed && self.membership.group_id().is_some() {
             return Err(MembershipError::AlreadyInGroup.into());
         }
-        // Against the values in use since start (never the bound address, F1): a change
-        // undone before a restart needs none.
-        let restart_required = new.device_name != self.device_name || new.port != self.start_port;
+        let restart_required = self.restart_required(&new);
         self.commit_config(new)?;
         tracing::info!(restart_required, "settings applied");
         Ok(Applied { restart_required })
+    }
+
+    /// Whether `new` takes a restart: its device name or port differs from the ones
+    /// in use since start (never compared with the bound address, F1: a change undone
+    /// before a restart needs none). A port given on the command line
+    /// (`port_overridden`) is kept by the restart, so the port then never does.
+    fn restart_required(&self, new: &Config) -> bool {
+        new.device_name != self.device_name
+            || (!self.port_overridden && new.port != self.start_port)
     }
 
     /// See [`NodeHandle::set_peer_sharing`].
@@ -1926,7 +1943,7 @@ impl State {
             text_expiry_override: self.config.text_expiry_override,
             ..new
         };
-        let restart_required = new.device_name != self.device_name || new.port != self.start_port;
+        let restart_required = self.restart_required(&new);
         tracing::info!(restart_required, "config.toml read again: settings applied");
         self.use_config(new);
         Ok(Applied { restart_required })

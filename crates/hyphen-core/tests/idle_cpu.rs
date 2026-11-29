@@ -22,6 +22,7 @@ async fn start(name: &str, dir: &std::path::Path) -> NodeHandle {
             ..Config::default()
         },
         bind,
+        port_overridden: false,
         mdns: false,
         protector: Arc::new(PlainProtector),
         clipboard: FakeClipboard::new(),

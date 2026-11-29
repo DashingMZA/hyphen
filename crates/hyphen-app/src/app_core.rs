@@ -94,6 +94,9 @@ impl AppCore {
             data_dir: data_dir.clone(),
             config,
             bind,
+            // `port_override` is a test hook (an ephemeral port): the application
+            // itself always binds `config.port`, whose changes need a restart.
+            port_overridden: false,
             mdns,
             protector,
             clipboard,

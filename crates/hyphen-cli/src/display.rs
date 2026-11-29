@@ -225,6 +225,20 @@ pub const CONFIG_RELOADED: &str = "config.toml relu : ses réglages sont appliqu
 pub const RESTART_FOR_CONFIG: &str = "Le nom ou le port de config.toml sera utilisé après un \
      redémarrage de hyphen (quittez puis relancez-le).";
 
+/// Same with `--port`: only the name waits for the restart (the node then never
+/// asks one for the port, which the same `--port` keeps).
+pub const RESTART_FOR_NAME: &str = "Le nom de config.toml sera utilisé après un redémarrage \
+     de hyphen (quittez puis relancez-le).";
+
+/// The restart notice of a `resume` that read `config.toml` again.
+pub fn restart_for_config(port_overridden: bool) -> &'static str {
+    if port_overridden {
+        RESTART_FOR_NAME
+    } else {
+        RESTART_FOR_CONFIG
+    }
+}
+
 /// `add` / `join` refused: a new device name waits for a restart.
 pub const RENAME_PENDING: &str =
     "Redémarrez Hyphen pour appliquer le nouveau nom avant d'appairer.";
@@ -297,6 +311,13 @@ pub fn format_peers(members: &[MemberStatus]) -> String {
 mod tests {
     use super::*;
     use hyphen_core::membership::MemberInfo;
+
+    #[test]
+    fn restart_notice_leaves_out_a_port_given_with_the_option() {
+        assert!(restart_for_config(false).contains("Le nom ou le port"));
+        let notice = restart_for_config(true);
+        assert!(notice.starts_with("Le nom de config.toml") && !notice.contains("port"));
+    }
 
     fn status(byte: u8, name: &str, connected: bool, is_self: bool, revoked: bool) -> MemberStatus {
         MemberStatus {

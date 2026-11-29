@@ -25,8 +25,8 @@ use crate::command::{
 };
 use crate::display::{
     connect_message, describe_error, describe_event, format_code, format_peers, is_silent,
-    join_hint, nearby_empty_message, safe_name, stdin_error, ALREADY_RUNNING, CONFIG_RELOADED,
-    HELP, INVALID_CONFIG, RESET_WARNING, RESTART_FOR_CONFIG,
+    join_hint, nearby_empty_message, restart_for_config, safe_name, stdin_error, ALREADY_RUNNING,
+    CONFIG_RELOADED, HELP, INVALID_CONFIG, RESET_WARNING,
 };
 use crate::input::ZeroizingLines;
 
@@ -115,14 +115,11 @@ async fn main_async(args: Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut config = Config::load(&data_dir);
+    let config = Config::load(&data_dir);
     if config.invalid_on_disk {
         println!("{INVALID_CONFIG}");
     }
-    if let Some(port) = args.port {
-        config.port = port;
-    }
-    let bind = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let (bind, port_overridden) = bind_for(&config, args.port);
     let mdns = !args.no_mdns;
     let device_name = config.device_name.clone();
 
@@ -137,6 +134,7 @@ async fn main_async(args: Args) -> ExitCode {
         data_dir,
         config,
         bind,
+        port_overridden,
         mdns,
         protector: Arc::new(DpapiProtector),
         clipboard: Arc::clone(&clipboard) as Arc<dyn Clipboard>,
@@ -158,7 +156,7 @@ async fn main_async(args: Args) -> ExitCode {
     println!("Tapez `help` pour la liste des commandes.");
 
     let printer = tokio::spawn(print_events(node.clone(), node.events()));
-    let result = command_loop(&node, mdns).await;
+    let result = command_loop(&node, mdns, port_overridden).await;
 
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -174,9 +172,18 @@ async fn main_async(args: Args) -> ExitCode {
     code
 }
 
+/// The address to listen on, and whether `--port` chose its port. That port is for
+/// this run only: `config.port` is left as read, so it is never saved into
+/// `config.toml`, and the node never asks for a restart over the port (one with the
+/// same `--port` keeps it).
+fn bind_for(config: &Config, port: Option<u16>) -> (SocketAddr, bool) {
+    let bound = port.unwrap_or(config.port);
+    (SocketAddr::from(([0, 0, 0, 0], bound)), port.is_some())
+}
+
 /// Reads commands until `quit`, end of input or Ctrl+C. A console read error is
 /// returned (the caller reports it and exits with a failure code).
-async fn command_loop(node: &NodeHandle, mdns: bool) -> std::io::Result<()> {
+async fn command_loop(node: &NodeHandle, mdns: bool, port_overridden: bool) -> std::io::Result<()> {
     // Our line buffers are wiped (a line may hold a pairing code), see
     // `ZeroizingLines`; copies in Tokio's stdin buffer and the console are out
     // of our reach.
@@ -187,6 +194,7 @@ async fn command_loop(node: &NodeHandle, mdns: bool) -> std::io::Result<()> {
         nearby: Vec::new(),
         confirm_reset: false,
         mdns,
+        port_overridden,
     };
     loop {
         let line = tokio::select! {
@@ -243,6 +251,8 @@ struct Session {
     confirm_reset: bool,
     /// mDNS discovery runs (no `--no-mdns`).
     mdns: bool,
+    /// `--port` chose the port (see `bind_for`).
+    port_overridden: bool,
 }
 
 impl Session {
@@ -355,7 +365,7 @@ impl Session {
                         println!("{CONFIG_RELOADED}");
                     }
                     if reloaded.is_some_and(|a| a.restart_required) {
-                        println!("{RESTART_FOR_CONFIG}");
+                        println!("{}", restart_for_config(self.port_overridden));
                     }
                     println!("Synchronisation reprise.");
                 }
@@ -387,6 +397,23 @@ mod tests {
         for english in ["Usage:", "Print help", "Print version"] {
             assert!(!help.contains(english), "{help}");
         }
+    }
+
+    #[test]
+    fn port_option_binds_for_this_run_only() {
+        let config = Config {
+            port: 47_610,
+            ..Config::default()
+        };
+        assert_eq!(
+            bind_for(&config, None),
+            (SocketAddr::from(([0, 0, 0, 0], 47_610)), false)
+        );
+        // Bound, never written into the settings: a restart with `--port` keeps it.
+        assert_eq!(
+            bind_for(&config, Some(5000)),
+            (SocketAddr::from(([0, 0, 0, 0], 5000)), true)
+        );
     }
 
     #[test]
