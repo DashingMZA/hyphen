@@ -14,9 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with a hash-pinned prebuilt signing tool and compiles nothing. Each release job gets only the
   permissions it needs (`docs/releasing.md` §0).
 - The installer reports firewall rules that allow Hyphen more broadly than needed (Public
-  profile, any address or any protocol), without changing them, and still adds its own rule,
-  limited to the local network, when that one is missing. The installation guide explains how
-  to remove a broad rule and describes the risk of rich formats (HTML, RTF).
+  profile, any address or any protocol), without changing them, and still offers to add its
+  own rule, limited to the local network, when that one is missing or cannot be checked.
+  Automatic updates show no warning window. The installation guide explains how to remove a
+  broad rule and describes the risk of rich formats (HTML, RTF).
 - Copied files and folders are walked, hashed and served relative to opened folder handles
   (`NtCreateFile` relative to the parent folder, one name at a time, never following a link):
   a folder renamed or replaced by a junction after the copy can no longer redirect what is
