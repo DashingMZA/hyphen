@@ -332,9 +332,40 @@ async fn remote_write_is_tagged_and_excluded_from_history() {
         .write_remote(OfferId([3; 16]), &ClipboardContent::from_text("from-b"))
         .unwrap();
     let s = next(&mut rx).await;
-    assert_eq!((s.seq, s.origin), (seq, Some(OfferId([3; 16]))));
+    assert_eq!(s.origin, Some(OfferId([3; 16])));
+    // Read in the write's session; Windows raises it again when closing (see below).
+    assert!(s.seq >= seq, "echo {} < reported {seq}", s.seq);
     assert!(s.markers.history_disabled && s.markers.cloud_disabled);
     assert_eq!(s.content.text.as_deref(), Some("from-b"));
+}
+
+/// The sequence number `write_remote` reports is read while Hyphen still holds the
+/// clipboard, so it can never be that of a copy made by another application right
+/// after `CloseClipboard` (the engine would drop that copy as older than its write).
+/// The race itself cannot be forced from outside the adapter; what is checked is that
+/// the number predates the close: Windows synthesizes CF_TEXT / CF_OEMTEXT /
+/// CF_LOCALE when a session that set CF_UNICODETEXT closes, which raises the number
+/// (by 3 on Windows 11), so a number read after closing equals the echo's and one
+/// read in the session is below it. A foreign copy then is always above it.
+#[tokio::test]
+#[ignore]
+async fn remote_write_reports_a_sequence_read_before_closing() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    let reported = cb
+        .write_remote(OfferId([5; 16]), &ClipboardContent::from_text("from-b"))
+        .unwrap();
+    let echo = next(&mut rx).await;
+    assert_eq!(echo.origin, Some(OfferId([5; 16])));
+    assert!(
+        reported < echo.seq,
+        "reported {reported} not read before closing (echo {})",
+        echo.seq
+    );
+    set_text_raw("mine", &[]);
+    let local = next(&mut rx).await;
+    assert_eq!(local.origin, None);
+    assert!(local.seq > reported);
 }
 
 #[tokio::test]

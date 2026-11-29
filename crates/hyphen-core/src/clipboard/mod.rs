@@ -546,7 +546,11 @@ impl fmt::Debug for OnDemand {
 pub trait Clipboard: Send + Sync + 'static {
     /// Call once. Yields one snapshot per clipboard change.
     fn watch(&self) -> UnboundedReceiver<ClipboardSnapshot>;
-    /// Writes received content, tagged with its origin. Returns the sequence number obtained.
+    /// Writes received content, tagged with its origin. Returns the sequence number of
+    /// that write, read before any other application may change the clipboard again:
+    /// every later change has a greater number (the engine drops a local snapshot
+    /// numbered at most this as read before the write). The echo snapshot of the write
+    /// may carry a greater number; it is recognized by its origin.
     fn write_remote(&self, offer: OfferId, content: &ClipboardContent) -> io::Result<u32>;
     /// Removes the text-like parts (text, HTML, RTF) of received content if the clipboard
     /// still holds this offer. An image of the same offer is kept, re-tagged with the
