@@ -44,13 +44,13 @@ The two folders are separate: **`Hyphen`** holds the program, **`HyphenData`** h
 
 ## 3. Firewall rule (only once per PC)
 
-**The installer takes care of it.** At the end of the installation, if it finds no narrow rule for this program (an enabled inbound allow rule for UDP, not on the Public or "Any" profile, with a restricted remote address), it asks for administrator permission (UAC) and creates the rule described below. Once that rule exists, updates do not ask again. If the installer cannot complete the check, it treats the narrow rule as missing: it asks for permission and reports nothing about other rules. If it finds a [broader rule](#broad-firewall-rules), it says so but leaves that rule in place. A silent installation (`/S`, managed deployment) neither checks nor creates rules: IT deploys the rule through GPO or Intune. If the user declines the prompt, or has no administrator account, the manual command below still applies.
+**The installer takes care of it.** At the end of the installation, if it finds no narrow rule for this program (an enabled inbound allow rule for UDP, not on the Public or "Any" profile, with a restricted remote address), it asks for administrator permission (UAC) and creates the rule described below. The check reads the active firewall policy (`-PolicyStore ActiveStore`), so rules deployed by Group Policy count too, not only the rules stored on the PC. Once that rule exists, updates do not ask again; while it is missing, or if the check fails, even an automatic update may show the administrator prompt. If the installer cannot complete the check, it treats the narrow rule as missing: it asks for permission and reports nothing about other rules. If it finds a [broader rule](#broad-firewall-rules), it says so but leaves that rule in place. A silent installation (`/S`, managed deployment) neither checks nor creates rules: IT deploys the rule through GPO or Intune. If the user declines the prompt, or has no administrator account, the manual command below still applies.
 
 Manual command:
 Open **PowerShell as administrator from the session of the user concerned**, so that `$env:LOCALAPPDATA` points to their profile, then run:
 
 ```powershell
-New-NetFirewallRule -DisplayName "Hyphen" -Direction Inbound -Action Allow -Protocol UDP -Program "$env:LOCALAPPDATA\Hyphen\hyphen-app.exe" -Profile Private,Domain -RemoteAddress LocalSubnet
+New-NetFirewallRule -DisplayName "Hyphen" -Direction Inbound -Action Allow -Protocol UDP -Profile Private,Domain -RemoteAddress LocalSubnet -Program "$env:LOCALAPPDATA\Hyphen\hyphen-app.exe"
 ```
 
 - The rule applies to this program only, to the Private and Domain network profiles only, and to the local subnet only.
@@ -71,17 +71,19 @@ Without this rule, Windows blocks inbound connections. It may also show a firewa
 
 The installer warns when an enabled inbound allow rule for Hyphen applies to the **Public** profile (or to any profile), accepts **any remote address**, or covers **any protocol**. Accepting the Windows firewall prompt can create such a rule. It matters because the Public profile, or "any remote address", exposes Hyphen's port to any network, public Wi-Fi included, instead of the local subnet of a trusted network only. Windows applies allow rules together: adding the narrow rule does not restrict a broader one. The installer never changes or deletes it. As long as it is there, an installer run by hand shows the warning at each installation or update. An automatic update (passive installation) opens no warning window, so that it does not wait for a click: it only adds a line to the installer's details. A silent installation does not check. After automatic updates, use the commands below to find such a rule.
 
+The check has limits. Only the value `Any` counts as "any remote address": a UDP rule on the Private or Domain profile that allows a keyword (such as `Internet`) or a very wide address range is not reported, and counts as the narrow rule. A rule whose program path uses a per-user environment variable (such as `%LOCALAPPDATA%`) may not be matched: the check, like the first command below, searches for the full path (the active policy shows machine-wide variables such as `%ProgramFiles%` as full paths).
+
 List the rules for the program (replace `<install path>` with the program folder, `%LOCALAPPDATA%\Hyphen` written in full, for example `C:\Users\<user>\AppData\Local\Hyphen`):
 
 ```powershell
-Get-NetFirewallApplicationFilter -Program "<install path>\hyphen-app.exe" | Get-NetFirewallRule | Format-Table DisplayName, Profile, Enabled, Direction, Action
+Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program "<install path>\hyphen-app.exe" | Get-NetFirewallRule | Format-Table DisplayName, Profile, Enabled, Direction, Action
 ```
 
 This table does not show the remote address or the protocol. To see them for the rules of one name:
 
 ```powershell
-Get-NetFirewallRule -DisplayName "<name>" | Get-NetFirewallAddressFilter
-Get-NetFirewallRule -DisplayName "<name>" | Get-NetFirewallPortFilter
+Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName "<name>" | Get-NetFirewallAddressFilter
+Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName "<name>" | Get-NetFirewallPortFilter
 ```
 
 Remove a broad rule as administrator, either with `Remove-NetFirewallRule -DisplayName "<name>"`, or in *Windows Defender Firewall* > *Advanced settings* > *Inbound Rules*, by deleting the rule there. The command removes **every** rule with that name, in any direction and for any program. If the broad rule is also called `Hyphen`, delete only that one in the console, or run the command and then create the narrow rule again with the manual command above. A rule deployed by GPO or Intune must be changed by IT.

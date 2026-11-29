@@ -131,6 +131,16 @@ fn installer_adds_the_narrow_rule_and_warns_about_broader_ones() {
     // the script, a character of the path (an apostrophe) could break it.
     assert!(!check.contains("INSTDIR"), "{check}");
     assert!(check.contains("$$env:HYPHEN_FW_PROGRAM"), "{check}");
+    // The active policy: the default store does not hold the rules deployed by GPO.
+    assert!(
+        check.contains("Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program $$f "),
+        "{check}"
+    );
+    // The program comes last: a string cut by NSIS could never lose a restriction.
+    assert!(
+        add.ends_with(r#" remoteip=localsubnet program="$INSTDIR\hyphen-app.exe"`"#),
+        "{add}"
+    );
     // Same rule as docs/installation.md §3: this program, UDP, Private+Domain, local subnet.
     for part in [
         r#"name="Hyphen""#,
@@ -163,14 +173,27 @@ fn installer_adds_the_narrow_rule_and_warns_about_broader_ones() {
             .unwrap_or_else(|| panic!("missing {part}: {body}"))
     };
 
-    let run = macro_body("HYPHEN_FW_RUN_CHECK");
-    let copied = at(run, r#"StrCpy $1 "$INSTDIR\hyphen-app.exe""#);
-    let exported = at(
-        run,
+    let export = macro_body("HYPHEN_FW_EXPORT_PROGRAM");
+    let copied = at(export, r#"StrCpy $1 "$INSTDIR\hyphen-app.exe""#);
+    let set = at(
+        export,
         r#"System::Call 'kernel32::SetEnvironmentVariable(t "HYPHEN_FW_PROGRAM", t r1)'"#,
     );
-    let started = at(run, "nsExec::ExecToStack `${HYPHEN_FW_CHECK}`");
-    assert!(copied < exported && exported < started, "{run}");
+    assert!(copied < set, "{export}");
+    let run = macro_body("HYPHEN_FW_RUN_CHECK");
+    let exported = at(run, "!insertmacro HYPHEN_FW_EXPORT_PROGRAM");
+    // Bounded: a hung firewall service must not hang the installer ("timeout" is
+    // not a result code).
+    let started = at(
+        run,
+        "nsExec::ExecToStack /TIMEOUT=60000 `${HYPHEN_FW_CHECK}`",
+    );
+    // Cleared: the installer starts the app, which would inherit it.
+    let cleared = at(
+        run,
+        r#"System::Call 'kernel32::SetEnvironmentVariable(t "HYPHEN_FW_PROGRAM", p 0)'"#,
+    );
+    assert!(exported < started && started < cleared, "{run}");
 
     // Only 8..11 is a result; anything else leaves both bits at 0.
     let decode = macro_body("HYPHEN_FW_DECODE");
@@ -237,6 +260,20 @@ fn installer_adds_the_narrow_rule_and_warns_about_broader_ones() {
             .lines()
             .any(|l| l.starts_with('#') && l.ends_with(" Broad firewall rules")),
         "no 'Broad firewall rules' heading"
+    );
+    // The guide lists the rules the check sees, and its manual command is ordered
+    // like the installer's.
+    assert!(
+        guide.contains("Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program "),
+        "listing command"
+    );
+    let manual = guide
+        .lines()
+        .find(|l| l.starts_with("New-NetFirewallRule "))
+        .expect("manual command");
+    assert!(
+        manual.ends_with(r#" -Program "$env:LOCALAPPDATA\Hyphen\hyphen-app.exe""#),
+        "{manual}"
     );
 }
 
@@ -331,6 +368,8 @@ fn assert_no_rule_for(instdir: &str) {
         return;
     };
     let program = format!(r"{instdir}\hyphen-app.exe");
+    // Nothing is left in the installer's environment after the check.
+    assert_eq!(report_line(&report, "AFTER="), "", "{report}");
     let received: Vec<u16> = report_line(&report, "PROGRAM=")
         .split(',')
         .map(|n| n.trim().parse().unwrap_or_else(|_| panic!("{report}")))
@@ -340,7 +379,7 @@ fn assert_no_rule_for(instdir: &str) {
     assert_eq!(
         report_line(&report, "ADD="),
         format!(
-            r#"advfirewall firewall add rule name="Hyphen" dir=in action=allow protocol=UDP program="{program}" profile=private,domain remoteip=localsubnet"#
+            r#"advfirewall firewall add rule name="Hyphen" dir=in action=allow protocol=UDP profile=private,domain remoteip=localsubnet program="{program}""#
         ),
         "{report}"
     );
@@ -392,9 +431,11 @@ fn firewall_check_result_is_read_only_from_its_own_codes() {
 fn firewall_check_classifies_rules() {
     const MOCKS: &str = concat!(
         // `-Program` is a wildcard pattern: the fake filter matches it as one, so the
-        // rules are only found if the script escaped the odd path.
-        "function Get-NetFirewallApplicationFilter { param($Program, $ErrorAction) ",
-        "if ($env:HYPHEN_FW_PROGRAM -like $Program) { $global:rules } }; ",
+        // rules are only found if the script escaped the odd path, and asked for
+        // the active policy.
+        "function Get-NetFirewallApplicationFilter { param($PolicyStore, $Program, $ErrorAction) ",
+        "if ($PolicyStore -eq 'ActiveStore' -and $env:HYPHEN_FW_PROGRAM -like $Program) ",
+        "{ $global:rules } }; ",
         "function Get-NetFirewallRule { process { $_ } }; ",
         "function Get-NetFirewallAddressFilter { process { [pscustomobject]@{ RemoteAddress = $_.Remote } } }; ",
         "function Get-NetFirewallPortFilter { process { [pscustomobject]@{ Protocol = $_.Proto } } }; ",
@@ -513,7 +554,7 @@ fn firewall_check_fits_the_nsis_string_limit() {
     // Whole, not cut by NSIS.
     for (prefix, end) in [
         ("CHECK=", "exit (8 + $n + $b)\""),
-        ("ADD=", "remoteip=localsubnet"),
+        ("ADD=", "\\hyphen-app.exe\""),
     ] {
         let line = report_line(&report, prefix);
         let length = line.encode_utf16().count();
