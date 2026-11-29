@@ -7,6 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- Releases are signed outside the build: the build job has no secret and produces an unsigned
+  installer; a separate job, run only after approval (GitHub environment `release`), signs it
+  with a hash-pinned prebuilt signing tool and compiles nothing. Each release job gets only the
+  permissions it needs (`docs/releasing.md` §0).
+
 ## [0.1.1] - 2026-11-29
 
 Security and correctness fixes from an adversarial review of 0.1.0. Update every machine of

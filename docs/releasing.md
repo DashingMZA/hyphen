@@ -33,23 +33,96 @@ Two workflows are provided in `.github/workflows/`:
   with NSIS required for the firewall hook test, then checks that aws-lc
   is not in the dependency tree.
 - **`release.yml`**: when a `v<version>` tag is pushed (the version in
-  `crates/hyphen-app/Cargo.toml`, otherwise the workflow stops), it runs the tests, then
-  builds the installer signed for updates with the address
-  `https://github.com/<repo>/releases/latest/download/latest.json`. It then creates a
-  GitHub Release that contains the installer, its `.sig` and `latest.json`. The Release is
-  created as a draft and published last, so that `latest.json` only changes once
-  all the files are in place. A tag with a hyphen (`v0.2.0-beta`) produces a pre-release,
-  which installed applications ignore. The Release notes are the `## [<version>]` section
-  of `CHANGELOG.md` (followed by GitHub's generated list of pull requests); the workflow
-  stops before building if that section is missing or empty. It also publishes a
-  **build provenance attestation** of the installer (Sigstore), which anyone can check with
-  `gh attestation verify` ([`installation.md`](installation.md) §1).
+  `crates/hyphen-app/Cargo.toml`, otherwise the workflow stops), it builds the installer with
+  the address `https://github.com/<repo>/releases/latest/download/latest.json`, signs it for
+  updates **once you approve**, then creates a GitHub Release that contains the installer, its
+  `.sig` and `latest.json`. The Release is created as a draft and published last, so that
+  `latest.json` only changes once all the files are in place. A tag with a hyphen
+  (`v0.2.0-beta`) produces a pre-release, which installed applications ignore. The Release
+  notes are the `## [<version>]` section of `CHANGELOG.md` (followed by GitHub's generated
+  list of pull requests); the workflow stops before building if that section is missing or
+  empty. It also publishes a **build provenance attestation** of the installer (Sigstore),
+  which anyone can check with `gh attestation verify`
+  ([`installation.md`](installation.md) §1).
 
-Third-party actions are pinned by commit SHA in both workflows, because the release job holds
-the updater signing key; Dependabot proposes the updates (`.github/dependabot.yml`). Review
-those pull requests like code: a changed SHA runs new code with access to that key.
+The release runs in three jobs, each with only the rights it needs:
 
-Releasing a version:
+| Job | What it does | What it can reach |
+|---|---|---|
+| `build` | checks the tag, runs the tests, builds the **unsigned** installer, writes the tag, commit SHA, installer name and SHA-256 to the job summary | a read-only repository token; **no secret**: it never sees the signing key |
+| `sign` | waits for your approval (environment `release`), derives the version from the tag, checks the installer's name and SHA-256, signs it, checks that the signature covers the version, writes `latest.json` | the signing key; no token permission, no checkout, no cache, **no third-party code compiled** |
+| `publish` | attests the installer, creates and publishes the Release | a token that writes releases and attestations (and `RELEASE_TOKEN` with `RELEASE_REPO`); not the signing key |
+
+`sign` signs with the official prebuilt `cargo-tauri` 2.12.6 (Windows x64) from the
+`tauri-apps/tauri` GitHub release, and runs it only if the downloaded archive has the SHA-256
+pinned in `release.yml`.
+
+### What the separate jobs protect, and what they do not
+
+Separating the jobs protects the signing **key**, not the **bytes** being signed. `build` runs
+third-party code (build scripts and procedural macros of the dependencies, the tests, the
+`tauri-cli` compiled there, NSIS). A compromised build dependency cannot read the key, so it
+cannot sign anything later on its own; but it can still produce a **hostile installer and the
+matching hash**, which `sign` would sign, `publish` would attest and installed applications
+would accept. The job summary is written by `build` itself, and the SHA-256 check only shows
+that the signed file is the one `build` reported, not that this file is trustworthy. The
+attestation likewise says which workflow run and commit published the file, not that its
+content is harmless.
+
+The approval is what stands between a pushed tag and a signature. Before approving, check:
+
+- you pushed this tag, and the commit in the job summary and in the header of the run page
+  (which no job can rewrite) is the one you meant to release
+  (`git rev-parse "v0.2.0^{commit}"`), on `main`, with a green CI;
+- you have reviewed what changed since the previous release in `.github/` and in the
+  dependencies (`Cargo.lock`). The run uses the `release.yml` **of the tagged commit**: a
+  modified workflow could use the key differently, including in `sign`.
+
+After publication, the SHA-256 of the downloaded installer
+(`Get-FileHash -Algorithm SHA256`) is the one in the summary.
+
+### One-time GitHub settings
+
+Do all of this **before pushing the first tag** that uses these three jobs. If the environment
+does not exist, GitHub creates it on first use **without any protection**: while the signing
+secrets are still repository secrets, the release would then be signed and published with no
+approval.
+
+1. *Settings › Environments › New environment*: name `release`.
+2. *Required reviewers*: add your account (do not enable "Prevent self-review" if you release
+   alone).
+3. *Deployment branches and tags*: "Selected branches and tags", tag rule `v*`.
+4. In environment `release`, *Add environment secret*: `TAURI_SIGNING_PRIVATE_KEY` and
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (same values as before); then **delete** them from
+   *Settings › Secrets and variables › Actions › Repository secrets*. A repository secret is
+   readable by any job of any workflow: as long as it exists, the environment protects
+   nothing.
+5. *Settings › Actions › General › Workflow permissions*: "Read repository contents and
+   packages permissions".
+6. At each release: *Actions › Release › (the run) › Review deployments › release › Approve
+   and deploy*; without approval nothing is signed or published.
+
+GitHub never shows a stored secret again: take the values from your password manager and the
+offline backup (§1). The workflow does not compare the private key
+with `UPDATER_PUBKEY`: after changing either one, test the update from an installed version
+(last item of §4), because installed applications refuse a signature made with another key.
+
+### Updating the pinned tools
+
+- **Actions** are pinned by commit SHA in both workflows. To update one, edit the SHA **and**
+  its version comment together; Dependabot proposes these updates
+  (`.github/dependabot.yml`). Review those pull requests like code, especially for the actions
+  used by `sign` and `publish`.
+- **Signing tool** (Dependabot does not follow it). Change together: the `tauri-cli` version
+  installed in `build`, the archive URL in `sign`, its pinned SHA-256, and the URL expected by
+  `crates/hyphen-app/tests/workflows.rs`. Download the new
+  `cargo-tauri-x86_64-pc-windows-msvc.zip` from the official `tauri-cli-v<version>` release
+  into an empty folder, compute its SHA-256 (`Get-FileHash`), compare it with the digest
+  GitHub shows for that asset, and check that this binary signs a dummy file with
+  `signer sign --app-version <version>` and a **throwaway** key (the signature's trusted
+  comment must contain `version:<version>`).
+
+### Releasing a version
 
 ```powershell
 # 1. Bump the version in crates/hyphen-app/Cargo.toml
@@ -58,17 +131,22 @@ Releasing a version:
 # 3. Commit, merge to main, then:
 git tag v0.2.0
 git push origin v0.2.0
+# 4. When "build" is done: read its job summary, then approve "sign" (step 6 above)
 ```
 
-GitHub repository settings used:
+Approve within **24 hours** of the build: the unsigned installer is kept for one day. After
+that, use *Re-run all jobs*. A signed installer waiting for `publish` is kept for 5 days.
+Running `sign` again asks for a new approval.
 
-| Name | Type | Content |
-|---|---|---|
-| `TAURI_SIGNING_PRIVATE_KEY` | secret | content of `hyphen-updater.key` |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret | its password |
-| `UPDATER_PUBKEY` | variable | content of `hyphen-updater.key.pub` |
-| `RELEASE_REPO` | variable, optional | `owner/name` of a **public** repository that hosts the Releases |
-| `RELEASE_TOKEN` | secret, required with `RELEASE_REPO` | token allowed to create Releases in that repository (Contents: read and write) |
+GitHub settings used:
+
+| Name | Type | Scope | Content |
+|---|---|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY` | secret | environment `release` | content of `hyphen-updater.key` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret | environment `release` | its password |
+| `UPDATER_PUBKEY` | variable | repository | content of `hyphen-updater.key.pub` |
+| `RELEASE_REPO` | variable, optional | repository | `owner/name` of a **public** repository that hosts the Releases |
+| `RELEASE_TOKEN` | secret, required with `RELEASE_REPO` | repository | token allowed to create Releases in that repository (Contents: read and write) |
 
 **The repository must be public** so that installed applications can download
 `latest.json` and the installer without credentials. The workflow refuses to publish from a
