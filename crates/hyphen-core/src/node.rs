@@ -396,6 +396,24 @@ fn sanitize_name(raw: &str) -> String {
     }
 }
 
+/// The frame carrying a local `offer` to the connected `peer` (protocol minor
+/// `minor`), or `None`: nothing for a peer sharing is switched off for, nor for a
+/// peer that is not an active member, even if its connection is still registered.
+fn offer_envelope_for(
+    offer: &Offer,
+    peer: DeviceId,
+    minor: u32,
+    disabled: &HashSet<DeviceId>,
+    membership: &Membership,
+) -> Option<Envelope> {
+    if disabled.contains(&peer) || !membership.is_active(&peer) {
+        return None;
+    }
+    offer_for_minor(offer, minor).map(|o| Envelope {
+        body: Some(Body::Offer(o)),
+    })
+}
+
 /// What to do when a second connection to the same peer becomes established.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Dup {
@@ -2370,12 +2388,13 @@ impl State {
     /// (checked at every send, whatever closed or not their connection).
     fn broadcast_offer(&mut self, offer: Offer) {
         let slow = self.queue_to_peers(None, |conn| {
-            if self.disabled.contains(&conn.peer) || !self.membership.is_active(&conn.peer) {
-                return None;
-            }
-            offer_for_minor(&offer, conn.proto_minor).map(|o| Envelope {
-                body: Some(Body::Offer(o)),
-            })
+            offer_envelope_for(
+                &offer,
+                conn.peer,
+                conn.proto_minor,
+                &self.disabled,
+                &self.membership,
+            )
         });
         self.drop_all_slow(slow);
     }
@@ -4087,6 +4106,42 @@ mod tests {
     use crate::transfer::{MAX_DEPTH, MAX_ENTRIES};
     use crate::wire::frame_within_caps;
     use prost::Message as _;
+
+    /// `broadcast_offer` decides per registered connection: a peer revoked in the
+    /// log gets no offer even while its connection is still open.
+    #[test]
+    fn offers_go_only_to_active_members_sharing_is_on_for() {
+        let (a, b, c) = (
+            Identity::generate("a"),
+            Identity::generate("b"),
+            Identity::generate("c"),
+        );
+        let (b_id, c_id) = (b.device_id(), c.device_id());
+        let mut m = Membership::create_group(&a, "a", 1);
+        m.add(&a, b_id, "b", 2).unwrap();
+        m.add(&a, c_id, "c", 3).unwrap();
+        let offer = Offer {
+            id: vec![1; 16],
+            clock: 5,
+            text: Some("t".into()),
+            ..Default::default()
+        };
+        let none = HashSet::new();
+        let send = |peer, disabled: &HashSet<DeviceId>, m: &Membership| {
+            offer_envelope_for(&offer, peer, PROTO_MINOR, disabled, m)
+        };
+        assert!(send(b_id, &none, &m).is_some());
+        assert!(send(c_id, &none, &m).is_some());
+        assert!(send(c_id, &HashSet::from([c_id]), &m).is_none());
+        m.revoke(&a, c_id, 4).unwrap();
+        assert!(
+            send(c_id, &none, &m).is_none(),
+            "offer sent to a revoked member"
+        );
+        assert!(send(b_id, &none, &m).is_some());
+        // A machine that never was a member gets nothing either.
+        assert!(send(Identity::generate("x").device_id(), &none, &m).is_none());
+    }
 
     fn hello_of(name_len: usize) -> Envelope {
         Envelope {

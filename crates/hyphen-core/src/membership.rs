@@ -33,6 +33,12 @@
 //! so a stored log never exceeds [`MAX_LOG_BYTES`] once encoded: it always fits
 //! in one frame. Larger entries are refused like invalid ones.
 //!
+//! Accepted cost: a malicious member can make the log churn at the cap. Each
+//! fresh batch of well-signed ineffective entries (outsider-signed, say) replaces
+//! others, so it counts as a change: every receiver saves the log and rebroadcasts
+//! it in full (up to [`MAX_LOG_BYTES`], about 618 KB) to its peers. Only members'
+//! frames are merged this way, so it takes a member, who can be revoked.
+//!
 //! A merge into a log without a group keeps nothing unless the batch itself holds
 //! a Genesis: entries received before any Genesis are dropped, not buffered. Peers
 //! always send their full log, so the next exchange brings them back.
@@ -53,8 +59,8 @@ pub const MAX_MEMBERS: usize = 10;
 /// go first, then `Add`s, then Revokes (see `Membership::enforce_entry_cap`).
 pub const MAX_ENTRIES: usize = 1000;
 /// Longest device name (Genesis `founder_name`, Add `subject_name`) in UTF-8
-/// bytes: the node stores names of at most 64 bytes, this leaves room for 64
-/// characters of any width. Longer names are refused, as invalid entries.
+/// bytes, a protocol bound 4× the node's own 64-byte name limit (room for 64
+/// characters of any width). Longer names are refused, as invalid entries.
 pub const MAX_NAME_BYTES: usize = 256;
 /// Largest signed payload (`Entry`) accepted; an Add with a name of
 /// [`MAX_NAME_BYTES`] takes about 330 bytes, a Revoke keeping 10 machines about 410.
