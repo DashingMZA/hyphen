@@ -78,6 +78,8 @@ const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut 
      son identité actuelle. Pour la rajouter, créez une nouvelle identité (page Machines), \
      puis appairez-la de nouveau.";
 const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
+const LOG_FULL: &str = "Le journal du groupe est plein : plus aucun ajout ni retrait n'est \
+     possible. Créez un nouveau groupe sur une machine et ajoutez-y les autres.";
 const NEW_CODE: &str = "Sur l'autre machine, cliquez sur « Ajouter une machine » pour obtenir \
      un nouveau code.";
 
@@ -110,6 +112,7 @@ pub fn describe_error(error: &NodeError) -> String {
             }
             MembershipError::GroupFull => GROUP_FULL.to_string(),
             MembershipError::Revoked => REVOKED.to_string(),
+            MembershipError::LogFull => LOG_FULL.to_string(),
         },
         NodeError::Pair(e) => match e {
             PairError::WrongCode => "Appairage refusé : code incorrect.".to_string(),

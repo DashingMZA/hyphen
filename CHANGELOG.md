@@ -21,6 +21,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   network protocol names (`hyphen/2`, `hyphen-pair/2`) and the discovery announcement change
   with them, so a 0.1.x machine fails at the connection and its entries never verify. A 0.1.x
   machine trying to pair is recognised and named on both sides.
+- Group membership follows causal rules: an entry counts only if its signer was a member in
+  the entries it built on, and only such entries are stored. A removal is permanent: a removed
+  machine, or a stolen key, can never add a machine or come back, whatever dates or parents it
+  forges (it can still remove machines by naming an old state of the group; to recover, leave
+  the group on every machine and create a new one). Machines a removed machine had added
+  before its removal stay. A group of 10 machines refuses new ones and never pushes a machine
+  out (simultaneous pairings on machines that cannot see each other can still exceed 10). A
+  group log flooded past 1,000 entries stops the group: nothing is shared any more and a new
+  group must be created.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

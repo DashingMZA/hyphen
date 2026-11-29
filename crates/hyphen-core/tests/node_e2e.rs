@@ -397,6 +397,29 @@ fn outsider_padding(gid: &[u8], after: EntryId, n: usize) -> Vec<SignedEntry> {
         .collect()
 }
 
+/// `n` valid checkpoints of the group `gid` signed by `signer` (a member), one
+/// chain after `after` (each names the previous one): one head.
+fn checkpoint_padding(signer: &Identity, gid: &[u8], after: EntryId, n: usize) -> Vec<SignedEntry> {
+    let mut parent = after;
+    (0..n)
+        .map(|i| {
+            let signed = v2_signed(
+                signer,
+                &hyphen_proto::v1::Entry {
+                    group_id: gid.to_vec(),
+                    created_ms: 100 + i as u64,
+                    kind: Some(hyphen_proto::v1::entry::Kind::Checkpoint(
+                        hyphen_proto::v1::Checkpoint {},
+                    )),
+                    parents: vec![parent.to_vec()],
+                },
+            );
+            parent = entry_id(&signed);
+            signed
+        })
+        .collect()
+}
+
 /// A presenting raw client `d`, admitted by `a`'s log: sends its log, then
 /// `frames`, the log padded with `padding` outsider entries (slower to verify).
 async fn present_then(
@@ -1064,9 +1087,9 @@ async fn offers_from_revoked_peer_are_refused() {
     );
 }
 
-/// A revocation learned from a peer while the log is at its entry cap: merging it
-/// drops another entry, so the log length is unchanged, yet the revocation must
-/// still be saved, propagated and enforced (connections closed, no more offers).
+/// A revocation learned from a peer that brings the log to exactly its entry cap
+/// (nothing is dropped below saturation) must still be saved, propagated and
+/// enforced (connections closed, no more offers).
 #[tokio::test]
 async fn revocation_learned_at_the_entry_cap_is_enforced() {
     use hyphen_core::membership::MAX_ENTRIES;
@@ -1076,17 +1099,21 @@ async fn revocation_learned_at_the_entry_cap_is_enforced() {
         .zip(&dirs)
         .map(|(name, dir)| Identity::load_or_create(dir.path(), &PlainProtector, name).unwrap())
         .collect();
-    // One group of a, b, c, padded to exactly MAX_ENTRIES with ineffective entries.
+    // One group of a, b, c, padded with a chain of the founder's checkpoints to
+    // MAX_ENTRIES - 1 entries (outsider entries are not stored): a's revocation
+    // of c makes it exactly MAX_ENTRIES.
     let mut log = Membership::create_group(&ids[0], "a", 1);
     log.add(&ids[0], ids[1].device_id(), "b", 2).unwrap();
     log.add(&ids[0], ids[2].device_id(), "c", 3).unwrap();
-    let padding = outsider_padding(
+    let padding = checkpoint_padding(
+        &ids[0],
         &log.group_id().unwrap(),
         log.heads()[0],
-        MAX_ENTRIES - log.entries().len(),
+        MAX_ENTRIES - 1 - log.entries().len(),
     );
     log.merge(padding);
-    assert_eq!(log.entries().len(), MAX_ENTRIES);
+    assert_eq!(log.entries().len(), MAX_ENTRIES - 1);
+    assert_eq!(log.heads().len(), 1);
     for dir in &dirs {
         log.save(dir.path()).unwrap();
     }
@@ -1124,6 +1151,8 @@ async fn revocation_learned_at_the_entry_cap_is_enforced() {
     let saved = Membership::load(dirs[1].path()).unwrap();
     assert!(!saved.is_active(&c_id), "revocation not saved by b");
     assert!(saved.is_active(&b_id));
+    assert_eq!(saved.entries().len(), MAX_ENTRIES);
+    assert!(!saved.is_saturated());
     // b's copies no longer reach c.
     let c_writes = cc.remote_writes();
     cb.copy_text("after revocation");

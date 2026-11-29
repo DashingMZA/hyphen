@@ -29,6 +29,9 @@ const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut 
 
 const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
 
+const LOG_FULL: &str = "Le journal du groupe est plein : plus aucun ajout ni retrait n'est \
+     possible. Créez un nouveau groupe sur une machine et ajoutez-y les autres.";
+
 /// Shown at start-up when another node (the application or another `hyphen`) holds
 /// the instance lock of the data folder.
 pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé pour ce dossier de données \
@@ -208,6 +211,7 @@ pub fn describe_error(error: &NodeError) -> String {
             }
             MembershipError::GroupFull => GROUP_FULL.to_string(),
             MembershipError::Revoked => REVOKED.to_string(),
+            MembershipError::LogFull => LOG_FULL.to_string(),
         },
         NodeError::Pair(e) => match e {
             PairError::WrongCode => "Appairage refusé : code incorrect.".to_string(),

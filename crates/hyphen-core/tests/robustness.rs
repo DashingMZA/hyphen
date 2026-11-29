@@ -743,10 +743,7 @@ fn any_signed_entries() -> impl Strategy<Value = Vec<SignedEntry>> {
                 payload: Entry {
                     group_id: group_id.clone(),
                     created_ms,
-                    kind: Some(entry::Kind::Revoke(Revoke {
-                        subject,
-                        keeps: vec![],
-                    })),
+                    kind: Some(entry::Kind::Revoke(Revoke { subject })),
                     parents: vec![head.clone()],
                 }
                 .encode_to_vec(),

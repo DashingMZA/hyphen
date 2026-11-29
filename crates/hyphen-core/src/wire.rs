@@ -9,8 +9,10 @@ use tokio::io::AsyncRead;
 
 use crate::transfer::{MAX_DEPTH, MAX_ENTRIES};
 
-/// Most entries in a `MembershipSync` or a `PairResult`.
-pub(crate) const MAX_LOG_ENTRIES: usize = MAX_ENTRIES;
+/// Most entries in a `MembershipSync` or a `PairResult`: the most a membership
+/// log ever stores (a saturated one). The file cap (`transfer::MAX_ENTRIES`) is
+/// not borrowed any more.
+pub(crate) const MAX_LOG_ENTRIES: usize = crate::membership::MAX_STORED_ENTRIES;
 
 /// Wire pre-scan of a frame before it is decoded. Refused (`false`) without
 /// allocating them:
@@ -186,6 +188,11 @@ mod tests {
 
     #[test]
     fn logs_over_the_entry_cap_are_refused_before_decoding() {
+        assert_eq!(MAX_LOG_ENTRIES, crate::membership::MAX_STORED_ENTRIES);
+        assert!(frame_within_caps(&sync(1_001)));
+        assert!(!frame_within_caps(&sync(1_002)));
+        assert!(frame_within_caps(&pair_result(1_001)));
+        assert!(!frame_within_caps(&pair_result(1_002)));
         assert!(frame_within_caps(&sync(MAX_LOG_ENTRIES)));
         assert!(!frame_within_caps(&sync(MAX_LOG_ENTRIES + 1)));
         assert!(frame_within_caps(&pair_result(MAX_LOG_ENTRIES)));
