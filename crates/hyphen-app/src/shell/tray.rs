@@ -29,6 +29,11 @@ const ID_QUIT: &str = "quitter";
 /// Event sent to the settings window when the state it shows may have changed.
 pub const STATE_EVENT: &str = "hyphen://etat";
 
+/// Event sent to the settings window when the settings in use were replaced from
+/// outside it (a resume read the repaired `config.toml`): the form reloads them, so
+/// a save never writes back the defaults it showed.
+pub const SETTINGS_EVENT: &str = "hyphen://reglages";
+
 /// What the tray currently shows.
 #[derive(PartialEq)]
 struct Shown {
@@ -133,6 +138,9 @@ fn on_menu_event(app: &AppHandle, core: &AppCore, event: MenuEvent) {
                 match core.toggle_pause().await {
                     Ok(toggled) => {
                         tracing::info!(paused = toggled.paused, "pause toggled from the tray");
+                        if toggled.settings_reloaded {
+                            let _ = app.emit_to(WINDOW_LABEL, SETTINGS_EVENT, ());
+                        }
                         if let Some(body) = toggled.restart {
                             // The repaired config.toml names another port or device
                             // name: restarted as after a settings save.

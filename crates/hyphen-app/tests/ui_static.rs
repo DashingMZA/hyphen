@@ -196,6 +196,17 @@ fn every_invoked_command_exists() {
     }
 }
 
+/// The window reloads its settings when a resume read the repaired config.toml
+/// (`shell::tray::SETTINGS_EVENT`): a save never writes back the defaults it showed.
+#[test]
+fn the_window_reloads_settings_replaced_from_outside() {
+    let js = read("ui/app.js");
+    assert!(js.contains(r#"const EVENT_REGLAGES = "hyphen://reglages";"#));
+    assert!(js.contains("T.event.listen(EVENT_REGLAGES, onReglages)"));
+    let tray = read("src/shell/tray.rs");
+    assert!(tray.contains(r#"pub const SETTINGS_EVENT: &str = "hyphen://reglages";"#));
+}
+
 #[test]
 fn scanners_catch_what_they_should() {
     assert_eq!(
