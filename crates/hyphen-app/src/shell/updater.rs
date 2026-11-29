@@ -1,8 +1,11 @@
 //! Signed automatic updates: a check `CHECK_DELAY` after start then every
 //! `CHECK_INTERVAL`, download and signature verification in the background, and an
 //! install only on a click on the tray item (the clipboard owner is never restarted
-//! silently). A build without an update source never contacts anything.
+//! silently). A build without an update source never contacts anything. The plugin
+//! reads the manifest, verifies and installs; the installer is downloaded here, with
+//! a size cap ([`crate::download`]).
 
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -11,6 +14,9 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Error, Update, Updater, UpdaterExt};
 
 use crate::app_core::AppCore;
+use crate::download::{
+    client_builder, fetch_bounded, read_capped, FetchError, MAX_INSTALLER_BYTES,
+};
 use crate::shell::{message_box, tray};
 use crate::update::{
     build_source, current_policy, gated_download, is_https, policy_disables, ready_toast,
@@ -18,7 +24,7 @@ use crate::update::{
     DOWNLOAD_FAILED, INSTALL_FAILED,
 };
 
-/// Bound on each request (manifest, then installer).
+/// Bound on each whole request, body included (manifest, then installer).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const TITLE: &str = "Hyphen";
 
@@ -88,6 +94,61 @@ pub fn error_kind(error: &Error) -> &'static str {
             "configuration"
         }
         _ => "other",
+    }
+}
+
+/// Why a package was not obtained.
+#[derive(Debug)]
+pub enum UpdateFailure {
+    /// The plugin refused the package (signature) or its request.
+    Plugin(Error),
+    /// The download itself failed or was over the size cap.
+    Fetch(FetchError),
+}
+
+impl From<Error> for UpdateFailure {
+    fn from(e: Error) -> Self {
+        Self::Plugin(e)
+    }
+}
+
+impl From<FetchError> for UpdateFailure {
+    fn from(e: FetchError) -> Self {
+        Self::Fetch(e)
+    }
+}
+
+/// What failed, for the logs: « size » (over the installer cap), else the kinds of
+/// [`error_kind`].
+pub fn failure_kind(failure: &UpdateFailure) -> &'static str {
+    match failure {
+        UpdateFailure::Fetch(FetchError::TooLarge { .. }) => "size",
+        UpdateFailure::Fetch(FetchError::Status(_) | FetchError::Http(_) | FetchError::Io(_)) => {
+            "network"
+        }
+        UpdateFailure::Plugin(e) => error_kind(e),
+    }
+}
+
+/// Details for the logs, without any URL or path.
+pub fn failure_detail(failure: &UpdateFailure) -> String {
+    match failure {
+        UpdateFailure::Fetch(FetchError::TooLarge {
+            announced: Some(length),
+        }) => format!("announced size {length} over the cap"),
+        UpdateFailure::Fetch(FetchError::TooLarge { announced: None }) => {
+            "received bytes over the cap".to_string()
+        }
+        UpdateFailure::Fetch(FetchError::Status(status)) => format!("http status {status}"),
+        UpdateFailure::Fetch(FetchError::Http(e)) => format!(
+            "timeout {}, connect {}, redirect {}",
+            e.is_timeout(),
+            e.is_connect(),
+            e.is_redirect()
+        ),
+        // The error's own text can quote the temporary path (the user's name).
+        UpdateFailure::Fetch(FetchError::Io(e)) => format!("io error: {:?}", e.kind()),
+        UpdateFailure::Plugin(e) => error_detail(e),
     }
 }
 
@@ -176,12 +237,41 @@ pub fn drop_ready(app: &AppHandle) -> bool {
     dropped
 }
 
+/// The client of one installer download: [`client_builder`], plus what the update
+/// says about its requests (headers, proxy), as the plugin's own download applies it.
+fn download_client(update: &Update) -> Result<reqwest::Client, FetchError> {
+    // The plugin leaves `Update::timeout` unset (the updater's own timeout only
+    // covers the manifest): the download is bounded all the same.
+    let mut builder = client_builder(update.timeout.unwrap_or(REQUEST_TIMEOUT))
+        .default_headers(update.headers.clone());
+    if update.no_proxy {
+        builder = builder.no_proxy();
+    } else if let Some(proxy) = &update.proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy.as_str())?);
+    }
+    Ok(builder.build()?)
+}
+
 /// Downloads the package of `update` and verifies it against the trusted key (the
 /// plugin refuses a package that does not match its signature, or a signature
-/// that does not carry the announced version). Used at each check, the bytes then
-/// dropped, and again at the click, just before installing.
-pub async fn download_verified(update: &Update) -> Result<Vec<u8>, Error> {
-    update.download(|_, _| {}, || {}).await
+/// that does not carry the announced version). The download stops past
+/// [`MAX_INSTALLER_BYTES`]; the plugin's own `download`, unbounded, is not used.
+/// Used at each check, the bytes then dropped, and again at the click, just before
+/// installing.
+pub async fn download_verified(update: &Update) -> Result<Vec<u8>, UpdateFailure> {
+    download_verified_in(update, &std::env::temp_dir()).await
+}
+
+/// [`download_verified`] through a temporary file in `dir`, removed before returning
+/// whatever the outcome.
+pub async fn download_verified_in(update: &Update, dir: &Path) -> Result<Vec<u8>, UpdateFailure> {
+    let client = download_client(update)?;
+    let url = update.download_url.as_str();
+    let (mut file, _) = fetch_bounded(&client, url, MAX_INSTALLER_BYTES, dir).await?;
+    let bytes = read_capped(file.as_file_mut(), MAX_INSTALLER_BYTES)?;
+    drop(file);
+    update.verify(&bytes)?;
+    Ok(bytes)
 }
 
 /// Whether the window must lock the « mises à jour » setting.
@@ -283,10 +373,10 @@ async fn check_round(app: &AppHandle, core: &AppCore, src: &UpdateSource) {
     tray::refresh(app, core).await;
 }
 
-fn log_refused(e: &Error, version: &str) {
+fn log_refused(failure: &UpdateFailure, version: &str) {
     tracing::warn!(
-        kind = error_kind(e),
-        detail = %error_detail(e),
+        kind = failure_kind(failure),
+        detail = %failure_detail(failure),
         version,
         "update download refused"
     );

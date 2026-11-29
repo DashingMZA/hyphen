@@ -29,6 +29,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   redirect what is read, and a folder listing stops at the entry cap while it is being
   enumerated. On a network share the file and folder identity checks and the receiver's
   BLAKE3 check still apply.
+- The update installer is downloaded to a temporary file with a 200 MiB cap: a larger package
+  is refused from its announced size, or as soon as the received bytes go past the cap, and
+  nothing is installed. The download refuses a redirect from `https` to `http`, follows at most
+  10 redirects and is given up after 5 minutes (it had no time limit). The signature is checked
+  as before.
 
 ### Changed
 

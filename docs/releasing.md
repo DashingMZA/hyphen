@@ -18,6 +18,10 @@ How updates work:
   installer is not kept in memory: on click, the application downloads it again,
   **verifies it again**, then installs it (the NSIS installer runs in `passive` mode
   and relaunches the application). Nothing is installed without that click;
+- the installer downloaded by an installed version is capped at 200 MiB (beyond that the
+  download stops and nothing is installed). The download goes through a temporary file,
+  must finish within 5 minutes, follows at most 10 redirects and refuses one from `https`
+  to `http`;
 - the signature must also cover the announced version (`requireSignedVersion`): a
   modified `latest.json` cannot make the application reinstall an older signed version;
 - unchecking **Installer les mises à jour automatiquement** ("Install updates
