@@ -61,6 +61,7 @@ Copying and pasting files is therefore the real added value.
 - **Per-user installation** (*author's choice*), in `%LOCALAPPDATA%`, so that updates do not require elevation.
 - **Per-program firewall rule**, not per-port. It therefore survives a port change. It is created once with elevation, or deployed by IT (GPO/Intune), because local rule merging is often disabled on managed workstations.
 - **Out of v1 scope** (*author's choice*): RDP sessions and multi-session machines. A single instance per machine.
+  - *Amendment, 2026-11-29:* since v0.1.2 the single-instance guard is a per-user lock file in the data folder (`instance.lock`), not one per machine. Another Windows user's instance is met only at the UDP port.
 - The stack must remain portable to Linux without rewriting the core.
 
 ## 4. Approaches considered
@@ -95,6 +96,7 @@ Copying and pasting files is therefore the real added value.
 - **A single process in v1**: the Tauri application hosts the core. *Author's choice*: it is simpler than a separate service, and the clipboard belongs to the user's session anyway. The core remains a separate crate, testable without an interface and reusable in v2.
 - **Mesh topology**: each machine connects directly to each known peer. There is neither a central server nor a master machine.
 - **One instance per machine** (global named lock). RDP and multi-session sessions are out of v1 scope.
+  - *Amendment, 2026-11-29:* since v0.1.2 the single-instance guard is a per-user lock file in the data folder (`instance.lock`), which replaces the global named lock.
 - **WebView created on demand**: the application normally runs as a notification icon, without a WebView. The settings window is created when opened and destroyed when closed, to stay within the memory budget.
 
 ### Anticipated crates

@@ -24,6 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   account could create first to keep Hyphen from starting. The command-line `hyphen` takes the
   lock with `--data-dir` too. A UDP port that is already taken, for example by another
   Windows user's Hyphen, has its own message naming the port.
+- Upgrading from 0.1.1: before starting 0.1.2, quit any 0.1.1 `hyphen.exe` or portable copy
+  that uses the same data folder. The old and new instance locks do not see each other.
 - Copied files and folders are walked, hashed and served relative to opened folder handles
   (`NtCreateFile` relative to the parent folder, one name at a time, never following a link):
   on a local disk, a folder renamed or replaced by a junction after the copy can no longer

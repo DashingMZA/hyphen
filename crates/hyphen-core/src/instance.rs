@@ -21,6 +21,11 @@ use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 /// Name of the lock file in the data folder.
 pub const INSTANCE_LOCK_FILE: &str = "instance.lock";
 
+/// How long every start waits for the lock ([`InstanceLock::acquire_waiting`]): an
+/// antivirus or an indexer may hold the file for a moment, which must not read as
+/// « already running ».
+pub const START_LOCK_WAIT: Duration = Duration::from_secs(1);
+
 /// Delay between two tries of [`InstanceLock::acquire_waiting`].
 const RETRY_EVERY: Duration = Duration::from_millis(100);
 

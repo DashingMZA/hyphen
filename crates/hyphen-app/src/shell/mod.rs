@@ -1,4 +1,4 @@
-//! The Tauri shell: process start-up (logs, single instance), the tray icon and the
+//! The Tauri shell: process start-up (single instance, then logs), the tray icon and the
 //! on-demand settings window. No WebView exists until a page is opened.
 
 pub mod commands;
@@ -18,7 +18,7 @@ use std::time::Duration;
 use hyphen_core::clipboard::windows::WindowsClipboard;
 use hyphen_core::clipboard::Clipboard;
 use hyphen_core::config::Config;
-use hyphen_core::instance::InstanceLock;
+use hyphen_core::instance::{InstanceLock, START_LOCK_WAIT};
 use hyphen_core::node::{NodeError, NodeEvent};
 use hyphen_core::store::{default_data_dir, DpapiProtector};
 use hyphen_core::transport::TransportError;
@@ -102,24 +102,25 @@ impl Args {
     }
 }
 
-/// Daily files `<dir>\hyphen-app.log.<date>`. The appender deletes the oldest beyond 7
-/// at start and at each rotation, best-effort: a file it cannot delete stays and
-/// logging goes on.
-fn log_appender(dir: &Path) -> io::Result<RollingFileAppender> {
+/// Daily files `<dir>\hyphen-app.log.<date>`. With `Some(n)` the appender deletes the
+/// oldest beyond `n` at start and at each rotation, best-effort: a file it cannot
+/// delete stays and logging goes on. With `None` it deletes nothing.
+fn log_appender(dir: &Path, max_files: Option<usize>) -> io::Result<RollingFileAppender> {
     std::fs::create_dir_all(dir)?;
-    RollingFileAppender::builder()
+    let mut builder = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
-        .filename_prefix(LOG_FILE_NAME)
-        .max_log_files(LOG_FILES_KEPT)
-        .build(dir)
-        .map_err(io::Error::other)
+        .filename_prefix(LOG_FILE_NAME);
+    if let Some(n) = max_files {
+        builder = builder.max_log_files(n);
+    }
+    builder.build(dir).map_err(io::Error::other)
 }
 
 /// INFO logs to `<data_dir>\journaux\hyphen-app.log.<date>` (metadata only).
-fn init_logs(data_dir: &Path) -> io::Result<()> {
+fn init_logs(data_dir: &Path, max_files: Option<usize>) -> io::Result<()> {
     // A blocking writer: the event loop may end the process without unwinding, so a
     // background writer's buffer could be lost.
-    let appender = log_appender(&data_dir.join("journaux"))?;
+    let appender = log_appender(&data_dir.join("journaux"), max_files)?;
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
@@ -169,7 +170,7 @@ fn start_failed_node(message: &str) -> String {
 
 /// Start-up failure text: a bind failure with `AddrInUse` or `PermissionDenied`
 /// names the port.
-pub fn start_failure_text(e: &NodeError, port: u16) -> String {
+pub fn start_failure_text(e: &NodeError, port: u16, data_dir: &Path) -> String {
     match e {
         NodeError::Transport(TransportError::Bind(bind))
             if matches!(
@@ -177,20 +178,28 @@ pub fn start_failure_text(e: &NodeError, port: u16) -> String {
                 io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
             ) =>
         {
-            port_in_use(port)
+            port_in_use(port, data_dir)
         }
         e => describe_error(e),
     }
 }
 
 /// `port` is taken. The instance lock is per user, so another Windows user's Hyphen
-/// is only met here.
-pub fn port_in_use(port: u16) -> String {
+/// is only met here. Names the `config.toml` of `data_dir`, which a first start may
+/// not have written yet.
+pub fn port_in_use(port: u16, data_dir: &Path) -> String {
+    let config = std::path::absolute(data_dir)
+        .unwrap_or_else(|_| data_dir.to_path_buf())
+        .join("config.toml");
+    // The example is never the taken port.
+    let other: u16 = if port == 47_601 { 47_602 } else { 47_601 };
     format!(
         "Le port UDP {port} est déjà utilisé sur cette machine, peut-être par Hyphen ouvert \
          par un autre utilisateur Windows, ou par une autre application. Fermez l'autre \
-         instance, ou choisissez un autre port en modifiant `port` dans \
-         %LOCALAPPDATA%\\HyphenData\\config.toml, puis relancez Hyphen."
+         instance, ou choisissez un autre port : ajoutez ou modifiez la ligne \
+         « port = {other} » dans {} (créez le fichier s'il n'existe pas), puis relancez \
+         Hyphen.",
+        config.display()
     )
 }
 
@@ -279,37 +288,70 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
     }
 }
 
+/// Why this process must not start.
+#[derive(Debug)]
+enum Refused {
+    /// Another instance holds the lock.
+    AlreadyRunning,
+    /// The lock itself failed.
+    Lock(io::Error),
+}
+
+/// Takes the instance lock, then opens the logs: only the holder writes there and
+/// prunes old files, so a refused second launch leaves them as they were. A lock
+/// that fails is still logged, with nothing deleted. Every start waits a moment for
+/// the lock (longer after a restart). Blocks the calling thread.
+/// `open_logs(data_dir, max_files)` is [`init_logs`] (a closure in tests: the
+/// global subscriber is set once).
+fn lock_then_open_logs(
+    data_dir: &Path,
+    apres_redemarrage: bool,
+    open_logs: impl FnOnce(&Path, Option<usize>),
+) -> Result<InstanceLock, Refused> {
+    let wait = if apres_redemarrage {
+        RESTART_LOCK_WAIT
+    } else {
+        START_LOCK_WAIT
+    };
+    match InstanceLock::acquire_waiting(data_dir, wait) {
+        Ok(Some(lock)) => {
+            open_logs(data_dir, Some(LOG_FILES_KEPT));
+            Ok(lock)
+        }
+        Ok(None) => Err(Refused::AlreadyRunning),
+        Err(e) => {
+            open_logs(data_dir, None);
+            Err(Refused::Lock(e))
+        }
+    }
+}
+
 pub fn run(args: Args) -> ExitCode {
     let data_dir = match args.data_dir.clone().map_or_else(default_data_dir, Ok) {
         Ok(d) => d,
         Err(e) => return fail(&format!("dossier des données introuvable ({e}).")),
     };
-    if let Err(e) = init_logs(&data_dir) {
-        // Still usable without logs.
-        eprintln!("journaux indisponibles : {e}");
-    }
+    // Blocking (sleeps between tries): taken here, before any async runtime.
+    let claimed = lock_then_open_logs(&data_dir, args.apres_redemarrage, |dir, max_files| {
+        if let Err(e) = init_logs(dir, max_files) {
+            // Still usable without logs.
+            eprintln!("journaux indisponibles : {e}");
+        }
+    });
+    let _instance = match claimed {
+        Ok(lock) => lock,
+        Err(Refused::AlreadyRunning) => {
+            message_box(ALREADY_RUNNING, false);
+            return ExitCode::SUCCESS;
+        }
+        Err(Refused::Lock(e)) => return fail(&format!("verrou d'instance indisponible ({e}).")),
+    };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         demarrage = args.demarrage,
         apres_redemarrage = args.apres_redemarrage,
         "hyphen-app starting"
     );
-
-    // Blocking (sleeps between tries): taken here, before any async runtime.
-    let lock = if args.apres_redemarrage {
-        InstanceLock::acquire_waiting(&data_dir, RESTART_LOCK_WAIT)
-    } else {
-        InstanceLock::acquire(&data_dir)
-    };
-    let _instance = match lock {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            tracing::info!("another instance is running");
-            message_box(ALREADY_RUNNING, false);
-            return ExitCode::SUCCESS;
-        }
-        Err(e) => return fail(&format!("verrou d'instance indisponible ({e}).")),
-    };
 
     let open_join = !args.demarrage;
     let owns_autostart = OwnsAutostart(args.data_dir.is_none());
@@ -378,7 +420,8 @@ fn setup(
         // The window wording hides details: the cause goes to the logs.
         tracing::error!(error = %e, "node start failed");
         // Without `port_override`, the port bound is the one in `config.toml`.
-        start_failed_node(&start_failure_text(&e, Config::load(&data_dir).port))
+        let port = Config::load(&data_dir).port;
+        start_failed_node(&start_failure_text(&e, port, &data_dir))
     })?;
     app.manage(core.clone());
     let autostart = tauri::async_runtime::block_on(core.node().config()).autostart;
@@ -404,6 +447,7 @@ fn setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyphen_core::instance::INSTANCE_LOCK_FILE;
 
     fn parse(args: &[&str]) -> Args {
         Args::parse(args.iter().map(OsString::from))
@@ -458,7 +502,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         old_logs(dir.path(), 9);
         std::fs::write(dir.path().join("autre.txt"), "x").unwrap();
-        let _appender = log_appender(dir.path()).unwrap();
+        let _appender = log_appender(dir.path(), Some(LOG_FILES_KEPT)).unwrap();
         let left = names(dir.path());
         // Today's file + the 6 newest old ones; other files untouched.
         assert_eq!(left.len(), 8, "{left:?}");
@@ -486,7 +530,7 @@ mod tests {
             .share_mode(1) // FILE_SHARE_READ
             .open(&locked)
             .unwrap();
-        let appender = log_appender(dir.path()).unwrap();
+        let appender = log_appender(dir.path(), Some(LOG_FILES_KEPT)).unwrap();
         assert!(locked.exists());
         let mut w = appender.make_writer();
         w.write_all(b"ligne\n").unwrap();
@@ -521,28 +565,120 @@ mod tests {
 
     #[test]
     fn port_conflict_text_names_the_port() {
-        let text = start_failure_text(&bind_failure(io::ErrorKind::AddrInUse), 47600);
-        assert!(text.contains("47600"), "{text}");
-        assert!(text.contains("config.toml"), "{text}");
-        assert_eq!(text, port_in_use(47600));
+        let data = Path::new(r"D:\essai\donnees");
+        let failure_text = |e: &NodeError| start_failure_text(e, 47600, data);
+        let text = failure_text(&bind_failure(io::ErrorKind::AddrInUse));
+        assert_eq!(text, port_in_use(47600, data));
+        // The file of the data folder in use (`--data-dir`), which may not exist yet.
         assert_eq!(
             text,
             "Le port UDP 47600 est déjà utilisé sur cette machine, peut-être par Hyphen \
              ouvert par un autre utilisateur Windows, ou par une autre application. Fermez \
-             l'autre instance, ou choisissez un autre port en modifiant `port` dans \
-             %LOCALAPPDATA%\\HyphenData\\config.toml, puis relancez Hyphen."
+             l'autre instance, ou choisissez un autre port : ajoutez ou modifiez la ligne \
+             « port = 47601 » dans D:\\essai\\donnees\\config.toml (créez le fichier s'il \
+             n'existe pas), puis relancez Hyphen."
         );
         // Held exclusively by another account's socket: Windows answers "access
         // denied" instead.
         assert_eq!(
-            start_failure_text(&bind_failure(io::ErrorKind::PermissionDenied), 47600),
+            failure_text(&bind_failure(io::ErrorKind::PermissionDenied)),
             text
         );
         for other in [
             bind_failure(io::ErrorKind::AddrNotAvailable),
             NodeError::Io(io::ErrorKind::AddrInUse.into()),
         ] {
-            assert_eq!(start_failure_text(&other, 47600), describe_error(&other));
+            assert_eq!(failure_text(&other), describe_error(&other));
         }
+    }
+
+    /// The suggested line never names the taken port, and a relative `--data-dir`
+    /// is shown as a full path.
+    #[test]
+    fn port_conflict_text_suggests_another_port_and_a_full_path() {
+        let text = port_in_use(47601, Path::new("essai"));
+        assert!(text.contains("« port = 47602 »"), "{text}");
+        let full = std::env::current_dir()
+            .unwrap()
+            .join("essai")
+            .join("config.toml");
+        assert!(text.contains(&full.display().to_string()), "{text}");
+    }
+
+    /// What the application does with the logs, without the global subscriber:
+    /// opens the real appender and records `max_files`.
+    fn claim(data: &Path, opened: &mut Vec<Option<usize>>) -> Result<InstanceLock, Refused> {
+        lock_then_open_logs(data, false, |dir, max_files| {
+            opened.push(max_files);
+            drop(log_appender(&dir.join("journaux"), max_files).unwrap());
+        })
+    }
+
+    /// A data folder with nine old log files; their names.
+    fn data_with_old_logs() -> (tempfile::TempDir, Vec<String>) {
+        let data = tempfile::tempdir().unwrap();
+        let logs = data.path().join("journaux");
+        std::fs::create_dir(&logs).unwrap();
+        old_logs(&logs, 9);
+        let before = names(&logs);
+        (data, before)
+    }
+
+    #[test]
+    fn a_refused_launch_writes_and_prunes_nothing() {
+        let (data, before) = data_with_old_logs();
+        let _running = InstanceLock::acquire(data.path()).unwrap().expect("first");
+        let mut opened = Vec::new();
+        assert!(matches!(
+            claim(data.path(), &mut opened),
+            Err(Refused::AlreadyRunning)
+        ));
+        assert!(opened.is_empty(), "{opened:?}");
+        assert_eq!(names(&data.path().join("journaux")), before);
+    }
+
+    #[test]
+    fn a_lock_failure_is_logged_without_pruning() {
+        let (data, before) = data_with_old_logs();
+        // A folder where the lock file goes: the lock cannot be opened.
+        std::fs::create_dir(data.path().join(INSTANCE_LOCK_FILE)).unwrap();
+        let mut opened = Vec::new();
+        assert!(matches!(
+            claim(data.path(), &mut opened),
+            Err(Refused::Lock(_))
+        ));
+        assert_eq!(opened, [None]);
+        let after = names(&data.path().join("journaux"));
+        // Today's file is added, every old one stays.
+        assert_eq!(after.len(), before.len() + 1, "{after:?}");
+        assert!(before.iter().all(|n| after.contains(n)), "{after:?}");
+    }
+
+    #[test]
+    fn the_holder_opens_the_logs_after_the_lock_and_prunes() {
+        let (data, _) = data_with_old_logs();
+        let mut held_at_open = false;
+        let lock = lock_then_open_logs(data.path(), false, |dir, max_files| {
+            held_at_open = InstanceLock::acquire(dir).unwrap().is_none();
+            drop(log_appender(&dir.join("journaux"), max_files).unwrap());
+        });
+        assert!(lock.is_ok());
+        assert!(held_at_open, "the logs were opened without the lock");
+        assert_eq!(names(&data.path().join("journaux")).len(), LOG_FILES_KEPT);
+    }
+
+    /// An antivirus or an indexer may hold the file for a moment: no false
+    /// « déjà lancé », on an ordinary start too.
+    #[test]
+    fn a_briefly_held_lock_file_is_waited_for() {
+        let data = tempfile::tempdir().unwrap();
+        let held = InstanceLock::acquire(data.path()).unwrap().expect("first");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(held);
+        });
+        let claimed = claim(data.path(), &mut Vec::new());
+        release.join().unwrap();
+        assert!(claimed.is_ok(), "{claimed:?}");
     }
 }

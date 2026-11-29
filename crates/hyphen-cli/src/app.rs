@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use hyphen_core::clipboard::Clipboard;
 use hyphen_core::config::Config;
 use hyphen_core::discovery::DiscoveredPeer;
 use hyphen_core::identity::DeviceId;
-use hyphen_core::instance::InstanceLock;
+use hyphen_core::instance::{InstanceLock, START_LOCK_WAIT};
 use hyphen_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use hyphen_core::store::{default_data_dir, DpapiProtector};
 use hyphen_core::transport::TransportError;
@@ -74,6 +74,24 @@ pub fn run() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
+    let data_dir = match args.data_dir.clone().map_or_else(default_data_dir, Ok) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Impossible de trouver le dossier des données : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // One node per data folder, `--data-dir` or not (the default one is shared
+    // with the tray application). Waiting for it blocks: taken before the async
+    // runtime, held until the end of this function.
+    let _instance = match claim_data_folder(&data_dir) {
+        Ok(lock) => lock,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -84,34 +102,26 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = runtime.block_on(main_async(args));
+    let code = runtime.block_on(main_async(args, data_dir));
     // A pending stdin read sits on a blocking thread that cannot be cancelled:
     // do not wait for it.
     runtime.shutdown_background();
     code
 }
 
-async fn main_async(args: Args) -> ExitCode {
-    let data_dir = match args.data_dir.map_or_else(default_data_dir, Ok) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("Impossible de trouver le dossier des données : {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // One node per data folder, `--data-dir` or not (the default one is shared
-    // with the tray application). Held until the end of this function.
-    let _instance = match InstanceLock::acquire(&data_dir) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            eprintln!("{ALREADY_RUNNING}");
-            return ExitCode::FAILURE;
-        }
-        Err(e) => {
-            eprintln!("Démarrage impossible : verrou d'instance indisponible ({e}).");
-            return ExitCode::FAILURE;
-        }
-    };
+/// The instance lock of `data_dir`, waited for [`START_LOCK_WAIT`]. `Err`: the
+/// message to print. Blocks the calling thread: never on an async worker.
+fn claim_data_folder(data_dir: &Path) -> Result<InstanceLock, String> {
+    match InstanceLock::acquire_waiting(data_dir, START_LOCK_WAIT) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err(ALREADY_RUNNING.to_string()),
+        Err(e) => Err(format!(
+            "Démarrage impossible : verrou d'instance indisponible ({e})."
+        )),
+    }
+}
+
+async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
     let config = Config::load(&data_dir);
     if config.invalid_on_disk {
         println!("{INVALID_CONFIG}");
@@ -460,6 +470,63 @@ mod tests {
         }
         let other = failure(std::io::ErrorKind::AddrNotAvailable);
         assert_eq!(start_failure_text(&other, 5000), describe_error(&other));
+    }
+
+    /// A data folder removed when dropped (this crate has no `tempfile`).
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> TestDir {
+            let dir =
+                std::env::temp_dir().join(format!("hyphen-cli-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TestDir(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An antivirus or an indexer may hold the file for a moment: no false
+    /// « déjà lancé ».
+    #[test]
+    fn a_briefly_held_lock_file_is_waited_for() {
+        let dir = TestDir::new("bref");
+        let held = InstanceLock::acquire(&dir.0).unwrap().expect("first");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(held);
+        });
+        let claimed = claim_data_folder(&dir.0);
+        release.join().unwrap();
+        assert!(claimed.is_ok(), "{claimed:?}");
+    }
+
+    #[test]
+    fn a_held_lock_is_refused_after_the_wait() {
+        let dir = TestDir::new("tenu");
+        let _running = InstanceLock::acquire(&dir.0).unwrap().expect("first");
+        let start = std::time::Instant::now();
+        assert_eq!(
+            claim_data_folder(&dir.0).unwrap_err(),
+            crate::display::ALREADY_RUNNING
+        );
+        assert!(start.elapsed() >= START_LOCK_WAIT, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_lock_failure_is_not_reported_as_another_instance() {
+        let dir = TestDir::new("erreur");
+        std::fs::create_dir(dir.0.join(hyphen_core::instance::INSTANCE_LOCK_FILE)).unwrap();
+        let message = claim_data_folder(&dir.0).unwrap_err();
+        assert!(
+            message.starts_with("Démarrage impossible : verrou d'instance indisponible ("),
+            "{message}"
+        );
     }
 
     #[test]
