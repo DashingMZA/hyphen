@@ -39,12 +39,23 @@ Two workflows are provided in `.github/workflows/`:
   GitHub Release that contains the installer, its `.sig` and `latest.json`. The Release is
   created as a draft and published last, so that `latest.json` only changes once
   all the files are in place. A tag with a hyphen (`v0.2.0-beta`) produces a pre-release,
-  which installed applications ignore.
+  which installed applications ignore. The Release notes are the `## [<version>]` section
+  of `CHANGELOG.md` (followed by GitHub's generated list of pull requests); the workflow
+  stops before building if that section is missing or empty. It also publishes a
+  **build provenance attestation** of the installer (Sigstore), which anyone can check with
+  `gh attestation verify` ([`installation.md`](installation.md) §1).
+
+Third-party actions are pinned by commit SHA in both workflows, because the release job holds
+the updater signing key; Dependabot proposes the updates (`.github/dependabot.yml`). Review
+those pull requests like code: a changed SHA runs new code with access to that key.
 
 Releasing a version:
 
 ```powershell
-# 1. Bump the version in crates/hyphen-app/Cargo.toml, commit, push to main
+# 1. Bump the version in crates/hyphen-app/Cargo.toml
+# 2. In CHANGELOG.md, rename "## [Unreleased]" to "## [0.2.0] - <date>", add a new empty
+#    "## [Unreleased]" above it and update the comparison links at the end of the file
+# 3. Commit, merge to main, then:
 git tag v0.2.0
 git push origin v0.2.0
 ```

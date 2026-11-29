@@ -9,6 +9,8 @@
 #                              releases there (contents: write)
 # Only the newest version line is released: each published release becomes "latest",
 # which is what installed apps follow.
+# The release notes are the CHANGELOG.md section of the version ("## [x.y.z]").
+# Third-party actions are pinned by commit SHA: this job holds the updater signing key.
 name: Release
 
 on:
@@ -17,6 +19,10 @@ on:
 
 permissions:
   contents: write
+  # Build provenance attestation of the installer (Sigstore OIDC token, attestation store).
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -29,13 +35,16 @@ jobs:
     env:
       RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: false
 
@@ -59,6 +68,22 @@ jobs:
           $v = ($meta.packages | Where-Object name -eq 'hyphen-app').version
           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match hyphen-app version $v" }
           "VERSION=$v" >> $env:GITHUB_ENV
+          # Release notes: the "## [<version>]" section of CHANGELOG.md, up to the next
+          # section or the link definitions at the end of the file.
+          $lines = @(Get-Content -Encoding utf8 CHANGELOG.md)
+          $head = "## [$v]"
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].StartsWith($head)) { $start = $i; break } }
+          if ($start -lt 0) { throw "CHANGELOG.md has no section '$head': add it before tagging (docs/releasing.md §0)." }
+          $body = for ($j = $start + 1; $j -lt $lines.Count; $j++) {
+            if ($lines[$j] -match '^## \[' -or $lines[$j] -match '^\[[^\]]+\]: ') { break }
+            $lines[$j]
+          }
+          $notes = (@($body) -join "`n").Trim()
+          if (-not $notes) { throw "CHANGELOG.md section '$head' is empty." }
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8
+          "NOTES_FILE=$notesFile" >> $env:GITHUB_ENV
 
       - name: Locate NSIS
         shell: pwsh
@@ -121,6 +146,14 @@ jobs:
           $latest | ConvertTo-Json -Depth 5 | Set-Content -Path dist/latest.json
           Get-ChildItem dist | Select-Object Name, Length
 
+      # Anyone can check that a downloaded installer was built by this workflow from the
+      # tagged commit: gh attestation verify <installer> --repo <this repository>
+      # (docs/installation.md §1). Before publishing, so a failure publishes nothing.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/Hyphen_*_x64-setup.exe
+
       # Draft first, published last: /releases/latest/download/latest.json only moves
       # once every asset is in place. Pre-release tags (v1.2.0-beta) are not "latest".
       # A re-run after a failure reuses the existing release: installer and .sig are
@@ -140,9 +173,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "gh release upload (latest.json) failed" }
           } else {
             $ghArgs = @('release', 'create', $tag, "dist/$name", "dist/$name.sig", 'dist/latest.json',
-                        '--repo', $env:RELEASE_REPO, '--title', "Hyphen $env:VERSION", '--draft')
+                        '--repo', $env:RELEASE_REPO, '--title', "Hyphen $env:VERSION", '--draft',
+                        '--notes-file', $env:NOTES_FILE)
+            # Same repository: the CHANGELOG section, followed by GitHub's generated list
+            # of pull requests and the full-changelog link.
             if ($env:RELEASE_REPO -eq $env:GITHUB_REPOSITORY) { $ghArgs += @('--verify-tag', '--generate-notes') }
-            else { $ghArgs += @('--notes', "Hyphen $env:VERSION") }
             if ($tag.Contains('-')) { $ghArgs += '--prerelease' }
             gh @ghArgs
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

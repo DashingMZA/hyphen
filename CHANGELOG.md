@@ -11,6 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Open-source release: dual MIT OR Apache-2.0 license, contributing guide, security policy, code
   of conduct, issue and pull request templates.
+- Release installers carry a build provenance attestation (`gh attestation verify`, see
+  `docs/installation.md`); release notes come from this changelog.
 
 ### Changed
 

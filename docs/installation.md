@@ -11,6 +11,18 @@ Run `Hyphen_<version>_x64-setup.exe` from the session of the user who will use i
 - WebView2 is already present on Windows 11. If it were missing, the installer downloads and runs Microsoft's official installer, silently.
 - A "Hyphen" entry is added to the Start menu.
 
+**Checking a downloaded installer (optional).** Each installer published on the
+[Releases page](https://github.com/jchable/hyphen/releases) carries a build provenance
+attestation: it proves the file was built by this repository's release workflow, from the
+tagged commit. With the [GitHub CLI](https://cli.github.com/):
+
+```powershell
+gh attestation verify .\Hyphen_<version>_x64-setup.exe --repo jchable/hyphen
+```
+
+The command must end with a successful verification; any other result means the file did not
+come from that workflow: do not run it. (Releases made before 0.1.1 have no attestation.)
+
 To build the installer yourself (development machine):
 
 ```powershell
