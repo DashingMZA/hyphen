@@ -2114,6 +2114,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hmac 0.13.0",
+ "hyphen-core",
  "hyphen-proto",
  "junction",
  "mdns-sd",

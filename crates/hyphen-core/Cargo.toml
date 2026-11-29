@@ -32,6 +32,9 @@ x509-parser = "0.18.1"
 zeroize = { workspace = true }
 
 [dev-dependencies]
+# The crate itself, so that every test target gets the in-memory clipboard and the
+# test hooks: without `test-util`, node_e2e and idle_cpu compile to nothing and pass.
+hyphen-core = { path = ".", features = ["test-util"] }
 junction = "2.1.0"
 proptest = { workspace = true }
 tempfile = "3.27.0"
