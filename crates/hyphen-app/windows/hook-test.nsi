@@ -1,7 +1,8 @@
 ; Manual/dev check of hooks.nsh quoting: compiles the real strings and runs the
 ; firewall check (never the elevated add). Usage (from crates\hyphen-app\windows):
 ;   makensis /DOUT=<dir> hook-test.nsi ; then run <dir>\hook-test.exe /S /D=<install dir>
-; It writes <dir>\hook-test.txt: the expanded check command, its exit code, the add arguments.
+; It writes <dir>\hook-test.txt: the expanded check command, its exit code (a bit
+; field, see hooks.nsh: 0 when no rule names the program), the add arguments.
 Unicode true
 !include LogicLib.nsh
 !include "hooks.nsh"

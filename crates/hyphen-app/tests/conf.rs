@@ -2,6 +2,7 @@
 //! permissions limited to the one window.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{json, Value};
 
@@ -104,7 +105,7 @@ fn uninstaller_removes_the_run_value() {
 }
 
 #[test]
-fn installer_adds_a_narrow_firewall_rule_once() {
+fn installer_adds_the_narrow_rule_and_warns_about_broader_ones() {
     let hooks = conf()["bundle"]["windows"]["nsis"]["installerHooks"]
         .as_str()
         .expect("installerHooks is wired")
@@ -152,26 +153,56 @@ fn installer_adds_a_narrow_firewall_rule_once() {
         .expect("post-install hook");
     let body = &text[start..];
     let body = &body[..body.find("!macroend").expect("macro end")];
-    // Never prompts in silent (managed) installs, and only when no rule names this program.
+    // Never prompts in silent (managed) installs. The check's exit code is two bits:
+    // 1 = the narrow rule exists, 2 = a broader one exists.
     assert!(body.contains("${IfNot} ${Silent}"), "{body}");
     assert!(
         body.contains("nsExec::ExecToStack `${HYPHEN_FW_CHECK}`"),
         "{body}"
     );
-    assert!(body.contains("${If} $0 != 0"), "{body}");
+    let at = |part: &str| -> usize {
+        body.find(part)
+            .unwrap_or_else(|| panic!("missing {part}: {body}"))
+    };
+    at("IntOp $2 $0 & 1");
+    at("IntOp $3 $0 & 2");
+    // The narrow rule is added whenever it is missing, broader rules or not.
+    let missing = at("${If} $2 == 0");
+    let elevated = at(r#"ExecShellWait "runas" "$SYSDIR\netsh.exe" `${HYPHEN_FW_ADD_ARGS}`"#);
+    // Broader rules are reported, never changed or deleted.
+    let broad = at("${If} $3 != 0");
+    let dialog = at(r#"MessageBox MB_OK|MB_ICONEXCLAMATION "${HYPHEN_FW_BROAD_WARNING}""#);
     assert!(
-        body.contains(r#"ExecShellWait "runas" "$SYSDIR\netsh.exe" `${HYPHEN_FW_ADD_ARGS}`"#),
+        missing < elevated && elevated < broad && broad < dialog,
         "{body}"
+    );
+    assert!(
+        !text.contains("Remove-NetFirewallRule") && !text.contains("delete rule"),
+        "{text}"
+    );
+
+    let warning = define("HYPHEN_FW_BROAD_WARNING");
+    assert!(warning.contains("profil Public"), "{warning}");
+    assert!(warning.contains("Broad firewall rules"), "{warning}");
+    // The section the dialog names exists.
+    let guide = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/installation.md"),
+    )
+    .expect("installation guide");
+    assert!(
+        guide
+            .lines()
+            .any(|l| l.starts_with('#') && l.ends_with(" Broad firewall rules")),
+        "no 'Broad firewall rules' heading"
     );
 }
 
 /// Compiles windows/hook-test.nsi with NSIS (the system copy in CI, else the one
-/// `cargo tauri build` downloads) and runs it: the expanded strings must be exactly the intended commands, and the
-/// check must report "absent" (1) for a program path no rule names.
+/// `cargo tauri build` downloads), runs it for `instdir` and returns its report.
 /// `HYPHEN_MAKENSIS` (set in CI) names the makensis to use and makes it mandatory;
-/// without it the test uses the tauri-downloaded NSIS, and is skipped if absent.
-#[test]
-fn firewall_hook_strings_compile_and_run() {
+/// without it the tauri-downloaded NSIS is used, and the result is `None` (the
+/// caller skips) if it is absent.
+fn compiled_hook_report(instdir: &str) -> Option<String> {
     let makensis = if let Some(forced) = std::env::var_os("HYPHEN_MAKENSIS") {
         let path = std::path::PathBuf::from(forced);
         assert!(
@@ -181,20 +212,24 @@ fn firewall_hook_strings_compile_and_run() {
         );
         path
     } else {
-        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-            return;
-        };
+        let local = std::env::var_os("LOCALAPPDATA")?;
         let path = Path::new(&local)
             .join("tauri")
             .join("NSIS")
             .join("makensis.exe");
         if !path.exists() {
             eprintln!("skipped: {} not found", path.display());
-            return;
+            return None;
         }
         path
     };
-    let out = std::env::temp_dir().join(format!("hyphen-hook-test-{}", std::process::id()));
+    // One folder per call: the tests of this file run in parallel.
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let out = std::env::temp_dir().join(format!(
+        "hyphen-hook-test-{}-{}",
+        std::process::id(),
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&out).unwrap();
     let windows = Path::new(env!("CARGO_MANIFEST_DIR")).join("windows");
     let status = std::process::Command::new(&makensis)
@@ -205,7 +240,6 @@ fn firewall_hook_strings_compile_and_run() {
         .status()
         .unwrap();
     assert!(status.success(), "makensis failed");
-    let instdir = r"C:\hyphen-no-such-dir\Hyphen";
     // NSIS reads /D= last and unquoted, even with spaces: pass it raw.
     use std::os::windows::process::CommandExt;
     let status = std::process::Command::new(out.join("hook-test.exe"))
@@ -216,19 +250,145 @@ fn firewall_hook_strings_compile_and_run() {
     assert!(status.success());
     let report = std::fs::read_to_string(out.join("hook-test.txt")).unwrap();
     let _ = std::fs::remove_dir_all(&out);
+    Some(report)
+}
+
+/// The expanded check command: the `CHECK=` line of the report.
+fn expanded_check(report: &str) -> &str {
+    report
+        .lines()
+        .find_map(|l| l.strip_prefix("CHECK="))
+        .expect("CHECK= line")
+}
+
+const NO_SUCH_INSTDIR: &str = r"C:\hyphen-no-such-dir\Hyphen";
+
+/// The expanded strings must be exactly the intended commands, and the real
+/// (read-only) check must report "no rule" (0) for a program path no rule names.
+#[test]
+fn firewall_hook_strings_compile_and_run() {
+    let instdir = NO_SUCH_INSTDIR;
+    let Some(report) = compiled_hook_report(instdir) else {
+        return;
+    };
     let program = format!(r"{instdir}\hyphen-app.exe");
     assert!(
         report.contains(&format!("-Program '{program}' -ErrorAction")),
         "{report}"
     );
-    assert!(report.contains("$_.Direction -eq 'Inbound'"), "{report}");
-    assert!(report.contains("EXIT=1\r\n"), "{report}");
+    assert!(report.contains("$r.Direction -eq 'Inbound'"), "{report}");
+    assert!(report.contains("EXIT=0\r\n"), "{report}");
     assert!(
         report.contains(&format!(
             r#"ADD=advfirewall firewall add rule name="Hyphen" dir=in action=allow protocol=UDP program="{program}" profile=private,domain remoteip=localsubnet"#
         )),
         "{report}"
     );
+}
+
+/// Runs the script of the compiled check against fake rules: PowerShell functions
+/// take precedence over cmdlets, so the real firewall is never read here.
+#[test]
+fn firewall_check_classifies_rules() {
+    const MOCKS: &str = concat!(
+        "function Get-NetFirewallApplicationFilter { param($Program, $ErrorAction) $global:rules }; ",
+        "function Get-NetFirewallRule { process { $_ } }; ",
+        "function Get-NetFirewallAddressFilter { process { [pscustomobject]@{ RemoteAddress = $_.Remote } } }; ",
+        "function Get-NetFirewallPortFilter { process { [pscustomobject]@{ Protocol = $_.Proto } } }; ",
+    );
+    fn rule(
+        direction: &str,
+        action: &str,
+        enabled: &str,
+        profile: &str,
+        remote: &str,
+        protocol: &str,
+    ) -> String {
+        format!(
+            "[pscustomobject]@{{Direction='{direction}';Action='{action}';Enabled='{enabled}';\
+             Profile='{profile}';Remote=@('{remote}');Proto='{protocol}'}}"
+        )
+    }
+    let inbound = |profile: &str, remote: &str, protocol: &str| {
+        rule("Inbound", "Allow", "True", profile, remote, protocol)
+    };
+    let narrow = || inbound("Domain, Private", "LocalSubnet", "UDP");
+    let ignored = |direction: &str, action: &str, enabled: &str| {
+        vec![rule(direction, action, enabled, "Public", "Any", "Any")]
+    };
+
+    let Some(report) = compiled_hook_report(NO_SUCH_INSTDIR) else {
+        return;
+    };
+    let script = expanded_check(&report)
+        .split_once("-Command \"")
+        .and_then(|(_, rest)| rest.strip_suffix('"'))
+        .expect("-Command \"<script>\"");
+
+    let cases: [(&str, Vec<String>, i32); 10] = [
+        ("no rule", vec![], 0),
+        ("the narrow rule", vec![narrow()], 1),
+        (
+            "Windows' own prompt rule",
+            vec![inbound("Public", "Any", "UDP")],
+            2,
+        ),
+        (
+            "narrow and any profile",
+            vec![narrow(), inbound("Any", "LocalSubnet", "TCP")],
+            3,
+        ),
+        ("any address", vec![inbound("Private", "Any", "UDP")], 2),
+        (
+            "any protocol",
+            vec![inbound("Private", "LocalSubnet", "Any")],
+            2,
+        ),
+        (
+            "TCP only is not the narrow rule",
+            vec![inbound("Private", "LocalSubnet", "TCP")],
+            0,
+        ),
+        ("disabled", ignored("Inbound", "Allow", "False"), 0),
+        ("block", ignored("Inbound", "Block", "True"), 0),
+        ("outbound", ignored("Outbound", "Allow", "True"), 0),
+    ];
+    let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+    let powershell =
+        Path::new(&system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    for (name, rules, expected) in cases {
+        let command = format!("{MOCKS}$global:rules = @({}); {script}", rules.join(", "));
+        let out = std::process::Command::new(&powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{name}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// NSIS cuts strings at 1024 characters: the check must fit with a long install path.
+#[test]
+fn firewall_check_fits_the_nsis_string_limit() {
+    let instdir = format!(r"C:\{}", "a".repeat(197));
+    assert_eq!(instdir.len(), 200);
+    let Some(report) = compiled_hook_report(&instdir) else {
+        return;
+    };
+    let check = expanded_check(&report);
+    let length = check.chars().count();
+    assert!(length < 1024, "{length}: {check}");
+    // Whole, not cut by NSIS.
+    assert!(
+        check.contains(&format!(r"-Program '{instdir}\hyphen-app.exe'")),
+        "{check}"
+    );
+    assert!(check.ends_with("exit ($n + $b)\""), "{check}");
 }
 
 #[test]

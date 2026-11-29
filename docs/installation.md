@@ -44,7 +44,7 @@ The two folders are separate: **`Hyphen`** holds the program, **`HyphenData`** h
 
 ## 3. Firewall rule (only once per PC)
 
-**The installer takes care of it.** At the end of the installation, if it finds no inbound rule for this program, it asks once for administrator permission (UAC) and creates the rule described below. Updates do not ask again, since the rule already exists. A silent installation (`/S`, managed deployment) does not create the rule: IT deploys it through GPO or Intune. If the user declines the prompt, or has no administrator account, the manual command below still applies.
+**The installer takes care of it.** At the end of the installation, if it finds no narrow rule for this program (an enabled inbound allow rule for UDP, not on the Public or "Any" profile, with a restricted remote address), it asks for administrator permission (UAC) and creates the rule described below. Once that rule exists, updates do not ask again. If the installer finds a [broader rule](#broad-firewall-rules), it says so but leaves that rule in place. A silent installation (`/S`, managed deployment) neither checks nor creates rules: IT deploys the rule through GPO or Intune. If the user declines the prompt, or has no administrator account, the manual command below still applies.
 
 Manual command:
 Open **PowerShell as administrator from the session of the user concerned**, so that `$env:LOCALAPPDATA` points to their profile, then run:
@@ -66,6 +66,25 @@ New-NetFirewallRule -DisplayName "Hyphen" -Direction Inbound -Action Allow -Prot
 - Remove the rule (as administrator): `Remove-NetFirewallRule -DisplayName "Hyphen"`.
 
 Without this rule, Windows blocks inbound connections. It may also show a firewall prompt on first launch, which a user without rights cannot answer.
+
+### Broad firewall rules
+
+The installer warns when an enabled inbound allow rule for Hyphen applies to the **Public** profile (or to any profile), accepts **any remote address**, or covers **any protocol**. Accepting the Windows firewall prompt can create such a rule. It matters because the Public profile, or "any remote address", exposes Hyphen's port to any network, public Wi-Fi included, instead of the local subnet of a trusted network only. Windows applies allow rules together: adding the narrow rule does not restrict a broader one. The installer never changes or deletes it, and shows the warning again at each installation or update (except silent ones) as long as it is there.
+
+List the rules for the program (replace `<install path>` with the program folder, `%LOCALAPPDATA%\Hyphen` written in full, for example `C:\Users\<user>\AppData\Local\Hyphen`):
+
+```powershell
+Get-NetFirewallApplicationFilter -Program "<install path>\hyphen-app.exe" | Get-NetFirewallRule | Format-Table DisplayName, Profile, Enabled, Direction, Action
+```
+
+This table does not show the remote address or the protocol. To see them for the rules of one name:
+
+```powershell
+Get-NetFirewallRule -DisplayName "<name>" | Get-NetFirewallAddressFilter
+Get-NetFirewallRule -DisplayName "<name>" | Get-NetFirewallPortFilter
+```
+
+Remove a broad rule as administrator, either with `Remove-NetFirewallRule -DisplayName "<name>"`, or in *Windows Defender Firewall* > *Advanced settings* > *Inbound Rules*, by deleting the rule there. The command removes **every** rule with that name, in any direction and for any program. If the broad rule is also called `Hyphen`, delete only that one in the console, or run the command and then create the narrow rule again with the manual command above. A rule deployed by GPO or Intune must be changed by IT.
 
 ## 4. Private network profile
 
@@ -121,3 +140,7 @@ To erase everything:
 ## 9. `hyphen`, the diagnostic tool
 
 `hyphen.exe` (command line, see the [README](../README.md)) is **not installed**: it is a diagnostic and development tool, built with `cargo build --release -p hyphen-cli`. It uses the same data folder as the application and cannot run at the same time as it, except with another folder (`hyphen --data-dir <folder> --port <other port>`). Launched from another folder, it needs its own firewall rule (see the README).
+
+## 10. Rich formats (HTML, RTF)
+
+Hyphen passes HTML and RTF on as they were copied: it does not filter their content. They can contain links to external images or pages (loaded by the application that pastes, which reveals your address to the site concerned) and, for RTF, objects or fields that some word processors interpret. A compromised machine of the group could take advantage of this. If you often paste into applications that interpret these formats, or if you trust one member of the group less, turn on **Texte seul** ("Text only") in the settings: only plain text is then sent and accepted.
