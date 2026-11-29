@@ -91,15 +91,67 @@ pub fn error_kind(error: &Error) -> &'static str {
     }
 }
 
+/// What the shared state holds: the update waiting for the click, and whether a click
+/// is installing one (its download may last minutes: a check meanwhile must not
+/// offer the same update again).
+struct Slot<T> {
+    ready: Option<T>,
+    installing: bool,
+}
+
+impl<T> Slot<T> {
+    /// Keeps `update` for the click, unless an install is under way (`false`).
+    fn offer(&mut self, update: T) -> bool {
+        if self.installing {
+            return false;
+        }
+        self.ready = Some(update);
+        true
+    }
+
+    /// The click: takes the ready update and marks the install, in one step (a
+    /// second click finds nothing).
+    fn begin_install(&mut self) -> Option<T> {
+        let update = self.ready.take()?;
+        self.installing = true;
+        Some(update)
+    }
+
+    /// Whether a check has nothing to do: an update waits, or one is installing.
+    fn busy(&self) -> bool {
+        self.ready.is_some() || self.installing
+    }
+}
+
 /// Managed state: the update found and verified, waiting for the click. Only its
 /// descriptor is kept (version, URL, signature), never the installer bytes: the
 /// click downloads and verifies the package again before installing it.
-#[derive(Default)]
-pub struct UpdateState(Mutex<Option<Update>>);
+pub struct UpdateState(Mutex<Slot<Update>>);
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self(Mutex::new(Slot {
+            ready: None,
+            installing: false,
+        }))
+    }
+}
 
 impl UpdateState {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Update>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot<Update>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Marks the install as under way until dropped (refused, failed, or done): the
+/// checks resume.
+struct InstallGuard(AppHandle);
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.try_state::<UpdateState>() {
+            state.lock().installing = false;
+        }
     }
 }
 
@@ -107,11 +159,11 @@ impl UpdateState {
 pub fn ready_version(app: &AppHandle) -> Option<String> {
     let state = app.try_state::<UpdateState>()?;
     let ready = state.lock();
-    ready.as_ref().map(|u| u.version.clone())
+    ready.ready.as_ref().map(|u| u.version.clone())
 }
 
 fn take_ready(app: &AppHandle) -> Option<Update> {
-    app.try_state::<UpdateState>()?.lock().take()
+    app.try_state::<UpdateState>()?.lock().ready.take()
 }
 
 /// Forgets the ready update (updates turned off in the settings). `true` if there
@@ -174,7 +226,10 @@ async fn check_round(app: &AppHandle, core: &AppCore, src: &UpdateSource) {
         tracing::info!(?policy, "update check skipped");
         return;
     }
-    if ready_version(app).is_some() {
+    if app
+        .try_state::<UpdateState>()
+        .is_some_and(|state| state.lock().busy())
+    {
         return;
     }
     let found = match updater_for(app, src) {
@@ -216,8 +271,13 @@ async fn check_round(app: &AppHandle, core: &AppCore, src: &UpdateSource) {
         tracing::info!("updates turned off meanwhile: not offered");
         return;
     }
-    if let Some(state) = app.try_state::<UpdateState>() {
-        *state.lock() = Some(update);
+    // Not kept while a click is installing (this check began before it).
+    let offered = app
+        .try_state::<UpdateState>()
+        .is_some_and(|state| state.lock().offer(update));
+    if !offered {
+        tracing::info!("install under way: not offered");
+        return;
     }
     toast(app, &ready_toast(&version));
     tray::refresh(app, core).await;
@@ -236,10 +296,15 @@ fn log_refused(e: &Error, version: &str) {
 /// once more, the package is downloaded and verified again, then the node stops and
 /// the installer runs (passive; it restarts the application).
 pub async fn install(app: &AppHandle, core: &AppCore) {
-    // Taken: a second click does nothing.
-    let Some(update) = take_ready(app) else {
+    // Taken and marked under way: a second click does nothing, and no check offers
+    // the same update again until this install ends (refused, failed or done).
+    let Some(update) = app
+        .try_state::<UpdateState>()
+        .and_then(|state| state.lock().begin_install())
+    else {
         return;
     };
+    let _installing = InstallGuard(app.clone());
     // The offer is gone from the menu from now on, whatever the outcome.
     tray::refresh(app, core).await;
     // Setting and policy are read before the download and again after it (it may
@@ -288,5 +353,37 @@ pub async fn install(app: &AppHandle, core: &AppCore) {
                 tauri::async_runtime::spawn_blocking(|| message_box(INSTALL_FAILED, true)).await;
             crate::shell::restart(app, core).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slot;
+
+    fn slot() -> Slot<u8> {
+        Slot {
+            ready: None,
+            installing: false,
+        }
+    }
+
+    #[test]
+    fn a_check_has_nothing_to_do_while_an_update_waits_or_installs() {
+        let mut s = slot();
+        assert!(!s.busy());
+        assert!(s.offer(1));
+        assert!(s.busy());
+        // The click: the update leaves the slot but the install keeps the checks off.
+        assert_eq!(s.begin_install(), Some(1));
+        assert!(s.ready.is_none() && s.busy());
+        // A second click finds nothing.
+        assert_eq!(s.begin_install(), None);
+        // A check that began before the click cannot re-offer the update.
+        assert!(!s.offer(1));
+        assert!(s.ready.is_none());
+        // The install ended (refused or failed): the checks resume.
+        s.installing = false;
+        assert!(!s.busy());
+        assert!(s.offer(2));
     }
 }
