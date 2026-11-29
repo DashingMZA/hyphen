@@ -37,7 +37,8 @@ pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé sur cette machine \
 /// Shown at start-up when `config.toml` exists but cannot be read.
 pub const INVALID_CONFIG: &str = "Attention : config.toml est illisible ou mal formé. Les \
      réglages par défaut sont utilisés et le fichier ne sera pas modifié (les adresses ajoutées \
-     par `connect` ne seront pas enregistrées). Corrigez-le ou supprimez-le, hyphen arrêté.";
+     par `connect` ne seront pas enregistrées). Le partage démarre en pause : `resume` pour le \
+     reprendre. Corrigez-le ou supprimez-le, hyphen arrêté.";
 
 /// Text shown by `reset-identity` before asking for confirmation.
 pub const RESET_WARNING: &str = "\

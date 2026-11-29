@@ -410,9 +410,13 @@ impl Node {
             clipboard,
         } = opts;
         std::fs::create_dir_all(&data_dir)?;
-        if config.invalid_on_disk {
+        // An unusable `config.toml` lost its privacy settings (`disabled_peers`, text
+        // only, direct pairing): the node starts paused until the user resumes (A10).
+        let paused = config.invalid_on_disk;
+        if paused {
             tracing::warn!(
-                "config.toml is invalid: defaults in use, the file will not be modified"
+                "config.toml is invalid: defaults in use, the file will not be modified; \
+                 sharing paused"
             );
         }
         let identity =
@@ -461,7 +465,11 @@ impl Node {
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let engine = SyncEngine::new(SyncConfig::from_config(me, &config));
+        let mut engine = SyncEngine::new(SyncConfig::from_config(me, &config));
+        if paused {
+            // Nothing is served or offered yet: no effect to carry out.
+            let _ = engine.handle(SyncInput::SetPaused(true), Instant::now(), now_ms());
+        }
 
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
@@ -493,7 +501,7 @@ impl Node {
             serve_hold: tokio::sync::watch::channel(false).0,
             disabled: config.disabled_peer_ids(),
             config,
-            paused: false,
+            paused,
             direct: HashSet::new(),
             received: VecDeque::new(),
             last_placed: None,
@@ -649,7 +657,9 @@ impl NodeHandle {
         self.request(|reply| Cmd::SetPaused(paused, reply)).await;
     }
 
-    /// Whether sharing is paused (`set_paused`).
+    /// Whether sharing is paused (`set_paused`). A node started with a
+    /// `config.toml` that could not be read (`Config::invalid_on_disk`) starts
+    /// paused: its privacy settings were lost.
     pub async fn is_paused(&self) -> bool {
         self.request(Cmd::IsPaused).await.unwrap_or_default()
     }

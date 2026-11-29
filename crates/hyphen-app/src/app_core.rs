@@ -16,8 +16,8 @@ use hyphen_core::store::Protector;
 use tokio::sync::Mutex;
 
 use crate::messages::{
-    describe_error, BAD_ADDRESS, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME, RESTART_FOR_PORT,
-    UNKNOWN_HOST, UNKNOWN_MACHINE,
+    describe_error, BAD_ADDRESS, CONFIG_PAUSED, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME,
+    RESTART_FOR_PORT, UNKNOWN_HOST, UNKNOWN_MACHINE,
 };
 use crate::settings::{
     apply_form, display_name, member_views, parse_address, settings_view, spaced_code, FieldError,
@@ -140,6 +140,17 @@ impl AppCore {
         let new = !self.shared.node.is_paused().await;
         self.shared.node.set_paused(new).await;
         new
+    }
+
+    /// What to tell the user at start-up: `config.toml` was unreadable, so the node
+    /// started paused ([`CONFIG_PAUSED`]); `None` otherwise.
+    pub async fn startup_notice(&self) -> Option<&'static str> {
+        self.shared
+            .node
+            .config()
+            .await
+            .invalid_on_disk
+            .then_some(CONFIG_PAUSED)
     }
 
     pub async fn settings(&self, updates_locked: bool) -> SettingsView {

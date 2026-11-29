@@ -359,6 +359,7 @@ fn setup(
     let in_group = tauri::async_runtime::block_on(core.status()).in_group;
     // Never contacts anything in a build without an update source.
     updater::spawn(app.clone(), core.clone());
+    tauri::async_runtime::spawn(notify::startup_notice(app.clone(), core.clone()));
     tauri::async_runtime::spawn(notify::deskflow_reminder(app.clone(), core.clone()));
     tauri::async_runtime::spawn(follow_node_events(app.clone(), core));
     let page = start_page.or((open_join && !in_group).then_some(Page::Rejoindre));

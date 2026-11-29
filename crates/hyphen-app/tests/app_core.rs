@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyphen_app::app_core::{AppCore, AppOptions};
-use hyphen_app::messages::NEARBY_GONE;
+use hyphen_app::messages::{CONFIG_PAUSED, NEARBY_GONE};
 use hyphen_app::settings::{JoinTarget, SettingsForm};
 use hyphen_core::clipboard::fake::FakeClipboard;
 use hyphen_core::config::Config;
@@ -74,6 +74,21 @@ async fn sees_connected(core: &AppCore, other: &AppCore) -> bool {
         .await
         .iter()
         .any(|m| m.id == id && m.connected)
+}
+
+/// A10: an unreadable `config.toml` starts the application paused, with a notice
+/// saying why; a first run (no file) starts sharing, with no notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_config_starts_paused_with_a_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "port = \"abc\"").unwrap();
+    let (a, _ca) = start_in(dir.path()).await;
+    assert!(a.status().await.paused);
+    assert_eq!(a.startup_notice().await, Some(CONFIG_PAUSED));
+    let fresh = tempfile::tempdir().unwrap();
+    let (b, _cb) = start_in(fresh.path()).await;
+    assert!(!b.status().await.paused);
+    assert_eq!(b.startup_notice().await, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

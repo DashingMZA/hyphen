@@ -2815,3 +2815,44 @@ async fn pause_state_is_reported() {
     a.set_paused(false).await;
     assert!(!a.is_paused().await);
 }
+
+/// A10: an unreadable `config.toml` (its `disabled_peers`, text-only mode and
+/// direct-pairing requirement lost) starts the node paused; a first run (no file)
+/// does not.
+#[tokio::test]
+async fn an_unreadable_config_starts_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "text_only = \"oui\"").unwrap();
+    let loaded = Config::load(dir.path());
+    assert!(loaded.invalid_on_disk);
+    let (b, _cb) = start_at(
+        "b",
+        dir.path(),
+        localhost(),
+        Config {
+            device_name: "b".into(),
+            ..loaded
+        },
+    )
+    .await;
+    assert!(b.is_paused().await, "sharing resumed with default settings");
+    assert!(b.config().await.invalid_on_disk);
+    // Resuming is the user's explicit choice.
+    b.set_paused(false).await;
+    assert!(!b.is_paused().await);
+
+    let fresh = tempfile::tempdir().unwrap();
+    let loaded = Config::load(fresh.path());
+    assert!(!loaded.invalid_on_disk);
+    let (c, _cc) = start_at(
+        "c",
+        fresh.path(),
+        localhost(),
+        Config {
+            device_name: "c".into(),
+            ..loaded
+        },
+    )
+    .await;
+    assert!(!c.is_paused().await);
+}

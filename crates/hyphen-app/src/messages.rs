@@ -24,6 +24,10 @@ pub const UNKNOWN_MACHINE: &str = "Machine inconnue.";
 /// `config.toml` was unreadable at start and is still there: never overwritten.
 pub const CONFIG_UNREADABLE: &str =
     "Réglages non enregistrés : config.toml est illisible. Corrigez-le ou supprimez-le, puis réessayez.";
+/// `config.toml` was unreadable at start: the node starts paused (its privacy
+/// settings were lost), until the user resumes from the tray.
+pub const CONFIG_PAUSED: &str =
+    "Réglages illisibles : le partage est en pause. Corrigez ou supprimez config.toml, puis reprenez.";
 /// A save refused because the name changed while in a group.
 pub const RENAME_IN_GROUP: &str = "Quittez le groupe pour renommer cette machine.";
 /// The port changed: the shell restarts the application.

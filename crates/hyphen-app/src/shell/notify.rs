@@ -155,6 +155,19 @@ pub async fn notify(
     }
 }
 
+/// Once at start: says why sharing is paused when `config.toml` was unreadable
+/// (the tray shows the paused state and « Reprendre »). A failure is logged.
+pub async fn startup_notice(app: AppHandle, core: AppCore) {
+    let Some(body) = core.startup_notice().await else {
+        return;
+    };
+    tracing::warn!("config.toml unreadable: sharing paused at start");
+    let shown = app.notification().builder().title(TITLE).body(body).show();
+    if let Err(e) = shown {
+        tracing::warn!(error = %e, "cannot show the start-up notice");
+    }
+}
+
 /// Delay before the one-time Deskflow check: the start-up is not slowed down and the
 /// tray is up when the toast appears.
 pub const DESKFLOW_REMINDER_DELAY: Duration = Duration::from_secs(30);
