@@ -2115,6 +2115,63 @@ async fn received_files_copied_again_keep_their_folder() {
     }
 }
 
+/// F13 with C5: received files copied again locally are what the clipboard holds;
+/// a later placement whose write fails leaves them there, so their folder is kept
+/// until a write succeeds.
+#[tokio::test]
+async fn received_files_copied_again_survive_a_failed_placement() {
+    let s = u64::from(time_scale());
+    let ((_a, ca, _da), (_b, cb, db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    let offer = deferred_write(&cb, Duration::from_secs(2 * s), None).await;
+    let got = files_of(paste(&cb, RenderKind::Files).await);
+    let folder = received_folder(&db, offer);
+    assert!(got[0].starts_with(&folder));
+
+    // Fails `b`'s write (held until it is in the worker, then refused).
+    let fail_next_write = |text: &'static str| {
+        let (ca, cb) = (ca.clone(), cb.clone());
+        async move {
+            cb.hold_writes(true);
+            ca.copy_text(text);
+            eventually(Duration::from_secs(2 * s), || async {
+                cb.writes_waiting() == 1
+            })
+            .await;
+            cb.fail_writes(Some(std::io::ErrorKind::InvalidData));
+            cb.hold_writes(false);
+            eventually(Duration::from_secs(2 * s), || async {
+                cb.writes_waiting() == 0
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            cb.fail_writes(None);
+        }
+    };
+    // A first failed write: nothing of the received offer is in flight any more.
+    fail_next_write("b").await;
+    assert!(folder.exists());
+
+    // The user copies the received files again: shared from the receive folder.
+    cb.copy_files(got.clone());
+    deferred_write(&ca, Duration::from_secs(3 * s), None).await;
+    // The next placement's write fails: the clipboard still lists those files.
+    fail_next_write("c").await;
+    assert!(
+        got[0].exists(),
+        "the re-copied files were removed from under the clipboard"
+    );
+
+    // Written: their folder goes.
+    ca.copy_text("d");
+    eventually(Duration::from_secs(2 * s), || async {
+        cb.current_text().as_deref() == Some("d")
+    })
+    .await;
+    eventually(Duration::from_secs(3 * s), || async { !folder.exists() }).await;
+}
+
 /// `c`, a member of `a`'s group, comes back as a raw client speaking protocol
 /// `1.minor`: returns `a`, the raw connection (with its transport and identity),
 /// and every offer `a` sends on it.

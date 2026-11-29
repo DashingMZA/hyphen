@@ -1369,7 +1369,8 @@ struct State {
     placement_epoch: Option<u64>,
     /// The received offer whose write was last reported done (at start: the one a
     /// previous run left on the clipboard, by its origin tag), until a local copy is
-    /// shared: what the clipboard actually holds. A placement's purge keeps its
+    /// shared (then the one received folder that copy re-shares, if any, F13): what
+    /// the clipboard actually holds. A placement's purge keeps its
     /// folder (the new offer's write may fail without touching the clipboard).
     on_clipboard: Option<OfferId>,
     /// The placement whose purge kept `on_clipboard`'s and `last_placed`'s folders,
@@ -1901,7 +1902,8 @@ impl State {
     /// its comments and layout. Those additions are saved with the next save of the
     /// settings (any settings change, a new manual address, a peer switched off);
     /// a run that stops before then loses them (a manual address is added again by
-    /// the next join or `connect`).
+    /// the next join or `connect`; `deskflow_reminder_shown` too, so the one-time
+    /// Deskflow reminder may be shown once more).
     ///
     /// `restart_required` as for `apply_config`: the file's port or device name
     /// differs from the ones in use since start. Unlike `apply_config`, a name
@@ -2018,15 +2020,27 @@ impl State {
         if replaced {
             self.remote_replaced();
         }
-        // A local copy shared: the clipboard no longer holds a received offer.
         let broadcast = effects
             .iter()
             .any(|e| matches!(e, SyncEffect::Broadcast(_)));
+        let keep = self.purge_for(&effects);
         if broadcast {
-            self.on_clipboard = None;
+            // A local copy shared: the clipboard no longer holds a received offer,
+            // but it may list received files copied again (F13, one folder: `keep`).
+            // That folder is then what the clipboard holds: a later placement keeps
+            // it until a write succeeds (its write may fail, C5).
+            //
+            // Not covered: a re-copy spanning several received folders (`keep` is
+            // `None`, nothing is remembered: a later placement purges them all),
+            // and after a restart a local re-copy left on the clipboard (a CF_HDROP
+            // under `recus\` with no origin tag: only the tag is read at start).
+            self.on_clipboard = match keep {
+                Some(Some(folder)) => Some(folder),
+                _ => None,
+            };
             self.purge_on_write = None;
         }
-        if let Some(keep) = self.purge_for(&effects) {
+        if let Some(keep) = keep {
             self.spawn_placement_purge(keep, !broadcast);
         }
         // `place_on_demand` checks the epoch was advanced for its placement (C5).
