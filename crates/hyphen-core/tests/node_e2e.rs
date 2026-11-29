@@ -746,6 +746,74 @@ async fn offers_from_revoked_peer_are_refused() {
     );
 }
 
+/// A revocation learned from a peer while the log is at its entry cap: merging it
+/// drops another entry, so the log length is unchanged, yet the revocation must
+/// still be saved, propagated and enforced (connections closed, no more offers).
+#[tokio::test]
+async fn revocation_learned_at_the_entry_cap_is_enforced() {
+    use hyphen_core::membership::MAX_ENTRIES;
+    let dirs: Vec<TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let ids: Vec<Identity> = ["a", "b", "c"]
+        .iter()
+        .zip(&dirs)
+        .map(|(name, dir)| Identity::load_or_create(dir.path(), &PlainProtector, name).unwrap())
+        .collect();
+    // One group of a, b, c, padded to exactly MAX_ENTRIES with ineffective entries.
+    let mut log = Membership::create_group(&ids[0], "a", 1);
+    log.add(&ids[0], ids[1].device_id(), "b", 2).unwrap();
+    log.add(&ids[0], ids[2].device_id(), "c", 3).unwrap();
+    let padding = outsider_padding(&log.group_id().unwrap(), MAX_ENTRIES - log.entries().len());
+    log.merge(padding);
+    assert_eq!(log.entries().len(), MAX_ENTRIES);
+    for dir in &dirs {
+        log.save(dir.path()).unwrap();
+    }
+    let (a, ca) = start_at("a", dirs[0].path(), localhost(), config("a")).await;
+    let (b, cb) = start_at("b", dirs[1].path(), localhost(), config("b")).await;
+    let (c, cc) = start_at("c", dirs[2].path(), localhost(), config("c")).await;
+    b.add_manual_peer(a.local_addr()).await;
+    c.add_manual_peer(a.local_addr()).await;
+    c.add_manual_peer(b.local_addr()).await;
+    let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    eventually(Duration::from_secs(5), || async {
+        connected_to(&a, b_id).await
+            && connected_to(&a, c_id).await
+            && connected_to(&b, c_id).await
+            && connected_to(&c, b_id).await
+    })
+    .await;
+    let (mut b_events, mut c_events) = (b.events(), c.events());
+    a.revoke(c_id).await.unwrap();
+    // c learns it from a (a log of unchanged length): it must stop.
+    expect_event(&mut c_events, Duration::from_secs(3), |e| {
+        *e == NodeEvent::SelfRevoked
+    })
+    .await;
+    // b learns it from a too: it reports it and closes its connection to c.
+    expect_event(&mut b_events, Duration::from_secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(c_id)
+    })
+    .await;
+    eventually(Duration::from_secs(3), || async {
+        !connected_to(&c, b_id).await && !connected_to(&c, a_id).await
+    })
+    .await;
+    // b saved the revocation.
+    let saved = Membership::load(dirs[1].path()).unwrap();
+    assert!(!saved.is_active(&c_id), "revocation not saved by b");
+    assert!(saved.is_active(&b_id));
+    // b's copies no longer reach c.
+    let c_writes = cc.remote_writes();
+    cb.copy_text("after revocation");
+    eventually(Duration::from_secs(2), || async {
+        ca.current_text().as_deref() == Some("after revocation")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cc.remote_writes(), c_writes);
+    assert_ne!(cc.current_text().as_deref(), Some("after revocation"));
+}
+
 #[tokio::test]
 async fn reconnects_after_peer_restart() {
     let (a, ca, da) = spawn("a").await;

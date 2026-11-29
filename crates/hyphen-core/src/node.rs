@@ -99,6 +99,8 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest presented log accepted from a peer we do not know, checked before reading.
 const MAX_PRESENTATION_BYTES: usize = 1024 * 1024;
+// Any log we accept can be presented in full to a peer that does not know us.
+const _: () = assert!(crate::membership::MAX_LOG_BYTES <= MAX_PRESENTATION_BYTES);
 /// Most incoming connections of peers we do not know (yet) at once, one per
 /// identity: awaiting their presentation or having it verified. Past it, new ones
 /// are closed at once with `CLOSE_NOT_MEMBER` (they retry later).
@@ -2277,10 +2279,11 @@ impl State {
 
     /// Sends a local offer to each peer as its protocol version may receive it
     /// ([`offer_for_minor`]; nothing when no part is left for it). Peers sharing is
-    /// switched off for get nothing.
+    /// switched off for get nothing, nor do peers that are no longer active members
+    /// (checked at every send, whatever closed or not their connection).
     fn broadcast_offer(&mut self, offer: Offer) {
         let slow = self.queue_to_peers(None, |conn| {
-            if self.disabled.contains(&conn.peer) {
+            if self.disabled.contains(&conn.peer) || !self.membership.is_active(&conn.peer) {
                 return None;
             }
             offer_for_minor(&offer, conn.proto_minor).map(|o| Envelope {
@@ -2536,9 +2539,10 @@ impl State {
     }
 
     fn on_membership(&mut self, from: DeviceId, entries: Vec<SignedEntry>) {
-        let before = self.membership.entries().len();
         let outcome = self.membership.merge(entries);
-        if self.membership.entries().len() == before {
+        // By content, not by length: at the entry cap a revocation replaces a
+        // dropped entry and leaves the length unchanged.
+        if !outcome.changed {
             return;
         }
         self.after_merge(from, outcome);
@@ -2610,6 +2614,7 @@ impl State {
                 .filter(|m| !self.membership.is_active(&m.id))
                 .collect(),
             revoked: Vec::new(),
+            changed,
         };
         self.membership = candidate;
         if changed {

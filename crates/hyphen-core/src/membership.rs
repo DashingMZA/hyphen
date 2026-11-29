@@ -28,7 +28,10 @@
 //! Add has the smallest entry key. The member bound is order independent. Past
 //! the entry cap, membership is unchanged as long as the effective entries fit;
 //! an entry dropped as ineffective that would become effective later (its signer
-//! added afterwards) comes back only when a peer sends it again.
+//! added afterwards) comes back only when a peer sends it again. Each entry is
+//! bounded in bytes too ([`MAX_ENTRY_PAYLOAD_BYTES`], names of [`MAX_NAME_BYTES`]),
+//! so a stored log never exceeds [`MAX_LOG_BYTES`] once encoded: it always fits
+//! in one frame. Larger entries are refused like invalid ones.
 //!
 //! A merge into a log without a group keeps nothing unless the batch itself holds
 //! a Genesis: entries received before any Genesis are dropped, not buffered. Peers
@@ -49,6 +52,23 @@ pub const MAX_MEMBERS: usize = 10;
 /// Most entries stored (Genesis and Revokes included); surplus ineffective entries
 /// go first, then `Add`s, then Revokes (see `Membership::enforce_entry_cap`).
 pub const MAX_ENTRIES: usize = 1000;
+/// Longest device name (Genesis `founder_name`, Add `subject_name`) in UTF-8
+/// bytes: the node stores names of at most 64 bytes, this leaves room for 64
+/// characters of any width. Longer names are refused, as invalid entries.
+pub const MAX_NAME_BYTES: usize = 256;
+/// Largest signed payload (`Entry`) accepted; an Add with a name of
+/// [`MAX_NAME_BYTES`] takes about 330 bytes, a Revoke keeping 10 machines about 410.
+pub const MAX_ENTRY_PAYLOAD_BYTES: usize = 512;
+/// Upper bound of one stored `SignedEntry` once encoded: payload, 32-byte signer
+/// and 64-byte signature, each with its tag and length.
+const MAX_SIGNED_ENTRY_BYTES: usize =
+    (1 + 2 + MAX_ENTRY_PAYLOAD_BYTES) + (1 + 1 + 32) + (1 + 1 + 64);
+/// Upper bound of a whole log once encoded as a `MembershipSync` inside an
+/// `Envelope` (each entry with its tag and length, plus the envelope's own): an
+/// accepted log always fits in one frame, and in the 1 MiB a presenting peer may send.
+pub const MAX_LOG_BYTES: usize = MAX_ENTRIES * (1 + 2 + MAX_SIGNED_ENTRY_BYTES) + 16;
+const _: () = assert!(MAX_LOG_BYTES <= 1024 * 1024);
+const _: () = assert!(MAX_LOG_BYTES < hyphen_proto::MAX_FRAME_LEN);
 
 const SIGN_CONTEXT: &[u8] = b"hyphen-entry/1";
 const FILE_NAME: &str = "membership.pb";
@@ -78,6 +98,10 @@ pub enum MembershipError {
 pub struct MergeOutcome {
     pub joined: Vec<MemberInfo>,
     pub revoked: Vec<DeviceId>,
+    /// The stored entry set changed (the group was adopted, an entry was kept or
+    /// one was dropped by the cap). Not the same as a change of length: at the
+    /// entry cap, a kept entry (a revocation) can replace a dropped one.
+    pub changed: bool,
 }
 
 /// Key identifying one stored entry; its ordering gives `entries()` a deterministic order.
@@ -151,7 +175,12 @@ pub struct Membership {
 }
 
 /// Decodes and checks one peer-supplied entry. Never panics; `None` means dropped.
+/// Byte bounds ([`MAX_ENTRY_PAYLOAD_BYTES`], [`MAX_NAME_BYTES`], 64-byte
+/// signature) come first, before any signature check.
 fn check(e: &SignedEntry) -> Option<Checked> {
+    if e.payload.len() > MAX_ENTRY_PAYLOAD_BYTES || e.signature.len() != 64 {
+        return None;
+    }
     let signer = DeviceId::from_slice(&e.signer)?;
     let mut msg = Vec::with_capacity(SIGN_CONTEXT.len() + e.payload.len());
     msg.extend_from_slice(SIGN_CONTEXT);
@@ -178,6 +207,11 @@ fn check(e: &SignedEntry) -> Option<Checked> {
                 .collect::<Option<_>>()?,
         },
     };
+    if let Parsed::Genesis { founder_name: name } | Parsed::Add { name, .. } = &parsed {
+        if name.len() > MAX_NAME_BYTES {
+            return None;
+        }
+    }
     Some(Checked {
         key: EntryKey {
             created_ms: entry.created_ms,
@@ -188,6 +222,16 @@ fn check(e: &SignedEntry) -> Option<Checked> {
         group_id,
         parsed,
     })
+}
+
+/// `name` cut to at most [`MAX_NAME_BYTES`] on a character boundary, so that an
+/// entry we sign is never one we would refuse.
+fn bounded_name(name: &str) -> &str {
+    let mut end = name.len().min(MAX_NAME_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 fn sign(identity: &Identity, entry: &Entry) -> SignedEntry {
@@ -216,7 +260,7 @@ impl Membership {
                 group_id: group_id.to_vec(),
                 created_ms: now_ms,
                 kind: Some(Kind::Genesis(Genesis {
-                    founder_name: founder_name.to_string(),
+                    founder_name: bounded_name(founder_name).to_string(),
                 })),
             },
         );
@@ -324,6 +368,7 @@ impl Membership {
                 .filter_map(check)
                 .collect()
         };
+        let had_group = self.group.is_some();
         if self.group.is_none() {
             // The group is defined by the smallest valid Genesis by full entry key
             // (created_ms, payload, signer, signature): a total order, so the choice
@@ -346,16 +391,24 @@ impl Membership {
             return MergeOutcome::default();
         };
         let before = std::mem::take(&mut self.derived.active);
+        let mut inserted: BTreeSet<EntryKey> = BTreeSet::new();
         for c in checked {
             // Other groups and competing Genesis entries are ignored.
             if c.group_id != group.id || matches!(c.parsed, Parsed::Genesis { .. }) {
                 continue;
             }
-            self.entries.insert(c.key, c.parsed);
+            if self.entries.insert(c.key.clone(), c.parsed).is_none() {
+                inserted.insert(c.key);
+            }
         }
-        self.enforce_entry_cap();
+        let dropped = self.enforce_entry_cap();
+        // Changed unless every new entry was dropped again and nothing older was.
+        let changed = !had_group
+            || dropped.iter().any(|k| !inserted.contains(k))
+            || inserted.iter().any(|k| self.entries.contains_key(k));
         self.recompute();
         MergeOutcome {
+            changed,
             joined: self
                 .derived
                 .active
@@ -411,7 +464,7 @@ impl Membership {
                 created_ms: now_ms,
                 kind: Some(Kind::Add(Add {
                     subject: subject.0.to_vec(),
-                    subject_name: name.to_string(),
+                    subject_name: bounded_name(name).to_string(),
                 })),
             },
         );
@@ -486,13 +539,15 @@ impl Membership {
     /// cap. Steps 2 and 3 only bound a flood of effective entries (only signers
     /// in the group can make them) and may then change membership: valid `Add`s
     /// go last among `Add`s because step 1 relies on them for the paths it keeps.
-    fn enforce_entry_cap(&mut self) {
+    ///
+    /// Returns the keys dropped.
+    fn enforce_entry_cap(&mut self) -> Vec<EntryKey> {
         let mut excess = (self.entries.len() + 1).saturating_sub(MAX_ENTRIES);
         if excess == 0 {
-            return;
+            return Vec::new();
         }
         let Some(founder) = self.group.as_ref().map(|g| g.founder) else {
-            return;
+            return Vec::new();
         };
         let adds = self
             .entries
@@ -563,9 +618,10 @@ impl Membership {
         if !surplus.is_empty() {
             tracing::warn!(dropped = surplus.len(), "membership log over its entry cap");
         }
-        for key in surplus {
-            self.entries.remove(&key);
+        for key in &surplus {
+            self.entries.remove(key);
         }
+        surplus
     }
 
     /// Computes the active members with the stratified rules of the module doc.
@@ -954,7 +1010,9 @@ mod tests {
             },
         ];
         let entries: Vec<SignedEntry> = forged.iter().map(|e| sign_entry(&c, e)).collect();
-        assert_eq!(m.merge(entries), MergeOutcome::default());
+        // c's Add is stored (ineffective), so the entry set changes, not membership.
+        let out = m.merge(entries);
+        assert!(out.joined.is_empty() && out.revoked.is_empty());
         assert!(!m.is_active(&c.device_id()));
         assert!(!m.is_active(&d.device_id()));
         // The forged Genesis is not retained, so a reload does not switch founder.
@@ -1603,6 +1661,212 @@ mod tests {
         });
         assert!(m.is_active(&a.device_id()));
         assert_eq!(m.active_members().len(), MAX_MEMBERS);
+    }
+
+    // --- v0.1.1: change detection at the cap, byte bounds ---
+
+    #[test]
+    fn revocation_at_the_entry_cap_is_reported_as_a_change() {
+        let (a, b, c, x) = ids();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        let g = base.group_id().unwrap();
+        let mut all = base.entries();
+        all.extend([add_e(&a, &g, 2, &b), add_e(&a, &g, 3, &c)]);
+        // Ineffective padding (an outsider's revokes) up to exactly the cap.
+        for i in 0..(MAX_ENTRIES - all.len()) as u64 {
+            let mut subject = [0x21; 32];
+            subject[..8].copy_from_slice(&i.to_be_bytes());
+            all.push(revoke_of_raw(&x, &g, 100 + i, subject));
+        }
+        let mut m = Membership::from_entries(all);
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        let revoke_c = revoke_e(&a, &g, 5_000, &c, &[]);
+        let out = m.merge(vec![revoke_c.clone()]);
+        // Same length, different content: a change, and c is revoked.
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        assert!(m.entries().contains(&revoke_c));
+        assert!(
+            out.changed,
+            "a revocation at the cap is not reported as a change"
+        );
+        assert_eq!(out.revoked, vec![c.device_id()]);
+        // Merging the same log again changes nothing.
+        assert!(!m.merge(m.entries()).changed);
+    }
+
+    #[test]
+    fn merge_reports_whether_the_entry_set_changed() {
+        let (a, b, ..) = ids();
+        let mut empty = Membership::empty();
+        let base = Membership::create_group(&a, "pc-a", 1);
+        assert!(empty.merge(base.entries()).changed, "adopting a group");
+        let g = base.group_id().unwrap();
+        let mut m = Membership::from_entries(base.entries());
+        assert!(m.merge(vec![add_e(&a, &g, 2, &b)]).changed);
+        assert!(!m.merge(vec![add_e(&a, &g, 2, &b)]).changed);
+        let other = Membership::create_group(&b, "pc-b", 1);
+        assert!(!m.merge(other.entries()).changed);
+    }
+
+    /// `entry` signed by `signer`, its payload padded with an unknown field (which
+    /// the decoder skips) to exactly `len` bytes.
+    fn padded_entry(signer: &Identity, entry: &Entry, len: usize) -> SignedEntry {
+        let mut payload = entry.encode_to_vec();
+        let room = len - payload.len();
+        let n = (0..room)
+            .rev()
+            .find(|&n| 1 + prost::encoding::encoded_len_varint(n as u64) + n == room)
+            .expect("no padding fits");
+        prost::encoding::encode_key(15, prost::encoding::WireType::LengthDelimited, &mut payload);
+        prost::encoding::encode_varint(n as u64, &mut payload);
+        payload.extend_from_slice(&vec![0x55; n]);
+        assert_eq!(payload.len(), len);
+        let mut msg = b"hyphen-entry/1".to_vec();
+        msg.extend_from_slice(&payload);
+        SignedEntry {
+            payload,
+            signer: signer.device_id().0.to_vec(),
+            signature: signer.sign(&msg).to_vec(),
+        }
+    }
+
+    fn named_add(gid: &GroupId, ms: u64, subject: &Identity, name: String) -> Entry {
+        Entry {
+            group_id: gid.to_vec(),
+            created_ms: ms,
+            kind: Some(Kind::Add(Add {
+                subject: subject.device_id().0.to_vec(),
+                subject_name: name,
+            })),
+        }
+    }
+
+    #[test]
+    fn oversized_names_and_payloads_are_refused() {
+        let (a, b, c, d) = ids();
+        let mut m = Membership::create_group(&a, "pc-a", 1);
+        let g = m.group_id().unwrap();
+        let huge = sign_entry(&a, &named_add(&g, 2, &b, "x".repeat(4 * 1024 * 1024)));
+        let long = sign_entry(
+            &a,
+            &named_add(&g, 3, &c, "é".repeat(MAX_NAME_BYTES / 2 + 1)),
+        );
+        let max = sign_entry(&a, &named_add(&g, 4, &d, "é".repeat(MAX_NAME_BYTES / 2)));
+        m.merge(vec![huge, long, max.clone()]);
+        assert!(!m.is_active(&b.device_id()), "multi-MiB name accepted");
+        assert!(
+            !m.is_active(&c.device_id()),
+            "name over MAX_NAME_BYTES accepted"
+        );
+        assert!(m.is_active(&d.device_id()));
+        assert_eq!(m.entries().len(), 2);
+        // The payload bound counts unknown fields too.
+        let (e, f) = (Identity::generate("e"), Identity::generate("f"));
+        let over = padded_entry(
+            &a,
+            &named_add(&g, 5, &e, "e".into()),
+            MAX_ENTRY_PAYLOAD_BYTES + 1,
+        );
+        let at = padded_entry(
+            &a,
+            &named_add(&g, 6, &f, "f".into()),
+            MAX_ENTRY_PAYLOAD_BYTES,
+        );
+        m.merge(vec![over, at]);
+        assert!(
+            !m.is_active(&e.device_id()),
+            "payload over the bound accepted"
+        );
+        assert!(m.is_active(&f.device_id()));
+        // An oversized Genesis defines no group.
+        let genesis = sign_entry(
+            &b,
+            &Entry {
+                group_id: vec![9; 16],
+                created_ms: 1,
+                kind: Some(Kind::Genesis(Genesis {
+                    founder_name: "g".repeat(MAX_NAME_BYTES + 1),
+                })),
+            },
+        );
+        assert_eq!(Membership::from_entries(vec![genesis]).group_id(), None);
+    }
+
+    #[test]
+    fn local_entries_are_bounded_too() {
+        let (a, b, ..) = ids();
+        let mut m = Membership::create_group(&a, &"é".repeat(MAX_NAME_BYTES), 1);
+        m.add(&a, b.device_id(), &"n".repeat(10 * MAX_NAME_BYTES), 2)
+            .unwrap();
+        assert!(m.is_active(&a.device_id()) && m.is_active(&b.device_id()));
+        assert!(m
+            .active_members()
+            .iter()
+            .all(|i| i.name.len() <= MAX_NAME_BYTES));
+    }
+
+    #[test]
+    fn a_log_at_the_cap_with_maximal_entries_fits_in_one_frame() {
+        use hyphen_proto::v1::{envelope::Body, Envelope};
+        let (a, ..) = ids();
+        let genesis = padded_entry(
+            &a,
+            &Entry {
+                group_id: vec![7; 16],
+                created_ms: u64::MAX,
+                kind: Some(Kind::Genesis(Genesis {
+                    founder_name: "é".repeat(MAX_NAME_BYTES / 2),
+                })),
+            },
+            MAX_ENTRY_PAYLOAD_BYTES,
+        );
+        let g: GroupId = [7; 16];
+        let mut all = vec![genesis];
+        for i in 0..MAX_ENTRIES as u64 {
+            let s = Identity::generate("s");
+            let add = named_add(&g, u64::MAX - 1 - i, &s, "é".repeat(MAX_NAME_BYTES / 2));
+            all.push(padded_entry(&a, &add, MAX_ENTRY_PAYLOAD_BYTES));
+        }
+        let m = Membership::from_entries(all);
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        assert!(m
+            .entries()
+            .iter()
+            .all(|e| e.payload.len() == MAX_ENTRY_PAYLOAD_BYTES));
+        let env = Envelope {
+            body: Some(Body::Membership(MembershipSync {
+                entries: m.entries(),
+            })),
+        };
+        let len = env.encoded_len();
+        // MAX_LOG_BYTES itself is checked at compile time (1 MiB, frame cap).
+        assert!(len <= MAX_LOG_BYTES, "{len} > {MAX_LOG_BYTES}");
+    }
+
+    #[test]
+    fn a_member_cannot_grow_the_log_past_one_frame() {
+        use hyphen_proto::v1::{envelope::Body, Envelope};
+        let (a, ..) = ids();
+        let mut m = Membership::create_group(&a, "pc-a", 1);
+        let g = m.group_id().unwrap();
+        // Signed Adds whose names add up to more than a frame.
+        let name = "n".repeat(hyphen_proto::MAX_FRAME_LEN / (MAX_ENTRIES - 1) + 1);
+        let flood: Vec<SignedEntry> = (0..MAX_ENTRIES as u64 - 1)
+            .map(|i| {
+                sign_entry(
+                    &a,
+                    &named_add(&g, 2 + i, &Identity::generate("s"), name.clone()),
+                )
+            })
+            .collect();
+        m.merge(flood);
+        let len = Envelope {
+            body: Some(Body::Membership(MembershipSync {
+                entries: m.entries(),
+            })),
+        }
+        .encoded_len();
+        assert!(len <= MAX_LOG_BYTES, "log of {len} bytes accepted");
     }
 
     #[test]
