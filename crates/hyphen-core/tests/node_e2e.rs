@@ -3020,6 +3020,57 @@ async fn resuming_after_repairing_the_config_applies_it() {
     assert_eq!(b.set_paused(false).await.unwrap(), None);
 }
 
+/// Resuming never rewrites the repaired `config.toml` (its comments stay): with
+/// nothing of this run to keep, and also when this run added a manual address,
+/// which stays in use and is saved with the next settings change.
+#[tokio::test]
+async fn resuming_leaves_the_repaired_config_file_as_written() {
+    let repaired = "# Hyphen settings, edited by hand\n\
+                    device_name = \"b\" # this PC\n\
+                    \n\
+                    # Text only on this machine\n\
+                    text_only = true\n";
+    for add_during_run in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "text_only = \"oui\"").unwrap();
+        let (b, _cb) = start_at(
+            "b",
+            dir.path(),
+            localhost(),
+            Config {
+                device_name: "b".into(),
+                ..Config::load(dir.path())
+            },
+        )
+        .await;
+        let added: SocketAddr = "10.0.0.9:47600".parse().unwrap();
+        if add_during_run {
+            b.add_manual_peer(added).await;
+        }
+        std::fs::write(&path, repaired).unwrap();
+        b.set_paused(false).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            repaired,
+            "resume rewrote config.toml (add_during_run: {add_during_run})"
+        );
+        let config = b.config().await;
+        assert!(config.text_only);
+        assert_eq!(config.manual_peers.contains(&added), add_during_run);
+        // The next settings change saves everything in use, this run's address too.
+        b.apply_config(Config {
+            notify_received: true,
+            ..config
+        })
+        .await
+        .unwrap();
+        let saved = Config::load(dir.path());
+        assert!(saved.text_only && saved.notify_received);
+        assert_eq!(saved.manual_peers.contains(&added), add_during_run);
+    }
+}
+
 /// A repaired `config.toml` naming this device otherwise (or another port) needs a
 /// restart, reported like a settings change; in a group too (the running name was
 /// only the default), and pairing waits for that restart.

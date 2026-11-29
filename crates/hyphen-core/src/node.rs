@@ -1853,8 +1853,12 @@ impl State {
     /// Resuming after a start on an invalid `config.toml` (A10): reads the file
     /// again. Still invalid -> `Err(ConfigStillUnreadable)`, nothing changes. Repaired
     /// (or deleted) -> put in use like a settings change, keeping what this run added
-    /// to the node-owned lists (`manual_peers`, `disabled_peers`: saved then, best
-    /// effort, since they could not be before).
+    /// to the node-owned lists (`manual_peers`, `disabled_peers`) in memory. The file
+    /// is never written here: the user just edited it by hand and a save would drop
+    /// its comments and layout. Those additions are saved with the next save of the
+    /// settings (any settings change, a new manual address, a peer switched off);
+    /// a run that stops before then loses them (a manual address is added again by
+    /// the next join or `connect`).
     ///
     /// `restart_required` as for `apply_config`: the file's port or device name
     /// differs from the ones in use since start. Unlike `apply_config`, a name
@@ -1889,9 +1893,7 @@ impl State {
         new.deskflow_reminder_shown |= self.config.deskflow_reminder_shown;
         let new = new.normalized();
         if new != loaded {
-            if let Err(e) = new.save(&self.data_dir) {
-                tracing::warn!(kind = ?e.kind(), "cannot save config.toml");
-            }
+            tracing::debug!("this run's additions to config.toml kept until the next save");
         }
         #[cfg(feature = "test-util")]
         let new = Config {
