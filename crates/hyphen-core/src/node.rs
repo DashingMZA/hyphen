@@ -105,6 +105,15 @@ const _: () = assert!(crate::membership::MAX_LOG_BYTES <= MAX_PRESENTATION_BYTES
 /// identity: awaiting their presentation or having it verified. Past it, new ones
 /// are closed at once with `CLOSE_NOT_MEMBER` (they retry later).
 const MAX_PRESENTING: usize = 4;
+/// Incoming connections of one member awaiting its `Hello` at once; past it a new
+/// one is closed at once with `CLOSE_DUPLICATE` (each waits at most `HELLO_TIMEOUT`).
+const MAX_PENDING_PER_PEER: usize = 2;
+/// Standby connections kept per peer (see [`dup_decision`]); past it the oldest is
+/// closed with `CLOSE_DUPLICATE`.
+const MAX_STANDBY_PER_PEER: usize = 1;
+/// A standby connection still unused after this delay is closed with
+/// `CLOSE_DUPLICATE`: the peer that dialed it closes it itself well before.
+const STANDBY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Frames buffered per connection while its presentation is verified.
 const MAX_EARLY_FRAMES: usize = 8;
 /// Total bytes of those buffered frames, per connection.
@@ -842,6 +851,10 @@ enum Msg {
         peer: DeviceId,
         gen: u64,
     },
+    /// `STANDBY_TIMEOUT` elapsed since connection `gen` became a standby.
+    StandbyExpired {
+        gen: u64,
+    },
     PairAdd {
         peer: DeviceId,
         name: String,
@@ -1237,7 +1250,8 @@ struct State {
     peers: HashMap<DeviceId, ConnInfo>,
     /// Older established connections the peer dialed as well, kept open until
     /// the peer closes one (see [`dup_decision`]), by generation. Frames on them
-    /// are accepted; nothing is sent on them.
+    /// are accepted; nothing is sent on them. At most `MAX_STANDBY_PER_PEER` per
+    /// peer, each for at most `STANDBY_TIMEOUT` (see [`State::add_standby`]).
     standby: HashMap<u64, ConnInfo>,
     window: Option<PairingWindow>,
     window_gen: u64,
@@ -1500,6 +1514,13 @@ impl State {
             Msg::Dialed { target, result } => self.on_dialed(target, result),
             Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
             Msg::ConnClosed { peer, gen } => self.on_conn_closed(peer, gen),
+            Msg::StandbyExpired { gen } => {
+                if let Some(c) = self.standby.remove(&gen) {
+                    tracing::debug!(peer = %c.peer.short(), "unused standby connection closed");
+                    c.abort_serves();
+                    c.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                }
+            }
             Msg::PairAdd { peer, name, reply } => {
                 let result = self.add_member(peer, &name);
                 self.pairing_added |= result.is_ok();
@@ -2831,6 +2852,20 @@ impl State {
                 return;
             }
         }
+        // A member's incoming connections awaiting their `Hello` are bounded too (C4);
+        // established ones are bounded by the standby rule (`add_standby`).
+        if authorized && dial.is_none() {
+            let waiting = self
+                .pending
+                .values()
+                .filter(|c| c.peer == peer && c.dial.is_none())
+                .count();
+            if waiting >= MAX_PENDING_PER_PEER {
+                tracing::debug!(peer = %peer.short(), waiting, "member connection refused: too many awaiting Hello");
+                conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                return;
+            }
+        }
         let gen = self.next_gen;
         self.next_gen += 1;
         let (tx, rx) = mpsc::channel(OUT_CAPACITY);
@@ -2984,9 +3019,39 @@ impl State {
             }
             Dup::Standby => {
                 if let Some(old) = self.peers.insert(peer, info) {
-                    self.standby.insert(old.gen, old);
+                    self.add_standby(old);
                 }
             }
+        }
+    }
+
+    /// Keeps `conn` as a standby of its peer, bounded (C4): at most
+    /// `MAX_STANDBY_PER_PEER` per peer (the oldest goes first), each closed after
+    /// `STANDBY_TIMEOUT` if still unused.
+    fn add_standby(&mut self, conn: ConnInfo) {
+        let (peer, gen) = (conn.peer, conn.gen);
+        self.standby.insert(gen, conn);
+        let mut gens: Vec<u64> = self
+            .standby
+            .iter()
+            .filter(|(_, c)| c.peer == peer)
+            .map(|(g, _)| *g)
+            .collect();
+        gens.sort_unstable();
+        let excess = gens.len().saturating_sub(MAX_STANDBY_PER_PEER);
+        for g in &gens[..excess] {
+            if let Some(c) = self.standby.remove(g) {
+                tracing::debug!(peer = %peer.short(), "oldest standby connection closed");
+                c.abort_serves();
+                c.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+            }
+        }
+        if self.standby.contains_key(&gen) {
+            let tx = self.msg_tx.clone();
+            self.tasks.spawn(async move {
+                tokio::time::sleep(STANDBY_TIMEOUT).await;
+                let _ = tx.send(Msg::StandbyExpired { gen });
+            });
         }
     }
 

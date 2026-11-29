@@ -2941,3 +2941,56 @@ async fn leave_or_reset_during_a_pending_join_cancels_it() {
         b.shutdown().await;
     }
 }
+
+/// Opens a raw connection of `raw` to `node` and writes `first` on its control
+/// stream; waits (bounded) until `node` either sends its own first frames (the
+/// connection is registered) or closes it.
+async fn raw_conn_with(
+    raw: &Transport,
+    node: &NodeHandle,
+    first: &Envelope,
+) -> (quinn::Connection, quinn::SendStream) {
+    let (conn, _) = raw
+        .connect(node.local_addr(), Alpn::Sync, Some(node.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    hyphen_proto::write_frame(&mut send, first).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), conn.accept_bi()).await;
+    (conn, send)
+}
+
+/// C4: a member opening connection after connection, each with a valid `Hello`,
+/// never keeps more than one in use and one standby; connections that never send
+/// their `Hello` are capped too.
+#[tokio::test]
+async fn a_member_cannot_pile_up_connections() {
+    let ((a, _ca, _da), (raw, _conn, identity), _offers) = raw_member(1).await;
+    let c_id = identity.device_id();
+    let hello = Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: 1,
+            proto_minor: 1,
+            device_name: "c".into(),
+            clock: 0,
+        })),
+    };
+    let mut kept = Vec::new();
+    for _ in 0..6 {
+        kept.push(raw_conn_with(&raw, &a, &hello).await);
+    }
+    eventually(Duration::from_secs(5), || async {
+        a.connection_count(c_id).await <= 2
+    })
+    .await;
+    assert!(connected_to(&a, c_id).await);
+    // Connections that stop before their `Hello` (each waits up to 10 s for it).
+    let mut silent = Vec::new();
+    for _ in 0..6 {
+        silent.push(raw_conn_with(&raw, &a, &sync_env(Vec::new())).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let n = a.connection_count(c_id).await;
+    assert!(n <= 4, "{n} connections of one member kept open");
+    assert!(connected_to(&a, c_id).await);
+}
