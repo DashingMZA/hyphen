@@ -1038,7 +1038,7 @@ async fn paused_node_neither_sends_nor_receives() {
     let (b, cb, _db) = spawn("b").await;
     pair(&a, &b).await;
     eventually(Duration::from_secs(3), || connected_to(&a, b.device_id())).await;
-    b.set_paused(true).await;
+    b.set_paused(true).await.unwrap();
     ca.copy_text("to b");
     cb.copy_text("to a");
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1046,7 +1046,7 @@ async fn paused_node_neither_sends_nor_receives() {
     assert_eq!(ca.remote_writes(), 0);
     assert_eq!(cb.current_text().as_deref(), Some("to a"));
     // Resuming restores both directions.
-    b.set_paused(false).await;
+    b.set_paused(false).await.unwrap();
     ca.copy_text("resumed");
     eventually(Duration::from_secs(2), || async {
         cb.current_text().as_deref() == Some("resumed")
@@ -2314,7 +2314,7 @@ async fn pausing_abandons_an_immediate_download() {
         offer_folders(&db) == 1
     })
     .await;
-    b.set_paused(true).await;
+    b.set_paused(true).await.unwrap();
     eventually(Duration::from_secs(3), || async { offer_folders(&db) == 0 }).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
@@ -2333,7 +2333,7 @@ async fn pausing_abandons_an_immediate_download() {
         );
     }
     // After resume, a new copy arrives normally.
-    b.set_paused(false).await;
+    b.set_paused(false).await.unwrap();
     ca.copy_text("after");
     eventually(Duration::from_secs(2), || async {
         cb.current_text().as_deref() == Some("after")
@@ -2840,9 +2840,9 @@ async fn text_only_withdraws_an_immediate_download() {
 async fn pause_state_is_reported() {
     let (a, _ca, _da) = spawn("a").await;
     assert!(!a.is_paused().await);
-    a.set_paused(true).await;
+    a.set_paused(true).await.unwrap();
     assert!(a.is_paused().await);
-    a.set_paused(false).await;
+    a.set_paused(false).await.unwrap();
     assert!(!a.is_paused().await);
 }
 
@@ -2867,9 +2867,16 @@ async fn an_unreadable_config_starts_paused() {
     .await;
     assert!(b.is_paused().await, "sharing resumed with default settings");
     assert!(b.config().await.invalid_on_disk);
-    // Resuming is the user's explicit choice.
-    b.set_paused(false).await;
+    // The file is still invalid: resuming would share with the defaults.
+    let refused = b.set_paused(false).await.unwrap_err();
+    assert!(refused.is_config_still_unreadable(), "{refused:?}");
+    assert!(b.is_paused().await, "resumed on an invalid config.toml");
+    assert!(b.config().await.invalid_on_disk);
+    // Deleted: the defaults are then the user's choice.
+    std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+    b.set_paused(false).await.unwrap();
     assert!(!b.is_paused().await);
+    assert!(!b.config().await.invalid_on_disk);
 
     let fresh = tempfile::tempdir().unwrap();
     let loaded = Config::load(fresh.path());
@@ -2885,6 +2892,46 @@ async fn an_unreadable_config_starts_paused() {
     )
     .await;
     assert!(!c.is_paused().await);
+}
+
+/// A10 follow-up: resuming after the user repaired `config.toml` puts the repaired
+/// settings in use (not the defaults loaded at start) and settings can be saved again.
+#[tokio::test]
+async fn resuming_after_repairing_the_config_applies_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let (b, _cb) = start_at(
+        "b",
+        dir.path(),
+        localhost(),
+        Config {
+            device_name: "b".into(),
+            ..Config::load(dir.path())
+        },
+    )
+    .await;
+    assert!(b.is_paused().await);
+    assert!(!b.config().await.text_only);
+
+    std::fs::write(&path, "device_name = \"b\"\ntext_only = true\n").unwrap();
+    b.set_paused(false).await.unwrap();
+    assert!(!b.is_paused().await, "resume refused after the repair");
+    let config = b.config().await;
+    assert!(
+        config.text_only,
+        "sharing resumed with the default settings"
+    );
+    assert!(!config.invalid_on_disk);
+    // Saving settings works again.
+    b.apply_config(Config {
+        notify_received: true,
+        ..config
+    })
+    .await
+    .unwrap();
+    let saved = Config::load(dir.path());
+    assert!(saved.text_only && saved.notify_received);
 }
 
 /// A host scripted by the test for `joiner`: it accepts the pairing and checks the

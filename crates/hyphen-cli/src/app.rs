@@ -345,14 +345,14 @@ impl Session {
                 println!("{RESET_WARNING}");
                 self.confirm_reset = true;
             }
-            Command::Pause => {
-                self.node.set_paused(true).await;
-                println!("Synchronisation en pause.");
-            }
-            Command::Resume => {
-                self.node.set_paused(false).await;
-                println!("Synchronisation reprise.");
-            }
+            Command::Pause => match self.node.set_paused(true).await {
+                Ok(()) => println!("Synchronisation en pause."),
+                Err(e) => println!("{}", describe_error(&e)),
+            },
+            Command::Resume => match self.node.set_paused(false).await {
+                Ok(()) => println!("Synchronisation reprise."),
+                Err(e) => println!("{}", describe_error(&e)),
+            },
             Command::Help => println!("{HELP}"),
             Command::Quit => return false,
         }

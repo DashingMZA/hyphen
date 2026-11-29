@@ -337,6 +337,20 @@ impl fmt::Display for ConfigUnreadable {
 
 impl std::error::Error for ConfigUnreadable {}
 
+/// Resume refused: `config.toml` was invalid at start and, read again, still is
+/// (sharing stays paused). Carried as `NodeError::Io` (`InvalidData`); see
+/// [`NodeError::is_config_still_unreadable`].
+#[derive(Debug)]
+pub struct ConfigStillUnreadable;
+
+impl fmt::Display for ConfigStillUnreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("config.toml is still invalid; sharing stays paused")
+    }
+}
+
+impl std::error::Error for ConfigStillUnreadable {}
+
 impl NodeError {
     fn io_is<T: std::error::Error + 'static>(&self) -> bool {
         matches!(self, NodeError::Io(e) if e.get_ref().is_some_and(|r| r.is::<T>()))
@@ -365,6 +379,11 @@ impl NodeError {
     /// Settings refused because `config.toml` was invalid at start.
     pub fn is_config_unreadable(&self) -> bool {
         self.io_is::<ConfigUnreadable>()
+    }
+
+    /// Resume refused because `config.toml`, read again, is still invalid.
+    pub fn is_config_still_unreadable(&self) -> bool {
+        self.io_is::<ConfigStillUnreadable>()
     }
 }
 
@@ -709,8 +728,14 @@ impl NodeHandle {
             .unwrap_or_else(|| Err(stopped()))
     }
 
-    pub async fn set_paused(&self, paused: bool) {
-        self.request(|reply| Cmd::SetPaused(paused, reply)).await;
+    /// Pauses or resumes sharing. Resuming a node whose `config.toml` was invalid
+    /// at start (`Config::invalid_on_disk`) first reads the file again: repaired (or
+    /// deleted), it is put in use like a settings change, then sharing resumes; still
+    /// invalid -> `Err` ([`NodeError::is_config_still_unreadable`]), still paused.
+    pub async fn set_paused(&self, paused: bool) -> Result<(), NodeError> {
+        self.request(|reply| Cmd::SetPaused(paused, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
     }
 
     /// Whether sharing is paused (`set_paused`). A node started with a
@@ -831,7 +856,7 @@ enum Cmd {
     Revoke(DeviceId, oneshot::Sender<Result<(), NodeError>>),
     Leave(oneshot::Sender<Result<(), NodeError>>),
     ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
-    SetPaused(bool, oneshot::Sender<()>),
+    SetPaused(bool, oneshot::Sender<Result<(), NodeError>>),
     IsPaused(oneshot::Sender<bool>),
     Config(oneshot::Sender<Config>),
     ApplyConfig(Box<Config>, oneshot::Sender<Result<Applied, NodeError>>),
@@ -1690,6 +1715,12 @@ impl State {
                 let _ = reply.send(self.commit_config(new));
             }
             Cmd::SetPaused(paused, reply) => {
+                if !paused && self.config.invalid_on_disk {
+                    if let Err(e) = self.reload_config() {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                }
                 self.paused = paused;
                 self.feed(SyncInput::SetPaused(paused));
                 // Pausing stops sharing: an immediate download in progress is
@@ -1697,7 +1728,7 @@ impl State {
                 if paused && self.remote.as_ref().is_some_and(|r| r.immediate) {
                     self.remote = None;
                 }
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
             }
             #[cfg(feature = "test-util")]
             Cmd::ConnectionCount(peer, reply) => {
@@ -1790,6 +1821,51 @@ impl State {
             }
             return Err(e.into());
         }
+        self.use_config(new);
+        Ok(())
+    }
+
+    /// Resuming after a start on an invalid `config.toml` (A10): reads the file
+    /// again. Still invalid -> `Err(ConfigStillUnreadable)`, nothing changes. Repaired
+    /// (or deleted) -> put in use like a settings change, keeping what this run added
+    /// to the node-owned lists (`manual_peers`, `disabled_peers`: saved then, best
+    /// effort, since they could not be before).
+    fn reload_config(&mut self) -> Result<(), NodeError> {
+        let loaded = Config::load(&self.data_dir);
+        if loaded.invalid_on_disk {
+            tracing::warn!("config.toml is still invalid: sharing stays paused");
+            return Err(NodeError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ConfigStillUnreadable,
+            )));
+        }
+        let mut new = loaded.clone();
+        for addr in &self.config.manual_peers {
+            if !new.manual_peers.contains(addr) {
+                new.manual_peers.push(*addr);
+            }
+        }
+        // This run's first: kept even when the list is at its cap (`normalized`).
+        new.disabled_peers = self
+            .config
+            .disabled_peers
+            .iter()
+            .chain(&loaded.disabled_peers)
+            .cloned()
+            .collect();
+        new.deskflow_reminder_shown |= self.config.deskflow_reminder_shown;
+        let new = new.normalized();
+        if new != loaded {
+            if let Err(e) = new.save(&self.data_dir) {
+                tracing::warn!(kind = ?e.kind(), "cannot save config.toml");
+            }
+        }
+        #[cfg(feature = "test-util")]
+        let new = Config {
+            text_expiry_override: self.config.text_expiry_override,
+            ..new
+        };
+        tracing::info!("config.toml read again: settings applied");
         self.use_config(new);
         Ok(())
     }

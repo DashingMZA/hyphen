@@ -5,8 +5,10 @@ use tauri::image::Image;
 use tauri::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
 
 use crate::app_core::{AppCore, Status};
+use crate::messages::TITLE;
 use crate::shell::updater::ready_version;
 use crate::shell::window::{open_page, Page, WINDOW_LABEL};
 use crate::tray_model::{
@@ -128,8 +130,16 @@ fn on_menu_event(app: &AppHandle, core: &AppCore, event: MenuEvent) {
         ID_PAUSE => {
             let (app, core) = (app.clone(), core.clone());
             tauri::async_runtime::spawn(async move {
-                let paused = core.toggle_pause().await;
-                tracing::info!(paused, "pause toggled from the tray");
+                match core.toggle_pause().await {
+                    Ok(paused) => tracing::info!(paused, "pause toggled from the tray"),
+                    Err(body) => {
+                        tracing::warn!("resume refused: config.toml still unreadable");
+                        let shown = app.notification().builder().title(TITLE).body(body).show();
+                        if let Err(e) = shown {
+                            tracing::warn!(error = %e, "cannot show the resume notice");
+                        }
+                    }
+                }
                 refresh(&app, &core).await;
             });
             return;

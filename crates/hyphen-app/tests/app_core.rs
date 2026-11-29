@@ -119,14 +119,14 @@ async fn status_follows_pairing_and_pause() {
     assert!(b.status().await.in_group);
 
     // The node's own state: paused for real.
-    assert!(a.toggle_pause().await);
+    assert!(a.toggle_pause().await.unwrap());
     assert!(a.status().await.paused);
     assert!(a.node().is_paused().await);
     cb.copy_text("pendant la pause");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(ca.remote_writes(), 0, "a copy reached a paused machine");
 
-    assert!(!a.toggle_pause().await);
+    assert!(!a.toggle_pause().await.unwrap());
     assert!(!a.status().await.paused);
     cb.copy_text("après la pause");
     eventually(Duration::from_secs(3), || async {

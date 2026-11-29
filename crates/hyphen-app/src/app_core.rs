@@ -134,12 +134,16 @@ impl AppCore {
         self.in_group_with(&members).await
     }
 
-    /// Returns the new paused state (the node's, never a copy of it).
-    pub async fn toggle_pause(&self) -> bool {
+    /// Returns the new paused state (the node's, never a copy of it). A resume the
+    /// node refuses (`config.toml` still unreadable: sharing stays paused) -> `Err`
+    /// with the French message to show.
+    pub async fn toggle_pause(&self) -> Result<bool, String> {
         let _toggling = self.shared.toggling.lock().await;
         let new = !self.shared.node.is_paused().await;
-        self.shared.node.set_paused(new).await;
-        new
+        match self.shared.node.set_paused(new).await {
+            Ok(()) => Ok(new),
+            Err(e) => Err(describe_error(&e)),
+        }
     }
 
     /// What to tell the user at start-up: `config.toml` was unreadable, so the node
