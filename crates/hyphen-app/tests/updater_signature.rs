@@ -2,9 +2,9 @@
 //! 127.0.0.1: a payload signed by the trusted key downloads; a tampered payload or
 //! one signed by another key is refused (« signature »). The keys are generated here,
 //! in memory, and never written anywhere. Plain http is allowed in this test only
-//! (`dangerousInsecureTransportProtocol` in the mock configuration). The installer
-//! goes through the application's own bounded download ([`hyphen_app::download`]),
-//! tested here too against raw HTTP answers.
+//! (`dangerousInsecureTransportProtocol` in the mock configuration). The manifest and
+//! the installer go through the application's own bounded requests
+//! ([`hyphen_app::download`]), tested here too against raw HTTP answers.
 
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -14,18 +14,19 @@ use std::time::Duration;
 
 use base64::Engine;
 use hyphen_app::download::{
-    client, fetch_bounded, read_capped, redirect_refusal, FetchError, MAX_INSTALLER_BYTES,
-    MAX_REDIRECTS,
+    client, fetch_bounded, fetch_manifest, read_capped, redirect_refusal, remove_stale_downloads,
+    FetchError, Timeouts, INSTALLER_TIMEOUT, MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES,
+    MAX_REDIRECTS, STALE_DOWNLOAD_AGE,
 };
 use hyphen_app::shell::updater::{
-    download_verified, download_verified_in, error_detail, error_kind, failure_detail,
-    failure_kind, require_https_download, updater_for, UpdateFailure,
+    check_update, download_verified, download_verified_in, error_detail, error_kind,
+    failure_detail, failure_kind, require_https_download, updater_for, UpdateFailure,
 };
 use hyphen_app::update::UpdateSource;
 use minisign::KeyPair;
 use serde_json::{json, Value};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
-use tauri_plugin_updater::Error;
+use tauri_plugin_updater::{Error, Update};
 
 const VERSION: &str = "9.9.9";
 const PAYLOAD: &[u8] = b"pretend NSIS installer \x00\x01\x02 for the test";
@@ -125,6 +126,11 @@ fn serve_shared(payload: Arc<Mutex<Vec<u8>>>, signature: String) -> SocketAddr {
 /// A mock application with the updater plugin, configured from the real
 /// `tauri.conf.json` plus plain http (this test only).
 fn app() -> tauri::App<MockRuntime> {
+    app_with(|_| {})
+}
+
+/// Same, with the updater configuration changed by `change`.
+fn app_with(change: impl FnOnce(&mut Value)) -> tauri::App<MockRuntime> {
     let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
     let conf: Value = serde_json::from_str(&std::fs::read_to_string(conf_path).unwrap()).unwrap();
     let mut updater = conf["plugins"]["updater"].clone();
@@ -135,6 +141,7 @@ fn app() -> tauri::App<MockRuntime> {
         "no endpoint in the repository"
     );
     updater["dangerousInsecureTransportProtocol"] = json!(true);
+    change(&mut updater);
     let mut context = mock_context(noop_assets());
     context
         .config_mut()
@@ -154,11 +161,18 @@ fn source(addr: SocketAddr, trusted: &KeyPair) -> UpdateSource {
     }
 }
 
-/// `check()` finds 9.9.9, then `download_verified`'s result.
+/// The update the application's check offers.
+async fn offered(app: &tauri::App<MockRuntime>, src: &UpdateSource) -> Update {
+    check_update(app.handle(), src)
+        .await
+        .unwrap()
+        .expect("an update")
+}
+
+/// The check finds 9.9.9, then `download_verified`'s result.
 async fn check_and_download(src: &UpdateSource) -> Result<Vec<u8>, UpdateFailure> {
     let app = app();
-    let updater = updater_for(app.handle(), src).unwrap();
-    let update = updater.check().await.unwrap().expect("an update");
+    let update = offered(&app, src).await;
     assert_eq!(update.version, VERSION);
     download_verified(&update).await
 }
@@ -171,8 +185,7 @@ async fn click_time_download_is_verified_again() {
     let payload = Arc::new(Mutex::new(PAYLOAD.to_vec()));
     let addr = serve_shared(payload.clone(), sign(&key, PAYLOAD));
     let app = app();
-    let updater = updater_for(app.handle(), &source(addr, &key)).unwrap();
-    let kept = updater.check().await.unwrap().expect("an update");
+    let kept = offered(&app, &source(addr, &key)).await;
     // At the check: verified, the bytes dropped.
     assert_eq!(download_verified(&kept).await.unwrap(), PAYLOAD);
     // At the click, the same descriptor: downloaded and verified once more.
@@ -259,8 +272,7 @@ async fn http_download_url_is_refused() {
     let key = keypair();
     let addr = serve(PAYLOAD.to_vec(), sign(&key, PAYLOAD));
     let app = app();
-    let updater = updater_for(app.handle(), &source(addr, &key)).unwrap();
-    let update = updater.check().await.unwrap().expect("an update");
+    let update = offered(&app, &source(addr, &key)).await;
     assert!(update.download_url.as_str().starts_with("http://"));
     assert_eq!(require_https_download(&update), Err("manifest"));
 }
@@ -278,16 +290,20 @@ async fn network_error_detail_has_no_url() {
         pubkey: pubkey_of(&keypair()),
     };
     let app = app();
-    let e = updater_for(app.handle(), &src)
-        .unwrap()
-        .check()
+    let e = check_update(app.handle(), &src)
         .await
         .err()
         .expect("no server");
-    assert_eq!(error_kind(&e), "network", "{e}");
-    let detail = error_detail(&e);
-    assert!(!detail.contains("127.0.0.1"), "{detail}");
-    assert!(!detail.contains("secret"), "{detail}");
+    assert_eq!(failure_kind(&e), "network", "{e:?}");
+    for text in [failure_detail(&e), format!("{e:?}")] {
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("latest.json"), "{text}");
+    }
+    assert!(!failure_detail(&e).contains("127.0.0.1"));
+    // The plugin's own errors keep their URL-free detail too.
+    let e = Error::UrlParse(tauri::Url::parse("no-scheme").unwrap_err());
+    assert_eq!(error_kind(&e), "configuration");
+    assert_eq!(error_detail(&e), "invalid url");
 }
 
 // The bounded download of the installer.
@@ -302,7 +318,11 @@ fn scaled(bound: Duration) -> Duration {
 }
 
 /// Longer than any bound of these tests: a download that waits for it fails them.
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(600);
+const PATIENT: Timeouts = Timeouts {
+    connect: Duration::from_secs(600),
+    idle: Duration::from_secs(600),
+    total: Duration::from_secs(600),
+};
 
 /// What happens to the connection once the answer is written.
 #[derive(Clone, Copy)]
@@ -383,7 +403,7 @@ async fn fetch(
     cap: u64,
     dir: &Path,
 ) -> Result<(tempfile::NamedTempFile, u64), FetchError> {
-    let client = client(CLIENT_TIMEOUT).unwrap();
+    let client = client(PATIENT).unwrap();
     let url = format!("http://{addr}/setup.exe");
     tokio::time::timeout(
         scaled(Duration::from_secs(2)),
@@ -536,7 +556,7 @@ async fn fetch_failure_has_no_url() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let client = client(CLIENT_TIMEOUT).unwrap();
+    let client = client(PATIENT).unwrap();
     let url = format!("http://{addr}/hyphen/hyphen-setup.exe?token=secret");
     let e = fetch_bounded(&client, &url, 1024, dir.path())
         .await
@@ -640,8 +660,7 @@ async fn bounded_download_still_refuses_a_tampered_package() {
     tampered[0] ^= 0x80;
     let addr = serve(tampered, signature);
     let app = app();
-    let updater = updater_for(app.handle(), &source(addr, &key)).unwrap();
-    let update = updater.check().await.unwrap().expect("an update");
+    let update = offered(&app, &source(addr, &key)).await;
     let e = download_verified(&update).await.unwrap_err();
     assert!(
         matches!(e, UpdateFailure::Plugin(Error::Minisign(_))),
@@ -657,8 +676,7 @@ async fn download_verified_keeps_no_temp_file() {
     let payload = Arc::new(Mutex::new(PAYLOAD.to_vec()));
     let addr = serve_shared(payload.clone(), sign(&key, PAYLOAD));
     let app = app();
-    let updater = updater_for(app.handle(), &source(addr, &key)).unwrap();
-    let update = updater.check().await.unwrap().expect("an update");
+    let update = offered(&app, &source(addr, &key)).await;
     // The package goes through a file of this folder (an absent one fails)...
     let e = download_verified_in(&update, &dir.path().join("absent"))
         .await
@@ -685,8 +703,7 @@ async fn download_sends_the_headers_of_the_update() {
     let key = keypair();
     let addr = serve(PAYLOAD.to_vec(), sign(&key, PAYLOAD));
     let app = app();
-    let updater = updater_for(app.handle(), &source(addr, &key)).unwrap();
-    let mut update = updater.check().await.unwrap().expect("an update");
+    let mut update = offered(&app, &source(addr, &key)).await;
     let (addr, requests) = serve_with(Then::Close, |_| {
         (sized_head(PAYLOAD.len() as u64), PAYLOAD.to_vec())
     });
@@ -708,4 +725,472 @@ async fn download_sends_the_headers_of_the_update() {
             .any(|l| l.contains("application/octet-stream")),
         "{requests:?}"
     );
+}
+
+// The manifest, read by the application and judged by the plugin.
+
+/// A manifest announcing `version`, in the static format of `latest.json`.
+fn manifest_of(version: &str) -> Value {
+    json!({
+        "version": version,
+        "notes": "test",
+        "pub_date": "2026-11-27T00:00:00Z",
+        "platforms": {
+            "windows-x86_64": {
+                "signature": "c2lnbmF0dXJl",
+                "url": "https://example.invalid/hyphen/hyphen-setup.exe",
+            }
+        }
+    })
+}
+
+/// The check against a server that gives this raw answer to the manifest request.
+async fn check_raw(
+    app: &tauri::App<MockRuntime>,
+    head: String,
+    body: Vec<u8>,
+    then: Then,
+) -> Result<Option<Update>, UpdateFailure> {
+    let addr = serve_raw(head, body, then);
+    let src = source(addr, &keypair());
+    tokio::time::timeout(
+        scaled(Duration::from_secs(5)),
+        check_update(app.handle(), &src),
+    )
+    .await
+    .expect("the check did not end in time")
+}
+
+/// The check against a server whose manifest is `body`.
+async fn check_manifest(
+    app: &tauri::App<MockRuntime>,
+    body: Vec<u8>,
+) -> Result<Option<Update>, UpdateFailure> {
+    check_raw(app, sized_head(body.len() as u64), body, Then::Close).await
+}
+
+#[test]
+fn manifest_cap_is_64_kib() {
+    assert_eq!(MAX_MANIFEST_BYTES, 64 * 1024);
+}
+
+#[tokio::test]
+async fn manifest_over_the_cap_is_refused() {
+    let app = app();
+    let over = MAX_MANIFEST_BYTES + 1;
+    // Announced: refused with no body byte sent, the connection kept open.
+    let e = check_raw(&app, sized_head(over), Vec::new(), Then::Hold)
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(
+            e,
+            UpdateFailure::Fetch(FetchError::TooLarge { announced: Some(n) }) if n == over
+        ),
+        "{e:?}"
+    );
+    assert_eq!(failure_kind(&e), "size");
+    // Not announced: aborted on the running count, though the body never ends.
+    let body = vec![b' '; over as usize];
+    let e = check_raw(&app, UNSIZED_HEAD.to_string(), body, Then::Hold)
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(
+            e,
+            UpdateFailure::Fetch(FetchError::TooLarge { announced: None })
+        ),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn manifest_at_the_cap_is_read() {
+    let app = app();
+    let mut body = manifest_of(VERSION).to_string().into_bytes();
+    body.resize(MAX_MANIFEST_BYTES as usize, b' ');
+    for head in [UNSIZED_HEAD.to_string(), sized_head(MAX_MANIFEST_BYTES)] {
+        let found = check_raw(&app, head, body.clone(), Then::Close)
+            .await
+            .unwrap();
+        assert_eq!(found.expect("an update").version, VERSION);
+    }
+}
+
+#[tokio::test]
+async fn same_or_older_version_offers_nothing() {
+    let app = app();
+    let current = app.package_info().version.to_string();
+    for version in [current.clone(), format!("{current}-beta"), "0.0.1".into()] {
+        let body = manifest_of(&version).to_string().into_bytes();
+        let found = check_manifest(&app, body).await.unwrap();
+        assert!(found.is_none(), "{version} offered over {current}");
+    }
+}
+
+#[tokio::test]
+async fn newer_version_is_offered() {
+    let app = app();
+    let mut newer = app.package_info().version.clone();
+    newer.patch += 1;
+    let body = manifest_of(&newer.to_string()).to_string().into_bytes();
+    let update = check_manifest(&app, body).await.unwrap().expect("offered");
+    assert_eq!(update.version, newer.to_string());
+    assert_eq!(
+        update.current_version,
+        app.package_info().version.to_string()
+    );
+    assert_eq!(
+        update.download_url.as_str(),
+        "https://example.invalid/hyphen/hyphen-setup.exe"
+    );
+    assert_eq!(update.signature, "c2lnbmF0dXJl");
+}
+
+#[tokio::test]
+async fn no_content_offers_nothing() {
+    let app = app();
+    let head = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string();
+    let found = check_raw(&app, head, Vec::new(), Then::Close)
+        .await
+        .unwrap();
+    assert!(found.is_none());
+}
+
+#[tokio::test]
+async fn manifest_error_status_or_content_fails_the_check() {
+    let app = app();
+    let head = "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let e = check_raw(&app, head.to_string(), Vec::new(), Then::Close)
+        .await
+        .err()
+        .expect("503");
+    assert!(
+        matches!(e, UpdateFailure::Fetch(FetchError::Status(503))),
+        "{e:?}"
+    );
+    // Not JSON, then JSON that is not a release.
+    for body in [&b"<html>"[..], b"{\"version\": \"9.9.9\"}"] {
+        let e = check_manifest(&app, body.to_vec())
+            .await
+            .err()
+            .expect("bad manifest");
+        assert!(
+            matches!(e, UpdateFailure::Plugin(Error::Serialization(_))),
+            "{e:?}"
+        );
+        assert_eq!(failure_kind(&e), "manifest");
+    }
+}
+
+/// The manifest request is the application's: bounded client, JSON asked for.
+#[tokio::test]
+async fn manifest_request_asks_for_json_and_names_itself() {
+    let app = app();
+    let body = manifest_of(VERSION).to_string().into_bytes();
+    let (addr, requests) = serve_with(Then::Close, move |_| {
+        (sized_head(body.len() as u64), body.clone())
+    });
+    offered(&app, &source(addr, &keypair())).await;
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests[0][0].starts_with("get /hyphen/latest.json "),
+        "{requests:?}"
+    );
+    for header in ["accept: application/json", "user-agent: hyphen-updater"] {
+        assert!(requests[0].iter().any(|l| l == header), "{requests:?}");
+    }
+    assert!(
+        !requests[0]
+            .iter()
+            .any(|l| l.contains("application/octet-stream")),
+        "{requests:?}"
+    );
+}
+
+/// The manifest is redirected under the same policy as the installer
+/// (`https_to_http_redirect_is_refused` covers the downgrade): the policy's own
+/// message ends an endless chain.
+#[tokio::test]
+async fn manifest_redirects_follow_the_download_policy() {
+    let app = app();
+    let (addr, requests) = serve_with(Then::Close, |_| {
+        (redirect_to("/hyphen/latest.json"), Vec::new())
+    });
+    let e = check_update(app.handle(), &source(addr, &keypair()))
+        .await
+        .err()
+        .expect("endless redirects");
+    let UpdateFailure::Fetch(FetchError::Http(e)) = e else {
+        panic!("{e:?}")
+    };
+    assert!(e.is_redirect(), "{e:?}");
+    let source = std::error::Error::source(&e).expect("a reason").to_string();
+    assert_eq!(source, "more than 10 redirects");
+    assert_eq!(requests.lock().unwrap().len(), 11);
+}
+
+/// The oracle: for the same answer, the application's check gives the same update as
+/// the plugin's `check()` (both manifest formats, newer and not).
+#[tokio::test]
+async fn check_gives_what_the_plugin_check_gives() {
+    let app = app();
+    let dynamic = json!({
+        "version": VERSION,
+        "url": "https://example.invalid/setup.exe",
+        "signature": "c2ln",
+    });
+    let mut nsis = manifest_of(VERSION);
+    nsis["platforms"]["windows-x86_64-nsis"] = json!({
+        "signature": "bnNpcw==",
+        "url": "https://example.invalid/nsis.exe",
+    });
+    let mut elsewhere = manifest_of(VERSION);
+    elsewhere["platforms"] = json!({ "linux-x86_64": dynamic.clone() });
+    for manifest in [
+        manifest_of(VERSION),
+        dynamic,
+        nsis,
+        manifest_of("0.0.1"),
+        elsewhere,
+    ] {
+        let body = manifest.to_string().into_bytes();
+        let (addr, _) = serve_with(Then::Close, move |_| {
+            (sized_head(body.len() as u64), body.clone())
+        });
+        let src = source(addr, &keypair());
+        let theirs = updater_for(app.handle(), &src).unwrap().check().await;
+        let ours = check_update(app.handle(), &src).await;
+        match (theirs, ours) {
+            (Ok(None), Ok(None)) => {}
+            (Ok(Some(theirs)), Ok(Some(ours))) => {
+                assert_eq!(ours.version, theirs.version);
+                assert_eq!(ours.current_version, theirs.current_version);
+                assert_eq!(ours.target, theirs.target);
+                assert_eq!(ours.download_url, theirs.download_url);
+                assert_eq!(ours.signature, theirs.signature);
+                assert_eq!(ours.body, theirs.body);
+                assert_eq!(ours.date, theirs.date);
+                assert_eq!(ours.raw_json, theirs.raw_json);
+                assert_eq!(ours.headers, theirs.headers);
+                assert_eq!(ours.timeout, theirs.timeout);
+                assert_eq!(ours.proxy, theirs.proxy);
+                assert_eq!(ours.no_proxy, theirs.no_proxy);
+            }
+            (Err(theirs), Err(UpdateFailure::Plugin(ours))) => {
+                assert_eq!(ours.to_string(), theirs.to_string());
+            }
+            (theirs, ours) => panic!(
+                "plugin {:?}, application {:?} for {manifest}",
+                theirs.map(|u| u.map(|u| u.version)),
+                ours.map(|u| u.map(|u| u.version))
+            ),
+        }
+    }
+}
+
+/// The signed version is required by this path whatever the configuration says.
+#[tokio::test]
+async fn offered_update_always_requires_the_signed_version() {
+    let app = app_with(|updater| updater["requireSignedVersion"] = json!(false));
+    let key = keypair();
+    let signature = sign_with_comment(&key, PAYLOAD, "timestamp:1700000000\tfile:hyphen-setup.exe");
+    let addr = serve(PAYLOAD.to_vec(), signature);
+    let update = offered(&app, &source(addr, &key)).await;
+    let e = download_verified(&update).await.unwrap_err();
+    assert!(
+        matches!(e, UpdateFailure::Plugin(Error::MissingSignedVersion)),
+        "{e:?}"
+    );
+}
+
+// Time limits.
+
+#[test]
+fn time_limits() {
+    let secs = Duration::from_secs;
+    assert_eq!(
+        Timeouts::MANIFEST,
+        Timeouts {
+            connect: secs(30),
+            idle: secs(60),
+            total: secs(30),
+        }
+    );
+    assert_eq!(
+        Timeouts::INSTALLER,
+        Timeouts {
+            connect: secs(30),
+            idle: secs(60),
+            total: secs(30 * 60),
+        }
+    );
+    assert_eq!(INSTALLER_TIMEOUT, secs(30 * 60));
+}
+
+/// Writes `head`, then one byte every `pause`, `bytes` times, on one connection.
+fn serve_trickle(head: String, bytes: u32, pause: Duration) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&stream).unwrap();
+        let _ = stream.write_all(head.as_bytes());
+        for _ in 0..bytes {
+            std::thread::sleep(pause);
+            if stream.write_all(&[1]).is_err() {
+                break;
+            }
+        }
+    });
+    addr
+}
+
+/// `fetch_bounded` from `addr` under `timeouts`: the error of a request that timed out.
+async fn timed_out(addr: SocketAddr, timeouts: Timeouts) {
+    let dir = tempfile::tempdir().unwrap();
+    let client = client(timeouts).unwrap();
+    let url = format!("http://{addr}/setup.exe");
+    let e = tokio::time::timeout(
+        scaled(Duration::from_secs(10)),
+        fetch_bounded(&client, &url, 1024, dir.path()),
+    )
+    .await
+    .expect("the time limit did not apply")
+    .unwrap_err();
+    let FetchError::Http(e) = e else {
+        panic!("{e:?}")
+    };
+    assert!(e.is_timeout(), "{e:?}");
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
+}
+
+/// A server that stops sending is given up after the idle time, long before the
+/// total one: in the middle of the body, or before any answer.
+#[tokio::test]
+async fn stalled_download_is_given_up_after_the_idle_time() {
+    let idle = Timeouts {
+        idle: scaled(Duration::from_secs(1)),
+        ..PATIENT
+    };
+    let mid_body = serve_raw(sized_head(1000), vec![7; 10], Then::Hold);
+    timed_out(mid_body, idle).await;
+    let no_answer = serve_raw(String::new(), Vec::new(), Then::Hold);
+    timed_out(no_answer, idle).await;
+}
+
+/// The idle time starts again at each piece: a slow download that keeps moving lasts
+/// longer than it.
+#[tokio::test]
+async fn slow_but_moving_download_outlasts_the_idle_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = client(Timeouts {
+        idle: scaled(Duration::from_secs(1)),
+        ..PATIENT
+    })
+    .unwrap();
+    let pause = scaled(Duration::from_millis(200));
+    let addr = serve_trickle(sized_head(8), 8, pause);
+    let url = format!("http://{addr}/setup.exe");
+    let started = std::time::Instant::now();
+    let (_file, length) = fetch_bounded(&client, &url, 1024, dir.path())
+        .await
+        .unwrap();
+    assert_eq!(length, 8);
+    assert!(started.elapsed() > scaled(Duration::from_secs(1)));
+}
+
+/// The total time bounds even a download that keeps moving.
+#[tokio::test]
+async fn total_time_bounds_a_moving_download() {
+    let total = Timeouts {
+        total: scaled(Duration::from_secs(1)),
+        ..PATIENT
+    };
+    let pause = scaled(Duration::from_millis(200));
+    timed_out(serve_trickle(sized_head(1000), 1000, pause), total).await;
+}
+
+/// The manifest read is bounded on its own too (the cap holds below the application's).
+#[tokio::test]
+async fn fetch_manifest_keeps_to_its_cap() {
+    let client = client(PATIENT).unwrap();
+    let get = |addr: SocketAddr| {
+        let client = client.clone();
+        async move { fetch_manifest(&client, &format!("http://{addr}/m.json"), 8).await }
+    };
+    let addr = serve_raw(UNSIZED_HEAD.to_string(), vec![b'1'; 8], Then::Close);
+    assert_eq!(get(addr).await.unwrap(), Some(vec![b'1'; 8]));
+    let addr = serve_raw(UNSIZED_HEAD.to_string(), vec![b'1'; 9], Then::Close);
+    let e = get(addr).await.unwrap_err();
+    assert!(
+        matches!(e, FetchError::TooLarge { announced: None }),
+        "{e:?}"
+    );
+}
+
+// Files left by a download that never ended.
+
+#[test]
+fn only_old_downloads_of_the_application_are_removed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::SystemTime;
+
+    let dir = tempfile::tempdir().unwrap();
+    let create = |name: &str, age: Duration| {
+        let file = std::fs::File::create(dir.path().join(name)).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    };
+    let old = 2 * STALE_DOWNLOAD_AGE;
+    create("hyphen-maj-old", old);
+    create("hyphen-maj-held", old);
+    create("hyphen-maj-recent", Duration::from_secs(60));
+    for other in [
+        "autre-hyphen-maj-x",
+        "Hyphen-maj-x",
+        "hyphen-majx",
+        "notes.txt",
+    ] {
+        create(other, old);
+    }
+    std::fs::create_dir(dir.path().join("hyphen-maj-folder")).unwrap();
+    // A file that cannot be removed (no sharing) does not stop the others.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(dir.path().join("hyphen-maj-held"))
+        .unwrap();
+    assert_eq!(remove_stale_downloads(dir.path(), STALE_DOWNLOAD_AGE), 1);
+    drop(held);
+    let mut left = entries(dir.path());
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "Hyphen-maj-x",
+            "autre-hyphen-maj-x",
+            "hyphen-maj-folder",
+            "hyphen-maj-held",
+            "hyphen-maj-recent",
+            "hyphen-majx",
+            "notes.txt",
+        ]
+    );
+    // A folder is left alone at any age.
+    remove_stale_downloads(dir.path(), Duration::ZERO);
+    assert!(dir.path().join("hyphen-maj-folder").is_dir());
+    // A missing folder is not an error.
+    assert_eq!(
+        remove_stale_downloads(&dir.path().join("absent"), Duration::ZERO),
+        0
+    );
+}
+
+/// No download still running can be old enough to be removed.
+#[test]
+fn stale_age_is_longer_than_any_download() {
+    assert_eq!(STALE_DOWNLOAD_AGE, Duration::from_secs(3600));
+    assert!(STALE_DOWNLOAD_AGE > Timeouts::INSTALLER.total);
 }

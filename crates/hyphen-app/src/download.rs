@@ -1,7 +1,8 @@
-//! The bounded download of an installer, without any UI library: the body goes to a
-//! temporary file and is given up as soon as it is over the size cap, so a server
-//! cannot make the application hold an endless package in memory or fill the disk.
-//! Nothing here trusts the bytes: the caller verifies their signature.
+//! The bounded requests of an update, without any UI library: the manifest is read
+//! into memory and the installer into a temporary file, and each is given up as soon
+//! as it is over its size cap or too slow, so a server cannot make the application
+//! hold an endless answer in memory, fill the disk or wait for ever. Nothing here
+//! trusts the bytes: the caller verifies the installer's signature.
 //!
 //! No error carries the URL (it may hold a token), also in its `Debug` form.
 
@@ -10,17 +11,49 @@ use std::path::Path;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
-use reqwest::{redirect, Url};
+use reqwest::{redirect, StatusCode, Url};
 
 /// The largest installer the application downloads.
 pub const MAX_INSTALLER_BYTES: u64 = 200 * 1024 * 1024;
-/// Redirects followed for one download.
+/// The largest update manifest (`latest.json`) the application reads.
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// Redirects followed for one request.
 pub const MAX_REDIRECTS: usize = 10;
+/// The whole installer download, at most (200 MiB then needs about 1 Mbit/s).
+pub const INSTALLER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Age from which a temporary download is a leftover (longer than any download).
+pub const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(3600);
 
 const USER_AGENT: &str = "hyphen-updater";
 const TEMP_PREFIX: &str = "hyphen-maj-";
 
-/// Why a download gave no package.
+/// The time limits of one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// To open a connection.
+    pub connect: Duration,
+    /// Without receiving anything: from the request to the answer's headers, then
+    /// between two pieces of the body.
+    pub idle: Duration,
+    /// For the whole request, redirects and body included.
+    pub total: Duration,
+}
+
+impl Timeouts {
+    /// The manifest, a small document.
+    pub const MANIFEST: Self = Self {
+        connect: Duration::from_secs(30),
+        idle: Duration::from_secs(60),
+        total: Duration::from_secs(30),
+    };
+    /// The installer: a slow line may take long, a silent server is given up.
+    pub const INSTALLER: Self = Self {
+        total: INSTALLER_TIMEOUT,
+        ..Self::MANIFEST
+    };
+}
+
+/// Why a request gave nothing.
 #[derive(Debug)]
 pub enum FetchError {
     /// Over the cap. `announced`: the `Content-Length` that said so before any body
@@ -59,18 +92,21 @@ pub fn redirect_refusal(previous: &[Url], next: &Url) -> Option<&'static str> {
     }
 }
 
-/// The client of the downloads, to complete (proxy, extra headers) before building:
-/// user agent « hyphen-updater », `Accept: application/octet-stream` (GitHub gives
-/// the bytes of a release asset only then), `timeout` for the whole request, body
-/// included, and the redirects of [`redirect_refusal`]. The proxy is the HTTP
-/// library's default (the `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` variables).
-pub fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+/// The client of the update's requests, to complete (proxy, extra headers) before
+/// building: user agent « hyphen-updater », `Accept: application/octet-stream`
+/// unless a request says otherwise (GitHub gives the bytes of a release asset only
+/// then), the limits of `timeouts` and the redirects of [`redirect_refusal`]. The
+/// proxy is the HTTP library's default (the `HTTP_PROXY` / `HTTPS_PROXY` /
+/// `NO_PROXY` variables).
+pub fn client_builder(timeouts: Timeouts) -> reqwest::ClientBuilder {
     let accept =
         HeaderMap::from_iter([(ACCEPT, HeaderValue::from_static("application/octet-stream"))]);
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(accept)
-        .timeout(timeout)
+        .connect_timeout(timeouts.connect)
+        .read_timeout(timeouts.idle)
+        .timeout(timeouts.total)
         .redirect(redirect::Policy::custom(|attempt| {
             match redirect_refusal(attempt.previous(), attempt.url()) {
                 Some(reason) => attempt.error(reason),
@@ -80,8 +116,50 @@ pub fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
 }
 
 /// [`client_builder`], built.
-pub fn client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    client_builder(timeout).build()
+pub fn client(timeouts: Timeouts) -> reqwest::Result<reqwest::Client> {
+    client_builder(timeouts).build()
+}
+
+/// Sends `request`: the answer, if its status is a success and the length it
+/// announces is within `cap`. No body byte is read yet.
+async fn send_capped(
+    request: reqwest::RequestBuilder,
+    cap: u64,
+) -> Result<reqwest::Response, FetchError> {
+    let response = request.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(FetchError::Status(status.as_u16()));
+    }
+    if let Some(announced) = response.content_length().filter(|&length| length > cap) {
+        return Err(FetchError::TooLarge {
+            announced: Some(announced),
+        });
+    }
+    Ok(response)
+}
+
+/// GETs the JSON document at `url` into memory, at most `cap` bytes (refused from
+/// its `Content-Length`, or as soon as the bytes received go past `cap`). `None`:
+/// the server answered `204 No Content`.
+pub async fn fetch_manifest(
+    client: &reqwest::Client,
+    url: &str,
+    cap: u64,
+) -> Result<Option<Vec<u8>>, FetchError> {
+    let request = client.get(url).header(ACCEPT, "application/json");
+    let mut response = send_capped(request, cap).await?;
+    if response.status() == StatusCode::NO_CONTENT {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > cap {
+            return Err(FetchError::TooLarge { announced: None });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
 }
 
 /// GETs `url` and streams the body into a fresh temporary file in `dir` (prefix
@@ -94,16 +172,7 @@ pub async fn fetch_bounded(
     cap: u64,
     dir: &Path,
 ) -> Result<(tempfile::NamedTempFile, u64), FetchError> {
-    let mut response = client.get(url).send().await?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(FetchError::Status(status.as_u16()));
-    }
-    if let Some(announced) = response.content_length().filter(|&length| length > cap) {
-        return Err(FetchError::TooLarge {
-            announced: Some(announced),
-        });
-    }
+    let mut response = send_capped(client.get(url), cap).await?;
     let mut file = tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
         .tempfile_in(dir)?;
@@ -118,6 +187,40 @@ pub async fn fetch_bounded(
     }
     file.flush()?;
     Ok((file, length))
+}
+
+/// Removes the files of `dir` that [`fetch_bounded`] created (prefix
+/// « hyphen-maj- ») and last wrote at least `min_age` ago: a process killed during a
+/// download leaves one behind. Folders, links and other names are left alone; what
+/// cannot be read or removed is skipped. Returns the number of files removed.
+pub fn remove_stale_downloads(dir: &Path, min_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|name| name.starts_with(TEMP_PREFIX))
+        {
+            continue;
+        }
+        // The entry's own metadata: a link is not followed.
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let stale = metadata.is_file()
+            && metadata
+                .modified()
+                .ok()
+                .and_then(|written| written.elapsed().ok())
+                .is_some_and(|age| age >= min_age);
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Reads the whole of `file`, from its start, if it holds at most `cap` bytes (a

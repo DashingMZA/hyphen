@@ -18,10 +18,11 @@ How updates work:
   installer is not kept in memory: on click, the application downloads it again,
   **verifies it again**, then installs it (the NSIS installer runs in `passive` mode
   and relaunches the application). Nothing is installed without that click;
-- the installer downloaded by an installed version is capped at 200 MiB (beyond that the
-  download stops and nothing is installed). The download goes through a temporary file,
-  must finish within 5 minutes, follows at most 10 redirects and refuses one from `https`
-  to `http`;
+- what an installed version downloads is bounded: `latest.json` up to 64 KiB and the
+  installer up to 200 MiB (beyond that the request stops and nothing is installed). Both
+  follow at most 10 redirects and refuse one from `https` to `http`. A connection must open
+  within 30 s and a server silent for 60 s is given up; `latest.json` has 30 s in all and
+  the installer, which goes through a temporary file, 30 minutes;
 - the signature must also cover the announced version (`requireSignedVersion`): a
   modified `latest.json` cannot make the application reinstall an older signed version;
 - unchecking **Installer les mises à jour automatiquement** ("Install updates
@@ -219,7 +220,8 @@ cargo tauri signer generate -w "$env:USERPROFILE\.hyphen\hyphen-updater.key"
 Any **static HTTPS** hosting that you control (the choice remains
 open, §12: existing website, object storage with a domain name, etc.). The
 application refuses `http://` addresses, for `latest.json` as well as for
-the installer.
+the installer. The `latest.json` address is requested exactly as it is written: Tauri's
+`{{target}}`-style variables are not replaced.
 
 The addresses (`HYPHEN_UPDATE_ENDPOINT` and the `url` entries of `latest.json`) must carry
 **no token or secret** (no `?token=`, no time-limited signed URL, no

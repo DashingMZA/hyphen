@@ -21,7 +21,7 @@ tauri = { version = "2.12.7", features = ["tray-icon", "image-png", "custom-prot
 tauri-plugin-notification = "2.8.1"
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls"] }
 tempfile = "3.27.0"
-tokio ={ workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing = { workspace = true }
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

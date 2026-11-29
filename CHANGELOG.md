@@ -37,11 +37,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   can no longer redirect a write outside it. Each received file is created first, then its
   Mark-of-the-Web is written on that very file before any of its data; a mark that cannot be
   written still fails the download, and the file is removed at once.
-- The update installer is downloaded to a temporary file with a 200 MiB cap: a larger package
-  is refused from its announced size, or as soon as the received bytes go past the cap, and
-  nothing is installed. The download refuses a redirect from `https` to `http`, follows at most
-  10 redirects and is given up after 5 minutes (it had no time limit). The signature is checked
-  as before.
+- Update downloads are bounded. The manifest (`latest.json`) is read up to 64 KiB and the
+  installer, downloaded to a temporary file, up to 200 MiB: a larger answer is refused from its
+  announced size, or as soon as the received bytes go past the cap, and nothing is installed.
+  Both requests refuse a redirect from `https` to `http` and follow at most 10 redirects. A
+  connection must open within 30 s and a server silent for 60 s is given up; the manifest has
+  30 s in all and the installer 30 minutes (its download had no time limit). Temporary files
+  left by an interrupted download are removed at a later start, once an hour old. The
+  signature is checked as before.
 
 ### Changed
 
