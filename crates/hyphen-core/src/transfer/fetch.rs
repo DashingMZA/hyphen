@@ -780,7 +780,7 @@ mod tests {
     use crate::identity::Identity;
     use crate::transfer::manifest::{EntryKind, FileEntry};
     use crate::transfer::receive::offer_dir;
-    use crate::transfer::source::scan;
+    use crate::transfer::source::{scan, ScanLimits};
     use crate::transport::{Alpn, Transport};
     use hyphen_proto::read_frame;
     use hyphen_proto::v1::Hello;
@@ -837,7 +837,7 @@ mod tests {
         fs::create_dir(&d).unwrap();
         fs::write(d.join("a"), b"aaa").unwrap();
         fs::write(tmp.join("b"), noise(300 * 1024, 3)).unwrap();
-        Arc::new(scan(&[d, tmp.join("b")]).unwrap())
+        Arc::new(scan(&[d, tmp.join("b")], ScanLimits::V1).unwrap())
     }
 
     /// Every file's bytes, in manifest order.

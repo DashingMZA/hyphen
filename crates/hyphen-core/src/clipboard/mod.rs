@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use zeroize::Zeroize;
 
 use crate::config::MAX_INLINE_BYTES;
-use crate::transfer::source::{scan_cancellable, FilesRefusal, LocalFiles};
+use crate::transfer::source::{scan_cancellable, FilesRefusal, LocalFiles, ScanLimits};
 use crate::transfer::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
 
 #[cfg(any(test, feature = "test-util"))]
@@ -374,10 +374,11 @@ impl ClipboardSnapshot {
             && !self.markers.any()
     }
 
-    /// `normalize_image`, then the file scan: `file_drop` -> `files` (`truncated` ->
-    /// `Err(TooLarge)`). Tagged or marked snapshots are neither normalized nor scanned
-    /// (the raw image and the file list are just dropped). Returns the image error, if
-    /// any, for logging. Blocking: call it on the blocking pool.
+    /// `normalize_image`, then the file scan under [`ScanLimits::V1`]: `file_drop` ->
+    /// `files` (`truncated` -> `Err(TooLarge)`). Tagged or marked snapshots are
+    /// neither normalized nor scanned (the raw image and the file list are just
+    /// dropped). Returns the image error, if any, for logging. Blocking: call it on
+    /// the blocking pool.
     ///
     /// The node does not call it for shareable content: it runs the two halves itself,
     /// [`normalize_image_with`](Self::normalize_image_with) then
@@ -386,7 +387,7 @@ impl ClipboardSnapshot {
     pub fn prepare(&mut self) -> Result<(), image::ImageError> {
         let no_cancel = AtomicBool::new(false);
         let result = self.normalize_image_with(&no_cancel);
-        self.scan_files_with(&no_cancel);
+        self.scan_files_with(&no_cancel, ScanLimits::V1);
         result
     }
 
@@ -395,13 +396,14 @@ impl ClipboardSnapshot {
     #[cfg(test)]
     pub fn prepare_with(&mut self, cancel: &AtomicBool) -> Result<(), image::ImageError> {
         let result = self.normalize_image_with(cancel);
-        self.scan_files_with(cancel);
+        self.scan_files_with(cancel, ScanLimits::V1);
         result
     }
 
-    /// The file part of [`prepare`](Self::prepare): `file_drop` -> `files`.
-    /// Stops soon after `cancel` is set, leaving `files` at `None`.
-    pub fn scan_files_with(&mut self, cancel: &AtomicBool) {
+    /// The file part of [`prepare`](Self::prepare): `file_drop` -> `files`,
+    /// scanned under `limits` (a truncated list is `Err(TooLarge)` whatever
+    /// they say). Stops soon after `cancel` is set, leaving `files` at `None`.
+    pub fn scan_files_with(&mut self, cancel: &AtomicBool, limits: ScanLimits) {
         let shareable = self.origin.is_none() && !self.markers.any();
         let Some(drop) = self.file_drop.take() else {
             return;
@@ -412,12 +414,11 @@ impl ClipboardSnapshot {
         self.files = if drop.truncated {
             Some(Err(FilesRefusal::TooLarge))
         } else {
-            std::panic::catch_unwind(|| scan_cancellable(&drop.paths, cancel)).unwrap_or_else(
-                |_| {
+            std::panic::catch_unwind(|| scan_cancellable(&drop.paths, limits, cancel))
+                .unwrap_or_else(|_| {
                     tracing::error!("local file scan panicked; files not shared");
                     Some(Err(FilesRefusal::Unsupported))
-                },
-            )
+                })
         };
     }
 
@@ -887,6 +888,24 @@ mod tests {
         };
         assert_eq!(small.prepare(), Ok(()));
         assert!(small.content.png.is_some() && small.large_png.is_none());
+    }
+
+    #[test]
+    fn the_file_scan_follows_its_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let scanned = |large_allowed| {
+            let mut snap = dropped(vec![file.clone()], false);
+            let limits = ScanLimits {
+                hash_up_to: 4,
+                large_allowed,
+            };
+            snap.scan_files_with(&AtomicBool::new(false), limits);
+            snap.files.unwrap()
+        };
+        assert_eq!(scanned(false), Err(FilesRefusal::TooLarge));
+        assert!(scanned(true).unwrap().manifest.is_large());
     }
 
     #[test]

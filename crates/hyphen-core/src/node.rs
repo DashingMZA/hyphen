@@ -252,6 +252,9 @@
 //! (`RATE_LIMIT_OFFERS` per `RATE_LIMIT_WINDOW`), as are the purges a placement
 //! starts. A peer cannot make those jobs wait on a disk it controls. Local copies'
 //! preparations are bounded by `MAX_PREPARATIONS`; clipboard calls run one at a time.
+//! A local file copy is scanned under the `ScanLimits` in force when its
+//! preparation starts (a `watch` channel `use_config` updates): files are hashed
+//! up to the user's cap, and a copy over it is refused without being read.
 //!
 //! Offer ids are chosen by peers, and a member may reuse the id of an offer it
 //! received (with a higher clock). So nothing a task reports about a received
@@ -294,7 +297,7 @@ use hyphen_proto::v1::envelope::Body;
 use hyphen_proto::v1::{Envelope, FetchRequest, Hello, MembershipSync, Offer, SignedEntry};
 use hyphen_proto::{versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR};
 use quinn::{Connection, SendStream};
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::budget::{
@@ -328,6 +331,7 @@ use crate::transfer::receive::{
     folder_names, folder_names_of, offer_dir_names, purge_except_at, purge_older_than, FolderNames,
     PurgeEpoch, PURGE_AGE, RECEIVED_DIR,
 };
+use crate::transfer::source::ScanLimits;
 use crate::transfer::{
     FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_SERVES, MAX_SERVES_PER_PEER,
     PURGE_INTERVAL, RENDER_TIMEOUT,
@@ -1185,12 +1189,14 @@ impl Node {
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
         let delivering = Arc::new(AtomicUsize::new(0));
+        let scan_limits = watch::channel(scan_limits_of(&config)).0;
         tasks.spawn(forward_clipboard(
             snapshots,
             msg_tx.clone(),
             clipboard.image_gate(),
             Arc::clone(&delivering),
             PREPARATIONS_NOTICE_DELAY,
+            scan_limits.subscribe(),
         ));
         let write_gate: WriteGate = Arc::new(Mutex::new(0));
         tasks.spawn(clipboard_worker(
@@ -1250,6 +1256,7 @@ impl Node {
             disabled: config.disabled_peer_ids(),
             blocked: config.disabled_peer_ids(),
             blocked_besides_stop: config.disabled_peer_ids(),
+            scan_limits,
             config,
             paused,
             joining: false,
@@ -2576,6 +2583,9 @@ struct State {
     /// Settings in use (saved in `config.toml`); `manual_peers`, `disabled_peers`,
     /// `deskflow_reminder_shown` and `invalid_on_disk` are owned here (F3).
     config: Config,
+    /// `scan_limits_of(&config)`, read by `forward_clipboard` as each
+    /// preparation starts.
+    scan_limits: watch::Sender<ScanLimits>,
     /// Device name at start (Hello, pairing): a renamed one is used after a restart.
     device_name: String,
     /// `config.port` at start (what `restart_required` compares with).
@@ -3846,6 +3856,8 @@ impl State {
     fn use_config(&mut self, new: Config) {
         self.config = new;
         self.disabled = self.config.disabled_peer_ids();
+        // Before the engine is reconfigured: scans started from here on follow.
+        self.scan_limits.send_replace(scan_limits_of(&self.config));
         self.refresh_blocked(true);
     }
 
@@ -6916,9 +6928,20 @@ impl Notice {
     }
 }
 
+/// What the scan of a local copy takes under `config`: files are hashed up to the
+/// user's cap, and large copies are not allowed, so a copy over it is refused
+/// without being read.
+fn scan_limits_of(config: &Config) -> ScanLimits {
+    ScanLimits {
+        hash_up_to: config.file_cap_bytes(),
+        large_allowed: false,
+    }
+}
+
 /// Hands local snapshots to the central task, in order. A local image or file list is
-/// first prepared on the blocking pool (image normalized to PNG, files scanned and
-/// hashed). Only the newest change matters (last copy wins): before a snapshot is
+/// first prepared on the blocking pool (image normalized to PNG, files scanned, and
+/// hashed or not as the `limits` in force when the preparation starts say). Only the
+/// newest change matters (last copy wins): before a snapshot is
 /// prepared, snapshots already queued behind it replace it, and one arriving during
 /// its preparation cancels it and is handled at once (the cancelled job is not
 /// awaited: it stops soon and releases its image permit itself). A deferred
@@ -6947,6 +6970,7 @@ async fn forward_clipboard(
     gate: Option<Arc<ImageGate>>,
     delivering: Arc<AtomicUsize>,
     notice_delay: Duration,
+    limits: watch::Receiver<ScanLimits>,
 ) {
     let mut snapshots = Snapshots {
         rx,
@@ -7045,11 +7069,14 @@ async fn forward_clipboard(
             let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
             let flag = Arc::clone(&cancel.0);
             let running = InFlight::start(&jobs);
+            // Read as the work starts: a copy held at the cap may have waited
+            // through a settings change.
+            let in_force = *limits.borrow();
             let mut job = tokio::task::spawn_blocking(move || {
                 let _running = running; // ends with the job, however it ends
                 let result = snapshot.normalize_image_with(&flag);
                 drop(permit); // the raw image is gone: the gate is not held while scanning
-                snapshot.scan_files_with(&flag);
+                snapshot.scan_files_with(&flag, in_force);
                 (snapshot, result)
             });
             let mut open = true;
@@ -8017,7 +8044,7 @@ mod tests {
             snaps_tx.send(image_snapshot(seq, 8, "t")).unwrap();
         }
         drop(snaps_tx);
-        forward_clipboard(snaps_rx, tx, None, Default::default(), SOON).await;
+        forward_clipboard(snaps_rx, tx, None, Default::default(), SOON, v1_limits()).await;
         let out = forwarded(&mut rx);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].seq, 5);
@@ -8041,7 +8068,15 @@ mod tests {
             })
             .unwrap();
         drop(snaps_tx);
-        forward_clipboard(snaps_rx, tx, None, Arc::clone(&delivering), SOON).await;
+        forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Arc::clone(&delivering),
+            SOON,
+            v1_limits(),
+        )
+        .await;
         // Sent but not handled yet: still counted.
         let mut held = Vec::new();
         while let Ok(msg) = rx.try_recv() {
@@ -8069,6 +8104,7 @@ mod tests {
             Some(gate.clone()),
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         // Very compressible: about 1.5 s to normalize unoptimized.
         snaps_tx.send(image_snapshot(1, 3072, "img")).unwrap();
@@ -8123,6 +8159,7 @@ mod tests {
             None,
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         // The scan of this folder blocks until it is cancelled (test hook).
         snaps_tx
@@ -8180,7 +8217,15 @@ mod tests {
         drop(rx); // the central task is gone: the first send fails
         fake.copy_text("t");
         fake.copy(image_snapshot(5, 8, "img")); // takes the gate, stays queued
-        forward_clipboard(snaps, tx, Some(gate.clone()), Default::default(), SOON).await;
+        forward_clipboard(
+            snaps,
+            tx,
+            Some(gate.clone()),
+            Default::default(),
+            SOON,
+            v1_limits(),
+        )
+        .await;
         assert!(gate.acquire_or_defer(), "gate left held by a queued image");
         gate.release();
         // A copy after the forwarder is gone frees the gate too.
@@ -8246,6 +8291,11 @@ mod tests {
     /// A short notice delay, for the tests that wait for the notice or ignore it.
     const SOON: Duration = Duration::from_millis(50);
 
+    /// Scan limits that stay [`ScanLimits::V1`] (the sender is gone).
+    fn v1_limits() -> watch::Receiver<ScanLimits> {
+        watch::channel(ScanLimits::V1).1
+    }
+
     /// What the forwarder sends next: `Some(seq)` for a snapshot, `None` for the
     /// notice that a copy waits at the cap.
     async fn next_sent(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Option<u32> {
@@ -8291,6 +8341,7 @@ mod tests {
             Some(gate.clone()),
             Arc::clone(&delivering),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         assert!(rx.try_recv().is_err(), "nothing to say below the cap");
@@ -8337,6 +8388,55 @@ mod tests {
         assert_eq!(delivering.load(Ordering::SeqCst), 0);
     }
 
+    /// The limits are read as a preparation starts: a copy held at the cap is
+    /// scanned under the settings in force when its work begins.
+    #[tokio::test]
+    async fn a_held_copy_is_scanned_under_the_limits_in_force_when_it_starts() {
+        use crate::transfer::source::{release_stuck, FilesRefusal};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (limits_tx, limits_rx) = watch::channel(ScanLimits::V1);
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            SOON,
+            limits_rx,
+        ));
+        stick_four(&snaps_tx, root).await;
+        let file = root.join("five.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 5,
+                file_drop: Some(crate::clipboard::FileDrop {
+                    paths: vec![file],
+                    truncated: false,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(next_sent(&mut rx).await, None, "the copy waits");
+
+        limits_tx.send_replace(ScanLimits {
+            hash_up_to: 4,
+            large_allowed: false,
+        });
+        release_stuck(&root.join("1"));
+        let sent = tokio::time::timeout(scaled(Duration::from_secs(5)), rx.recv())
+            .await
+            .expect("the waiting copy was never forwarded");
+        let Some(Msg::Clip(snapshot, _)) = sent else {
+            panic!("expected the waiting copy");
+        };
+        assert_eq!(snapshot.files, Some(Err(FilesRefusal::TooLarge)));
+        forward.abort();
+    }
+
     #[tokio::test]
     async fn copies_without_preparation_are_not_held_back() {
         use crate::transfer::source::{release_stuck, stuck_scans};
@@ -8351,6 +8451,7 @@ mod tests {
             None,
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
@@ -8390,6 +8491,7 @@ mod tests {
             Some(gate.clone()),
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         assert!(gate.acquire_or_defer());
@@ -8429,6 +8531,7 @@ mod tests {
             None,
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
@@ -8485,6 +8588,7 @@ mod tests {
             None,
             Default::default(),
             delay,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
 
@@ -8518,6 +8622,7 @@ mod tests {
             None,
             Default::default(),
             delay,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
 
@@ -8563,6 +8668,7 @@ mod tests {
             None,
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         for seq in 5..=7 {
@@ -8595,6 +8701,7 @@ mod tests {
             None,
             Default::default(),
             delay,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
 
@@ -9113,7 +9220,9 @@ mod tests {
         use hyphen_proto::v1::fetch_request::Item;
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("a"), b"aaa").unwrap();
-        let files = Arc::new(crate::transfer::source::scan(&[tmp.path().join("a")]).unwrap());
+        let files = Arc::new(
+            crate::transfer::source::scan(&[tmp.path().join("a")], ScanLimits::V1).unwrap(),
+        );
         let offer = OfferId([7; 16]);
         let served = Served {
             offer,

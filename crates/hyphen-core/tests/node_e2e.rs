@@ -2280,6 +2280,48 @@ async fn the_folder_of_a_failed_write_goes_with_the_next_placement() {
     .await;
 }
 
+/// The scan follows the user's cap, at start and after a settings change: a copy
+/// over it is refused, and shared once the cap is raised over it.
+#[tokio::test]
+async fn a_raised_file_cap_applies_to_the_next_copy() {
+    let (a, ca, _da) = spawn_with(
+        "a",
+        Config {
+            file_cap_mib: 1,
+            ..config("a")
+        },
+    )
+    .await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(Duration::from_secs(3), || async {
+        connected_to(&a, b.device_id()).await && connected_to(&b, a.device_id()).await
+    })
+    .await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("two.bin");
+    std::fs::write(&file, vec![7u8; 2 * 1024 * 1024]).unwrap();
+
+    let mut events = a.events();
+    ca.copy_files(vec![file.clone()]);
+    expect_event(&mut events, Duration::from_secs(3), |e| {
+        matches!(e, NodeEvent::Skipped(SkipReason::FilesTooLarge))
+    })
+    .await;
+    assert_eq!(cb.on_demand_kind(), None);
+
+    a.apply_config(Config {
+        file_cap_mib: 50,
+        ..a.config().await
+    })
+    .await
+    .unwrap();
+    ca.copy_files(vec![file.clone()]);
+    deferred_write(&cb, Duration::from_secs(3), None).await;
+    let got = files_of(paste(&cb, RenderKind::Files).await);
+    assert_same(&file, &got[0]);
+}
+
 #[tokio::test]
 async fn immediate_mode_downloads_at_reception() {
     let ((a, ca, _da), (_b, cb, db)) = paired(immediat("b")).await;
