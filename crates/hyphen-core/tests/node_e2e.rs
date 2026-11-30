@@ -4737,6 +4737,116 @@ async fn serving_peer(
     (raw, conn, send)
 }
 
+/// A (immediate mode) with Q, a member back as a raw client that serves `SERVED`
+/// for any offer; returns A and Q's control stream (and what must stay alive).
+async fn serving_fixture() -> (Spawned, quinn::SendStream, (Transport, quinn::Connection)) {
+    let (a, ca, da) = spawn_with("a", immediat("a")).await;
+    let (q, _cq, dq) = spawn("q").await;
+    pair(&a, &q).await;
+    let q_id = q.device_id();
+    eventually(secs(3), || connected_to(&a, q_id)).await;
+    q.shutdown().await;
+    eventually(secs(3), || async { !connected_to(&a, q_id).await }).await;
+    let (raw, conn, control) = serving_peer(&identity_of(dq.path(), "q"), &a).await;
+    eventually(secs(3), || connected_to(&a, q_id)).await;
+    ((a, ca, da), control, (raw, conn))
+}
+
+/// Waits until `n` folders of `id` exist in `recus`.
+async fn folders_of(recus: &Path, id: [u8; 16], n: usize) -> Vec<PathBuf> {
+    eventually(secs(5), || async {
+        offer_dirs(recus, OfferId(id)).len() == n
+    })
+    .await;
+    offer_dirs(recus, OfferId(id))
+}
+
+/// I1: two writes of one offer id are in flight, the first is skipped by the
+/// clipboard worker and the second lands. Its report must be matched to the
+/// second write (not to the first one of that id): after a surely failed write
+/// and another placement, the folder of the files on the clipboard is still there.
+#[tokio::test]
+async fn a_skipped_write_never_lends_its_folder_to_a_later_write_of_its_id() {
+    let ((_a, ca, da), mut control, _keep) = serving_fixture().await;
+    let recus = da.path().join("recus");
+    let base = now_clock() + 1_000;
+    let (x, i, r, s) = ([0x11; 16], [0x22; 16], [0x33; 16], [0x44; 16]);
+    // X's write is in progress (held); I twice behind it: the first I is skipped.
+    ca.hold_writes(true);
+    hyphen_proto::write_frame(&mut control, &served_offer(&x, base + 1))
+        .await
+        .unwrap();
+    eventually(secs(5), || async { ca.writes_waiting() == 1 }).await;
+    hyphen_proto::write_frame(&mut control, &served_offer(&i, base + 2))
+        .await
+        .unwrap();
+    folders_of(&recus, i, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hyphen_proto::write_frame(&mut control, &served_offer(&i, base + 3))
+        .await
+        .unwrap();
+    folders_of(&recus, i, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ca.hold_writes(false);
+    eventually(secs(5), || async { ca.remote_writes() == 2 }).await;
+    let on_clipboard = files_of(paste(&ca, RenderKind::Files).await);
+    assert!(on_clipboard[0].exists());
+
+    // R's write fails for sure; S's write is held while its purge has run.
+    ca.fail_writes(Some(std::io::ErrorKind::InvalidData));
+    hyphen_proto::write_frame(&mut control, &served_offer(&r, base + 4))
+        .await
+        .unwrap();
+    folders_of(&recus, r, 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ca.fail_writes(None);
+    ca.hold_writes(true);
+    hyphen_proto::write_frame(&mut control, &served_offer(&s, base + 5))
+        .await
+        .unwrap();
+    eventually(secs(5), || async { ca.writes_waiting() == 1 }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let still = on_clipboard[0].exists();
+    ca.hold_writes(false);
+    assert!(still, "the folder of the files on the clipboard was purged");
+}
+
+/// C1: a write blocked in the clipboard, then two more offers of the same member
+/// under one id: while the first write may still land, its folder stays.
+#[tokio::test]
+async fn a_write_still_in_flight_keeps_its_folder() {
+    let ((_a, ca, da), mut control, _keep) = serving_fixture().await;
+    let recus = da.path().join("recus");
+    let base = now_clock() + 1_000;
+    let i = [0x55; 16];
+    ca.hold_writes(true);
+    hyphen_proto::write_frame(&mut control, &served_offer(&i, base + 1))
+        .await
+        .unwrap();
+    eventually(secs(5), || async { ca.writes_waiting() == 1 }).await;
+    let first = folders_of(&recus, i, 1).await.remove(0);
+    for round in 2..=5 {
+        hyphen_proto::write_frame(&mut control, &served_offer(&i, base + round))
+            .await
+            .unwrap();
+        eventually(secs(5), || async {
+            offer_dirs(&recus, OfferId(i)).len() >= 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let kept = first.exists();
+    // At most the write in progress, the last write sent and the latest
+    // placement's: no pile-up either (the writes queued between are skipped).
+    let count = offer_dirs(&recus, OfferId(i)).len();
+    ca.hold_writes(false);
+    assert!(kept, "the folder of a write still in flight was purged");
+    assert!(count <= 3, "{count} folders kept");
+    eventually(secs(5), || async { ca.remote_writes() == 2 }).await;
+    let got = files_of(paste(&ca, RenderKind::Files).await);
+    assert_eq!(std::fs::read(&got[0]).unwrap(), SERVED);
+}
+
 /// R1: a member sends offer after offer under one offer id (immediate mode),
 /// waiting for each to be received. Each download has its own folder; the purges
 /// keep folders by name, so the superseded ones go and their number stays

@@ -245,6 +245,10 @@ pub struct OfferDir {
     finished: bool,
     /// The offer folder was made by this `OfferDir`: only then is it ever removed.
     created: bool,
+    /// The list its name was added to ([`OfferDir::create_recorded`]): the name is
+    /// taken out again once the folder is removed (a failed attempt), so retries
+    /// never grow the list; a published folder keeps it.
+    recorded: Option<(FolderNames, String)>,
     /// Test hook: writing the next mark fails.
     #[cfg(test)]
     fail_mark: bool,
@@ -397,6 +401,7 @@ impl OfferDir {
                 failed: false,
                 finished: false,
                 created: false,
+                recorded: Some((Arc::clone(names), name.clone())),
                 #[cfg(test)]
                 fail_mark: false,
             };
@@ -458,6 +463,19 @@ impl OfferDir {
         } else {
             // Never made by this download: whatever is there is not ours.
             live().retain(|k| *k != key);
+        }
+        self.forget_name();
+    }
+
+    /// Takes this attempt's name out of its list (one occurrence): its folder is
+    /// gone (moved to a tombstone), or still registered while it is removed in
+    /// place (the purges leave it alone), or was never made by it.
+    fn forget_name(&mut self) {
+        if let Some((names, name)) = self.recorded.take() {
+            let mut names = names.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = names.iter().position(|n| *n == name) {
+                names.remove(i);
+            }
         }
     }
 
@@ -633,6 +651,7 @@ impl OfferDir {
             return;
         }
         let _ = tokio::task::spawn_blocking(move || release(dir, key, None)).await;
+        self.forget_name();
     }
 }
 
@@ -2181,6 +2200,7 @@ mod tests {
             failed: false,
             finished: false,
             created: false,
+            recorded: None,
             fail_mark: false,
         };
         let root = Dir::open_path_no_follow(&verbatim(tmp.path()).unwrap()).unwrap();
@@ -2275,6 +2295,35 @@ mod tests {
         assert!(offer_dir(tmp.path(), O1).exists());
         assert!(!offer_dir(tmp.path(), O2).exists());
         assert!(offer_dir(tmp.path(), o3).exists());
+    }
+
+    /// C2: a failed attempt takes its name out of the list once its folder is
+    /// removed (dropped, discarded, or failed at creation); a published one keeps
+    /// it. Retries never grow the list.
+    #[tokio::test]
+    async fn failed_attempts_leave_no_name_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = folder_names();
+        let count = |n: &FolderNames| n.lock().unwrap().len();
+        for discard in [false, true, false, true] {
+            let mut od = OfferDir::create_recorded(tmp.path(), O1, &sample(), &names).unwrap();
+            assert_eq!(count(&names), 1, "named before it is used");
+            od.write_next(&mut &b"aa"[..]).await.unwrap();
+            assert!(od.write_next(&mut &b"x"[..]).await.is_err());
+            if discard {
+                od.discard().await;
+            } else {
+                drop(od);
+            }
+            assert_eq!(count(&names), 0, "a failed attempt's name stayed");
+        }
+        let mut od = OfferDir::create_recorded(tmp.path(), O1, &sample(), &names).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let published = od.finish().unwrap();
+        assert_eq!(count(&names), 1, "the published folder lost its name");
+        let name = names.lock().unwrap()[0].clone();
+        assert!(published[0].starts_with(tmp.path().join(name)));
     }
 
     /// R1: folders are kept by name, never by offer id. A peer reusing one id

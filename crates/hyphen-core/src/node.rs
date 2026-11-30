@@ -1192,10 +1192,12 @@ impl Node {
             Arc::clone(&delivering),
             PREPARATIONS_NOTICE_DELAY,
         ));
+        let write_gate: WriteGate = Arc::new(Mutex::new(0));
         tasks.spawn(clipboard_worker(
             Arc::clone(&clipboard),
             clip_rx,
             msg_tx.clone(),
+            Arc::clone(&write_gate),
         ));
         // The one spelling of the receive folder, for downloads and purges alike (the
         // receive registry compares paths as spelled).
@@ -1212,6 +1214,7 @@ impl Node {
                     .unwrap_or_default();
                 Some(Placed {
                     offer: Some(offer),
+                    write: 0,
                     folders: folder_names_of(names),
                 })
             }
@@ -1262,6 +1265,7 @@ impl Node {
             retiring: None,
             crashed: false,
             received: VecDeque::new(),
+            write_gate,
             last_placed: None,
             local_addr,
             membership,
@@ -2006,11 +2010,20 @@ enum Msg {
     WriteDone {
         offer: OfferId,
         seq: u32,
+        /// The write's local token (`State::placing`).
+        write: u64,
+    },
+    /// The worker skipped the write `write` (a later one was queued): it never
+    /// lands and is never reported otherwise.
+    WriteSkipped {
+        write: u64,
     },
     /// The write failed; `outcome_unknown`: timed out or task failed (it may land).
     WriteFailed {
         offer: OfferId,
         outcome_unknown: bool,
+        /// The write's local token (`State::placing`).
+        write: u64,
     },
     Expired(OfferId),
     Dialed {
@@ -2281,6 +2294,9 @@ enum Slot {
 #[derive(Clone)]
 struct Placed {
     offer: Option<OfferId>,
+    /// The write's local token (`State::placing`); 0 for content not written by
+    /// this run (left by a previous run, or a local re-copy).
+    write: u64,
     folders: FolderNames,
 }
 
@@ -2382,14 +2398,34 @@ struct CloseReq {
     code: u32,
 }
 
+/// The write the clipboard worker last decided to perform (its local token),
+/// shared with the central task. The worker decides to perform or skip a write,
+/// and records it here, while holding it; the central task sends a write while
+/// holding it (`State::placing`). So a write sent finds every earlier write either
+/// started (its token is at most this one) or certainly skipped.
+type WriteGate = Arc<Mutex<u64>>;
+
 enum ClipOp {
-    Write(OfferId, ClipboardContent),
+    /// The content, with the write's local token (echoed by its report).
+    Write(OfferId, u64, ClipboardContent),
     /// `write_remote_on_demand`.
-    WriteOnDemand(OfferId, ClipboardContent, OnDemand),
+    WriteOnDemand(OfferId, u64, ClipboardContent, OnDemand),
     /// Removes the text-like parts of a received offer (an image stays).
     ExpireText(OfferId),
     /// `Clipboard::clear_unrendered_if_origin` (a withdrawn offer's delayed formats).
     ClearUnrendered(OfferId),
+}
+
+impl ClipOp {
+    /// The write's offer and local token, for a write.
+    fn write(&self) -> Option<(OfferId, u64)> {
+        match self {
+            ClipOp::Write(offer, write, _) | ClipOp::WriteOnDemand(offer, write, ..) => {
+                Some((*offer, *write))
+            }
+            ClipOp::ExpireText(_) | ClipOp::ClearUnrendered(_) => None,
+        }
+    }
 }
 
 /// Remote writes awaiting their report remembered for `Received` (the worker skips a
@@ -2611,7 +2647,9 @@ struct State {
     crashed: bool,
     /// Remote writes sent to the clipboard worker and not yet reported, with their
     /// author (for `Received`); bounded (a write the worker skips is never reported).
-    received: VecDeque<(OfferId, DeviceId)>,
+    received: VecDeque<(u64, OfferId, DeviceId)>,
+    /// Shared with the clipboard worker (see [`WriteGate`]).
+    write_gate: WriteGate,
     /// The last remote offer whose write was sent to the clipboard worker (cleared
     /// once that write is reported surely failed: the clipboard never held it).
     last_placed: Option<Placed>,
@@ -3037,11 +3075,12 @@ impl State {
                 }
             }
             Msg::RetryImmediate => self.finish_immediate(),
-            Msg::WriteDone { offer, seq } => {
-                self.write_reported(offer, true);
+            Msg::WriteDone { offer, seq, write } => {
+                self.write_reported(write, true);
                 // `offer` now replaces what its placement's purge still kept (C5):
-                // that write's own folders, by name (another write may reuse the id).
-                let landed = self.take_placed(offer);
+                // that very write's folders (by its token: another write may reuse
+                // the id), by name.
+                let landed = self.take_placed(write, offer);
                 if let Some((_, folders, ticket)) = self
                     .purge_on_write
                     .take_if(|(_, f, _)| Arc::ptr_eq(f, &landed.folders))
@@ -3051,12 +3090,19 @@ impl State {
                 self.on_clipboard = Some(landed);
                 self.feed(SyncInput::WriteDone { offer, seq });
             }
+            Msg::WriteSkipped { write } => {
+                // Replaced by a later write before it was performed: it never lands
+                // (its content is wiped); not reported to the engine, as before.
+                self.placed.retain(|p| p.write != write);
+                self.received.retain(|(w, _, _)| *w != write);
+            }
             Msg::WriteFailed {
                 offer,
                 outcome_unknown,
+                write,
             } => {
-                self.write_reported(offer, false);
-                let failed = self.take_placed(offer);
+                self.write_reported(write, false);
+                let failed = self.take_placed(write, offer);
                 // The clipboard keeps what it held: so does the receive folder.
                 self.purge_on_write
                     .take_if(|(_, f, _)| Arc::ptr_eq(f, &failed.folders));
@@ -3071,8 +3117,7 @@ impl State {
                     .as_ref()
                     .is_some_and(|c| Arc::ptr_eq(&c.folders, &failed.folders));
                 if !outcome_unknown && !on_clipboard {
-                    self.last_placed
-                        .take_if(|p| Arc::ptr_eq(&p.folders, &failed.folders));
+                    self.last_placed.take_if(|p| p.write == write);
                 }
                 self.feed(SyncInput::WriteFailed {
                     offer,
@@ -3933,10 +3978,12 @@ impl State {
                     // Inline content: no received folder, but the list this batch's
                     // purge holds (its report finds that purge).
                     let folders = std::mem::replace(&mut self.next_folders, folder_names());
-                    self.placing(offer, from, folders);
                     // No worker (it stopped): the write surely never happens; the
                     // engine must not keep holding local copies for it.
-                    if self.clip_tx.send(ClipOp::Write(offer, content)).is_err() {
+                    let sent = self.placing(offer, from, folders, |write| {
+                        ClipOp::Write(offer, write, content)
+                    });
+                    if !sent {
                         self.feed(SyncInput::WriteFailed {
                             offer,
                             outcome_unknown: false,
@@ -3970,52 +4017,72 @@ impl State {
         }
     }
 
-    /// The oldest write of `offer` not reported yet, taken out of `placed` (the
-    /// worker reports in order; a write it skipped is never reported, so the older
-    /// ones of other ids before it go too). Not found (past the bound): the last
-    /// write sent if it is of `offer`, else no folder.
-    fn take_placed(&mut self, offer: OfferId) -> Placed {
-        if let Some(i) = self.placed.iter().position(|p| p.offer == Some(offer)) {
-            // The drain removes the whole range when dropped.
-            let found = self.placed.drain(..=i).next_back();
-            if let Some(found) = found {
+    /// The unreported write `write` (its local token, echoed by the worker's
+    /// report), taken out of `placed`. Not there (never expected: a write is
+    /// dropped from `placed` only once certainly skipped): no folder, logged.
+    fn take_placed(&mut self, write: u64, offer: OfferId) -> Placed {
+        if let Some(i) = self.placed.iter().position(|p| p.write == write) {
+            if let Some(found) = self.placed.remove(i) {
                 return found;
             }
         }
-        self.last_placed
-            .clone()
-            .filter(|p| p.offer == Some(offer))
-            .unwrap_or(Placed {
-                offer: Some(offer),
-                folders: folder_names(),
-            })
+        tracing::warn!("a write report matched no write in flight");
+        Placed {
+            offer: Some(offer),
+            write,
+            folders: folder_names(),
+        }
     }
 
-    /// A write of the remote offer `offer` (by `from`) is about to be sent to the
-    /// clipboard worker; `folders`: the received folders its files come from.
-    fn placing(&mut self, offer: OfferId, from: Option<DeviceId>, folders: FolderNames) {
+    /// Sends the write `op` makes (given its new local token) for the remote offer
+    /// `offer` (by `from`) to the clipboard worker; `folders`: the received folders
+    /// its files come from. `false`: the worker is gone (the write never happens).
+    ///
+    /// Every write that may still land keeps its folders (`placed`, kept by every
+    /// purge) until its report. Under the worker's gate (`WriteGate`), the send and
+    /// the worker's decision to perform or skip a write are ordered: a write with
+    /// a later one queued is always skipped, so once this one is sent, every write
+    /// before it that the worker has not started yet (a token above `started`) is
+    /// certainly skipped and dropped from `placed` at once. So `placed` holds at
+    /// most the write being performed (or one whose report is on its way) and this
+    /// one, whatever the clipboard does, also when a call never returns.
+    fn placing(
+        &mut self,
+        offer: OfferId,
+        from: Option<DeviceId>,
+        folders: FolderNames,
+        op: impl FnOnce(u64) -> ClipOp,
+    ) -> bool {
+        let write = self.take_token();
+        let gate = Arc::clone(&self.write_gate);
+        let started = lock(&gate);
+        if self.clip_tx.send(op(write)).is_err() {
+            return false;
+        }
+        let started_write = *started;
+        self.placed.retain(|p| p.write <= started_write);
+        drop(started);
         let placed = Placed {
             offer: Some(offer),
+            write,
             folders,
         };
-        if self.placed.len() >= MAX_UNREPORTED_WRITES {
-            self.placed.pop_front();
-        }
         self.placed.push_back(placed.clone());
         self.last_placed = Some(placed);
         if let Some(from) = from {
             if self.received.len() >= MAX_UNREPORTED_WRITES {
                 self.received.pop_front();
             }
-            self.received.push_back((offer, from));
+            self.received.push_back((write, offer, from));
         }
+        true
     }
 
-    /// The clipboard worker reported the write of `offer`: `Received` if it was a
+    /// The clipboard worker reported the write `write`: `Received` if it was a
     /// remote offer still accepted.
-    fn write_reported(&mut self, offer: OfferId, done: bool) {
-        if let Some(i) = self.received.iter().position(|(o, _)| *o == offer) {
-            if let Some((_, from)) = self.received.remove(i) {
+    fn write_reported(&mut self, write: u64, done: bool) {
+        if let Some(i) = self.received.iter().position(|(w, _, _)| *w == write) {
+            if let Some((_, _, from)) = self.received.remove(i) {
                 if done {
                     self.emit(NodeEvent::Received { from });
                 }
@@ -4038,7 +4105,7 @@ impl State {
             }
         }
         // No longer announced as received.
-        self.received.retain(|(o, _)| *o != offer);
+        self.received.retain(|(_, o, _)| *o != offer);
         if self
             .last_placed
             .as_ref()
@@ -4071,6 +4138,7 @@ impl State {
             SyncEffect::Write { offer, .. } | SyncEffect::WriteOnDemand { offer, .. } => {
                 Some(Some(Placed {
                     offer: Some(*offer),
+                    write: 0,
                     folders: Arc::clone(&self.next_folders),
                 }))
             }
@@ -4092,6 +4160,7 @@ impl State {
                     [] => Some(None),
                     [one] => Some(Some(Placed {
                         offer: None,
+                        write: 0,
                         folders: folder_names_of(vec![std::mem::take(one)]),
                     })),
                     _ => None,
@@ -4130,13 +4199,17 @@ impl State {
         self.spawn_purge(&kept, ticket);
     }
 
-    /// Removes every received folder but those named in `keep` and the drained
-    /// offers' (see [`purge_keep`]), on the blocking pool, unless a newer offer was
-    /// placed after `ticket` was taken (`purge_epoch`).
+    /// Removes every received folder but those named in `keep`, the drained
+    /// offers' (see [`purge_keep`]) and those of every write that may still land
+    /// (`placed`: at most the one being performed and the last one sent), on the
+    /// blocking pool, unless a newer offer was placed after `ticket` was taken
+    /// (`purge_epoch`).
     fn spawn_purge(&mut self, keep: &[FolderNames], ticket: u64) {
         let root = self.recus.clone();
         let epoch = self.purge_epoch.clone();
-        let keep = purge_keep(keep, &self.draining);
+        let mut keep = keep.to_vec();
+        keep.extend(self.placed.iter().map(|p| Arc::clone(&p.folders)));
+        let keep = purge_keep(&keep, &self.draining);
         self.tasks.spawn(async move {
             let purge = move || purge_except_at(&root, &keep, &epoch, ticket);
             match tokio::task::spawn_blocking(purge).await {
@@ -4209,6 +4282,9 @@ impl State {
         // Never placed for a source not shareable now (the reception gate already
         // refuses its offers; this keeps every clipboard path under the same rule).
         if !self.shares_with(from) {
+            // `next_folders` is left as it is (nothing was named in it): the next
+            // placement shares that list with this batch's purge, which then
+            // only keeps more, never less.
             self.feed(SyncInput::WriteFailed {
                 offer,
                 outcome_unknown: false,
@@ -4239,17 +4315,15 @@ impl State {
                 stopping: Arc::clone(&self.stopping),
                 placement,
             });
-            let op = ClipOp::WriteOnDemand(
-                offer,
-                content,
-                OnDemand::Deferred {
-                    files,
-                    image,
-                    render,
-                },
-            );
-            self.placing(offer, Some(from), folders);
-            if self.clip_tx.send(op).is_err() {
+            let on_demand = OnDemand::Deferred {
+                files,
+                image,
+                render,
+            };
+            let sent = self.placing(offer, Some(from), folders, |write| {
+                ClipOp::WriteOnDemand(offer, write, content, on_demand)
+            });
+            if !sent {
                 self.feed(SyncInput::WriteFailed {
                     offer,
                     outcome_unknown: false,
@@ -4568,22 +4642,21 @@ impl State {
         let from = remote.from;
         let folders = Arc::clone(&remote.folders);
         drop(remote);
-        let op = match (files, image) {
-            (Slot::Done(Rendered::Files(paths)), _) => {
-                ClipOp::WriteOnDemand(offer, content, OnDemand::Files(paths))
-            }
+        let op: Box<dyn FnOnce(u64) -> ClipOp> = match (files, image) {
+            (Slot::Done(Rendered::Files(paths)), _) => Box::new(move |write| {
+                ClipOp::WriteOnDemand(offer, write, content, OnDemand::Files(paths))
+            }),
             (_, Slot::Done(Rendered::Png(png))) => {
                 // No copy when the downloaded buffer is not shared (it is not).
                 content.png = Some(Vec::from(png));
-                ClipOp::Write(offer, content)
+                Box::new(move |write| ClipOp::Write(offer, write, content))
             }
             _ => return,
         };
         // From here on local copies wait for this write's report again, so one
         // read before it lands cannot pass for a new copy.
         self.feed(SyncInput::WriteStarting(offer));
-        self.placing(offer, Some(from), folders);
-        if self.clip_tx.send(op).is_err() {
+        if !self.placing(offer, Some(from), folders, op) {
             self.feed(SyncInput::WriteFailed {
                 offer,
                 outcome_unknown: false,
@@ -7000,11 +7073,15 @@ async fn forward_clipboard(
 
 /// Runs clipboard calls one at a time, off the async threads (they block). A write
 /// with a later write already queued is skipped (its content is wiped on drop): the
-/// later one replaces it anyway, and a burst of received offers costs one write.
+/// later one replaces it anyway, and a burst of received offers costs one write. A
+/// skipped write is reported as such (`WriteSkipped`). The decision to perform or
+/// skip a write is taken, and a performed write recorded in `gate`, while holding
+/// `gate` (see [`WriteGate`]).
 async fn clipboard_worker(
     clipboard: Arc<dyn Clipboard>,
     mut ops: mpsc::UnboundedReceiver<ClipOp>,
     tx: mpsc::UnboundedSender<Msg>,
+    gate: WriteGate,
 ) {
     let mut queued: VecDeque<ClipOp> = VecDeque::new();
     loop {
@@ -7015,26 +7092,38 @@ async fn clipboard_worker(
                 None => break,
             },
         };
-        while let Ok(more) = ops.try_recv() {
-            queued.push_back(more);
-        }
-        let is_write = |o: &ClipOp| matches!(o, ClipOp::Write(..) | ClipOp::WriteOnDemand(..));
-        if is_write(&op) && queued.iter().any(is_write) {
+        let skipped = {
+            let mut started = lock(&gate);
+            while let Ok(more) = ops.try_recv() {
+                queued.push_back(more);
+            }
+            let is_write = |o: &ClipOp| o.write().is_some();
+            match op.write() {
+                Some((_, write)) if queued.iter().any(is_write) => Some(write),
+                Some((_, write)) => {
+                    *started = write;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(write) = skipped {
+            let _ = tx.send(Msg::WriteSkipped { write });
             continue;
         }
         let cb = Arc::clone(&clipboard);
         match op {
-            ClipOp::Write(offer, content) => {
+            ClipOp::Write(offer, write, content) => {
                 let written =
                     tokio::task::spawn_blocking(move || cb.write_remote(offer, &content)).await;
-                report_write(&tx, offer, written);
+                report_write(&tx, offer, write, written);
             }
-            ClipOp::WriteOnDemand(offer, content, on_demand) => {
+            ClipOp::WriteOnDemand(offer, write, content, on_demand) => {
                 let written = tokio::task::spawn_blocking(move || {
                     cb.write_remote_on_demand(offer, &content, on_demand)
                 })
                 .await;
-                report_write(&tx, offer, written);
+                report_write(&tx, offer, write, written);
             }
             ClipOp::ExpireText(offer) => {
                 match tokio::task::spawn_blocking(move || cb.expire_text_if_origin(offer)).await {
@@ -7065,11 +7154,12 @@ async fn clipboard_worker(
 fn report_write(
     tx: &mpsc::UnboundedSender<Msg>,
     offer: OfferId,
+    write: u64,
     written: Result<io::Result<u32>, tokio::task::JoinError>,
 ) {
     match written {
         Ok(Ok(seq)) => {
-            let _ = tx.send(Msg::WriteDone { offer, seq });
+            let _ = tx.send(Msg::WriteDone { offer, seq, write });
         }
         // TimedOut means "outcome unknown"; either way the engine stops
         // holding local snapshots for this write.
@@ -7078,6 +7168,7 @@ fn report_write(
             let _ = tx.send(Msg::WriteFailed {
                 offer,
                 outcome_unknown: e.kind() == io::ErrorKind::TimedOut,
+                write,
             });
         }
         Err(e) => {
@@ -7085,6 +7176,7 @@ fn report_write(
             let _ = tx.send(Msg::WriteFailed {
                 offer,
                 outcome_unknown: true,
+                write,
             });
         }
     }
@@ -8642,12 +8734,12 @@ mod tests {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let offer = OfferId([7; 16]);
             ops_tx
-                .send(ClipOp::Write(offer, ClipboardContent::from_text("x")))
+                .send(ClipOp::Write(offer, 5, ClipboardContent::from_text("x")))
                 .unwrap();
             drop(ops_tx);
-            clipboard_worker(fake.clone(), ops_rx, tx).await;
+            clipboard_worker(fake.clone(), ops_rx, tx, Arc::default()).await;
             assert!(
-                matches!(rx.try_recv(), Ok(Msg::WriteFailed { offer: o, outcome_unknown }) if o == offer
+                matches!(rx.try_recv(), Ok(Msg::WriteFailed { offer: o, outcome_unknown, write: 5 }) if o == offer
                     && outcome_unknown == (kind == io::ErrorKind::TimedOut)),
                 "{kind:?}"
             );
@@ -8661,27 +8753,37 @@ mod tests {
         let (ops_tx, ops_rx) = mpsc::unbounded_channel();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (a, b, c) = (OfferId([1; 16]), OfferId([2; 16]), OfferId([3; 16]));
-        for (offer, text) in [(a, "a"), (b, "b")] {
+        for (offer, write, text) in [(a, 1, "a"), (b, 2, "b")] {
             ops_tx
-                .send(ClipOp::Write(offer, ClipboardContent::from_text(text)))
+                .send(ClipOp::Write(
+                    offer,
+                    write,
+                    ClipboardContent::from_text(text),
+                ))
                 .unwrap();
         }
         ops_tx.send(ClipOp::ExpireText(b)).unwrap();
         ops_tx
-            .send(ClipOp::Write(c, ClipboardContent::from_text("c")))
+            .send(ClipOp::Write(c, 3, ClipboardContent::from_text("c")))
             .unwrap();
         drop(ops_tx);
-        clipboard_worker(fake.clone(), ops_rx, tx).await;
+        let gate = WriteGate::default();
+        clipboard_worker(fake.clone(), ops_rx, tx, Arc::clone(&gate)).await;
         // Only the last write reached the clipboard (the expiry of b found nothing).
         assert_eq!(fake.remote_writes(), 1);
         assert_eq!(fake.current_text().as_deref(), Some("c"));
-        let mut done = vec![];
+        let (mut done, mut skipped) = (vec![], vec![]);
         while let Ok(msg) = rx.try_recv() {
-            if let Msg::WriteDone { offer, .. } = msg {
-                done.push(offer);
+            match msg {
+                Msg::WriteDone { offer, write, .. } => done.push((offer, write)),
+                Msg::WriteSkipped { write } => skipped.push(write),
+                _ => {}
             }
         }
-        assert_eq!(done, vec![c]);
+        assert_eq!(done, vec![(c, 3)]);
+        // The skipped writes are reported as such; the gate names the one performed.
+        assert_eq!(skipped, vec![1, 2]);
+        assert_eq!(*lock(&gate), 3);
     }
 
     #[test]
