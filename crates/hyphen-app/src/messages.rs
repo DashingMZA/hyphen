@@ -363,6 +363,11 @@ pub fn removed_summary_text(n: usize) -> String {
     format!("{n} {machines} du groupe (page Machines).")
 }
 
+/// Asked before « Exiger un appairage direct » is turned off while changes wait:
+/// they all apply at once.
+pub const STRICT_OFF_CONFIRM: &str = "Désactiver « Exiger un appairage direct » ? Tous les \
+     changements en attente s'appliqueront ici immédiatement, retraits compris.";
+
 /// This machine was revoked from the group (notification and banner).
 pub const SELF_REVOKED: &str = "Cette machine a été révoquée du groupe. Machines > Avancé > \
      Nouvelle identité pour la rajouter.";

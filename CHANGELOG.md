@@ -51,7 +51,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the **Machines** page the changes waiting for approval, each with an « Approuver » button per
   machine it waits for (confirmed first, since an approval cannot be undone within the group),
   and why sharing with a paused machine is suspended, right under its switch. Turning sharing
-  on with a machine that waiting changes depend on asks the same confirmation. A direct
+  on with a machine that waiting changes depend on asks the same confirmation, as does turning
+  « Exiger un appairage direct » off while changes wait (they all apply at once). A direct
   pairing option that could not be turned on has its banner too, and notifications for what
   Hyphen finds at start (a damaged group file, that option, waiting changes…) now appear.
 - A hostile member signing hundreds of changes cannot flood you: in each 10-minute period at

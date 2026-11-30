@@ -293,6 +293,26 @@ fn the_sharing_switch_asks_before_an_approval() {
     assert_eq!(js.matches("api.setSharing(").count(), 1);
 }
 
+/// Turning « Exiger un appairage direct » off applies every waiting change: when
+/// one waits, the window asks with the text Hyphen gives, from a state read at the
+/// click, and on a refusal puts the option back on and saves nothing.
+#[test]
+fn turning_strict_off_asks_when_changes_wait() {
+    let js = read("ui/app.js");
+    let save = &js[js.find("async function saveSettings(").unwrap()..];
+    let save = &save[..save.find("onShow.reglages").unwrap()];
+    let read_at = save.find("await api.groupState()").expect("no fresh read");
+    let asked = save
+        .find("window.confirm(group.strictOffConfirm)")
+        .expect("no confirmation");
+    let kept_on = save
+        .find(r#"$("requireDirectPairing").checked = true;"#)
+        .expect("the option is not put back on");
+    let sent = save.find("api.saveSettings(").unwrap();
+    assert!(read_at < asked && asked < kept_on && kept_on < sent);
+    assert!(!js.contains("s'appliqueront ici"), "text copied in app.js");
+}
+
 /// The shell follows the events from the start of the node, through the reader
 /// that also wakes it for the summary of pending changes.
 #[test]

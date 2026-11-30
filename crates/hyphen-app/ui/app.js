@@ -267,7 +267,17 @@
     const button = $("reglages-enregistrer");
     button.disabled = true;
     try {
-      const result = await api.saveSettings(readForm());
+      const form = readForm();
+      if (!form.requireDirectPairing) {
+        // Turning the option off applies every waiting change here. Read now:
+        // changes may have arrived since the page was shown.
+        const group = await api.groupState();
+        if (group.strictOffConfirm && !window.confirm(group.strictOffConfirm)) {
+          $("requireDirectPairing").checked = true;
+          return;
+        }
+      }
+      const result = await api.saveSettings(form);
       // The direct pairing option changes what waits and what can be saved.
       refreshStates();
       const errors = result.errors || [];

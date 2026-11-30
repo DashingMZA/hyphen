@@ -18,7 +18,7 @@ use crate::messages::{
     admission_lost_text, approve_confirm_text, peer_paused_text, pending_more_text,
     pending_notice_text, removed_elsewhere_notice, shown_name, strict_not_applied_notice,
     GROUP_FILE_CORRUPT, GROUP_OVERFULL, GROUP_SATURATED, RENAME_IN_GROUP, SELF_REVOKED,
-    STORAGE_FAILED,
+    STORAGE_FAILED, STRICT_OFF_CONFIRM,
 };
 
 /// Longest device name, in bytes (as the node stores it).
@@ -389,6 +389,9 @@ pub struct GroupView {
     /// At most [`PENDING_SHOWN`], the most urgent first.
     pub pending: Vec<PendingView>,
     pub hidden: Option<HiddenPendingView>,
+    /// The question to ask before « Exiger un appairage direct » is turned off,
+    /// present while a change waits (turning it off applies them all).
+    pub strict_off_confirm: Option<String>,
 }
 
 fn approve_view(device: &NamedDevice) -> ApproveView {
@@ -490,6 +493,7 @@ pub fn group_view(status: &GroupStatus, me: &DeviceId) -> GroupView {
             .map(|notice| pending_view(notice, me))
             .collect(),
         hidden: hidden_view(shown, hidden),
+        strict_off_confirm: (!status.pending.is_empty()).then(|| STRICT_OFF_CONFIRM.to_string()),
     }
 }
 
@@ -958,6 +962,26 @@ mod tests {
         assert_eq!(
             hidden.approve[0].confirm,
             approve_confirm_text(&hidden.approve[0].name, &hidden.approve[0].short)
+        );
+    }
+
+    /// Turning « Exiger un appairage direct » off applies every waiting change at
+    /// once: the window asks first with this text, only when a change waits.
+    #[test]
+    fn turning_strict_off_is_confirmed_only_when_changes_wait() {
+        let me = DeviceId([1; 32]);
+        assert_eq!(
+            group_view(&GroupStatus::default(), &me).strict_off_confirm,
+            None
+        );
+        assert_eq!(
+            group_view(&flood(1, 0, None), &me)
+                .strict_off_confirm
+                .as_deref(),
+            Some(
+                "Désactiver « Exiger un appairage direct » ? Tous les changements en attente \
+                 s'appliqueront ici immédiatement, retraits compris."
+            )
         );
     }
 
