@@ -1479,6 +1479,22 @@ impl Membership {
         })
     }
 
+    /// Who added `id` according to the stored log, member or not: the signer of
+    /// its stored Add with the smallest id, preferring a revoked signer (whose
+    /// retirement can have un-admitted `id`, local trust rule 13). `None` for the
+    /// founder and for a device no Add names.
+    pub fn introducer_of(&self, id: &DeviceId) -> Option<DeviceId> {
+        let signers = || {
+            self.entries.values().filter_map(|s| match &s.parsed {
+                Parsed::Add { subject, .. } if subject == id => Some(s.signer),
+                _ => None,
+            })
+        };
+        signers()
+            .find(|d| self.derived.revoked.contains(d))
+            .or_else(|| signers().next())
+    }
+
     /// `id` signed at least one stored entry (the Genesis included).
     pub fn signed_any(&self, id: &DeviceId) -> bool {
         self.entries.values().any(|s| s.signer == *id)
@@ -4637,6 +4653,29 @@ mod tests {
         assert!(!back.trust().strict);
         assert!(back.trust().approved.is_empty());
         assert_eq!(back.trust().me, Some(x.device_id()));
+    }
+
+    /// Task 10b: who added a device, for the text of a lost admission: the signer
+    /// of its Add, preferring one that left the group (rule 13).
+    #[test]
+    fn introducer_of_names_who_added_a_device() {
+        let [h, z, x] = ["h", "z", "x"].map(Identity::generate);
+        let mut log = Membership::create_group(&h, "h", 1);
+        assert_eq!(log.introducer_of(&h.device_id()), None);
+        log.add(&h, z.device_id(), "z", 2).unwrap();
+        let mut retired = Membership::from_entries(log.entries());
+        retired.retire(&z, 3).unwrap();
+        log.add(&z, x.device_id(), "x", 4).unwrap();
+        assert_eq!(log.introducer_of(&x.device_id()), Some(z.device_id()));
+        // Z's retirement did not see that addition: X is not admitted any more,
+        // and Z is still who added it.
+        log.merge(retired.entries());
+        assert!(!log.is_active(&x.device_id()));
+        assert_eq!(log.introducer_of(&x.device_id()), Some(z.device_id()));
+        assert_eq!(
+            log.introducer_of(&Identity::generate("s").device_id()),
+            None
+        );
     }
 
     /// Task 10's texts name machines that may no longer be members: the name the log

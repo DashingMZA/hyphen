@@ -4383,10 +4383,10 @@ async fn pending_revocation_pause_survives_reenable_and_restart() {
     let err = f.b.set_peer_sharing(a_id, true).await.unwrap_err();
     let paused = err.peer_paused().expect("not reported as paused");
     assert!(paused.named);
-    assert_eq!(
-        paused.by.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
-        vec![c_id]
-    );
+    // C, unapproved, asked for the removal itself.
+    for list in [&paused.authors, &paused.waits_for] {
+        assert_eq!(list.iter().map(|(d, _)| *d).collect::<Vec<_>>(), vec![c_id]);
+    }
     // Still nothing offered, accepted or fetched.
     f.raw_a.drain();
     let fetches = f.raw_a.fetches.load(Ordering::SeqCst);
@@ -5369,7 +5369,20 @@ async fn admission_lost_is_handled_like_a_revocation() {
     assert_eq!(close_code(err), CLOSE_REVOKED);
     let saved = load_log(dx.path(), x_id);
     assert!(!saved.is_active(&x_id) && !saved.revoked().contains(&x_id));
+    // Shown from the state, long after the event: also after a restart (no
+    // event then), until the group is left.
+    let lost = Some(Exclusion::AdmissionLost {
+        introducer: (z_id, "z".to_string()),
+    });
+    assert_eq!(x.group_status().await.excluded, lost);
+    x.shutdown().await;
+    let (x, _cx) = start_at("x", dx.path(), localhost(), config("x")).await;
+    assert_eq!(x.group_status().await.excluded, lost);
+    x.leave_group().await.unwrap();
+    assert_eq!(x.group_status().await.excluded, None);
 }
+
+use hyphen_core::node::Exclusion;
 
 // --- Review fixes of Task 10 (I1–I3, M1) ---
 
@@ -5705,9 +5718,11 @@ async fn removed_elsewhere_names_the_authors_and_whom_to_approve() {
     assert_eq!(err.removed_elsewhere_by(), Some(&removed));
     // Approving what the change waits for applies the removal: the state ends.
     let mut events = b.events();
+    assert_eq!(b.group_status().await.excluded, None);
     b.approve_signer(c_id).await.unwrap();
     expect_event(&mut events, secs(3), |e| *e == NodeEvent::SelfRevoked).await;
     assert_eq!(b.group_status().await.removed_elsewhere, None);
+    assert_eq!(b.group_status().await.excluded, Some(Exclusion::Revoked));
 }
 
 /// Task 10b: while a removal of this machine is only in the unsaved state

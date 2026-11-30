@@ -9,17 +9,19 @@ use std::time::{Duration, Instant};
 use hyphen_app::app_core::{AppCore, AppOptions, Toggled};
 use hyphen_app::messages::{
     approve_confirm_text, strict_not_applied_text, CONFIG_PAUSED, GROUP_FILE_CORRUPT,
-    GROUP_NOT_SAVED, LOG_FULL, NEARBY_GONE, STORAGE_FAILED, UNKNOWN_MACHINE,
+    GROUP_NOT_SAVED, GROUP_OVERFULL, LOG_FULL, NEARBY_GONE, SELF_REVOKED, STORAGE_FAILED,
+    UNKNOWN_MACHINE,
 };
 use hyphen_app::settings::{ApproveView, JoinTarget, MemberView, SettingsForm};
 use hyphen_app::shell::notify::{self, Followed, Notifier};
 use hyphen_core::clipboard::fake::FakeClipboard;
 use hyphen_core::config::Config;
-use hyphen_core::identity::Identity;
+use hyphen_core::identity::{DeviceId, Identity};
 use hyphen_core::membership::{LoadOutcome, Membership, MAX_ENTRIES};
-use hyphen_core::node::NodeError;
+use hyphen_core::node::{NodeError, NodeEvent};
 use hyphen_core::store::PlainProtector;
 use hyphen_core::transport::TransportError;
+use tokio::sync::broadcast::error::TryRecvError;
 
 async fn start_in(dir: &Path) -> (AppCore, Arc<FakeClipboard>) {
     let clipboard = FakeClipboard::new();
@@ -540,7 +542,7 @@ async fn a_pending_removal_pauses_its_target_until_approved() {
             id: c_id.clone(),
             name: "pc-c".to_string(),
             short: short_of(&c),
-            confirm: approve_confirm_text("pc-c"),
+            confirm: approve_confirm_text("pc-c", &short_of(&c)),
         }]
     );
     let paused_text = "Partage suspendu : « pc-c » a demandé le retrait de cette machine, et ce \
@@ -553,7 +555,7 @@ async fn a_pending_removal_pauses_its_target_until_approved() {
     // Switching sharing on with pc-c would apply that removal: it asks first.
     assert_eq!(
         view_of(&b, &c_id).await.unwrap().approve_confirm,
-        Some(approve_confirm_text("pc-c"))
+        Some(approve_confirm_text("pc-c", &short_of(&c)))
     );
     assert_eq!(paused.approve_confirm, None);
     // The switch: kept on by the node, which says why nothing is shared.
@@ -623,9 +625,49 @@ async fn removed_elsewhere_names_the_machine_to_approve_until_approved() {
     assert_eq!(b.revoke(&hex_of(&c)).await, Err(expected));
 
     b.approve_signer(&hex_of(&c)).await.unwrap();
-    assert_eq!(banner_texts(&b).await, Vec::<String>::new());
+    // The removal applies: said until this machine leaves the group.
+    assert_eq!(banner_texts(&b).await, [SELF_REVOKED]);
     assert_eq!(b.group_view().await.pending, []);
+    b.leave_group().await.unwrap();
+    assert_eq!(banner_texts(&b).await, Vec::<String>::new());
 
+    for core in [a, b, c] {
+        core.shutdown().await;
+    }
+}
+
+/// A member paused by a removal an approved machine signed on top of that
+/// member's own entry: the text says who asked and whom to approve.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_member_says_who_asked_and_whom_to_approve() {
+    let dirs = three_dirs();
+    let [a, b, c] = strict_b_and_introduced_c(&dirs).await;
+    let (a_id, c_node) = (a.node().device_id(), c.node().device_id());
+    let c_id = hex_of(&c);
+    // pc-a holds pc-c's join pin, and pc-b lists pc-c.
+    eventually(secs(5), || {
+        let held = matches!(
+            Membership::load(dirs[0].path(), a_id),
+            Ok(LoadOutcome::Loaded(m)) if m.signed_any(&c_node)
+        );
+        let b = b.clone();
+        let c_id = c_id.clone();
+        async move { held && view_of(&b, &c_id).await.is_some() }
+    })
+    .await;
+    a.revoke(&c_id).await.unwrap();
+    eventually(secs(5), || async {
+        view_of(&b, &c_id).await.is_some_and(|m| m.paused)
+    })
+    .await;
+    assert_eq!(
+        view_of(&b, &c_id).await.unwrap().paused_text.as_deref(),
+        Some(
+            "Partage suspendu : « pc-a » a demandé le retrait de cette machine, et ce retrait \
+             attend ici votre approbation de « pc-c ». Le partage restera suspendu tant qu'il \
+             est en attente."
+        )
+    );
     for core in [a, b, c] {
         core.shutdown().await;
     }
@@ -725,7 +767,8 @@ async fn a_flood_of_pending_changes_stays_bounded() {
             ),
             Followed::SummaryDue => {
                 let ids = core.pending_ids().await;
-                bodies.extend(notifier.summary(Instant::now(), &ids).map(|t| t.body));
+                let summary = notifier.summary(Instant::now(), &ids);
+                bodies.extend(summary.into_iter().map(|t| t.body));
                 break;
             }
             other => panic!("{other:?}"),
@@ -741,9 +784,142 @@ async fn a_flood_of_pending_changes_stays_bounded() {
     assert_eq!(view.pending.len(), 20);
     assert_eq!(
         view.hidden.unwrap().text,
-        "et 280 autres changements en attente."
+        "Et 280 autres changements en attente."
     );
     core.shutdown().await;
+}
+
+/// The notifications raised by the events read until `done`, as the shell raises
+/// them, and how many events of each membership kind there were.
+async fn notified_until<F, Fut>(
+    events: &mut tokio::sync::broadcast::Receiver<NodeEvent>,
+    notifier: &mut Notifier,
+    me: &DeviceId,
+    mut done: F,
+) -> (Vec<String>, usize, usize)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let (mut bodies, mut joined, mut revoked) = (Vec::new(), 0, 0);
+    let deadline = Instant::now() + secs(30);
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                match event {
+                    NodeEvent::MemberJoined { .. } => joined += 1,
+                    NodeEvent::MemberRevoked(_) => revoked += 1,
+                    _ => {}
+                }
+                bodies.extend(
+                    notifier
+                        .decide(&event, false, me, |_| "x".into(), Instant::now())
+                        .map(|t| t.body),
+                );
+            }
+            Err(TryRecvError::Empty) if done().await && events.is_empty() => break,
+            Err(TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline, "not done");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    (bodies, joined, revoked)
+}
+
+/// A hostile member signs 990 additions on the same parents (each valid on its
+/// own past): one merge activates them all, and its removal then drops them all.
+/// Each is one event; the notifications stay bounded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_members_stays_bounded() {
+    const N: usize = 990;
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = Identity::load_or_create(dir_a.path(), &PlainProtector, "pc-a").unwrap();
+    let b = Identity::load_or_create(dir_b.path(), &PlainProtector, "pc-b").unwrap();
+    let c = Identity::generate("pc-c");
+    let mut base = Membership::create_group(&a, "pc-a", 1);
+    assert!(base.set_me(a.device_id()));
+    for (who, name) in [(&b, "pc-b"), (&c, "pc-c")] {
+        base.add(&a, who.device_id(), name, 2).unwrap();
+    }
+    let signed_by = |who: &Identity| {
+        let mut m = Membership::from_entries(base.entries());
+        assert!(m.set_me(who.device_id()));
+        m
+    };
+    let mut at_b = signed_by(&b);
+    at_b.join_pin(&b, a.device_id(), false, 3).unwrap();
+    at_b.save(dir_b.path()).unwrap();
+    let flood = (0..N as u64).flat_map(|i| {
+        let mut m = signed_by(&c);
+        let ghost = Identity::generate("ghost").device_id();
+        m.add(&c, ghost, "ghost", 100 + i).unwrap();
+        m.entries()
+    });
+    let mut at_a = signed_by(&a);
+    at_a.merge(flood.collect());
+    at_a.save(dir_a.path()).unwrap();
+
+    let at_b = start("pc-b", dir_b.path()).await;
+    let me = at_b.node().device_id();
+    let mut events = notify::subscribe(&at_b);
+    let mut notifier = Notifier::new();
+    let members = || async { at_b.node().members().await.len() };
+
+    // The additions arrive in one log.
+    let host = start("pc-a", dir_a.path()).await;
+    host.node().add_manual_peer(at_b.node().local_addr()).await;
+    let (bodies, joined, _) = notified_until(&mut events, &mut notifier, &me, || async {
+        members().await == N + 3
+    })
+    .await;
+    assert_eq!(joined, N);
+    // Three joins one by one, and the once-per-episode state they cause.
+    assert_eq!(bodies.len(), 4, "{} notifications", bodies.len());
+    assert_eq!(bodies.iter().filter(|b| b.contains("a rejoint")).count(), 3);
+    assert!(bodies.iter().any(|b| b == GROUP_OVERFULL), "{bodies:?}");
+    host.shutdown().await;
+
+    // pc-a removes pc-c without having seen its additions: they all go too.
+    let mut removal = signed_by(&a);
+    removal.revoke(&a, c.device_id(), 5000).unwrap();
+    let mut at_a = match Membership::load(dir_a.path(), a.device_id()).unwrap() {
+        LoadOutcome::Loaded(m) => m,
+        other => panic!("{other:?}"),
+    };
+    at_a.merge(removal.entries());
+    at_a.save(dir_a.path()).unwrap();
+    let (host, _ch) = start_in(dir_a.path()).await;
+    host.node().add_manual_peer(at_b.node().local_addr()).await;
+    let (bodies, _, revoked) = notified_until(&mut events, &mut notifier, &me, || async {
+        members().await == 2
+    })
+    .await;
+    assert_eq!(revoked, N + 1);
+    // A flood of joins did not use up the removals' own three.
+    assert_eq!(bodies.len(), 3, "{} notifications", bodies.len());
+    assert!(bodies.iter().all(|b| b.contains("a été révoquée")));
+
+    // Once settled: one summary of each kind.
+    assert!(notifier.summary_due().is_some(), "no summary due");
+    let waiting = at_b.pending_ids().await;
+    let summaries: Vec<String> = notifier
+        .summary(Instant::now() + notify::GROUPED_SETTLE, &waiting)
+        .into_iter()
+        .map(|t| t.body)
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            "987 autres machines ont rejoint le groupe (page Machines).",
+            "988 autres machines ont été retirées du groupe (page Machines).",
+        ]
+    );
+
+    for core in [at_b, host] {
+        core.shutdown().await;
+    }
 }
 
 /// The damaged group file banner holds until a group is created or joined.

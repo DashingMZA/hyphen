@@ -111,7 +111,8 @@
 //! `NodeHandle::group_file_corrupt` until a group is created or joined. This
 //! machine no longer active: `SelfRevoked` if revoked, `AdmissionLost` if only
 //! un-admitted (its introducer retired without covering its admission); both
-//! close every connection.
+//! close every connection. `GroupStatus::excluded` says which for as long as the
+//! group is held, also after a restart (which raises no event).
 //!
 //! Hyphen 0.1.x (see `membership.rs` and `transport.rs`): at start, a 0.1.x log
 //! (`membership.pb`) is set aside unread before the log is loaded, and
@@ -359,15 +360,20 @@ pub struct MemberStatus {
 pub type NamedDevice = (DeviceId, String);
 
 /// Why sharing with a paused member is suspended (see [`MemberStatus::paused`]).
+/// Both lists come from the pending Revokes that name `peer` or, when none does,
+/// from every pending Revoke (the membership API does not say which Revokes
+/// un-admit a given machine, so the union is shown), as for
+/// [`RemovedElsewhereBy`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerPaused {
     pub peer: DeviceId,
-    /// `true`: a pending Revoke names `peer` (`by` = the machines those Revokes wait
-    /// for). `false`: pending Revokes un-admit it without naming it; `by` = the
-    /// machines every pending Revoke waits for (the membership API does not say
-    /// which Revokes un-admit a given machine, so the union is shown).
+    /// `true`: a pending Revoke names `peer`. `false`: pending Revokes un-admit
+    /// it without naming it.
     pub named: bool,
-    pub by: Vec<NamedDevice>,
+    /// The signers of those Revokes: who asked for the removal.
+    pub authors: Vec<NamedDevice>,
+    /// What those Revokes wait for: approving these applies them.
+    pub waits_for: Vec<NamedDevice>,
 }
 
 impl fmt::Display for PeerPaused {
@@ -454,6 +460,19 @@ impl fmt::Display for GroupStopped {
 
 impl std::error::Error for GroupStopped {}
 
+/// Why this machine, which still holds its group, is no longer a member of it:
+/// nothing is shared until it leaves the group. Derived from the stored log, so it
+/// holds after a restart, unlike the events (`SelfRevoked`, `AdmissionLost`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Exclusion {
+    Revoked,
+    /// Not revoked: no longer admitted (local trust rule 13). `introducer`: who
+    /// added this machine.
+    AdmissionLost {
+        introducer: NamedDevice,
+    },
+}
+
 /// What the window shows about the group besides its members.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GroupStatus {
@@ -465,6 +484,8 @@ pub struct GroupStatus {
     pub storage_failed: bool,
     /// See [`NodeHandle::group_file_corrupt`].
     pub file_corrupt: bool,
+    /// Present while this machine is out of the group it holds.
+    pub excluded: Option<Exclusion>,
     /// Present while this machine is removed elsewhere (local trust rule 12).
     pub removed_elsewhere: Option<RemovedElsewhereBy>,
     /// «Exiger un appairage direct» could not be turned on for this group, and
@@ -1948,6 +1969,30 @@ struct State {
     downloads_done: usize,
     /// Wakes of the central loop (test helper: an idle node must not spin).
     loop_turns: u64,
+}
+
+/// Why `state` removes, or pauses, `subject`: the pending Revokes that name it
+/// or, when none does, every pending Revoke, with who signed them and what they
+/// wait for (`PeerPaused` and `RemovedElsewhereBy`).
+fn removals_behind(state: &Membership, subject: DeviceId) -> PeerPaused {
+    let removals: Vec<PendingChange> = state
+        .pending()
+        .into_iter()
+        .filter(|c| matches!(c.kind, PendingKind::Revoke { .. }))
+        .collect();
+    let of_subject = PendingKind::Revoke { subject };
+    let named = removals.iter().any(|c| c.kind == of_subject);
+    let chosen = || removals.iter().filter(|c| !named || c.kind == of_subject);
+    let with_names = |ids: BTreeSet<DeviceId>| -> Vec<NamedDevice> {
+        let name = |d| (d, state.device_name(&d).unwrap_or_default());
+        ids.into_iter().map(name).collect()
+    };
+    PeerPaused {
+        peer: subject,
+        named,
+        authors: with_names(chosen().map(|c| c.signer).collect()),
+        waits_for: with_names(chosen().flat_map(|c| c.waits_for.iter().copied()).collect()),
+    }
 }
 
 /// A membership state that could not be saved yet, with the `group_gen` it was
@@ -3440,54 +3485,32 @@ impl State {
         if !self.membership.paused().contains(&peer) {
             return None;
         }
-        let revokes: Vec<PendingChange> = self
-            .membership
-            .pending()
-            .into_iter()
-            .filter(|c| matches!(c.kind, PendingKind::Revoke { .. }))
-            .collect();
-        let naming: Vec<&PendingChange> = revokes
-            .iter()
-            .filter(|c| c.kind == PendingKind::Revoke { subject: peer })
-            .collect();
-        let named = !naming.is_empty();
-        let by: BTreeSet<DeviceId> = if named {
-            naming
-                .iter()
-                .flat_map(|c| c.waits_for.iter().copied())
-                .collect()
-        } else {
-            revokes
-                .iter()
-                .flat_map(|c| c.waits_for.iter().copied())
-                .collect()
-        };
-        Some(PeerPaused {
-            peer,
-            named,
-            by: by.into_iter().map(|d| self.named(d)).collect(),
-        })
+        Some(removals_behind(&self.membership, peer))
     }
 
     /// Who removed this machine elsewhere and what the removal waits for (see
     /// [`RemovedElsewhereBy`]).
     fn removed_elsewhere_by(&self, state: &Membership) -> RemovedElsewhereBy {
-        let removals: Vec<PendingChange> = state
-            .pending()
-            .into_iter()
-            .filter(|c| matches!(c.kind, PendingKind::Revoke { .. }))
-            .collect();
-        let me = PendingKind::Revoke { subject: self.me };
-        let named_me = removals.iter().any(|c| c.kind == me);
-        let chosen = || removals.iter().filter(|c| !named_me || c.kind == me);
-        let named = |ids: BTreeSet<DeviceId>| {
-            let name = |d| (d, state.device_name(&d).unwrap_or_default());
-            ids.into_iter().map(name).collect()
-        };
+        let behind = removals_behind(state, self.me);
         RemovedElsewhereBy {
-            authors: named(chosen().map(|c| c.signer).collect()),
-            waits_for: named(chosen().flat_map(|c| c.waits_for.iter().copied()).collect()),
+            authors: behind.authors,
+            waits_for: behind.waits_for,
         }
+    }
+
+    /// See [`GroupStatus::excluded`].
+    fn exclusion(&self) -> Option<Exclusion> {
+        let m = &self.membership;
+        if m.group_id().is_none() || m.is_saturated() || m.is_active(&self.me) {
+            return None;
+        }
+        if m.revoked().contains(&self.me) {
+            return Some(Exclusion::Revoked);
+        }
+        let introducer = m.introducer_of(&self.me).unwrap_or(self.me);
+        Some(Exclusion::AdmissionLost {
+            introducer: self.named(introducer),
+        })
     }
 
     /// See [`NodeHandle::group_status`].
@@ -3520,6 +3543,7 @@ impl State {
             overfull: m.is_overfull(),
             storage_failed: self.unsaved.is_some(),
             file_corrupt: self.group_file_corrupt,
+            excluded: self.exclusion(),
             removed_elsewhere,
             strict_not_applied: self.strict_not_applied,
             pending,

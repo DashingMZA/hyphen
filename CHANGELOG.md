@@ -46,7 +46,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transfers already running with it stop. A full group log, a group of more than 16
   machines, a waiting change and a damaged group file are each explained to the user.
 - The window shows these states while they hold: banners on every page (group not saved,
-  full log, more than 16 machines, damaged group file, this machine removed elsewhere), and on
+  full log, more than 16 machines, damaged group file, this machine revoked or no longer
+  admitted, this machine removed elsewhere), and on
   the **Machines** page the changes waiting for approval, each with an « Approuver » button per
   machine it waits for (confirmed first, since an approval cannot be undone within the group),
   and why sharing with a paused machine is suspended, right under its switch. Turning sharing
@@ -54,11 +55,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pairing option that could not be turned on has its banner too, and notifications for what
   Hyphen finds at start (a damaged group file, that option, waiting changes…) now appear.
 - A hostile member signing hundreds of changes cannot flood you: in each 10-minute period at
-  most three waiting changes are notified one by one, then one notification counts the
-  others, and the **Machines** page lists twenty while still offering to approve every
-  machine any of them waits for.
-- « Removed elsewhere » names who removed this machine and, when different, which machine to
-  approve; no message can quote an empty list of names any more.
+  most three waiting changes, three joins and three removals are notified one by one, then
+  one notification per kind counts the others, and the **Machines** page lists twenty waiting
+  changes while still offering to approve every machine any of them waits for. What stops
+  sharing or removes this machine is always notified, also when its event was lost in such
+  a burst.
+- « Removed elsewhere » and a paused machine name who asked for the removal and, when
+  different, which machine to approve; an approval's confirmation shows the machine's short
+  identifier after its name; no message can quote an empty list of names any more.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

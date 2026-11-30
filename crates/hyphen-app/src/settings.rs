@@ -11,13 +11,14 @@ use hyphen_core::config::{
 use hyphen_core::discovery::clean_name_chars;
 use hyphen_core::identity::DeviceId;
 use hyphen_core::membership::PendingKind;
-use hyphen_core::node::{GroupStatus, MemberStatus, NamedDevice, PendingNotice};
+use hyphen_core::node::{Exclusion, GroupStatus, MemberStatus, NamedDevice, PendingNotice};
 use serde::{Deserialize, Serialize};
 
 use crate::messages::{
-    approve_confirm_text, peer_paused_text, pending_more_text, pending_notice_text,
-    removed_elsewhere_notice, shown_name, strict_not_applied_notice, GROUP_FILE_CORRUPT,
-    GROUP_OVERFULL, GROUP_SATURATED, RENAME_IN_GROUP, STORAGE_FAILED,
+    admission_lost_text, approve_confirm_text, peer_paused_text, pending_more_text,
+    pending_notice_text, removed_elsewhere_notice, shown_name, strict_not_applied_notice,
+    GROUP_FILE_CORRUPT, GROUP_OVERFULL, GROUP_SATURATED, RENAME_IN_GROUP, SELF_REVOKED,
+    STORAGE_FAILED,
 };
 
 /// Longest device name, in bytes (as the node stores it).
@@ -329,8 +330,8 @@ pub fn member_views(members: &[MemberStatus], c: &Config, status: &GroupStatus) 
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BannerView {
-    /// `"stockage"` | `"sature"` | `"surnombre"` | `"fichier"` | `"retiree"` |
-    /// `"direct"`.
+    /// `"stockage"` | `"sature"` | `"surnombre"` | `"fichier"` | `"exclue"` |
+    /// `"retiree"` | `"direct"`.
     pub kind: &'static str,
     /// Shown as an error (every state in which nothing is shared or the group is
     /// lost).
@@ -390,10 +391,11 @@ pub struct GroupView {
 
 fn approve_view(device: &NamedDevice) -> ApproveView {
     let name = shown_name(device);
+    let short = device.0.short();
     ApproveView {
         id: device.0.to_hex(),
-        short: device.0.short(),
-        confirm: approve_confirm_text(&name),
+        confirm: approve_confirm_text(&name, &short),
+        short,
         name,
     }
 }
@@ -461,6 +463,14 @@ pub fn group_view(status: &GroupStatus, me: &DeviceId) -> GroupView {
     }
     if status.file_corrupt {
         banners.push(banner("fichier", true, GROUP_FILE_CORRUPT));
+    }
+    match &status.excluded {
+        Some(Exclusion::Revoked) => banners.push(banner("exclue", true, SELF_REVOKED)),
+        Some(Exclusion::AdmissionLost { introducer }) => {
+            let text = admission_lost_text(&shown_name(introducer));
+            banners.push(banner("exclue", true, &text));
+        }
+        None => {}
     }
     if let Some(removed) = &status.removed_elsewhere {
         banners.push(banner("retiree", false, &removed_elsewhere_notice(removed)));
@@ -822,6 +832,7 @@ mod tests {
                 waits_for: vec![named(3, "")],
             }),
             strict_not_applied: Some(MembershipError::LogFull),
+            excluded: Some(Exclusion::Revoked),
             ..GroupStatus::default()
         };
         let removed = removed_elsewhere_text(&["ab".to_string()], &[DeviceId([3; 32]).short()]);
@@ -834,10 +845,43 @@ mod tests {
                 ("sature", true, GROUP_SATURATED.to_string()),
                 ("surnombre", true, GROUP_OVERFULL.to_string()),
                 ("fichier", true, GROUP_FILE_CORRUPT.to_string()),
+                ("exclue", true, SELF_REVOKED.to_string()),
                 ("retiree", false, removed),
                 ("direct", true, direct),
             ]
         );
+        let lost = GroupStatus {
+            excluded: Some(Exclusion::AdmissionLost {
+                introducer: named(2, "pc\u{202e}-z"),
+            }),
+            ..GroupStatus::default()
+        };
+        assert_eq!(
+            banners(&lost),
+            [("exclue", true, admission_lost_text("pc-z"))]
+        );
+    }
+
+    /// Machines whose names look alike are told apart in the question asked.
+    #[test]
+    fn the_approval_question_tells_twins_apart() {
+        // A Latin and a Cyrillic « o », and twice the same name.
+        let twins = [(2, "Portable"), (3, "P\u{43e}rtable"), (4, "Portable")];
+        let status = GroupStatus {
+            pending: vec![notice(9, 2, &twins, false)],
+            ..GroupStatus::default()
+        };
+        let view = group_view(&status, &DeviceId([1; 32]));
+        let confirms: std::collections::BTreeSet<&str> = view.pending[0]
+            .approve
+            .iter()
+            .map(|d| d.confirm.as_str())
+            .collect();
+        assert_eq!(confirms.len(), 3, "{confirms:?}");
+        for (b, name) in twins {
+            let expected = format!("« {name} ({}) »", DeviceId([b; 32]).short());
+            assert!(confirms.iter().any(|c| c.contains(&expected)), "{expected}");
+        }
     }
 
     /// `n` removals, each waiting for the shared device 2 and one of its own; the
@@ -875,7 +919,7 @@ mod tests {
         assert_eq!(ids[19], "16");
         let hidden = view.hidden.expect("hidden changes");
         // 25 - 20: removal 23 and the four additions.
-        assert_eq!(hidden.text, "et 5 autres changements en attente.");
+        assert_eq!(hidden.text, "Et 5 autres changements en attente.");
         let hidden_ids: Vec<String> = hidden.approve.iter().map(|d| d.id.clone()).collect();
         let own = |b: u8| DeviceId([b; 32]).to_hex();
         // Device 2 is offered by the listed changes already.
@@ -894,7 +938,7 @@ mod tests {
         assert_eq!(offered, waited);
         assert_eq!(
             hidden.approve[0].confirm,
-            approve_confirm_text(&hidden.approve[0].name)
+            approve_confirm_text(&hidden.approve[0].name, &hidden.approve[0].short)
         );
     }
 
@@ -903,7 +947,7 @@ mod tests {
         let me = DeviceId([1; 32]);
         assert_eq!(group_view(&flood(20, 0, None), &me).hidden, None);
         let one = group_view(&flood(21, 0, None), &me).hidden.unwrap();
-        assert_eq!(one.text, "et 1 autre changement en attente.");
+        assert_eq!(one.text, "Et 1 autre changement en attente.");
         // A hundred and fifty changes: the same twenty rows.
         let view = group_view(&flood(150, 0, None), &me);
         assert_eq!(view.pending.len(), 20);
@@ -936,13 +980,13 @@ mod tests {
                     id: DeviceId([2; 32]).to_hex(),
                     name: clean.to_string(),
                     short: DeviceId([2; 32]).short(),
-                    confirm: approve_confirm_text(clean),
+                    confirm: approve_confirm_text(clean, &DeviceId([2; 32]).short()),
                 },
                 ApproveView {
                     id: DeviceId([3; 32]).to_hex(),
                     name: short.clone(),
                     short: short.clone(),
-                    confirm: approve_confirm_text(&short),
+                    confirm: approve_confirm_text(&short, &short),
                 },
             ]
         );
@@ -959,7 +1003,8 @@ mod tests {
         let paused = [PeerPaused {
             peer: DeviceId([2; 32]),
             named: false,
-            by: vec![named(3, "pc-c")],
+            authors: vec![named(3, "pc-c")],
+            waits_for: vec![named(3, "pc-c")],
         }];
         let status = GroupStatus {
             paused: paused.to_vec(),
@@ -993,7 +1038,11 @@ mod tests {
         // The signer of the change is not waited for: switching it on approves
         // nothing that would count.
         assert_eq!(v[1].approve_confirm, None);
-        assert_eq!(v[2].approve_confirm, Some(approve_confirm_text("pc-c")));
+        let short = DeviceId([3; 32]).short();
+        assert_eq!(
+            v[2].approve_confirm,
+            Some(approve_confirm_text("pc-c", &short))
+        );
         let json = serde_json::to_value(&v[2]).unwrap();
         assert!(json.get("approveConfirm").is_some());
     }

@@ -265,9 +265,16 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
     tray::refresh(&app, &core).await;
     // Told to the window once the events at hand are read: once for a burst.
     let mut window_stale = false;
+    // Events were lost: the states they may have told are to be checked.
+    let mut states_to_check = false;
     // A lagged receiver missed events: the status is read afresh anyway. Closed =
     // the node stopped.
     loop {
+        // Once the rest is read, so that what it still tells is not told twice.
+        if states_to_check && events.is_empty() {
+            notify::notify_untold_states(&app, &core, &mut notifier, &mut names).await;
+            states_to_check = false;
+        }
         match notify::next_followed(&mut events, notifier.summary_due()).await {
             Followed::SummaryDue => notify::notify_summary(&app, &core, &mut notifier).await,
             Followed::Event(Ok(event)) => {
@@ -289,8 +296,9 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
                 }
             }
             Followed::Event(Err(RecvError::Lagged(missed))) => {
-                tracing::info!(missed, "node events missed (no notification for them)");
+                tracing::info!(missed, "node events missed");
                 notifier.missed(Instant::now());
+                states_to_check = true;
                 names.refresh(&core).await;
                 tray::refresh(&app, &core).await;
                 tray::notify_window(&app);

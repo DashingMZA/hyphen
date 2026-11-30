@@ -6,20 +6,30 @@
 //! those emitted before the shell follows them (a damaged group file, an option
 //! not applied, pending changes) are notified like live ones, each once.
 //!
-//! Another member can sign hundreds of changes that wait for approval, one event
-//! each, so those are bounded apart from the other security notifications: in
-//! each [`PENDING_WINDOW`] (from its first change), at most
-//! [`PENDING_INDIVIDUAL`] are notified one by one, then at most one summary
-//! counts the others, [`PENDING_SETTLE`] after the first one held back. Later
-//! ones of that window raise nothing (the window lists them); the next summary
-//! counts every change still waiting that no notification told about.
+//! Another member can cause three kinds of events by the hundred: changes that
+//! wait for approval, joins, and removals (one signed removal drops every
+//! machine its subject had added without it knowing). Each kind is bounded apart
+//! from the other security notifications and from the two others: in each
+//! [`GROUPED_WINDOW`] (from its first event), at most [`GROUPED_INDIVIDUAL`]
+//! are notified one by one, then at most one summary counts the others,
+//! [`GROUPED_SETTLE`] after the first one held back. Later ones of that window
+//! raise nothing (the window lists the state); the next summary counts them: for
+//! pending changes, every one still waiting that no notification told about;
+//! for joins and removals, those held back since the last summary.
+//!
+//! The states told once per episode (this machine out of the group, a group that
+//! cannot be saved, is full, overfull or damaged, the direct pairing option not
+//! applied) are never held back. A reader too slow for a burst loses its oldest
+//! events: once it has read the rest, those of these states that still hold and
+//! that no notification told are notified from [`GroupStatus`]
+//! ([`Notifier::untold_states`]).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use hyphen_core::identity::DeviceId;
 use hyphen_core::membership::EntryId;
-use hyphen_core::node::NodeEvent;
+use hyphen_core::node::{Exclusion, GroupStatus, NodeEvent};
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast::{error::RecvError, Receiver};
@@ -27,51 +37,49 @@ use tokio::sync::broadcast::{error::RecvError, Receiver};
 use crate::app_core::AppCore;
 use crate::deskflow;
 use crate::messages::{
-    pending_summary_text, toast_for, ReceivedLimiter, Toast, ToastBudget, OLD_GROUP_NOTICE, TITLE,
+    joined_summary_text, pending_summary_text, removed_summary_text, toast_for, ReceivedLimiter,
+    Toast, ToastBudget, OLD_GROUP_NOTICE, TITLE,
 };
 
 /// Bound on the per-run sets and caches below (the group has 10 machines).
 const MAX_TRACKED: usize = 256;
 
-/// Pending changes notified one by one in each [`PENDING_WINDOW`].
-pub const PENDING_INDIVIDUAL: usize = 3;
-/// The period the bounds on pending-change notifications hold for.
-pub const PENDING_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// From the first change held back to the summary: a burst is counted whole.
-pub const PENDING_SETTLE: Duration = Duration::from_secs(2);
+/// Events of one kind notified one by one in each [`GROUPED_WINDOW`].
+pub const GROUPED_INDIVIDUAL: usize = 3;
+/// The period the bound on one kind of events holds for.
+pub const GROUPED_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// From the first event held back to the summary: a burst is counted whole.
+pub const GROUPED_SETTLE: Duration = Duration::from_secs(2);
 
-/// The bounds on the notifications of pending changes (module header).
+/// The bound on the notifications of one kind of events (module header).
 #[derive(Debug, Default)]
-struct PendingToasts {
-    window_start: Option<Instant>,
+struct Window {
+    start: Option<Instant>,
     /// Notified one by one in the current window.
     individual: usize,
     /// The current window had its summary.
     summarized: bool,
     summary_due: Option<Instant>,
-    /// Changes a notification told about, alone or counted in a summary.
-    told: HashSet<EntryId>,
 }
 
-impl PendingToasts {
+impl Window {
     /// A new window once the current one is over.
     fn roll(&mut self, now: Instant) {
         let over = self
-            .window_start
-            .is_none_or(|start| now.saturating_duration_since(start) >= PENDING_WINDOW);
+            .start
+            .is_none_or(|start| now.saturating_duration_since(start) >= GROUPED_WINDOW);
         if over {
-            self.window_start = Some(now);
+            self.start = Some(now);
             self.individual = 0;
             self.summarized = false;
         }
     }
 
-    /// Whether change `id` is notified on its own; if not, a summary may follow.
-    fn alone(&mut self, id: EntryId, now: Instant) -> bool {
+    /// Whether an event is notified on its own; if not, a summary may follow.
+    fn alone(&mut self, now: Instant) -> bool {
         self.roll(now);
-        if self.individual < PENDING_INDIVIDUAL {
+        if self.individual < GROUPED_INDIVIDUAL {
             self.individual += 1;
-            self.told.insert(id);
             return true;
         }
         self.summarize_later(now);
@@ -81,33 +89,85 @@ impl PendingToasts {
     fn summarize_later(&mut self, now: Instant) {
         self.roll(now);
         if !self.summarized && self.summary_due.is_none() {
-            self.summary_due = Some(now + PENDING_SETTLE);
+            self.summary_due = Some(now + GROUPED_SETTLE);
         }
     }
 
-    /// Once due: how many of the `waiting` changes no notification told about
-    /// (`None` when there is none, and the window's summary is not used up).
-    fn summary(&mut self, now: Instant, waiting: &[EntryId]) -> Option<usize> {
+    /// The count `others` finds if the summary is due: none, or zero, and the
+    /// window's summary is not used up.
+    fn summary(&mut self, now: Instant, others: impl FnOnce() -> usize) -> Option<usize> {
         if !self.summary_due.is_some_and(|due| now >= due) {
             return None;
         }
         self.summary_due = None;
-        let still: HashSet<&EntryId> = waiting.iter().collect();
-        self.told.retain(|id| still.contains(id));
-        let others = waiting.iter().filter(|id| self.told.insert(**id)).count();
+        let others = others();
         self.summarized |= others > 0;
         (others > 0).then_some(others)
     }
 }
 
+/// Pending changes: their summary counts those still waiting that no
+/// notification told about, from the node's state.
+#[derive(Debug, Default)]
+struct PendingToasts {
+    window: Window,
+    /// Changes a notification told about, alone or counted in a summary.
+    told: HashSet<EntryId>,
+}
+
+impl PendingToasts {
+    fn alone(&mut self, id: EntryId, now: Instant) -> bool {
+        let alone = self.window.alone(now);
+        if alone {
+            self.told.insert(id);
+        }
+        alone
+    }
+
+    fn summary(&mut self, now: Instant, waiting: &[EntryId]) -> Option<usize> {
+        let told = &mut self.told;
+        self.window.summary(now, || {
+            let still: HashSet<&EntryId> = waiting.iter().collect();
+            told.retain(|id| still.contains(id));
+            waiting.iter().filter(|id| told.insert(**id)).count()
+        })
+    }
+}
+
+/// Joins, or removals: their summary counts those held back.
+#[derive(Debug, Default)]
+struct MemberToasts {
+    window: Window,
+    /// Held back since the last summary.
+    held: usize,
+}
+
+impl MemberToasts {
+    fn alone(&mut self, now: Instant) -> bool {
+        let alone = self.window.alone(now);
+        self.held += usize::from(!alone);
+        alone
+    }
+
+    fn summary(&mut self, now: Instant) -> Option<usize> {
+        let held = &mut self.held;
+        self.window.summary(now, || std::mem::take(held))
+    }
+}
+
 /// What decides whether an event becomes a toast: the setting and rate limit of
 /// `Received`, once per peer for `IncompatiblePeer`, the bounds on pending
-/// changes, and a global budget.
+/// changes, joins and removals, and a global budget.
 #[derive(Debug, Default)]
 pub struct Notifier {
     received: ReceivedLimiter,
     incompatible: HashSet<DeviceId>,
     pending: PendingToasts,
+    joined: MemberToasts,
+    removed: MemberToasts,
+    /// The once-per-episode states a notification told ([`kind`]), until one is
+    /// seen ended.
+    told_states: HashSet<&'static str>,
     budget: ToastBudget,
 }
 
@@ -132,6 +192,8 @@ impl Notifier {
                 self.incompatible.contains(id) || self.incompatible.len() >= MAX_TRACKED
             }
             NodeEvent::PendingChange(change) => !self.pending.alone(change.id, now),
+            NodeEvent::MemberJoined { .. } => !self.joined.alone(now),
+            NodeEvent::MemberRevoked(_) => !self.removed.alone(now),
             _ => false,
         };
         if held_back {
@@ -146,28 +208,93 @@ impl Notifier {
         if let NodeEvent::IncompatiblePeer(id) = event {
             self.incompatible.insert(*id);
         }
+        if is_once_per_episode(event) {
+            self.told_states.insert(kind(event));
+        }
         Some(toast)
     }
 
-    /// When [`Notifier::summary`] is to be asked.
+    /// When [`Notifier::summary`] is to be asked (the earliest of the kinds).
     pub fn summary_due(&self) -> Option<Instant> {
-        self.pending.summary_due
+        [
+            &self.joined.window,
+            &self.removed.window,
+            &self.pending.window,
+        ]
+        .into_iter()
+        .filter_map(|window| window.summary_due)
+        .min()
     }
 
-    /// The summary of pending changes, if due; `waiting`: those waiting now
-    /// ([`AppCore::pending_ids`]). Like the other security notifications, it
-    /// does not use the budget.
-    pub fn summary(&mut self, now: Instant, waiting: &[EntryId]) -> Option<Toast> {
-        let others = self.pending.summary(now, waiting)?;
-        Some(Toast {
-            body: pending_summary_text(others),
-        })
+    /// The summaries due; `waiting`: the changes waiting now
+    /// ([`AppCore::pending_ids`]). Like the other security notifications, they
+    /// do not use the budget.
+    pub fn summary(&mut self, now: Instant, waiting: &[EntryId]) -> Vec<Toast> {
+        [
+            self.joined.summary(now).map(joined_summary_text),
+            self.removed.summary(now).map(removed_summary_text),
+            self.pending.summary(now, waiting).map(pending_summary_text),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|body| Toast { body })
+        .collect()
     }
 
-    /// Events were lost (a reader too slow): changes may be among them.
+    /// Events were lost (a reader too slow): pending changes may be among them.
     pub fn missed(&mut self, now: Instant) {
-        self.pending.summarize_later(now);
+        self.pending.window.summarize_later(now);
     }
+
+    /// After events were lost, once the rest is read: the once-per-episode states
+    /// holding in `status` that no notification told, as the events that report
+    /// them (for [`Notifier::decide`]). A told state seen ended here is
+    /// forgotten, so that it is told again if lost again.
+    pub fn untold_states(&mut self, status: &GroupStatus) -> Vec<NodeEvent> {
+        let held = states_held(status);
+        self.told_states
+            .retain(|told| held.iter().any(|event| kind(event) == *told));
+        held.into_iter()
+            .filter(|event| !self.told_states.contains(kind(event)))
+            .collect()
+    }
+}
+
+/// The states that are reported once per episode: never bounded.
+fn is_once_per_episode(event: &NodeEvent) -> bool {
+    matches!(
+        event,
+        NodeEvent::SelfRevoked
+            | NodeEvent::AdmissionLost { .. }
+            | NodeEvent::StorageFailed
+            | NodeEvent::GroupSaturated
+            | NodeEvent::GroupOverfull
+            | NodeEvent::GroupFileCorrupt
+            | NodeEvent::StrictNotApplied { .. }
+    )
+}
+
+/// The once-per-episode states that hold in `status`, as their events.
+fn states_held(status: &GroupStatus) -> Vec<NodeEvent> {
+    let excluded = status.excluded.as_ref().map(|excluded| match excluded {
+        Exclusion::Revoked => NodeEvent::SelfRevoked,
+        Exclusion::AdmissionLost { introducer } => NodeEvent::AdmissionLost {
+            introducer: introducer.0,
+        },
+    });
+    [
+        status.storage_failed.then_some(NodeEvent::StorageFailed),
+        status.saturated.then_some(NodeEvent::GroupSaturated),
+        status.overfull.then_some(NodeEvent::GroupOverfull),
+        status.file_corrupt.then_some(NodeEvent::GroupFileCorrupt),
+        excluded,
+        status
+            .strict_not_applied
+            .map(|cause| NodeEvent::StrictNotApplied { cause }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The node's events from its start, for the application's one reader
@@ -282,6 +409,13 @@ impl Names {
         }
     }
 
+    /// A name read elsewhere, for a machine no longer listed.
+    fn learn(&mut self, id: DeviceId, name: &str) {
+        if !name.is_empty() && self.0.len() < MAX_TRACKED {
+            self.0.insert(id, name.to_string());
+        }
+    }
+
     /// The raw name (cleaned by `toast_for`); empty when unknown.
     pub fn get(&self, id: &DeviceId) -> String {
         self.0.get(id).cloned().unwrap_or_default()
@@ -325,11 +459,28 @@ pub async fn notify(
     show(app, &toast, kind(event));
 }
 
-/// Shows the summary of pending changes, if due and some still wait.
+/// Shows the summaries due.
 pub async fn notify_summary(app: &AppHandle, core: &AppCore, notifier: &mut Notifier) {
     let waiting = core.pending_ids().await;
-    if let Some(toast) = notifier.summary(Instant::now(), &waiting) {
-        show(app, &toast, "pending_summary");
+    for toast in notifier.summary(Instant::now(), &waiting) {
+        show(app, &toast, "summary");
+    }
+}
+
+/// After lost events, once the rest is read: notifies the once-per-episode
+/// states that hold and that no notification told.
+pub async fn notify_untold_states(
+    app: &AppHandle,
+    core: &AppCore,
+    notifier: &mut Notifier,
+    names: &mut Names,
+) {
+    let status = core.node().group_status().await;
+    if let Some(Exclusion::AdmissionLost { introducer }) = &status.excluded {
+        names.learn(introducer.0, &introducer.1);
+    }
+    for event in notifier.untold_states(&status) {
+        notify(app, core, notifier, names, &event).await;
     }
 }
 
@@ -418,6 +569,7 @@ mod tests {
     use crate::messages::{TOAST_BURST, TOAST_WINDOW};
     use crate::settings::SettingsForm;
     use hyphen_core::membership::{MembershipError, PendingChange, PendingKind};
+    use hyphen_core::node::{Exclusion, GroupStatus};
     use hyphen_core::sync::SkipReason;
     use hyphen_core::transfer::FetchFailure;
     use std::time::Duration;
@@ -533,6 +685,7 @@ mod tests {
     fn security_toasts_bypass_the_budget() {
         let t0 = Instant::now();
         let mut n = exhausted(t0);
+        // Three rounds: within the own bound of joins and of removals.
         let security = [
             NodeEvent::SelfRevoked,
             NodeEvent::MemberRevoked(id(2)),
@@ -541,12 +694,6 @@ mod tests {
                 name: "Bureau".to_string(),
                 via: id(3),
                 sharing_enabled: false,
-            },
-            NodeEvent::MemberJoined {
-                member: id(5),
-                name: "Salon".to_string(),
-                via: id(1),
-                sharing_enabled: true,
             },
         ];
         for _ in 0..3 {
@@ -648,49 +795,49 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notifier::new();
         assert_eq!(n.summary_due(), None);
-        assert_eq!(burst(&mut n, 0..300, t0).len(), PENDING_INDIVIDUAL);
-        assert_eq!(PENDING_INDIVIDUAL, 3);
-        let due = t0 + PENDING_SETTLE;
+        assert_eq!(burst(&mut n, 0..300, t0).len(), GROUPED_INDIVIDUAL);
+        assert_eq!(GROUPED_INDIVIDUAL, 3);
+        let due = t0 + GROUPED_SETTLE;
         assert_eq!(n.summary_due(), Some(due));
         let all: Vec<[u8; 32]> = (0..300).map(change).collect();
         // Not before it is due.
-        assert_eq!(n.summary(t0, &all), None);
+        assert_eq!(summaries(&mut n, t0, &all), Vec::<String>::new());
         assert_eq!(
-            n.summary(due, &all).unwrap().body,
-            "297 autres changements attendent votre approbation (page Machines)."
+            summaries(&mut n, due, &all),
+            ["297 autres changements attendent votre approbation (page Machines)."]
         );
         assert_eq!(n.summary_due(), None);
         // Later bursts in the same window: silent.
-        let later = t0 + PENDING_WINDOW - Duration::from_millis(1);
+        let later = t0 + GROUPED_WINDOW - Duration::from_millis(1);
         assert_eq!(burst(&mut n, 300..600, later), Vec::<String>::new());
         assert_eq!(n.summary_due(), None);
         // The next window: three and one summary again, counting only what no
         // notification told about yet.
-        let next = t0 + PENDING_WINDOW;
+        let next = t0 + GROUPED_WINDOW;
         assert_eq!(burst(&mut n, 600..604, next).len(), 3);
         let all: Vec<[u8; 32]> = (0..604).map(change).collect();
         assert_eq!(
-            n.summary(next + PENDING_SETTLE, &all).unwrap().body,
+            summaries(&mut n, next + GROUPED_SETTLE, &all),
             // 300 silent ones of the first window, and the fourth of this one.
-            "301 autres changements attendent votre approbation (page Machines)."
+            ["301 autres changements attendent votre approbation (page Machines)."]
         );
         // Over any length of time: at most 4 per window.
         let mut n = Notifier::new();
         let mut shown = 0;
-        for second in 0..3 * PENDING_WINDOW.as_secs() {
+        for second in 0..3 * GROUPED_WINDOW.as_secs() {
             let at = t0 + Duration::from_secs(second);
             let i = second as u16;
             shown += burst(&mut n, i..i + 1, at).len();
             let all: Vec<[u8; 32]> = (0..=i).map(change).collect();
-            shown += usize::from(n.summary(at, &all).is_some());
+            shown += summaries(&mut n, at, &all).len();
         }
-        assert_eq!(shown, 3 * (PENDING_INDIVIDUAL + 1));
+        assert_eq!(shown, 3 * (GROUPED_INDIVIDUAL + 1));
     }
 
     #[test]
     fn a_summary_counts_only_what_still_waits() {
         let t0 = Instant::now();
-        let due = t0 + PENDING_SETTLE;
+        let due = t0 + GROUPED_SETTLE;
         // Three or fewer: no summary at all.
         let mut n = Notifier::new();
         assert_eq!(burst(&mut n, 0..3, t0).len(), 3);
@@ -700,21 +847,174 @@ mod tests {
         burst(&mut n, 0..4, t0);
         let four: Vec<[u8; 32]> = (0..4).map(change).collect();
         assert_eq!(
-            n.summary(due, &four).unwrap().body,
-            "1 autre changement attend votre approbation (page Machines)."
+            summaries(&mut n, due, &four),
+            ["1 autre changement attend votre approbation (page Machines)."]
         );
         // Resolved before the summary: none, and the window's summary is not used.
         let mut n = Notifier::new();
         burst(&mut n, 0..9, t0);
-        assert_eq!(n.summary(due, &four[..3]), None);
+        assert_eq!(summaries(&mut n, due, &four[..3]), Vec::<String>::new());
         assert_eq!(n.summary_due(), None);
         burst(&mut n, 9..10, due);
-        assert!(n.summary(due + PENDING_SETTLE, &[change(9)]).is_some());
+        assert_eq!(
+            summaries(&mut n, due + GROUPED_SETTLE, &[change(9)]).len(),
+            1
+        );
         // Events missed by a late reader may be changes: the summary checks.
         let mut n = Notifier::new();
         n.missed(t0);
         assert_eq!(n.summary_due(), Some(due));
-        assert_eq!(n.summary(due, &[]), None);
+        assert_eq!(summaries(&mut n, due, &[]), Vec::<String>::new());
+        assert_eq!(n.summary_due(), None);
+    }
+
+    fn summaries(n: &mut Notifier, now: Instant, waiting: &[[u8; 32]]) -> Vec<String> {
+        n.summary(now, waiting)
+            .into_iter()
+            .map(|t| t.body)
+            .collect()
+    }
+
+    fn joined(i: u16) -> NodeEvent {
+        NodeEvent::MemberJoined {
+            member: DeviceId(change(i)),
+            name: "Bureau".to_string(),
+            via: id(1),
+            sharing_enabled: true,
+        }
+    }
+
+    fn removed(i: u16) -> NodeEvent {
+        NodeEvent::MemberRevoked(DeviceId(change(i)))
+    }
+
+    /// How many of `events` raise a notification at `at`.
+    fn raised(n: &mut Notifier, events: impl Iterator<Item = NodeEvent>, at: Instant) -> usize {
+        events
+            .filter(|ev| n.decide(ev, false, &id(1), name, at).is_some())
+            .count()
+    }
+
+    /// Another member can cause joins and removals by the hundred too: each kind
+    /// has the bound of pending changes, on its own, so that a flood of one
+    /// silences neither the others nor the once-per-episode states.
+    #[test]
+    fn floods_of_joins_and_removals_are_summarised_apart() {
+        let t0 = Instant::now();
+        let mut n = Notifier::new();
+        assert_eq!(raised(&mut n, (0..500).map(joined), t0), 3);
+        // The other kinds still have their own three.
+        assert_eq!(raised(&mut n, (0..1).map(removed), t0), 1);
+        assert_eq!(raised(&mut n, (0..1).map(pending), t0), 1);
+        assert_eq!(raised(&mut n, (1..4).map(removed), t0), 2);
+        let due = t0 + GROUPED_SETTLE;
+        assert_eq!(n.summary_due(), Some(due));
+        assert_eq!(
+            summaries(&mut n, due, &[change(0)]),
+            [
+                "497 autres machines ont rejoint le groupe (page Machines).",
+                "1 autre machine a été retirée du groupe (page Machines).",
+            ]
+        );
+        assert_eq!(n.summary_due(), None);
+        // Silent for the rest of the window; the next one counts them.
+        let later = t0 + GROUPED_WINDOW / 2;
+        assert_eq!(raised(&mut n, (500..600).map(joined), later), 0);
+        assert_eq!(n.summary_due(), None);
+        let next = t0 + GROUPED_WINDOW;
+        assert_eq!(raised(&mut n, (600..604).map(joined), next), 3);
+        assert_eq!(
+            summaries(&mut n, next + GROUPED_SETTLE, &[]),
+            ["101 autres machines ont rejoint le groupe (page Machines)."]
+        );
+        // Each kind's summary comes at its own time.
+        let mut n = Notifier::new();
+        raised(&mut n, (0..4).map(removed), t0);
+        let second = t0 + Duration::from_secs(1);
+        raised(&mut n, (0..4).map(joined), second);
+        assert_eq!(n.summary_due(), Some(t0 + GROUPED_SETTLE));
+        assert_eq!(summaries(&mut n, t0 + GROUPED_SETTLE, &[]).len(), 1);
+        assert_eq!(n.summary_due(), Some(second + GROUPED_SETTLE));
+        // The once-per-episode states are never held back.
+        let mut n = Notifier::new();
+        raised(&mut n, (0..500).map(joined), t0);
+        for _ in 0..20 {
+            for ev in once_per_episode() {
+                assert!(n.decide(&ev, false, &id(1), name, t0).is_some(), "{ev:?}");
+            }
+        }
+    }
+
+    fn once_per_episode() -> [NodeEvent; 7] {
+        [
+            NodeEvent::StorageFailed,
+            NodeEvent::GroupSaturated,
+            NodeEvent::GroupOverfull,
+            NodeEvent::GroupFileCorrupt,
+            NodeEvent::SelfRevoked,
+            NodeEvent::AdmissionLost { introducer: id(3) },
+            NodeEvent::StrictNotApplied {
+                cause: MembershipError::LogFull,
+            },
+        ]
+    }
+
+    /// A burst longer than the channel loses its oldest events, the
+    /// once-per-episode ones among them: those whose state still holds are told
+    /// from the node's state, once.
+    #[tokio::test]
+    async fn states_lost_by_a_late_reader_are_told_from_the_state() {
+        let (tx, mut events) = tokio::sync::broadcast::channel(4);
+        let held = GroupStatus {
+            storage_failed: true,
+            excluded: Some(Exclusion::Revoked),
+            ..GroupStatus::default()
+        };
+        for ev in [NodeEvent::StorageFailed, NodeEvent::SelfRevoked] {
+            tx.send(ev).unwrap();
+        }
+        for i in 0..3 {
+            tx.send(joined(i)).unwrap();
+        }
+        tx.send(NodeEvent::SelfRevoked).unwrap();
+        // The first two are gone; the later ones are still read.
+        assert!(matches!(
+            next_followed(&mut events, None).await,
+            Followed::Event(Err(RecvError::Lagged(2)))
+        ));
+        let mut n = Notifier::new();
+        while !events.is_empty() {
+            let ev = followed(&mut events).await;
+            n.decide(&ev, false, &id(1), name, Instant::now());
+        }
+        // Once read out: only what no notification told.
+        assert_eq!(n.untold_states(&held), [NodeEvent::StorageFailed]);
+        let now = Instant::now();
+        assert!(n
+            .decide(&NodeEvent::StorageFailed, false, &id(1), name, now)
+            .is_some());
+        assert_eq!(n.untold_states(&held), []);
+        // An episode seen ended is forgotten: held again, it is told again.
+        let saved = GroupStatus {
+            storage_failed: false,
+            ..held.clone()
+        };
+        assert_eq!(n.untold_states(&saved), []);
+        assert_eq!(n.untold_states(&held), [NodeEvent::StorageFailed]);
+        // Every once-per-episode state is read back from the status.
+        let mut all = held;
+        all.saturated = true;
+        all.overfull = true;
+        all.file_corrupt = true;
+        all.strict_not_applied = Some(MembershipError::LogFull);
+        let mut told = Notifier::new().untold_states(&all);
+        all.excluded = Some(Exclusion::AdmissionLost {
+            introducer: (id(3), "pc-c".to_string()),
+        });
+        told.push(Notifier::new().untold_states(&all)[4].clone());
+        for ev in once_per_episode() {
+            assert!(told.contains(&ev), "{ev:?} in {told:?}");
+        }
     }
 
     /// The events of the start go through the same reader as live ones, each
