@@ -30,11 +30,11 @@ pub enum Command {
 }
 
 /// Parses one input line. The command word is case-insensitive; the error is a
-/// short French message meant to be shown to the user.
+/// short message meant to be shown to the user.
 pub fn parse_command(line: &str) -> Result<Command, String> {
     let mut tokens = line.split_whitespace();
     let Some(word) = tokens.next() else {
-        return Err("Commande vide. Tapez `help` pour la liste des commandes.".to_string());
+        return Err("Empty command. Type `help` for the list of commands.".to_string());
     };
     let word = word.to_lowercase();
     let args: Vec<&str> = tokens.collect();
@@ -42,7 +42,7 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         if args.is_empty() {
             Ok(command)
         } else {
-            Err(format!("La commande `{word}` ne prend pas d'argument."))
+            Err(format!("The `{word}` command takes no arguments."))
         }
     };
     match word.as_str() {
@@ -63,10 +63,10 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
                 .split_once(char::is_whitespace)
                 .map(|(t, c)| (t, c.trim()))
                 .filter(|(_, c)| !c.is_empty())
-                .ok_or_else(|| "Usage : join <n° ou ip:port> <code à 6 chiffres>".to_string())?;
+                .ok_or_else(|| "Usage: join <n or ip:port> <6-digit code>".to_string())?;
             let code = PairingCode::parse(code_raw).ok_or_else(|| {
-                "Le code doit comporter exactement 6 chiffres (groupés au besoin par un espace \
-                 ou un tiret : 123 456)."
+                "The code must be exactly 6 digits (optionally grouped with a space or a hyphen: \
+                 123 456)."
                     .to_string()
             })?;
             Ok(Command::Join {
@@ -78,26 +78,26 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             [addr] => addr
                 .parse()
                 .map(Command::Connect)
-                .map_err(|_| format!("Adresse invalide : `{addr}` (attendu : ip:port).")),
-            _ => Err("Usage : connect <ip:port>".to_string()),
+                .map_err(|_| format!("Invalid address: `{addr}` (expected: ip:port).")),
+            _ => Err("Usage: connect <ip:port>".to_string()),
         },
         "revoke" => match args.as_slice() {
             [prefix] => Ok(Command::Revoke((*prefix).to_string())),
-            _ => Err("Usage : revoke <début d'identifiant>".to_string()),
+            _ => Err("Usage: revoke <id prefix>".to_string()),
         },
         other => Err(format!(
-            "Commande inconnue : `{other}`. Tapez `help` pour la liste des commandes."
+            "Unknown command: `{other}`. Type `help` for the list of commands."
         )),
     }
 }
 
-/// The answer that confirms a destructive command: `oui` (case and surrounding
+/// The answer that confirms a destructive command: `yes` (case and surrounding
 /// spaces ignored). Anything else cancels.
 pub fn is_confirmation(line: &str) -> bool {
-    line.trim().eq_ignore_ascii_case("oui")
+    line.trim().eq_ignore_ascii_case("yes")
 }
 
-/// Resolves the `<n° ou ip:port>` of `join`: an `ip:port` is used as is; a number
+/// Resolves the `<n or ip:port>` of `join`: an `ip:port` is used as is; a number
 /// is the 1-based index into the list of the last `nearby` (first address of the peer).
 pub fn resolve_join_target(target: &str, nearby: &[DiscoveredPeer]) -> Result<SocketAddr, String> {
     if let Ok(addr) = target.parse::<SocketAddr>() {
@@ -105,20 +105,20 @@ pub fn resolve_join_target(target: &str, nearby: &[DiscoveredPeer]) -> Result<So
     }
     let Ok(n) = target.parse::<usize>() else {
         return Err(format!(
-            "Cible invalide : `{target}` (attendu : un numéro de `nearby` ou ip:port)."
+            "Invalid target: `{target}` (expected: a number from `nearby`, or ip:port)."
         ));
     };
     if nearby.is_empty() {
-        return Err("Aucune liste de machines : lancez d'abord `nearby`.".to_string());
+        return Err("No list of machines yet: run `nearby` first.".to_string());
     }
     let peer = n
         .checked_sub(1)
         .and_then(|i| nearby.get(i))
-        .ok_or_else(|| format!("Numéro {n} hors liste (1 à {}).", nearby.len()))?;
+        .ok_or_else(|| format!("Number {n} is not in the list (1 to {}).", nearby.len()))?;
     peer.addrs
         .first()
         .copied()
-        .ok_or_else(|| format!("La machine {} n'a pas d'adresse connue.", peer.name))
+        .ok_or_else(|| format!("The machine {} has no known address.", peer.name))
 }
 
 /// Resolves the identifier prefix of `revoke` against the members other than ourselves.
@@ -127,7 +127,7 @@ pub fn resolve_join_target(target: &str, nearby: &[DiscoveredPeer]) -> Result<So
 pub fn resolve_revoke(prefix: &str, members: &[MemberStatus]) -> Result<DeviceId, String> {
     let prefix = prefix.trim().to_lowercase();
     if prefix.is_empty() {
-        return Err("Indiquez le début de l'identifiant de la machine (voir `peers`).".to_string());
+        return Err("Enter the start of the machine's identifier (see `peers`).".to_string());
     }
     let matches: Vec<&MemberStatus> = members
         .iter()
@@ -135,7 +135,7 @@ pub fn resolve_revoke(prefix: &str, members: &[MemberStatus]) -> Result<DeviceId
         .collect();
     match matches.as_slice() {
         [] => Err(format!(
-            "Aucune machine du groupe ne correspond à `{prefix}` (voir `peers`)."
+            "No machine of the group matches `{prefix}` (see `peers`)."
         )),
         [one] => Ok(one.info.id),
         many => {
@@ -144,7 +144,9 @@ pub fn resolve_revoke(prefix: &str, members: &[MemberStatus]) -> Result<DeviceId
                 .map(|m| format!("{} ({})", m.info.id.short(), m.info.name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(format!("Début d'identifiant ambigu, précisez-le : {list}."))
+            Err(format!(
+                "Ambiguous identifier prefix, be more specific: {list}."
+            ))
         }
     }
 }
@@ -215,7 +217,7 @@ mod tests {
         );
         assert_eq!(resolve_revoke("ab3", &members), Ok(members[1].info.id));
         let empty = resolve_revoke("", &members).unwrap_err();
-        assert!(empty.contains("identifiant"));
+        assert!(empty.contains("identifier"));
         assert!(
             resolve_revoke("ab12", &members).is_err(),
             "self is excluded"
@@ -265,12 +267,12 @@ mod tests {
     }
 
     #[test]
-    fn reset_identity_needs_an_explicit_oui() {
+    fn reset_identity_needs_an_explicit_yes() {
         assert_eq!(parse_command("reset-identity"), Ok(Command::ResetIdentity));
         assert!(parse_command("reset-identity now").is_err());
-        assert!(is_confirmation("oui"));
-        assert!(is_confirmation("  OUI "));
-        for no in ["", "o", "non", "yes", "oui oui"] {
+        assert!(is_confirmation("yes"));
+        assert!(is_confirmation("  YES "));
+        for no in ["", "y", "no", "oui", "yes yes"] {
             assert!(!is_confirmation(no), "{no:?}");
         }
     }
