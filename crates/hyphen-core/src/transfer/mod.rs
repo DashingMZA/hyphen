@@ -1,6 +1,8 @@
 //! Files, folders and large images sent on demand over dedicated QUIC
 //! streams: the caps, the validated wire references and the failure kinds.
 
+#[cfg(windows)]
+pub(crate) mod acl;
 pub mod fetch;
 #[cfg(windows)]
 pub(crate) mod handle;

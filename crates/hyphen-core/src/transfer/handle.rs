@@ -44,7 +44,8 @@ use ::windows::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC,
 };
 use ::windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -160,6 +161,19 @@ impl Dir {
             FILE_OPEN_REPARSE_POINT.0
         };
         self.open_relative(name, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN, options)
+    }
+
+    /// Opens the folder `name` below this one, without following it, to read
+    /// and change its security descriptor (`READ_CONTROL`, `WRITE_DAC`; no
+    /// data access). See `transfer::acl`.
+    pub(crate) fn open_dir_security(&self, name: &OsStr) -> io::Result<File> {
+        self.open_relative(
+            name,
+            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE.0 | FILE_OPEN_REPARSE_POINT.0,
+        )
     }
 
     /// Opens `name` below this one, without following it, for its attributes
@@ -381,6 +395,26 @@ pub(crate) fn create_stream(file: &File, stream: &OsStr) -> io::Result<File> {
         FILE_GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE.0,
+    )
+}
+
+/// Opens the existing alternate data stream `stream` (leading ':' included)
+/// of the open file `file` for reading, relative to that file's handle (which
+/// may be an attribute-only one, [`Dir::open_attributes`]). Shares
+/// everything: a stream has its own share modes, so another process holding
+/// the file's data without sharing does not block it.
+pub(crate) fn open_stream(file: &File, stream: &OsStr) -> io::Result<File> {
+    check_component(stream, true)?;
+    if stream.encode_wide().next() != Some(b':' as u16) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    open_below(
+        file,
+        stream,
+        FILE_GENERIC_READ,
+        SHARE_ALL,
+        FILE_OPEN,
         FILE_NON_DIRECTORY_FILE.0,
     )
 }
