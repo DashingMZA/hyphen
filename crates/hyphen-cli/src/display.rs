@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 
 use hyphen_core::identity::{is_unreadable_identity, DeviceId};
 use hyphen_core::membership::{PendingChange, PendingKind};
-use hyphen_core::node::{GroupStopped, MemberStatus, NamedDevice, NodeError, NodeEvent};
+use hyphen_core::node::{
+    GroupStopped, MemberStatus, NamedDevice, NodeError, NodeEvent, Rotation, RotationBlock,
+    RotationInfo,
+};
 use hyphen_core::pairing::PairError;
 use hyphen_core::sync::SkipReason;
 use hyphen_core::transfer::FetchFailure;
@@ -291,11 +294,128 @@ pub const OUTDATED_PAIRING_ATTEMPT: &str = "Une machine utilisant une version an
 pub const OUTDATED_PEER: &str = "L'autre machine utilise une version antérieure de Hyphen \
      (0.1). Mettez-la à jour en 0.2.0, puis recommencez l'appairage.";
 
-/// Text shown by `reset-identity` before asking for confirmation.
-pub const RESET_WARNING: &str = "\
-Attention : cette machine va quitter son groupe et recevoir une nouvelle identité.
-Les autres machines ne la reconnaîtront plus : il faudra l'appairer de nouveau.
-Tapez `oui` pour confirmer (toute autre réponse annule) :";
+/// Text shown by `reset-identity` before asking for confirmation, from what the
+/// rotation can do now (`nom`: this machine's name, as `display_name` gives it).
+pub fn reset_warning(info: &RotationInfo, nom: &str) -> String {
+    const ASK: &str = "Tapez `oui` pour confirmer (toute autre réponse annule) :";
+    const PAIR: &str = "il faudra ensuite rajouter cette machine (`add` sur une autre machine \
+                        du groupe, `join` sur celle-ci).";
+    let what = if !info.in_group {
+        "Attention : cette machine va recevoir une nouvelle identité.\nLes machines qui \
+         connaissaient l'ancienne ne la reconnaîtront plus."
+            .to_string()
+    } else {
+        match info.blocked {
+            Some(RotationBlock::Retired) => format!(
+                "Attention : l'ancienne identité de cette machine a déjà signé son retrait du \
+                 groupe (opération interrompue) ; la nouvelle identité va être créée.\nSi ce \
+                 retrait n'a pas été confirmé, vérifiez depuis une autre machine du groupe que \
+                 « {nom} » n'y figure plus, sinon révoquez-la (`revoke`) ; {PAIR}"
+            ),
+            Some(RotationBlock::Revoked | RotationBlock::NotAdmitted) => format!(
+                "Attention : cette machine ne fait plus partie du groupe, il n'y a rien à \
+                 retirer ; elle va recevoir une nouvelle identité.\nIl {}",
+                &PAIR[3..]
+            ),
+            Some(RotationBlock::Saturated) => "Attention : le journal du groupe est plein et ce \
+                 groupe ne partage plus rien ; cette machine va recevoir une nouvelle identité.\n\
+                 Il faudra créer un nouveau groupe et y ajouter vos machines."
+                .to_string(),
+            Some(RotationBlock::LogFull) => "Attention : le journal du groupe est plein : \
+                 l'ancienne identité ne peut pas être retirée et restera acceptée par ce groupe, \
+                 dont plus aucune machine ne peut être retirée.\nCréez un nouveau groupe et \
+                 ajoutez-y vos machines."
+                .to_string(),
+            None if info.removed_elsewhere => "Attention : une autre machine a retiré celle-ci du \
+                 groupe (retrait en attente de votre approbation ici) : l'ancienne identité ne \
+                 peut pas être retirée par cette machine.\nCette machine va quand même recevoir \
+                 une nouvelle identité."
+                .to_string(),
+            None if info.reachable == 0 => format!(
+                "Attention : aucune autre machine du groupe n'est connectée : l'ancienne \
+                 identité ne peut pas être retirée maintenant et restera acceptée par les autres \
+                 machines.\nEnsuite, révoquez « {nom} » depuis une autre machine du groupe \
+                 (`revoke`) ; {PAIR}"
+            ),
+            None => format!(
+                "Attention : cette machine va quitter son groupe et recevoir une nouvelle \
+                 identité.\nL'ancienne identité sera d'abord retirée auprès de {} machine(s) \
+                 connectée(s) du groupe : si l'une d'elles le confirme (jusqu'à 10 secondes \
+                 d'attente), l'ancienne clé, même copiée, ne sera plus jamais acceptée dans ce \
+                 groupe ; sinon, vérifiez ensuite depuis une autre machine du groupe que \
+                 « {nom} » n'y figure plus. Puis {}",
+                info.reachable,
+                &PAIR[3..]
+            ),
+        }
+    };
+    format!("{what}\n{ASK}")
+}
+
+/// Printed while `reset-identity` waits for another machine to confirm.
+pub const RETIRING: &str =
+    "Retrait de l'ancienne identité auprès des machines connectées (jusqu'à 10 s)…";
+
+/// A device name as shown: cleaned (`safe_name`), trimmed, at most 64 bytes, and
+/// `fallback` (its short id) when nothing is left. As the window does.
+pub fn display_name(raw: &str, fallback: &str) -> String {
+    let cleaned = safe_name(raw);
+    let trimmed = cleaned.trim();
+    let mut end = trimmed.len().min(64);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    match trimmed[..end].trim_end() {
+        "" => fallback.to_string(),
+        name => name.to_string(),
+    }
+}
+
+/// What `reset-identity` says after a rotation that retired nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterRotation {
+    /// Nothing to check (no group, or this machine was no longer a member).
+    Plain,
+    /// The old key may still be accepted: check from another machine.
+    Check,
+    /// The group log is full or saturated: a new group is needed.
+    NewGroup,
+}
+
+/// What `reset-identity` did (the node retires the old identity first when a
+/// connected member can confirm it). `after`: what to say when nothing was retired;
+/// `machine`: the name of the machine that confirmed, `nom`: this machine's name
+/// (both shown as given, cleaned).
+pub fn rotation_result(
+    rotation: &Rotation,
+    after: AfterRotation,
+    machine: &str,
+    nom: &str,
+) -> String {
+    const NEXT: &str = "Relancez hyphen, puis appairez cette machine avec `add` ou `join`.";
+    match rotation {
+        Rotation::Retired { new_id, .. } => format!(
+            "Ancienne identité retirée (confirmé par « {} »). Nouvelle identité créée ({}). {NEXT}",
+            safe_name(machine),
+            new_id.short()
+        ),
+        Rotation::NotRetired { new_id } if after == AfterRotation::NewGroup => format!(
+            "Nouvelle identité créée ({}). Le journal du groupe étant plein, relancez hyphen, \
+             puis créez un nouveau groupe (`add`) et ajoutez-y vos machines.",
+            new_id.short()
+        ),
+        Rotation::NotRetired { new_id } if after == AfterRotation::Check => format!(
+            "Nouvelle identité créée ({}), mais le retrait de l'ancienne n'a pas été confirmé : \
+             vérifiez depuis une autre machine du groupe que « {} » n'y figure plus, sinon \
+             retirez-la. {NEXT}",
+            new_id.short(),
+            safe_name(nom)
+        ),
+        Rotation::NotRetired { new_id } => {
+            format!("Nouvelle identité créée ({}). {NEXT}", new_id.short())
+        }
+    }
+}
 
 /// A device name as shown: without control or bidi format characters (the node
 /// already strips them; this is a second line of defense for the terminal).
@@ -505,6 +625,23 @@ pub fn describe_error(error: &NodeError) -> String {
             })
             .unwrap_or_default(),
         e if e.is_group_not_saved() => GROUP_NOT_SAVED.to_string(),
+        // Its text is the French message.
+        NodeError::Io(e) if error.is_rotation_in_progress() => e.to_string(),
+        NodeError::Io(e) if error.is_retirement_not_saved() => e.to_string(),
+        e if e.is_rotation_aborted() => "Le groupe a changé pendant la création de la nouvelle identité : rien n'a été réinitialisé. Réessayez."
+            .to_string(),
+        e if e.is_rotation_changed() => {
+            "La situation du groupe a changé : tapez de nouveau `reset-identity`.".to_string()
+        }
+        e if e.retired_not_reset().is_some() => e
+            .retired_not_reset()
+            .map(|r| {
+                format!(
+                    "Ancienne identité retirée (confirmé par « {} »), mais la nouvelle identité n'a pas pu être créée : réessayez `reset-identity`.",
+                    display_name(&r.acked_by.1, &r.acked_by.0.short())
+                )
+            })
+            .unwrap_or_default(),
         e if e.strict_not_applied().is_some() => e
             .strict_not_applied()
             .map(|cause| strict_not_applied_text(&describe_error(&NodeError::Membership(cause))))
@@ -622,6 +759,93 @@ pub fn format_peers(members: &[MemberStatus]) -> String {
 mod tests {
     use super::*;
     use hyphen_core::membership::MemberInfo;
+
+    /// Task 13 review (M6): the warning promises a retirement only when one will be
+    /// made, names never come out empty, and every case asks for `oui`.
+    #[test]
+    fn reset_warnings_say_what_will_happen() {
+        let info = |in_group, reachable, removed_elsewhere, blocked| RotationInfo {
+            in_group,
+            reachable,
+            removed_elsewhere,
+            blocked,
+            group: None,
+        };
+        let promise = "ne sera plus jamais acceptée";
+        let retire = reset_warning(&info(true, 2, false, None), "Portable");
+        assert!(retire.contains("auprès de 2 machine(s)") && retire.contains(promise));
+        // Only if a member confirms it (re-review M1).
+        assert!(retire.contains("si l'une d'elles le confirme") && retire.contains("« Portable »"));
+        // A full log: a new group, never « remove it » (re-review M3).
+        let full = rotation_result(
+            &Rotation::NotRetired {
+                new_id: DeviceId([3; 32]),
+            },
+            AfterRotation::NewGroup,
+            "",
+            "Portable",
+        );
+        assert!(
+            full.contains("nouveau groupe") && !full.contains("retirez"),
+            "{full}"
+        );
+        let alone = reset_warning(&info(true, 0, false, None), "Portable");
+        assert!(!alone.contains(promise) && !alone.contains("ne la reconnaîtront plus"));
+        assert!(alone.contains("restera acceptée") && alone.contains("« Portable »"));
+        for blocked in [
+            RotationBlock::LogFull,
+            RotationBlock::Saturated,
+            RotationBlock::Retired,
+            RotationBlock::Revoked,
+            RotationBlock::NotAdmitted,
+        ] {
+            let text = reset_warning(&info(true, 0, false, Some(blocked)), "Portable");
+            assert!(!text.contains(promise), "{blocked:?}: {text}");
+            assert!(!text.contains("Il  "), "{text}");
+            assert!(text.ends_with("Tapez `oui` pour confirmer (toute autre réponse annule) :"));
+        }
+        let elsewhere = reset_warning(&info(true, 1, true, None), "Portable");
+        assert!(!elsewhere.contains(promise));
+        let outside = reset_warning(&info(false, 0, false, None), "Portable");
+        assert!(outside.contains("ne la reconnaîtront plus"));
+        let id = DeviceId([7; 32]);
+        assert_eq!(display_name("\u{202e} ", &id.short()), id.short());
+        assert_eq!(display_name(" Bureau ", &id.short()), "Bureau");
+        assert!(RETIRING.contains("10 s"));
+    }
+
+    /// Task 13: what `reset-identity` says, with the app's sentences.
+    #[test]
+    fn rotation_results_are_exact() {
+        let (old, new) = (DeviceId([1; 32]), DeviceId([2; 32]));
+        let next = "Relancez hyphen, puis appairez cette machine avec `add` ou `join`.";
+        let retired = Rotation::Retired {
+            acked_by: old,
+            new_id: new,
+        };
+        assert_eq!(
+            rotation_result(&retired, AfterRotation::Check, "Bureau\u{202e}", "Portable"),
+            format!(
+                "Ancienne identité retirée (confirmé par « Bureau »). Nouvelle identité créée \
+                 ({}). {next}",
+                new.short()
+            )
+        );
+        let not = Rotation::NotRetired { new_id: new };
+        assert_eq!(
+            rotation_result(&not, AfterRotation::Check, "", "Portable"),
+            format!(
+                "Nouvelle identité créée ({}), mais le retrait de l'ancienne n'a pas été confirmé \
+                 : vérifiez depuis une autre machine du groupe que « Portable » n'y figure plus, \
+                 sinon retirez-la. {next}",
+                new.short()
+            )
+        );
+        assert_eq!(
+            rotation_result(&not, AfterRotation::Plain, "", "Portable"),
+            format!("Nouvelle identité créée ({}). {next}", new.short())
+        );
+    }
 
     #[test]
     fn restart_notice_leaves_out_a_port_given_with_the_option() {

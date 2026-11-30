@@ -33,9 +33,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The group file (`group.pb`) now also holds this machine's trust for « Exiger un appairage
   direct » and is checked whole at start (length and hash of its content, every entry valid):
   a damaged file is set aside unread instead of being partly used, and saving it replaces it
-  in one step, flushed to disk. With the option, a change made by a machine you have not
-  approved, and every change built on top of it, has no effect on this machine until you
-  approve that machine; a machine retiring itself is applied everywhere.
+  in one step, flushed to disk. With the option, an addition or removal made by a machine you
+  have not approved, and every change built on top of it, has no effect on this machine until
+  you approve that machine; a machine retiring itself is applied everywhere. A machine's
+  record of having joined (or any other entry that adds and removes nothing) never makes
+  later changes wait.
 - Every group change is saved before anything shows it (notifications, connections closed,
   copies shared or refused, logs sent to other machines); if the group cannot be saved,
   nothing is shared until a save succeeds. The trust of « Exiger un appairage direct » is kept
@@ -65,6 +67,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - « Removed elsewhere » and a paused machine name who asked for the removal and, when
   different, which machine to approve; an approval's confirmation shows the machine's short
   identifier after its name; no message can quote an empty list of names any more.
+- « Nouvelle identité » ("New identity", and the command-line `reset-identity`) first retires
+  the old identity: in a group, the old key signs its own permanent removal, sends it to the
+  connected machines and waits up to 10 s for one of them to confirm that it applied and saved
+  it, also a machine with « Exiger un appairage direct » that never approved this one. A copy
+  of the old key is then refused by that group for good. The confirmation says beforehand
+  whether this is possible; when no machine is connected (or this machine is already removed
+  elsewhere), the old key stays accepted and Hyphen says which machine to remove from another
+  one, before and after (a message that stays until you close it). If that changes while the
+  question is open, Hyphen asks again rather than doing less than announced. A machine that is
+  no longer a member, or whose group log is full, is told so. While it waits, nothing is
+  shared and leaving the group, pairing or any other group change is refused. The old
+  group log is kept aside as `group.pb.retired-…` (only the latest one) with the old identity.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

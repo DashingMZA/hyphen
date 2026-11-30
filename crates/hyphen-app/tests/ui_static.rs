@@ -323,6 +323,67 @@ fn turning_strict_off_asks_when_changes_wait() {
     let load = &js[js.find("async function loadSettings(").unwrap()..];
     let load = &load[..load.find("async function saveSettings(").unwrap()];
     assert!(load.contains("settingsGeneration += 1;"));
+    // A save Hyphen refused (a rotation waits, a full log...) leaves the option as
+    // Hyphen uses it, read again, never as the refused form had it.
+    let refused = save
+        .find("} else if (result.message && !result.restart) {")
+        .expect("no refused branch");
+    assert!(save[refused..].contains("await showStrictInUse();"));
+    assert!(js.contains("async function showStrictInUse()"));
+}
+
+/// « Nouvelle identité » (Task 13): the window asks Hyphen, at the click, how the
+/// old identity can be retired, confirms with that text, and only then rotates;
+/// the confirmation and banner texts stay in Rust (`messages.rs`), never copied
+/// into the page.
+#[test]
+fn the_identity_rotation_is_confirmed_with_hyphens_text() {
+    let js = read("ui/app.js");
+    let rotate = &js[js.find("async function resetIdentity(").unwrap()..];
+    let rotate = &rotate[..rotate.find("onShow.machines").unwrap()];
+    let asked = rotate
+        .find("await api.identityRotationInfo()")
+        .expect("the confirmation is not read from Hyphen");
+    let confirmed = rotate
+        .find("if (!window.confirm(question.confirm)) return;")
+        .expect("no confirmation");
+    let sent = rotate
+        .find("api.resetIdentity(question)")
+        .expect("no rotation, or not with what was confirmed");
+    assert!(asked < confirmed && confirmed < sent);
+    assert!(rotate.contains("banner(\"machines-banniere\", answer.banner, \"ok\")"));
+    // When the retirement confirmed is no longer possible, the new question is asked.
+    let again = rotate
+        .find("question = answer.again;")
+        .expect("no new question");
+    assert!(sent < again && again < rotate.find("continue;").unwrap());
+    assert_eq!(js.matches("api.resetIdentity(").count(), 1);
+    assert_eq!(js.matches("api.identityRotationInfo(").count(), 1);
+    assert!(js.contains(r#"invoke("identity_rotation_info")"#));
+    assert!(js.contains(
+        r#"invoke("reset_identity", { retire: question.retire, group: question.group })"#
+    ));
+    let html = read("ui/index.html");
+    // A distinctive part of each of the six texts (and of the not-in-group banner).
+    for text in [
+        "retirera d'abord l'ancienne identité",
+        "Aucune autre machine du groupe n'est connectée",
+        "l'ancienne identité ne peut pas être retirée par cette machine",
+        "Les machines qui connaissaient l'ancienne",
+        "Ancienne identité retirée",
+        "le retrait de l'ancienne n'a pas été confirmé",
+        "Nouvelle identité créée",
+        "a déjà signé son retrait",
+        "rien à retirer",
+        "aucune machine ne peut plus être retirée",
+        "est en cours : réessayez",
+        "rajoutez cette machine",
+        "rien n'a été réinitialisé",
+        "confirmez de nouveau",
+    ] {
+        assert!(!js.contains(text), "app.js holds « {text} »");
+        assert!(!html.contains(text), "index.html holds « {text} »");
+    }
 }
 
 /// The shell follows the events from the start of the node, through the reader
