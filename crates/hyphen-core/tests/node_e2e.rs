@@ -3537,7 +3537,9 @@ async fn large_files_switched_off_cuts_a_running_virtual_read() {
 }
 
 /// Virtual files an application holds stay readable once another offer
-/// replaced them on the clipboard (the source still serves them).
+/// replaced them on the clipboard of the receiver (the source, whose own offer
+/// is unchanged since it takes nothing from `c`, still serves them). A source
+/// whose offer was replaced too: see the "protected paste" tests below.
 #[tokio::test]
 async fn a_held_virtual_object_reads_after_a_new_copy() {
     let [(a, ca, _da), (b, cb, _db), (c, cc, _dc)] = three_connected().await;
@@ -3563,6 +3565,327 @@ async fn a_held_virtual_object_reads_after_a_new_copy() {
     assert_eq!(cb.on_demand_kind(), None);
     let got = read_held(&held, 0).await.unwrap();
     assert!(got == std::fs::read(&big).unwrap(), "pasted bytes differ");
+}
+
+// --- Protected paste on the source: a replaced large offer, still pulled ---
+
+/// Fetch status `Gone`.
+const GONE: (u32, usize) = (1, 0);
+/// A file of `big_files`, WHOLE whole.
+const WHOLE: (u32, usize) = (0, B_BIN_LEN);
+
+/// `n` files `dir/big<i>.bin`, 2 MiB of noise each (over a 1 MiB cap together).
+fn big_files(dir: &Path, n: usize) -> Vec<PathBuf> {
+    (0..n)
+        .map(|i| {
+            let path = dir.join(format!("big{i}.bin"));
+            std::fs::write(&path, noise_bytes(B_BIN_LEN, 31 + i as u64)).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// Asserts file `index` of `held` reads as `path`'s content.
+async fn reads_as(held: &Arc<FakeVirtual>, index: usize, path: &Path) {
+    let got = read_held(held, index).await;
+    let got = got.unwrap_or_else(|e| panic!("file {index} not read: {e:?}"));
+    assert!(got == std::fs::read(path).unwrap(), "file {index} differs");
+}
+
+/// `a` (cap 1 MiB, sharing `n` files of 2 MiB: a large offer) and a raw member
+/// `c`; `c` has pulled file 0, then `a` copied text: the large offer is
+/// replaced, and protected for `c` only.
+async fn retired_for_raw_member(
+    n: usize,
+) -> (
+    Spawned,
+    (Transport, quinn::Connection, Identity),
+    tokio::sync::mpsc::UnboundedReceiver<Offer>,
+    TempDir,
+    Offer,
+) {
+    let ((a, ca, da), (raw, conn, identity), mut offers) =
+        raw_member_of(small_cap("a"), 3, 0, false).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(big_files(src.path(), n));
+    let large = next_offer(&mut offers).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(0)).await, WHOLE);
+    ca.copy_text("newer");
+    // a handled the copy: its offer reached c.
+    let text = next_offer(&mut offers).await;
+    assert_eq!(text.text.as_deref(), Some("newer"));
+    ((a, ca, da), (raw, conn, identity), offers, src, large)
+}
+
+/// A copy on the source while a large paste is under way: the receiver still
+/// gets the next files of the paste.
+#[tokio::test]
+async fn copy_on_the_source_during_a_paste_lets_it_finish() {
+    let ((_a, ca, _da), (_b, cb, _db)) = paired_with(small_cap("a"), small_cap("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let files = big_files(src.path(), 2);
+    ca.copy_files(files.clone());
+    virtual_write(&cb, secs(5), None).await;
+    let held = Arc::new(cb.hold_virtual().expect("virtual files"));
+    reads_as(&held, 0, &files[0]).await;
+    ca.copy_text("newer");
+    eventually(secs(5), || async {
+        cb.current_text().as_deref() == Some("newer")
+    })
+    .await;
+    reads_as(&held, 1, &files[1]).await;
+}
+
+/// The source's large offer replaced by a received offer, of a third member or
+/// of the receiver itself: the paste goes on.
+#[tokio::test]
+async fn copy_on_the_receiver_or_a_third_peer_lets_the_paste_finish() {
+    let [(a, ca, _da), (b, cb, _db), (c, cc, _dc)] = three_connected().await;
+    for node in [&a, &b, &c] {
+        let capped = Config {
+            file_cap_mib: 1,
+            ..node.config().await
+        };
+        node.apply_config(capped).await.unwrap();
+    }
+    let src = tempfile::tempdir().unwrap();
+    // A third member's copy.
+    std::fs::create_dir_all(src.path().join("first")).unwrap();
+    let first = big_files(&src.path().join("first"), 2);
+    ca.copy_files(first.clone());
+    let offer = virtual_write(&cb, secs(5), None).await;
+    let held = Arc::new(cb.hold_virtual().expect("virtual files"));
+    reads_as(&held, 0, &first[0]).await;
+    cc.copy_text("third");
+    eventually(secs(5), || async {
+        ca.current_text().as_deref() == Some("third")
+    })
+    .await;
+    reads_as(&held, 1, &first[1]).await;
+
+    // The receiver's own copy.
+    std::fs::create_dir_all(src.path().join("second")).unwrap();
+    let second = big_files(&src.path().join("second"), 2);
+    ca.copy_files(second.clone());
+    virtual_write(&cb, secs(5), Some(offer)).await;
+    let held = Arc::new(cb.hold_virtual().expect("virtual files"));
+    reads_as(&held, 0, &second[0]).await;
+    cb.copy_text("mine");
+    eventually(secs(5), || async {
+        ca.current_text().as_deref() == Some("mine")
+    })
+    .await;
+    reads_as(&held, 1, &second[1]).await;
+}
+
+/// The protection is for the member pulling the replaced offer only: another
+/// member asking for it gets `Gone`, as in version 1.
+#[tokio::test]
+async fn another_peer_cannot_use_a_retired_offer() {
+    let [(a, ca, _da), (b, cb, _db), (c, cc, _dc)] = three_connected().await;
+    for node in [&a, &b, &c] {
+        let capped = Config {
+            file_cap_mib: 1,
+            ..node.config().await
+        };
+        node.apply_config(capped).await.unwrap();
+    }
+    let src = tempfile::tempdir().unwrap();
+    let files = big_files(src.path(), 2);
+    ca.copy_files(files.clone());
+    virtual_write(&cb, secs(5), None).await;
+    virtual_write(&cc, secs(5), None).await;
+    let held_b = Arc::new(cb.hold_virtual().expect("virtual files on b"));
+    let held_c = Arc::new(cc.hold_virtual().expect("virtual files on c"));
+    reads_as(&held_b, 0, &files[0]).await;
+    ca.copy_text("newer");
+    eventually(secs(5), || async {
+        cb.current_text().as_deref() == Some("newer")
+            && cc.current_text().as_deref() == Some("newer")
+    })
+    .await;
+    assert_eq!(
+        read_held(&held_c, 1).await.err(),
+        Some(FetchFailure::SourceGone)
+    );
+    reads_as(&held_b, 1, &files[1]).await;
+}
+
+/// The protection lasts while the member pulls: past the grace after its last
+/// serve, the replaced offer is `Gone`.
+#[tokio::test]
+async fn a_retired_offer_expires_after_the_grace() {
+    let grace = secs(2);
+    let ((a, _ca, _da), (_raw, conn, _identity), _offers, _src, large) =
+        retired_for_raw_member(3).await;
+    a.set_pull_grace(grace).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(1)).await, WHOLE);
+    tokio::time::sleep(grace * 2).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(2)).await, GONE);
+}
+
+/// The source's pause cuts a large serve under way (regression guard: every
+/// stop of sharing already aborts the serves).
+#[tokio::test]
+async fn pause_cuts_a_running_large_serve() {
+    let ((a, _ca, _da), (b, _cb, _db), _src, held) =
+        held_large_offer(small_cap("b"), huge_file).await;
+    let file = start_reading(&held, 0).await;
+    let b_id = b.device_id();
+    eventually(secs(3), || async { a.serving(b_id).await == 1 }).await;
+    a.set_paused(true).await.unwrap();
+    assert_eq!(read_rest(file).await, Err(FetchFailure::SourceGone));
+    eventually(secs(5), || async { a.serving(b_id).await == 0 }).await;
+}
+
+/// A pause ends the protection: resuming within the grace does not make the
+/// replaced offer servable again.
+#[tokio::test]
+async fn pause_then_resume_does_not_revive_a_retired_offer() {
+    let ((a, _ca, _da), (_raw, conn, _identity), _offers, _src, large) =
+        retired_for_raw_member(3).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(1)).await, WHOLE);
+    a.set_paused(true).await.unwrap();
+    a.set_paused(false).await.unwrap();
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(2)).await, GONE);
+}
+
+/// Switching sharing with the pulling member off ends its protection: switched
+/// back on within the grace, it gets `Gone`.
+#[tokio::test]
+async fn switching_a_puller_off_drops_its_protection() {
+    let ((a, _ca, _da), (_raw, conn, identity), _offers, _src, large) =
+        retired_for_raw_member(3).await;
+    let c_id = identity.device_id();
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(1)).await, WHOLE);
+    a.set_peer_sharing(c_id, false).await.unwrap();
+    a.set_peer_sharing(c_id, true).await.unwrap();
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(2)).await, GONE);
+}
+
+/// Switching large files off on the source cuts a large serve under way (the
+/// receiver stays shareable).
+#[tokio::test]
+async fn large_files_off_on_the_source_cuts_a_running_large_serve() {
+    let ((a, _ca, _da), (b, _cb, _db), _src, held) =
+        held_large_offer(small_cap("b"), huge_file).await;
+    let file = start_reading(&held, 0).await;
+    let b_id = b.device_id();
+    eventually(secs(3), || async { a.serving(b_id).await == 1 }).await;
+    let off = Config {
+        large_files: false,
+        ..a.config().await
+    };
+    a.apply_config(off).await.unwrap();
+    assert_eq!(read_rest(file).await, Err(FetchFailure::SourceGone));
+    eventually(secs(5), || async { a.serving(b_id).await == 0 }).await;
+}
+
+/// And ends the protection: switched back on within the grace, the replaced
+/// offer is `Gone`.
+#[tokio::test]
+async fn large_files_off_on_the_source_drops_a_retired_offer() {
+    let ((a, _ca, _da), (_raw, conn, _identity), _offers, _src, large) =
+        retired_for_raw_member(3).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(1)).await, WHOLE);
+    for on in [false, true] {
+        let changed = Config {
+            large_files: on,
+            ..a.config().await
+        };
+        a.apply_config(changed).await.unwrap();
+    }
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(2)).await, GONE);
+}
+
+/// A serve cancelled while its file close hangs reports its end late: by then
+/// its member pulls again (a new pull), and that late end neither ends nor
+/// shortens the new pull's protection.
+#[tokio::test]
+async fn a_late_serve_done_does_not_shorten_a_new_pull() {
+    let grace = secs(1);
+    let ((a, ca, _da), (_raw, conn, identity), mut offers) =
+        raw_member_of(small_cap("a"), 3, 0, false).await;
+    let c_id = identity.device_id();
+    a.set_pull_grace(grace).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(big_files(src.path(), 3));
+    let large = next_offer(&mut offers).await;
+
+    // File 0's serve hangs on its close, then is cancelled: its slot (and its
+    // report) waits for the close.
+    let _lift = LiftCloses(a.clone());
+    a.stall_serve_closes(true);
+    let mut first = open_fetch(&conn, &large.id, Item::FileIndex(0)).await;
+    let reading = tokio::spawn(async move {
+        let _ = first.read_to_end(64 * 1024 * 1024).await;
+    });
+    eventually(secs(5), || async { a.serve_closes_stalled() == 1 }).await;
+    a.set_peer_sharing(c_id, false).await.unwrap();
+    a.set_peer_sharing(c_id, true).await.unwrap();
+    tokio::time::timeout(secs(3), reading)
+        .await
+        .expect("the cancelled serve went on")
+        .unwrap();
+    assert_eq!(a.serving(c_id).await, 1, "freed before its close returned");
+
+    // A new pull: file 1, held. Then the old serve's close returns.
+    a.hold_serves(true).await;
+    let started = a.serves_started().await;
+    let second = open_fetch(&conn, &large.id, Item::FileIndex(1)).await;
+    eventually(secs(3), || async {
+        a.serves_started().await == started + 1
+    })
+    .await;
+    a.stall_serve_closes(false);
+    eventually(secs(5), || async {
+        a.serve_closes_stalled() == 0 && a.serving(c_id).await == 1
+    })
+    .await;
+
+    // The offer is replaced while file 1 is still WHOLE; well past the grace,
+    // the next file is still WHOLE to the member pulling it.
+    ca.copy_text("newer");
+    let text = next_offer(&mut offers).await;
+    assert_eq!(text.text.as_deref(), Some("newer"));
+    tokio::time::sleep(grace * 3).await;
+    let third = open_fetch(&conn, &large.id, Item::FileIndex(2)).await;
+    a.hold_serves(false).await;
+    let got = tokio::join!(fetch_answer(second), fetch_answer(third));
+    assert_eq!(got, (WHOLE, WHOLE));
+}
+
+/// Offers up to the cap keep the version 1 rule: once replaced, `Gone`, even for
+/// the member pulling them.
+#[tokio::test]
+async fn small_offers_are_not_protected() {
+    let ((_a, ca, _da), (_raw, conn, _identity), mut offers) =
+        raw_member_of(small_cap("a"), 3, 0, false).await;
+    let src = tempfile::tempdir().unwrap();
+    let notes: Vec<PathBuf> = (0..2)
+        .map(|i| {
+            let path = src.path().join(format!("note{i}.txt"));
+            std::fs::write(&path, NOTE).unwrap();
+            path
+        })
+        .collect();
+    ca.copy_files(notes);
+    let small = next_offer(&mut offers).await;
+    assert!(small
+        .files
+        .as_ref()
+        .expect("files")
+        .entries
+        .iter()
+        .all(|f| !f.blake3.is_empty()));
+    assert_eq!(
+        raw_fetch(&conn, &small.id, Item::FileIndex(0)).await,
+        (0, NOTE.len())
+    );
+    ca.copy_text("newer");
+    let text = next_offer(&mut offers).await;
+    assert_eq!(text.text.as_deref(), Some("newer"));
+    assert_eq!(raw_fetch(&conn, &small.id, Item::FileIndex(1)).await, GONE);
 }
 
 /// A node whose organization's policy switches large files off.
