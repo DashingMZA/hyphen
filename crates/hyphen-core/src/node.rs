@@ -268,7 +268,11 @@
 //! by the authenticated peer, and fetch requests are matched against our own
 //! offer only. Received files land in a folder of their own per download
 //! (`receive::OfferDir`: the offer id plus a local part), so a reused id never
-//! reaches another download's folder either.
+//! reaches another download's folder either. Purges keep received folders by
+//! name (`Placed`: a placement's downloads, the writes in flight, what the
+//! clipboard holds, the drained offers; at start, the folders of the offer id a
+//! previous run left on the clipboard, as found then), never by offer id: the
+//! superseded folders of a reused id are purged like any other.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -315,7 +319,8 @@ use crate::transfer::fetch::{
     ServeJob, ServeSlot, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
 };
 use crate::transfer::receive::{
-    purge_except_at, purge_older_than, PurgeEpoch, PURGE_AGE, RECEIVED_DIR,
+    folder_names, folder_names_of, offer_dir_names, purge_except_at, purge_older_than, FolderNames,
+    PurgeEpoch, PURGE_AGE, RECEIVED_DIR,
 };
 use crate::transfer::{
     FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_SERVES, MAX_SERVES_PER_PEER,
@@ -1196,9 +1201,27 @@ impl Node {
         // receive registry compares paths as spelled).
         let recus = data_dir.join(RECEIVED_DIR);
         let recus = std::path::absolute(&recus).unwrap_or(recus);
+        // Only the offer id of what a previous run left is known: its folders are
+        // those of that id now (none can be added to that set: this run's folders
+        // are kept by their own names).
+        let on_clipboard = match on_clipboard {
+            Some(offer) => {
+                let root = recus.clone();
+                let names = tokio::task::spawn_blocking(move || offer_dir_names(&root, offer))
+                    .await
+                    .unwrap_or_default();
+                Some(Placed {
+                    offer: Some(offer),
+                    folders: folder_names_of(names),
+                })
+            }
+            None => None,
+        };
         tasks.spawn(sweep_received(recus.clone()));
         #[cfg(feature = "test-util")]
         let serve_io_stall = Arc::new(IoStall::default());
+        #[cfg(feature = "test-util")]
+        let serve_close_stall = Arc::new(IoStall::default());
 
         let state = State {
             me,
@@ -1211,6 +1234,8 @@ impl Node {
             serve_hold: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-util")]
             serve_io_stall: Arc::clone(&serve_io_stall),
+            #[cfg(feature = "test-util")]
+            serve_close_stall: Arc::clone(&serve_close_stall),
             #[cfg(feature = "test-util")]
             download_hold: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-util")]
@@ -1271,6 +1296,8 @@ impl Node {
             placement_epoch: None,
             on_clipboard,
             purge_on_write: None,
+            placed: VecDeque::new(),
+            next_folders: folder_names(),
             served: None,
             serving_total: 0,
             serving_by_peer: HashMap::new(),
@@ -1310,6 +1337,8 @@ impl Node {
                 central: Mutex::new(Some(central)),
                 #[cfg(feature = "test-util")]
                 serve_io_stall,
+                #[cfg(feature = "test-util")]
+                serve_close_stall,
             }),
         })
     }
@@ -1322,6 +1351,8 @@ struct Inner {
     /// Test hook shared with the central task (`stall_serve_io`).
     #[cfg(feature = "test-util")]
     serve_io_stall: Arc<IoStall>,
+    #[cfg(feature = "test-util")]
+    serve_close_stall: Arc<IoStall>,
     events: broadcast::Sender<NodeEvent>,
     /// The receiver created with the channel, holding the events since start (the
     /// last `EVENT_CAPACITY`); handed out once by `events_since_start`.
@@ -1470,6 +1501,19 @@ impl NodeHandle {
     #[cfg(feature = "test-util")]
     pub fn serve_io_stalled(&self) -> usize {
         self.inner.serve_io_stall.waiting()
+    }
+
+    /// Test helper: while stalled, every close of a served source file waits on
+    /// its blocking-pool thread (a share where closes hang); alse lets them go.
+    #[cfg(feature = "test-util")]
+    pub fn stall_serve_closes(&self, stalled: bool) {
+        self.inner.serve_close_stall.set(stalled);
+    }
+
+    /// Test helper: closes of served files waiting at stall_serve_closes now.
+    #[cfg(feature = "test-util")]
+    pub fn serve_closes_stalled(&self) -> usize {
+        self.inner.serve_close_stall.waiting()
     }
 
     /// Test helper: serves of `peer` running now (`serving_by_peer`).
@@ -2156,6 +2200,9 @@ struct ServeGuard {
     /// Test hook (`stall_serve_io`): the serve's blocking jobs wait while it is on.
     #[cfg(feature = "test-util")]
     io_stall: Arc<IoStall>,
+    /// Test hook (stall_serve_closes): the serve's file closes wait while it is on.
+    #[cfg(feature = "test-util")]
+    close_stall: Arc<IoStall>,
 }
 
 impl Drop for ServeGuard {
@@ -2227,6 +2274,16 @@ enum Slot {
     Done(Rendered),
 }
 
+/// Content written (or being written) to the clipboard, and the received folders
+/// its files may be pasted from, by name (`offer`: `None` for a local re-copy of
+/// received files, F13). Purges keep folders by name, never by offer id: a peer
+/// chooses the id and may reuse it, and every download of it has its own folder.
+#[derive(Clone)]
+struct Placed {
+    offer: Option<OfferId>,
+    folders: FolderNames,
+}
+
 /// The received offer with on-demand parts last placed on the clipboard.
 struct RemoteOffer {
     offer: OfferId,
@@ -2242,6 +2299,8 @@ struct RemoteOffer {
     /// Unique local token of this placement: a render asks for it (`offer` is
     /// chosen by a peer, and another member may reuse it).
     placement: u64,
+    /// The received folders of this placement's downloads (named before made).
+    folders: FolderNames,
 }
 
 impl RemoteOffer {
@@ -2489,6 +2548,8 @@ struct State {
     serve_hold: tokio::sync::watch::Sender<bool>,
     #[cfg(feature = "test-util")]
     serve_io_stall: Arc<IoStall>,
+    #[cfg(feature = "test-util")]
+    serve_close_stall: Arc<IoStall>,
     /// Test hook: while `true`, a finished download waits before reporting.
     #[cfg(feature = "test-util")]
     download_hold: tokio::sync::watch::Sender<bool>,
@@ -2553,7 +2614,14 @@ struct State {
     received: VecDeque<(OfferId, DeviceId)>,
     /// The last remote offer whose write was sent to the clipboard worker (cleared
     /// once that write is reported surely failed: the clipboard never held it).
-    last_placed: Option<OfferId>,
+    last_placed: Option<Placed>,
+    /// Writes sent to the clipboard worker and not yet reported, oldest first, with
+    /// the folders their content may come from (bounded: `MAX_UNREPORTED_WRITES`).
+    /// A report takes the oldest write of its offer id (the worker reports in order).
+    placed: VecDeque<Placed>,
+    /// The folders of the placement the batch being fed may make (its purge keeps
+    /// them before the placement exists; `place_on_demand` takes them).
+    next_folders: FolderNames,
     local_addr: SocketAddr,
     membership: Membership,
     engine: SyncEngine,
@@ -2616,11 +2684,11 @@ struct State {
     /// shared (then the one received folder that copy re-shares, if any, F13): what
     /// the clipboard actually holds. A placement's purge keeps its
     /// folder (the new offer's write may fail without touching the clipboard).
-    on_clipboard: Option<OfferId>,
+    on_clipboard: Option<Placed>,
     /// The placement whose purge kept `on_clipboard`'s and `last_placed`'s folders,
-    /// with that purge's ticket: once its write is reported done, they are purged (with
-    /// the same ticket: nothing placed since is touched).
-    purge_on_write: Option<(OfferId, u64)>,
+    /// with its own folders and that purge's ticket: once its write is reported
+    /// done, they are purged (with the same ticket: nothing placed since is touched).
+    purge_on_write: Option<(OfferId, FolderNames, u64)>,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
     served: Option<Arc<Served>>,
     /// Serves running, in all and per peer.
@@ -2760,14 +2828,13 @@ const MAX_DRAINING: usize = MAX_SERVES_PER_PEER;
 /// The received folders a purge keeps: `primary`'s, and those of the replaced
 /// offers still answering pastes (`draining`): their download may finish while the
 /// purge runs, and the paste then gets their paths.
-fn purge_keep(primary: &[OfferId], draining: &[RemoteOffer]) -> Vec<OfferId> {
-    let mut keep: Vec<OfferId> = primary
-        .iter()
-        .copied()
-        .chain(draining.iter().map(|r| r.offer))
-        .collect();
-    keep.sort_by_key(|o| o.0);
-    keep.dedup();
+fn purge_keep(primary: &[FolderNames], draining: &[RemoteOffer]) -> Vec<FolderNames> {
+    let mut keep: Vec<FolderNames> = Vec::new();
+    for names in primary.iter().chain(draining.iter().map(|r| &r.folders)) {
+        if !keep.iter().any(|k| Arc::ptr_eq(k, names)) {
+            keep.push(Arc::clone(names));
+        }
+    }
     keep
 }
 
@@ -2972,11 +3039,16 @@ impl State {
             Msg::RetryImmediate => self.finish_immediate(),
             Msg::WriteDone { offer, seq } => {
                 self.write_reported(offer, true);
-                // `offer` now replaces what its placement's purge still kept (C5).
-                self.on_clipboard = Some(offer);
-                if let Some((_, ticket)) = self.purge_on_write.take_if(|(o, _)| *o == offer) {
-                    self.spawn_purge(&[offer], ticket);
+                // `offer` now replaces what its placement's purge still kept (C5):
+                // that write's own folders, by name (another write may reuse the id).
+                let landed = self.take_placed(offer);
+                if let Some((_, folders, ticket)) = self
+                    .purge_on_write
+                    .take_if(|(_, f, _)| Arc::ptr_eq(f, &landed.folders))
+                {
+                    self.spawn_purge(&[folders], ticket);
                 }
+                self.on_clipboard = Some(landed);
                 self.feed(SyncInput::WriteDone { offer, seq });
             }
             Msg::WriteFailed {
@@ -2984,16 +3056,23 @@ impl State {
                 outcome_unknown,
             } => {
                 self.write_reported(offer, false);
+                let failed = self.take_placed(offer);
                 // The clipboard keeps what it held: so does the receive folder.
-                self.purge_on_write.take_if(|(o, _)| *o == offer);
+                self.purge_on_write
+                    .take_if(|(_, f, _)| Arc::ptr_eq(f, &failed.folders));
                 // Surely not written: the next placement need not keep its folder for
                 // a landing that will never come (an unknown outcome still may land);
                 // that placement's purge removes it. Not purged right here: a local
                 // copy held for this report is judged in `feed` below (it may re-share
                 // received files, F13), and the clipboard may hold a local copy whose
                 // folders only a placement or broadcast decides about.
-                if !outcome_unknown && self.on_clipboard != Some(offer) {
-                    self.last_placed.take_if(|o| *o == offer);
+                let on_clipboard = self
+                    .on_clipboard
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(&c.folders, &failed.folders));
+                if !outcome_unknown && !on_clipboard {
+                    self.last_placed
+                        .take_if(|p| Arc::ptr_eq(&p.folders, &failed.folders));
                 }
                 self.feed(SyncInput::WriteFailed {
                     offer,
@@ -3791,8 +3870,8 @@ impl State {
             // `None`, nothing is remembered: a later placement purges them all),
             // and after a restart a local re-copy left on the clipboard (a CF_HDROP
             // under `recus\` with no origin tag: only the tag is read at start).
-            self.on_clipboard = match keep {
-                Some(Some(folder)) => Some(folder),
+            self.on_clipboard = match &keep {
+                Some(Some(folder)) => Some(folder.clone()),
                 _ => None,
             };
             self.purge_on_write = None;
@@ -3851,7 +3930,10 @@ impl State {
             match effect {
                 SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
                 SyncEffect::Write { offer, content } => {
-                    self.placing(offer, from);
+                    // Inline content: no received folder, but the list this batch's
+                    // purge holds (its report finds that purge).
+                    let folders = std::mem::replace(&mut self.next_folders, folder_names());
+                    self.placing(offer, from, folders);
                     // No worker (it stopped): the write surely never happens; the
                     // engine must not keep holding local copies for it.
                     if self.clip_tx.send(ClipOp::Write(offer, content)).is_err() {
@@ -3888,10 +3970,39 @@ impl State {
         }
     }
 
+    /// The oldest write of `offer` not reported yet, taken out of `placed` (the
+    /// worker reports in order; a write it skipped is never reported, so the older
+    /// ones of other ids before it go too). Not found (past the bound): the last
+    /// write sent if it is of `offer`, else no folder.
+    fn take_placed(&mut self, offer: OfferId) -> Placed {
+        if let Some(i) = self.placed.iter().position(|p| p.offer == Some(offer)) {
+            // The drain removes the whole range when dropped.
+            let found = self.placed.drain(..=i).next_back();
+            if let Some(found) = found {
+                return found;
+            }
+        }
+        self.last_placed
+            .clone()
+            .filter(|p| p.offer == Some(offer))
+            .unwrap_or(Placed {
+                offer: Some(offer),
+                folders: folder_names(),
+            })
+    }
+
     /// A write of the remote offer `offer` (by `from`) is about to be sent to the
-    /// clipboard worker.
-    fn placing(&mut self, offer: OfferId, from: Option<DeviceId>) {
-        self.last_placed = Some(offer);
+    /// clipboard worker; `folders`: the received folders its files come from.
+    fn placing(&mut self, offer: OfferId, from: Option<DeviceId>, folders: FolderNames) {
+        let placed = Placed {
+            offer: Some(offer),
+            folders,
+        };
+        if self.placed.len() >= MAX_UNREPORTED_WRITES {
+            self.placed.pop_front();
+        }
+        self.placed.push_back(placed.clone());
+        self.last_placed = Some(placed);
         if let Some(from) = from {
             if self.received.len() >= MAX_UNREPORTED_WRITES {
                 self.received.pop_front();
@@ -3928,7 +4039,11 @@ impl State {
         }
         // No longer announced as received.
         self.received.retain(|(o, _)| *o != offer);
-        if self.last_placed == Some(offer) {
+        if self
+            .last_placed
+            .as_ref()
+            .is_some_and(|p| p.offer == Some(offer))
+        {
             let _ = self.clip_tx.send(ClipOp::ClearUnrendered(offer));
         }
     }
@@ -3939,7 +4054,9 @@ impl State {
     /// keeps nothing but the received folder its files come from (F13: the user
     /// re-copied received files; several such folders: no purge this time); a new
     /// remote placement keeps its own folder. `None`: no purge.
-    fn purge_for(&self, effects: &[SyncEffect]) -> Option<Option<OfferId>> {
+    /// The remote placement's folders are `next_folders` (named as its downloads
+    /// make them); the re-copied folder is named from the copied paths.
+    fn purge_for(&self, effects: &[SyncEffect]) -> Option<Option<Placed>> {
         let first = effects.iter().find(|e| {
             matches!(
                 e,
@@ -3949,11 +4066,16 @@ impl State {
             )
         })?;
         match first {
+            // The placement's list (empty for inline content), the one its write
+            // carries (`placing`): its report finds this purge's.
             SyncEffect::Write { offer, .. } | SyncEffect::WriteOnDemand { offer, .. } => {
-                Some(Some(*offer))
+                Some(Some(Placed {
+                    offer: Some(*offer),
+                    folders: Arc::clone(&self.next_folders),
+                }))
             }
             _ => {
-                let mut held: Vec<OfferId> = effects
+                let mut held: Vec<String> = effects
                     .iter()
                     .filter_map(|e| match e {
                         SyncEffect::Serve(Served {
@@ -3962,13 +4084,16 @@ impl State {
                         _ => None,
                     })
                     .flat_map(|files| files.sources.iter())
-                    .filter_map(|s| received_offer_of(&self.recus, &s.path))
+                    .filter_map(|s| received_folder_of(&self.recus, &s.path))
                     .collect();
-                held.sort_by_key(|o| o.0);
+                held.sort();
                 held.dedup();
-                match held[..] {
+                match &mut held[..] {
                     [] => Some(None),
-                    [one] => Some(Some(one)),
+                    [one] => Some(Some(Placed {
+                        offer: None,
+                        folders: folder_names_of(vec![std::mem::take(one)]),
+                    })),
                     _ => None,
                 }
             }
@@ -3982,29 +4107,33 @@ impl State {
     /// (`last_placed`, possibly still in flight: it lands first). The new write may
     /// fail without touching the clipboard (C5), whose pasted paths then still point
     /// there. Those folders go on that report (`purge_on_write`).
-    fn spawn_placement_purge(&mut self, keep: Option<OfferId>, placement: bool) {
+    fn spawn_placement_purge(&mut self, keep: Option<Placed>, placement: bool) {
         let ticket = self.purge_epoch.current();
         self.purge_on_write = None;
-        let Some(placed) = keep.filter(|_| placement) else {
-            self.spawn_purge(keep.as_slice(), ticket);
+        let Some(placed) = keep.clone().filter(|_| placement) else {
+            let keep: Vec<FolderNames> = keep.into_iter().map(|k| k.folders).collect();
+            self.spawn_purge(&keep, ticket);
             return;
         };
-        let mut kept = vec![placed];
-        for other in [self.on_clipboard, self.last_placed].into_iter().flatten() {
-            if !kept.contains(&other) {
-                kept.push(other);
+        let mut kept = vec![Arc::clone(&placed.folders)];
+        let others = [self.on_clipboard.as_ref(), self.last_placed.as_ref()];
+        for other in others.into_iter().flatten() {
+            if !kept.iter().any(|k| Arc::ptr_eq(k, &other.folders)) {
+                kept.push(Arc::clone(&other.folders));
             }
         }
         if kept.len() > 1 {
-            self.purge_on_write = Some((placed, ticket));
+            if let Some(offer) = placed.offer {
+                self.purge_on_write = Some((offer, placed.folders, ticket));
+            }
         }
         self.spawn_purge(&kept, ticket);
     }
 
-    /// Removes every received folder but `keep`'s and the drained offers' (see
-    /// [`purge_keep`]), on the blocking pool, unless a newer offer was placed after
-    /// `ticket` was taken (`purge_epoch`).
-    fn spawn_purge(&mut self, keep: &[OfferId], ticket: u64) {
+    /// Removes every received folder but those named in `keep` and the drained
+    /// offers' (see [`purge_keep`]), on the blocking pool, unless a newer offer was
+    /// placed after `ticket` was taken (`purge_epoch`).
+    fn spawn_purge(&mut self, keep: &[FolderNames], ticket: u64) {
         let root = self.recus.clone();
         let epoch = self.purge_epoch.clone();
         let keep = purge_keep(keep, &self.draining);
@@ -4047,6 +4176,8 @@ impl State {
                 hold: self.serve_hold.subscribe(),
                 #[cfg(feature = "test-util")]
                 io_stall: Arc::clone(&self.serve_io_stall),
+                #[cfg(feature = "test-util")]
+                close_stall: Arc::clone(&self.serve_close_stall),
             };
             (job, guard)
         });
@@ -4087,6 +4218,8 @@ impl State {
         let immediate = self.config.file_transfer == FileTransfer::Immediat;
         let (files, image) = (parts.files.is_some(), parts.image.is_some());
         let placement = self.take_token();
+        // The folders this batch's purge keeps (`feed`): this placement's.
+        let folders = std::mem::replace(&mut self.next_folders, folder_names());
         // The previous remote offer's downloads stop here (see `RemoteOffer::drop`).
         self.set_remote(Some(RemoteOffer {
             offer,
@@ -4098,6 +4231,7 @@ impl State {
             image: Slot::Idle,
             held_since: None,
             placement,
+            folders: Arc::clone(&folders),
         }));
         if !immediate {
             let render = Arc::new(NodeRender {
@@ -4114,7 +4248,7 @@ impl State {
                     render,
                 },
             );
-            self.placing(offer, Some(from));
+            self.placing(offer, Some(from), folders);
             if self.clip_tx.send(op).is_err() {
                 self.feed(SyncInput::WriteFailed {
                     offer,
@@ -4163,6 +4297,7 @@ impl State {
             remote.parts.image,
         );
         let root = self.recus.clone();
+        let names = Arc::clone(&remote.folders);
         let tx = self.msg_tx.clone();
         let (token, group_gen) = (self.take_token(), self.group_gen);
         #[cfg(feature = "test-util")]
@@ -4179,7 +4314,7 @@ impl State {
                         // Any failure removes the offer folder (`fetch_files_on`); on
                         // the deadline its `OfferDir` is dropped, which moves the
                         // folder aside at once and removes it on the blocking pool.
-                        fetch_files(&conn, offer, &manifest, &root)
+                        fetch_files(&conn, offer, &manifest, &root, names)
                             .await
                             .map(Rendered::Files)
                     }
@@ -4431,6 +4566,7 @@ impl State {
         let files = std::mem::replace(&mut remote.files, Slot::Idle);
         let image = std::mem::replace(&mut remote.image, Slot::Idle);
         let from = remote.from;
+        let folders = Arc::clone(&remote.folders);
         drop(remote);
         let op = match (files, image) {
             (Slot::Done(Rendered::Files(paths)), _) => {
@@ -4446,7 +4582,7 @@ impl State {
         // From here on local copies wait for this write's report again, so one
         // read before it lands cannot pass for a new copy.
         self.feed(SyncInput::WriteStarting(offer));
-        self.placing(offer, Some(from));
+        self.placing(offer, Some(from), folders);
         if self.clip_tx.send(op).is_err() {
             self.feed(SyncInput::WriteFailed {
                 offer,
@@ -6973,10 +7109,10 @@ async fn sweep_received(root: PathBuf) {
     }
 }
 
-/// The received offer whose folder (`<root>\<offer hex>[-<local part>]\...`) holds
-/// `path`, if any.
-/// `root` is absolute; components compare without ASCII case, as Windows does.
-fn received_offer_of(root: &Path, path: &Path) -> Option<OfferId> {
+/// The name of the received folder (`<root>\<offer hex>[-<local part>]\...`) that
+/// holds `path`, if any. `root` is absolute; components compare without ASCII
+/// case, as Windows does.
+fn received_folder_of(root: &Path, path: &Path) -> Option<String> {
     let mut parts = path.components();
     for r in root.components() {
         let p = parts.next()?;
@@ -6989,7 +7125,8 @@ fn received_offer_of(root: &Path, path: &Path) -> Option<OfferId> {
     };
     // Only the spellings `OfferDir::create` makes (lowercase hex, with its local
     // part, or without it for a folder made before) are offer folders.
-    crate::transfer::receive::offer_of_dir_name(name.to_str()?)
+    let name = name.to_str()?;
+    crate::transfer::receive::offer_of_dir_name(name).map(|_| name.to_string())
 }
 
 /// What a fetch request gets, decided by the node alone: only from our own current
@@ -7095,14 +7232,15 @@ async fn serve_fetch(
             #[cfg(feature = "test-util")]
             let _ = guard.hold.wait_for(|held| !*held).await;
             #[cfg(feature = "test-util")]
-            let stall = Arc::clone(&guard.io_stall);
+            let (stall, close_stall) =
+                (Arc::clone(&guard.io_stall), Arc::clone(&guard.close_stall));
             // The serve slot is held by this serve and by every blocking job it
             // starts: one stuck on a hung read keeps it after the serve is
             // cancelled, so detached jobs never exceed `MAX_SERVES` /
             // `MAX_SERVES_PER_PEER` (C3).
             let slot = ServeSlot::new(guard);
             #[cfg(feature = "test-util")]
-            let slot = slot.with_stall(stall);
+            let slot = slot.with_stall(stall).with_close_stall(close_stall);
             if let Err(e) = serve_stream(send, job, IMMEDIATE_DEADLINE, slot).await {
                 tracing::debug!(peer = %peer.short(), kind = ?e.kind(), "serve ended early");
             }
@@ -8817,19 +8955,17 @@ mod tests {
     fn received_files_are_traced_to_their_offer_folder() {
         let root = Path::new(r"C:\Users\u\AppData\Local\HyphenData\recus");
         let hex = "0123456789abcdef0123456789abcdef";
-        let id = received_offer_of(root, &root.join(hex).join("Photos").join("a.txt"));
-        assert_eq!(
-            id.map(crate::transfer::receive::offer_dir_name),
-            Some(hex.to_string())
-        );
-        // With the local part `OfferDir::create` adds.
-        let local = root.join(format!("{hex}-0badf00d")).join("a.txt");
-        assert_eq!(received_offer_of(root, &local), id);
+        let old = received_folder_of(root, &root.join(hex).join("Photos").join("a.txt"));
+        assert_eq!(old.as_deref(), Some(hex));
+        // With the local part `OfferDir::create` adds: the folder itself, by name.
+        let name = format!("{hex}-0badf00d");
+        let local = root.join(&name).join("a.txt");
+        assert_eq!(received_folder_of(root, &local), Some(name));
         // Case-insensitive above the offer folder, as Windows compares.
         let upper = Path::new(r"c:\USERS\u\appdata\local\hyphendata\RECUS")
             .join(hex)
             .join("x");
-        assert!(received_offer_of(root, &upper).is_some());
+        assert!(received_folder_of(root, &upper).is_some());
         for other in [
             root.join("not-an-offer").join("x"),
             root.join(hex.to_uppercase()).join("x"),
@@ -8839,7 +8975,7 @@ mod tests {
             PathBuf::from(r"C:\Users\u\Documents\a.txt"),
             root.to_path_buf(),
         ] {
-            assert_eq!(received_offer_of(root, &other), None, "{other:?}");
+            assert_eq!(received_folder_of(root, &other), None, "{other:?}");
         }
     }
 
@@ -8998,6 +9134,7 @@ mod tests {
             image: Slot::Idle,
             held_since: None,
             placement: u64::from(id),
+            folders: folder_names_of(vec![format!("folder-{id}")]),
         };
         (offer, rx)
     }
@@ -9026,20 +9163,25 @@ mod tests {
         let (a, _rx_a) = drained(1);
         let (c, _rx_c) = drained(3);
         let draining = vec![a, c];
-        let b = OfferId([2; 16]);
+        let names = |keep: Vec<FolderNames>| -> Vec<String> {
+            let mut all: Vec<String> = keep.iter().flat_map(|k| lock(k).clone()).collect();
+            all.sort();
+            all
+        };
+        let b = folder_names_of(vec!["folder-2".into()]);
         assert_eq!(
-            purge_keep(&[b], &draining),
-            vec![OfferId([1; 16]), b, OfferId([3; 16])]
+            names(purge_keep(&[Arc::clone(&b)], &draining)),
+            ["folder-1", "folder-2", "folder-3"]
         );
         // A local copy keeps nothing of its own, the drained offers still.
-        assert_eq!(
-            purge_keep(&[], &draining),
-            vec![OfferId([1; 16]), OfferId([3; 16])]
-        );
-        assert_eq!(purge_keep(&[b], &[]), vec![b]);
-        // A placement also keeps the offer still on the clipboard (C5).
-        let d = OfferId([4; 16]);
-        assert_eq!(purge_keep(&[d, b], &[]), vec![b, d]);
+        assert_eq!(names(purge_keep(&[], &draining)), ["folder-1", "folder-3"]);
+        assert_eq!(names(purge_keep(&[Arc::clone(&b)], &[])), ["folder-2"]);
+        // A placement also keeps what is still on the clipboard (C5); one list
+        // given twice counts once.
+        let d = folder_names_of(vec!["folder-4".into()]);
+        let kept = purge_keep(&[Arc::clone(&d), Arc::clone(&b), b], &[]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(names(kept), ["folder-2", "folder-4"]);
     }
 
     #[test]

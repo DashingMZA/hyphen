@@ -22,7 +22,7 @@ use hyphen_core::pairing::PairError;
 use hyphen_core::store::PlainProtector;
 use hyphen_core::sync::SkipReason;
 use hyphen_core::transfer::fetch::MAX_REQUEST_FRAME;
-use hyphen_core::transfer::receive::{offer_dir, offer_of_dir_name};
+use hyphen_core::transfer::receive::{offer_dir, offer_dirs, offer_of_dir_name};
 use hyphen_core::transfer::{FetchFailure, MAX_TRANSFER_BYTES};
 use hyphen_core::transport::{
     raw, Alpn, Transport, ALPN_PAIR, ALPN_PAIR_V1, ALPN_SYNC, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER,
@@ -2865,6 +2865,110 @@ async fn stuck_serves_body() {
     drop((raw, ctl));
 }
 
+/// Lifts `stall_serve_closes` when dropped.
+struct LiftCloses(NodeHandle);
+
+impl Drop for LiftCloses {
+    fn drop(&mut self) {
+        self.0.stall_serve_closes(false);
+    }
+}
+
+/// R2: a share where opens and reads work but closes hang. A member asks for an
+/// offer of many files, drops its connection and asks again, many times: each
+/// serve waits for its one close before opening the next file, so the closes left
+/// running stay within the serve quota (then `Busy`), and a merge still runs on
+/// the (small) blocking pool.
+#[test]
+fn hung_closes_cannot_pile_up_blocking_jobs() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(hung_closes_body());
+    rt.shutdown_timeout(Duration::from_secs(10));
+}
+
+async fn hung_closes_body() {
+    use hyphen_core::transfer::MAX_SERVES_PER_PEER;
+    const ROUNDS: usize = 6;
+    let ((a, ca, da), (raw, conn0, identity), mut offers) = raw_member(3).await;
+    let c_id = identity.device_id();
+    let src = tempfile::tempdir().unwrap();
+    let files: Vec<PathBuf> = (0..6)
+        .map(|i| {
+            let f = src.path().join(format!("f{i}.txt"));
+            std::fs::write(&f, format!("contenu {i}")).unwrap();
+            f
+        })
+        .collect();
+    ca.copy_files(files);
+    let offer = tokio::time::timeout(Duration::from_secs(3), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    conn0.close(0u32.into(), b"");
+    eventually(secs(3), || async { !connected_to(&a, c_id).await }).await;
+
+    let _lift = LiftCloses(a.clone());
+    a.stall_serve_closes(true);
+    let (mut granted, mut busy) = (0usize, 0usize);
+    for round in 0..ROUNDS {
+        let (conn, _ctl) = raw_conn_reading(&raw, &a).await;
+        eventually(secs(3), || connected_to(&a, c_id)).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        hyphen_proto::write_frame(&mut send, &fetch_env(&offer.id, Item::AllFiles(true)))
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let status = tokio::time::timeout(
+            Duration::from_secs(2),
+            hyphen_proto::read_frame_max(&mut recv, MAX_REQUEST_FRAME),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: no status"))
+        .unwrap();
+        match status.body {
+            Some(Body::FetchResponse(r)) if r.status == 0 => granted += 1,
+            Some(Body::FetchResponse(r)) if r.status == 3 => busy += 1,
+            _ => panic!("round {round}: unexpected answer"),
+        }
+        // Let the serve reach its hung close, then the member goes away.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        conn.close(0u32.into(), b"");
+        eventually(secs(3), || async { !connected_to(&a, c_id).await }).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stalled = a.serve_closes_stalled();
+    assert!(
+        stalled <= MAX_SERVES_PER_PEER,
+        "{stalled} closes left running (granted {granted}, busy {busy})"
+    );
+    assert_eq!(granted, MAX_SERVES_PER_PEER, "busy {busy}");
+    assert_eq!(busy, ROUNDS - MAX_SERVES_PER_PEER);
+
+    // A member's log is still merged on the blocking pool.
+    let (conn, mut ctl) = raw_conn_reading(&raw, &a).await;
+    eventually(secs(3), || connected_to(&a, c_id)).await;
+    let before = jobs_run(&a).await;
+    let log = load_log(da.path(), a.device_id()).entries();
+    hyphen_proto::write_frame(&mut ctl, &sync_env(log))
+        .await
+        .unwrap();
+    job_started(&a, before).await;
+    merges_idle(&a).await;
+
+    // The closes return: the quota comes back.
+    a.stall_serve_closes(false);
+    eventually(secs(5), || async {
+        a.serve_closes_stalled() == 0 && a.serving(c_id).await == 0
+    })
+    .await;
+    drop((raw, conn, ctl));
+}
+
 /// The user's pause cancels a serve whose file check is stuck on the disk: the
 /// stream ends at once for the member, but the serve slot stays taken until the
 /// blocking work really returns (then it is freed).
@@ -4562,6 +4666,116 @@ async fn a_late_download_result_never_completes_an_offer_reusing_its_id() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(ca.remote_writes(), 0, "P's files were written as Q's offer");
     assert_eq!(ca.on_demand_kind(), None);
+}
+
+/// The file every `serving_peer` serves.
+const SERVED: &[u8] = b"hello";
+
+/// An offer of one file (`q.txt`, `SERVED`) under the offer id `id`, at `clock`.
+fn served_offer(id: &[u8], clock: u64) -> Envelope {
+    Envelope {
+        body: Some(Body::Offer(Offer {
+            id: id.to_vec(),
+            clock,
+            files: Some(hyphen_proto::v1::FileList {
+                entries: vec![hyphen_proto::v1::FileEntry {
+                    path: vec!["q.txt".into()],
+                    dir: false,
+                    size: SERVED.len() as u64,
+                    blake3: blake3::hash(SERVED).as_bytes().to_vec(),
+                }],
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+/// `identity` connected to `node` as a raw member that answers every fetch with
+/// `SERVED` (status Ok); returns its control stream (kept open).
+async fn serving_peer(
+    identity: &Identity,
+    node: &NodeHandle,
+) -> (Transport, quinn::Connection, quinn::SendStream) {
+    let raw = Transport::bind(identity, localhost()).unwrap();
+    let (conn, _) = raw
+        .connect(node.local_addr(), Alpn::Sync, Some(node.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    hyphen_proto::write_frame(&mut send, &hello_now())
+        .await
+        .unwrap();
+    let reader = conn.clone();
+    tokio::spawn(async move {
+        let Ok((_s, mut control)) = reader.accept_bi().await else {
+            return;
+        };
+        let fetches = reader.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, mut r)) = fetches.accept_bi().await {
+                tokio::spawn(async move {
+                    if hyphen_proto::read_frame_max(&mut r, MAX_REQUEST_FRAME)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let ok = Envelope {
+                        body: Some(Body::FetchResponse(hyphen_proto::v1::FetchResponse {
+                            status: 0,
+                        })),
+                    };
+                    let _ = hyphen_proto::write_frame(&mut s, &ok).await;
+                    let _ = s.write_all(SERVED).await;
+                    let _ = s.finish();
+                    let _ = s.stopped().await;
+                });
+            }
+        });
+        while hyphen_proto::read_frame(&mut control).await.is_ok() {}
+    });
+    (raw, conn, send)
+}
+
+/// R1: a member sends offer after offer under one offer id (immediate mode),
+/// waiting for each to be received. Each download has its own folder; the purges
+/// keep folders by name, so the superseded ones go and their number stays
+/// bounded, while the files on the clipboard stay pasteable.
+#[tokio::test]
+async fn a_reused_offer_id_cannot_pile_up_received_folders() {
+    let (a, ca, da) = spawn_with("a", immediat("a")).await;
+    let (q, _cq, dq) = spawn("q").await;
+    pair(&a, &q).await;
+    let q_id = q.device_id();
+    eventually(secs(3), || connected_to(&a, q_id)).await;
+    q.shutdown().await;
+    eventually(secs(3), || async { !connected_to(&a, q_id).await }).await;
+    let (_raw, _conn, mut control) = serving_peer(&identity_of(dq.path(), "q"), &a).await;
+    eventually(secs(3), || connected_to(&a, q_id)).await;
+    let id = [0x5c; 16];
+    let base = now_clock() + 1_000;
+    let recus = da.path().join("recus");
+    for round in 1..=6u64 {
+        hyphen_proto::write_frame(&mut control, &served_offer(&id, base + round))
+            .await
+            .unwrap();
+        eventually(secs(5), || async { ca.remote_writes() == round as usize }).await;
+        // The previous round's folder goes once this round's write landed.
+        eventually(secs(3), || async {
+            offer_dirs(&recus, OfferId(id)).len() <= 2
+        })
+        .await;
+    }
+    eventually(secs(3), || async {
+        offer_dirs(&recus, OfferId(id)).len() == 1
+    })
+    .await;
+    let got = files_of(paste(&ca, RenderKind::Files).await);
+    assert_eq!(
+        std::fs::read(&got[0]).unwrap(),
+        SERVED,
+        "the pasted folder went"
+    );
 }
 
 /// A raw client connected to a node: it writes `first` on its control stream, then

@@ -73,9 +73,10 @@
 //! folder), publishes or removes another one, also of the same offer id, and
 //! an `OfferDir` removes its folder only if it made it. Folders named
 //! `<offer hex>` alone (made before) are still recognized and purged. The
-//! purges keep by offer id (`keep`): every folder of a kept offer id stays, so
-//! a reused id can only keep more, never remove a folder another kept offer's
-//! files are in; the age sweep removes the rest.
+//! purges keep folders by name, never by offer id ([`purge_except_at`]: lists of
+//! names, [`FolderNames`], that a download fills before it makes its folder), so
+//! the superseded folders of a reused id go, and a peer sending offer after
+//! offer under one id cannot pile folders up until the age sweep.
 //!
 //! Folders being filled are registered in this process, and the purges leave
 //! them alone. A folder to remove (failed download, purge) is first renamed,
@@ -160,6 +161,32 @@ const LOCAL_PART_LEN: usize = 9;
 const NAME_ATTEMPTS: u32 = 16;
 /// Suffix of a tombstone, after `<hex>.<n>`.
 const TOMB_SUFFIX: &str = ".del";
+
+/// Names of the offer folders made for one use (a placement's downloads, or what
+/// the clipboard holds), shared with the purges that must keep them. A download
+/// adds its folder's name before making the folder, so a purge that sees the
+/// folder also sees its name here.
+pub type FolderNames = Arc<Mutex<Vec<String>>>;
+
+/// An empty [`FolderNames`].
+pub fn folder_names() -> FolderNames {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+/// A [`FolderNames`] holding `names`.
+pub fn folder_names_of(names: Vec<String>) -> FolderNames {
+    Arc::new(Mutex::new(names))
+}
+
+/// Whether one of `keep` holds `name`.
+fn kept_by(keep: &[FolderNames], name: &str) -> bool {
+    keep.iter().any(|k| {
+        k.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|n| n == name)
+    })
+}
 
 /// Offer folders being filled in this process (`live_key` of their `\\?\` path).
 static LIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -321,6 +348,17 @@ impl OfferDir {
         offer: OfferId,
         manifest: &FileManifest,
     ) -> Result<OfferDir, FetchFailure> {
+        Self::create_recorded(root, offer, manifest, &folder_names())
+    }
+
+    /// [`OfferDir::create`], adding the folder's name to `names` before the folder
+    /// is made (a purge keeping `names` then never removes it).
+    pub fn create_recorded(
+        root: &Path,
+        offer: OfferId,
+        manifest: &FileManifest,
+        names: &FolderNames,
+    ) -> Result<OfferDir, FetchFailure> {
         let shown_root = std::path::absolute(root).map_err(|_| FetchFailure::Io)?;
         let vroot = verbatim(&shown_root).map_err(|_| FetchFailure::Io)?;
         let root_dir = open_root(&vroot).map_err(|_| FetchFailure::Io)?;
@@ -339,6 +377,10 @@ impl OfferDir {
                 }
                 live.push(key.clone());
             }
+            names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(name.clone());
             // Registered: from here on, the drop of `od` releases it (and removes the
             // folder only once this `od` made it).
             let mut od = OfferDir {
@@ -895,6 +937,21 @@ pub fn offer_dirs(root: &Path, offer: OfferId) -> Vec<PathBuf> {
     found
 }
 
+/// The names of the offer folders of `offer` in `root` now (at start: the folders
+/// the received content a previous run left on the clipboard may come from; only
+/// its offer id is known). Blocking.
+pub fn offer_dir_names(root: &Path, offer: OfferId) -> Vec<String> {
+    let mut found: Vec<String> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| offer_of_dir_name(n) == Some(offer))
+        .collect();
+    found.sort();
+    found
+}
+
 /// The one offer folder of `offer` in `root`, or, when there is none, its name the
 /// old way (`<offer hex>`, which does not exist) (test helper).
 #[cfg(any(test, feature = "test-util"))]
@@ -976,17 +1033,25 @@ impl PurgeEpoch {
     }
 }
 
-/// Removes every offer folder in `root` except those of `keep` (same rules as
-/// [`purge_except`]), on behalf of `ticket`: stops as soon as `epoch` moved past
+/// Removes every offer folder in `root` but the ones named in `keep` (same rules
+/// as [`purge_except`]), on behalf of `ticket`: stops as soon as `epoch` moved past
 /// it. The check is made under the `LIVE` lock right before each removal, the lock
 /// [`OfferDir::finish`] takes to release a downloaded folder: a newer offer whose
 /// download finished (after the `advance` that preceded it) is never removed by a
-/// purge scheduled before it (C5). Blocking.
-pub fn purge_except_at(root: &Path, keep: &[OfferId], epoch: &PurgeEpoch, ticket: u64) -> usize {
+/// purge scheduled before it (C5). `keep` is read for each folder found: a folder
+/// made by [`OfferDir::create_recorded`] is named there before it exists. Folders
+/// are kept by name, not by offer id (which a peer chooses and may reuse): the
+/// superseded folders of a reused id go too. Blocking.
+pub fn purge_except_at(
+    root: &Path,
+    keep: &[FolderNames],
+    epoch: &PurgeEpoch,
+    ticket: u64,
+) -> usize {
     purge(
         root,
         || epoch.current() == ticket,
-        |name, _| !offer_of_dir_name(name).is_some_and(|o| keep.contains(&o)),
+        |name, _| !kept_by(keep, name),
     )
 }
 
@@ -2175,7 +2240,10 @@ mod tests {
         od.write_next(&mut &b"b"[..]).await.unwrap();
         let published = od.finish().unwrap();
         // A's purge finally runs.
-        assert_eq!(purge_except_at(tmp.path(), &[O1], &epoch, ticket_a), 0);
+        assert_eq!(
+            purge_except_at(tmp.path(), &[folder_names()], &epoch, ticket_a),
+            0
+        );
         assert!(
             published.iter().all(|p| p.exists()),
             "B's files were removed"
@@ -2185,23 +2253,52 @@ mod tests {
         assert!(!offer_dir(tmp.path(), O2).exists());
     }
 
-    /// Every folder of `keep` stays (the current offer and the drained ones whose
-    /// pastes are still answered), the others go.
+    /// Every folder named in `keep` stays (the current offer and the drained ones
+    /// whose pastes are still answered, what the clipboard holds), the others go,
+    /// old-style names included.
     #[test]
-    fn a_purge_keeps_every_listed_offer() {
+    fn a_purge_keeps_every_listed_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let o3 = OfferId([0x33; 16]);
         for o in [O1, O2, o3] {
             fs::create_dir(tmp.path().join(offer_dir_name(o))).unwrap();
         }
         let epoch = PurgeEpoch::default();
+        let keep = [
+            folder_names_of(vec![offer_dir_name(O1)]),
+            folder_names_of(vec![offer_dir_name(o3)]),
+        ];
         assert_eq!(
-            purge_except_at(tmp.path(), &[O1, o3], &epoch, epoch.current()),
+            purge_except_at(tmp.path(), &keep, &epoch, epoch.current()),
             1
         );
         assert!(offer_dir(tmp.path(), O1).exists());
         assert!(!offer_dir(tmp.path(), O2).exists());
         assert!(offer_dir(tmp.path(), o3).exists());
+    }
+
+    /// R1: folders are kept by name, never by offer id. A peer reusing one id
+    /// round after round: each round's purge keeps only the folders still named
+    /// (here the latest one), so their number stays bounded; a folder recorded in a
+    /// list before it exists is kept once it does.
+    #[tokio::test]
+    async fn a_reused_offer_id_cannot_pile_up_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let epoch = PurgeEpoch::default();
+        let mut latest = Vec::new();
+        for _ in 0..6 {
+            let names = folder_names();
+            let mut od = OfferDir::create_recorded(tmp.path(), O1, &sample(), &names).unwrap();
+            od.write_next(&mut &b"aa"[..]).await.unwrap();
+            od.write_next(&mut &b"b"[..]).await.unwrap();
+            latest = od.finish().unwrap();
+            purge_except_at(tmp.path(), &[names], &epoch, epoch.current());
+            assert_eq!(offer_dirs(tmp.path(), O1).len(), 1);
+        }
+        assert!(
+            latest.iter().all(|p| p.exists()),
+            "the latest folder was removed"
+        );
     }
 
     #[test]

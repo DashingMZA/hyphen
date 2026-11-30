@@ -22,6 +22,10 @@
 //! them the peer is answered `Busy`, and the blocking pool stays available for
 //! merges and preparations. File bytes are read with explicit blocking reads,
 //! not through `tokio::fs`, whose reads would go on detached without the slot.
+//! Each source file is closed on the blocking pool too, and the serve waits for
+//! that close before opening the next file: a share whose closes hang holds one
+//! job per serve, not one per file (only a cancelled or failed serve leaves its
+//! one open file to a detached close, slot held).
 
 use std::fmt;
 use std::future::Future;
@@ -42,7 +46,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinSet;
 
 use super::manifest::FileManifest;
-use super::receive::{Finished, OfferDir};
+use super::receive::{folder_names, Finished, FolderNames, OfferDir};
 use super::source::{all_unchanged, open_unchanged, LocalFiles};
 use super::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
 use crate::clipboard::image::{dimensions_allowed, png_dimensions};
@@ -143,6 +147,8 @@ pub struct ServeSlot {
     _held: Arc<dyn std::any::Any + Send + Sync>,
     #[cfg(any(test, feature = "test-util"))]
     stall: Option<Arc<IoStall>>,
+    #[cfg(any(test, feature = "test-util"))]
+    close_stall: Option<Arc<IoStall>>,
 }
 
 impl ServeSlot {
@@ -151,6 +157,24 @@ impl ServeSlot {
             _held: Arc::new(held),
             #[cfg(any(test, feature = "test-util"))]
             stall: None,
+            #[cfg(any(test, feature = "test-util"))]
+            close_stall: None,
+        }
+    }
+
+    /// Test hook: every close of a source file of this serve waits at `stall`
+    /// while it is on (a share where opens and reads work but closes hang).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_close_stall(mut self, stall: Arc<IoStall>) -> ServeSlot {
+        self.close_stall = Some(stall);
+        self
+    }
+
+    /// Called on the blocking pool just before a source file is closed.
+    fn close_start(&self) {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(stall) = &self.close_stall {
+            stall.pass();
         }
     }
 
@@ -302,12 +326,30 @@ where
 }
 
 /// A source file being streamed, with a clone of the serve's slot. Closing a
-/// handle on a share that stopped answering can block too: when it is dropped
-/// (done, failed, or with a cancelled serve or an untaken job output), the file
-/// is closed on the blocking pool, the slot held until the close returns.
+/// handle on a share that stopped answering can block too. A serve closes each
+/// file itself and awaits it ([`SourceFile::close`]) before opening the next, so
+/// a serve never has more than one blocking job running. Only when it is dropped
+/// unclosed (a failed serve, a cancelled one, or an untaken job output: at most
+/// one open file per serve) is the close handed to the blocking pool without
+/// waiting, the slot held until the close returns.
 struct SourceFile {
     file: Option<io::Take<std::fs::File>>,
     slot: ServeSlot,
+}
+
+impl SourceFile {
+    /// Closes the file on the blocking pool and waits for it (slot held).
+    async fn close(mut self, slot: &ServeSlot) -> io::Result<()> {
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let closing = slot.clone();
+        blocking(slot, move || {
+            closing.close_start();
+            drop(file);
+        })
+        .await
+    }
 }
 
 impl io::Read for SourceFile {
@@ -326,7 +368,7 @@ impl Drop for SourceFile {
         };
         let slot = self.slot.clone();
         let close = move || {
-            slot.blocking_start();
+            slot.close_start();
             drop(file);
             drop(slot); // after the close returned
         };
@@ -400,6 +442,9 @@ async fn serve_files<W: AsyncWrite + Unpin>(
             send.write_all(&buf[..n]).await?;
             left -= n as u64;
         }
+        // Closed, and awaited, before the next file is opened: a share whose
+        // closes hang holds this serve here, one blocking job, never one per file.
+        reader.close(slot).await?;
     }
     send.shutdown().await
 }
@@ -519,13 +564,32 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
+    fetch_files_recorded(send, recv, offer, manifest, root, folder_names()).await
+}
+
+/// [`fetch_files_on`], the folder's name added to `names` before it is made
+/// ([`OfferDir::create_recorded`]).
+pub async fn fetch_files_recorded<W, R>(
+    send: W,
+    recv: R,
+    offer: OfferId,
+    manifest: &FileManifest,
+    root: &Path,
+    names: FolderNames,
+) -> Result<Vec<PathBuf>, FetchFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
     let mut recv = Tracked::new(recv);
     start(send, &mut recv, offer, Item::AllFiles(true)).await?;
     let mut dir = {
         let (manifest, root) = (manifest.clone(), root.to_path_buf());
-        tokio::task::spawn_blocking(move || OfferDir::create(&root, offer, &manifest))
-            .await
-            .map_err(|_| FetchFailure::Io)??
+        tokio::task::spawn_blocking(move || {
+            OfferDir::create_recorded(&root, offer, &manifest, &names)
+        })
+        .await
+        .map_err(|_| FetchFailure::Io)??
     };
     let received = async {
         for _ in 0..manifest.files().count() {
@@ -599,9 +663,10 @@ pub async fn fetch_files(
     offer: OfferId,
     manifest: &FileManifest,
     root: &Path,
+    names: FolderNames,
 ) -> Result<Vec<PathBuf>, FetchFailure> {
     let (send, recv) = open(conn).await?;
-    fetch_files_on(send, recv, offer, manifest, root).await
+    fetch_files_recorded(send, recv, offer, manifest, root, names).await
 }
 
 /// QUIC wrapper: open_bi, set_priority(FETCH_PRIORITY), then [`fetch_image_on`].
@@ -1130,47 +1195,61 @@ mod tests {
         }
     }
 
-    /// M1: the last source file is closed on the blocking pool, and the slot stays
-    /// taken until that close returns, after the serve itself is over.
+    /// M1, R2: a serve closes each source file on the blocking pool and waits for
+    /// the close before going on, so a share whose closes hang holds one blocking
+    /// job per serve, never one per file. Cancelled during that close, the serve's
+    /// slot stays taken until the close really returns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_slot_outlives_the_close_of_the_last_file() {
+    async fn closes_are_awaited_one_at_a_time_and_hold_the_slot() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         let tmp = tempfile::tempdir().unwrap();
         let files = served(tmp.path());
-        let stall = Arc::new(IoStall::default());
+        let closes = Arc::new(IoStall::default());
+        closes.set(true);
+        // Lifted on a failed assertion too: the runtime waits for blocking jobs.
+        struct Lift(Arc<IoStall>);
+        impl Drop for Lift {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _lift = Lift(Arc::clone(&closes));
         let released = Arc::new(AtomicBool::new(false));
-        let slot = ServeSlot::new(Released(released.clone())).with_stall(Arc::clone(&stall));
-        // The stall is turned on when the 3 bytes of "d/a" (read in one job) are
-        // written: the only job after it is the close.
+        let slot = ServeSlot::new(Released(released.clone())).with_close_stall(Arc::clone(&closes));
         let mut sink = StallOnWrite {
-            stall: Some(Arc::clone(&stall)),
-            data: Some(b"aaa".to_vec()),
+            stall: None,
+            data: None,
         };
-        serve(&mut sink, ServeJob::File(files, 0), &slot)
-            .await
-            .unwrap();
-        drop(slot);
+        // Two files: the first close hangs, the second file is never opened.
+        let serving = tokio::spawn(async move {
+            let _ = serve(&mut sink, ServeJob::AllFiles(files), &slot).await;
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
-        while stall.waiting() == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "the close did not run on the pool"
-            );
+        while closes.waiting() == 0 {
+            assert!(Instant::now() < deadline, "no close ran on the pool");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(closes.waiting(), 1, "the serve went on past a hung close");
+        assert!(
+            !serving.is_finished(),
+            "the serve did not wait for the close"
+        );
+        serving.abort();
+        let _ = serving.await;
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(closes.waiting(), 1);
         assert!(
             !released.load(SeqCst),
             "released before the file was closed"
         );
-        stall.set(false);
+        closes.set(false);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !released.load(SeqCst) {
             assert!(Instant::now() < deadline, "the slot was never released");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
-
     /// Swallows everything; turns `stall` on at the first write, or at the write of `data`.
     struct StallOnWrite {
         stall: Option<Arc<IoStall>>,
