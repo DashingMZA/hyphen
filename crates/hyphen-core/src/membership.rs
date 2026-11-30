@@ -161,9 +161,14 @@
 //! 7. *Pending.* [`Membership::pending`] = the entries of `W \ C` that are Adds of
 //!    a subject not active locally, or Revokes of another device than their signer;
 //!    `waits_for` = the signers of `S ∩ ({e} ∪ past(e))`.
-//!    [`Membership::paused`] = the subjects of pending Revokes active locally,
-//!    other than `me`: a pure function of the log and the trust, so it survives
-//!    restarts and ends when the change stops being pending.
+//!    [`Membership::paused`] = the machines active locally but not in `active(W)`,
+//!    other than `me`: the subjects of pending Revokes and the machines those
+//!    Revokes un-admit without naming them. A pure function of the log and the
+//!    trust, so it survives restarts. Every such difference comes from pending
+//!    Revokes (an Add outside `C` only adds globally; a Revoke outside `C` that is
+//!    not a self-revocation is pending), so it ends when their signers are
+//!    approved (the counted Revokes are then all of `W`'s, and the local Adds a
+//!    subset of `W`'s) or strict mode is turned off (`C = W`). Fail-closed.
 //! 8. A clone carries its trust (presentations are judged with it).
 //! 9. *The counted sets never shrink* (outside saturation): an arriving entry
 //!    changes neither the past nor the status of an older entry (`approved` and
@@ -1337,12 +1342,22 @@ impl Membership {
         &self.trust
     }
 
-    /// Sets this machine (local trust rule 1). Called once, after `load` or when a
-    /// log is built for a join; `me` changes only with a new identity, which
-    /// deletes `group.pb`.
-    pub fn set_me(&mut self, me: DeviceId) {
-        self.trust.me = Some(me);
-        self.refresh();
+    /// Sets this machine (local trust rule 1), when the log is built for a join.
+    /// Returns false and changes nothing if another `me` is already set: a
+    /// different `me` has another accepted history, so `C` could shrink and an
+    /// applied revocation come undone (rule 9). A new identity deletes `group.pb`
+    /// instead. (A boolean rather than an error: only a caller's bug reaches it,
+    /// and there is nothing to tell the user.)
+    #[must_use]
+    pub fn set_me(&mut self, me: DeviceId) -> bool {
+        match self.trust.me {
+            Some(current) => current == me,
+            None => {
+                self.trust.me = Some(me);
+                self.refresh();
+                true
+            }
+        }
     }
 
     /// Adds `id` to the approved devices (never removes anything; local trust rules
@@ -1409,17 +1424,18 @@ impl Membership {
         Ok(pin)
     }
 
-    /// Subjects of the pending Revokes (local trust rule 7) that are active locally
-    /// and are not `me`: sharing with them is paused while the change waits.
+    /// Machines active locally but not in the global view `active(W)`, other than
+    /// `me` (local trust rule 7): sharing with them is paused. Every such
+    /// difference comes from pending Revokes (named subjects, and machines they
+    /// un-admit without naming them), so it ends when those are approved or strict
+    /// mode is turned off. Fail-closed: it can only pause more than the pending
+    /// Revokes name.
     pub fn paused(&self) -> BTreeSet<DeviceId> {
         self.derived
-            .pending
-            .iter()
-            .filter_map(|c| match c.kind {
-                PendingKind::Revoke { subject } => Some(subject),
-                PendingKind::Add { .. } => None,
-            })
-            .filter(|s| self.is_active(s) && Some(*s) != self.trust.me)
+            .active
+            .keys()
+            .filter(|d| !self.derived.global_active.contains(d) && Some(**d) != self.trust.me)
+            .copied()
             .collect()
     }
 
@@ -4235,6 +4251,91 @@ mod tests {
         assert!(m.trust().approved.contains(&z.device_id()));
     }
 
+    /// Controller ruling (review of Task 9, I1): `paused()` holds every machine
+    /// active here but not in the global view, also one that a pending revocation
+    /// un-admits without naming it.
+    #[test]
+    fn a_machine_unadmitted_by_a_pending_revocation_is_paused() {
+        let (h, x, i, z) = ids();
+        let q = Identity::generate("q");
+        let (_, gid, g) = founded(&h);
+        let a_x = v2_add(&h, &gid, 2, &x, &[&g]);
+        let p = v2_checkpoint(&x, &gid, 3, &[&a_x]);
+        let a_i = v2_add(&h, &gid, 4, &i, &[&p]);
+        let a_z = v2_add(&h, &gid, 5, &z, &[&a_i]);
+        let a_q = v2_add(&i, &gid, 6, &q, &[&a_i]);
+        let r = v2_revoke(&z, &gid, 7, &i, &[&a_z]);
+        let m = strict_log(&x, &[&h, &i], vec![g, a_x, p, a_i, a_z, a_q, r.clone()]);
+        assert_eq!(m.suspended_ids(), id_set(&[&r]));
+        assert_eq!(active_set(&m), ids_set(&[&h, &x, &i, &z, &q]));
+        assert_eq!(active_set(&global(&m)), ids_set(&[&h, &x, &z]));
+        assert_eq!(m.paused(), ids_set(&[&i, &q]));
+        assert!(!m.removed_elsewhere());
+        assert_eq!(
+            m.pending(),
+            vec![change(
+                &r,
+                PendingKind::Revoke {
+                    subject: i.device_id()
+                },
+                &[&z]
+            )]
+        );
+        // Resolved by approving the signer, or by turning strict mode off.
+        let mut approved = m.clone();
+        approved.approve(z.device_id());
+        assert!(approved.paused().is_empty());
+        assert_eq!(active_set(&approved), ids_set(&[&h, &x, &z]));
+        let mut off = m.clone();
+        off.set_strict(false, &x, 10).unwrap();
+        assert!(off.paused().is_empty());
+        assert_eq!(active_set(&off), ids_set(&[&h, &x, &z]));
+    }
+
+    /// Review of Task 9, M1: `me` cannot be changed once set (it would shrink `C`).
+    #[test]
+    fn changing_me_never_shrinks_the_counted_set() {
+        let (h, x, z, w) = ids();
+        let y = Identity::generate("y");
+        let (_, gid, g) = founded(&h);
+        let a_z = v2_add(&h, &gid, 2, &z, &[&g]);
+        let a_w = v2_add(&h, &gid, 3, &w, &[&a_z]);
+        let r_w = v2_revoke(&z, &gid, 4, &w, &[&a_w]);
+        let a_x = v2_add(&h, &gid, 5, &x, &[&r_w]);
+        let p = v2_checkpoint(&x, &gid, 6, &[&a_x]);
+        let mut m = strict_log(&x, &[&h], vec![g, a_z, a_w, r_w, a_x, p]);
+        assert!(!m.is_active(&w.device_id()));
+        let counted = m.counted_ids();
+        assert!(!m.set_me(y.device_id()), "another me was accepted");
+        assert_eq!(m.trust().me, Some(x.device_id()));
+        assert_eq!(m.counted_ids(), counted);
+        assert!(!m.is_active(&w.device_id()));
+        assert!(m.set_me(x.device_id()), "the same me is refused");
+        let mut fresh = Membership::from_entries(m.entries());
+        assert!(fresh.set_me(x.device_id()));
+        assert_eq!(fresh.trust().me, Some(x.device_id()));
+    }
+
+    /// Review of Task 9, M2: under strict mode only `me` signs (its entries are
+    /// what extends the accepted history).
+    #[test]
+    fn only_this_machine_signs_under_strict_mode() {
+        let (h, x, _, _, all) = joined_x();
+        let d = Identity::generate("d");
+        let mut m = strict_log(&x, &[&h], all);
+        assert!(m.is_active(&h.device_id()));
+        let entries = m.entries();
+        assert_eq!(m.checkpoint(&h, 10), Err(MembershipError::NotMember));
+        assert_eq!(
+            m.add(&h, d.device_id(), "d", 10),
+            Err(MembershipError::NotMember)
+        );
+        assert_eq!(m.pin(&h, 10), Err(MembershipError::NotMember));
+        assert_eq!(m.entries(), entries);
+        m.add(&x, d.device_id(), "d", 11).unwrap();
+        assert!(m.is_active(&d.device_id()));
+    }
+
     #[test]
     fn a_remote_revocation_of_an_approved_signer_does_not_unapply_its_changes() {
         let (h, x, z, gid, mut base) = joined_x();
@@ -4361,6 +4462,11 @@ mod tests {
         });
         again.join_pin(&x, h.device_id(), true, 21).unwrap();
         assert!(again.trust().strict);
+        assert_eq!(
+            again.trust().approved,
+            ids_set(&[&h]),
+            "the host is approved"
+        );
         assert!(again.is_active(&x.device_id()));
         assert!(global(&again).is_active(&x.device_id()));
         again.add(&x, q.device_id(), "q", 22).unwrap();
@@ -5631,6 +5737,38 @@ mod tests {
                     .copied()
                     .collect();
                 let (active, revoked) = self.active(&counted);
+                // Rule 7: Adds of a subject not active here, Revokes of another
+                // device than their signer, outside C; waits for the signers of the
+                // suspended entries of `{e} ∪ past(e)`.
+                let mut pending = Vec::new();
+                for id in stored.difference(&clean) {
+                    let (signer, _, kind) = self.entries[id].clone();
+                    let kind = match kind {
+                        RefKind::Add(t) if !active.contains(&t) => PendingKind::Add { subject: t },
+                        RefKind::Revoke(t) if t != signer => PendingKind::Revoke { subject: t },
+                        _ => continue,
+                    };
+                    let mut within = self.past(id).expect("stored entries are complete");
+                    within.insert(*id);
+                    let waits_for = within
+                        .intersection(&suspended)
+                        .map(|e| self.entries[e].0)
+                        .collect();
+                    pending.push(PendingChange {
+                        id: *id,
+                        signer,
+                        kind,
+                        waits_for,
+                    });
+                }
+                // The ruling on the review of Task 9 (I1): active here, not in the
+                // global view, other than `me`.
+                let (global, _) = self.active(stored);
+                let paused = active
+                    .difference(&global)
+                    .filter(|d| Some(**d) != trust.me)
+                    .copied()
+                    .collect();
                 LocalRef {
                     accepted,
                     suspended,
@@ -5638,6 +5776,8 @@ mod tests {
                     judging,
                     active,
                     revoked,
+                    pending,
+                    paused,
                 }
             }
 
@@ -5732,6 +5872,8 @@ mod tests {
             judging: BTreeSet<EntryId>,
             active: BTreeSet<DeviceId>,
             revoked: BTreeSet<DeviceId>,
+            pending: Vec<PendingChange>,
+            paused: BTreeSet<DeviceId>,
         }
 
         fn local_of(m: &Membership) -> LocalRef {
@@ -5742,7 +5884,36 @@ mod tests {
                 judging: m.judging_ids(),
                 active: active_set(m),
                 revoked: m.revoked(),
+                pending: m.pending(),
+                paused: m.paused(),
             }
+        }
+
+        /// The ruling of the review of Task 9 (I1): whatever this machine pauses,
+        /// or its own removal elsewhere, comes from pending Revokes, and it ends when
+        /// their signers' waits are approved or strict mode is turned off.
+        fn pauses_resolve(m: &Membership, me: &Identity) -> Result<(), TestCaseError> {
+            if !m.paused().is_empty() || m.removed_elsewhere() {
+                prop_assert!(
+                    m.pending()
+                        .iter()
+                        .any(|c| matches!(c.kind, PendingKind::Revoke { .. })),
+                    "paused with no pending revocation"
+                );
+            }
+            let mut approved = m.clone();
+            for c in m.pending() {
+                if matches!(c.kind, PendingKind::Revoke { .. }) {
+                    for d in c.waits_for {
+                        approved.approve(d);
+                    }
+                }
+            }
+            prop_assert!(approved.paused().is_empty() && !approved.removed_elsewhere());
+            let mut off = m.clone();
+            off.set_strict(false, me, 1).unwrap();
+            prop_assert!(off.paused().is_empty() && !off.removed_elsewhere());
+            Ok(())
         }
 
         /// The reference local view of `m`'s stored set under `m`'s trust.
@@ -5917,7 +6088,7 @@ mod tests {
             let mut runner = proptest::test_runner::TestRunner::deterministic();
             let strategy = script();
             let cases = 64;
-            let mut with = [0usize; 5];
+            let mut with = [0usize; 6];
             let mut rng = Rng(0x5354_5249_4354);
             for i in 0..cases {
                 let script = strategy.new_tree(&mut runner).unwrap().current();
@@ -5966,13 +6137,26 @@ mod tests {
                         .collect();
                     let refs: Vec<&SignedEntry> = heads.iter().collect();
                     hostile.merge(vec![v2_revoke(&run.keys[k], &gid, 200_000, me, &refs)]);
+                    // And of another member: that one (and whom it alone admitted)
+                    // is paused here.
+                    if let Some(other) = (0..HONEST).map(|j| &run.keys[j]).find(|o| {
+                        o.device_id() != me.device_id()
+                            && o.device_id() != run.keys[k].device_id()
+                            && hostile.is_active(&o.device_id())
+                    }) {
+                        hostile.merge(vec![v2_revoke(&run.keys[k], &gid, 200_001, other, &refs)]);
+                    }
                 }
+                pauses_resolve(&m, me).unwrap();
+                pauses_resolve(&hostile, me).unwrap();
+                assert_eq!(local_of(&hostile), reference_local(&run, &hostile));
                 for (k, hit) in [
                     !m.suspended_ids().is_empty(),
                     suspended_retirement,
                     !m.pending().is_empty(),
                     differs,
                     hostile.removed_elsewhere(),
+                    !m.paused().is_empty() || !hostile.paused().is_empty(),
                 ]
                 .into_iter()
                 .enumerate()
@@ -5982,7 +6166,7 @@ mod tests {
             }
             println!(
                 "strict scripts ({cases}): with [suspended, suspended self-revocation, pending, \
-                 local view ≠ global, removed elsewhere]: {with:?}"
+                 local view ≠ global, removed elsewhere, paused]: {with:?}"
             );
             for (k, n) in with.iter().enumerate() {
                 assert!(*n >= cases / 16, "category {k} in only {n} scripts");
@@ -6089,6 +6273,7 @@ mod tests {
                 let mut m = Membership::from_entries(all).with_trust(trust);
                 let expected = reference_local(&run, &m);
                 prop_assert_eq!(&local_of(&m), &expected);
+                pauses_resolve(&m, me_key)?;
                 let mut reference = Reference::new(&run.genesis, &m.entries());
                 let kind_of = |r: &Reference, id: &EntryId| r.entries[id].clone();
                 // No non-self Revoke of S revokes: every revoked device is the subject
@@ -6148,6 +6333,7 @@ mod tests {
                         prop_assert!(past.is_disjoint(&suspended));
                     }
                     prop_assert_eq!(&local_of(&m), &reference_local(&run, &m));
+                    pauses_resolve(&m, me_key)?;
                 }
             }
 
@@ -6161,6 +6347,7 @@ mod tests {
                 me in 0..HONEST,
                 strict in any::<bool>(),
                 approve_founder in any::<bool>(),
+                join in prop::option::of(any::<usize>()),
                 steps in prop::collection::vec(step(), 1..40),
             ) {
                 let run = run(&script);
@@ -6178,6 +6365,27 @@ mod tests {
                     strict,
                     approved,
                 });
+                // Or `me` starts as a joiner: a replica's log, then the join pin.
+                if let Some(pick) = join {
+                    let log = run.logs[pick % run.logs.len()].clone();
+                    let mut joined = Membership::empty();
+                    prop_assert!(joined.set_me(me_key.device_id()));
+                    joined.merge(log);
+                    let host = (0..HONEST)
+                        .map(|k| run.keys[k].device_id())
+                        .find(|id| *id != me_key.device_id() && joined.is_active(id));
+                    if let (Some(host), true) = (host, joined.is_active(&me_key.device_id())) {
+                        joined.join_pin(me_key, host, strict, 150_000).unwrap();
+                        prop_assert_eq!(&joined.trust().approved, &BTreeSet::from([host]));
+                        prop_assert_eq!(joined.trust().strict, strict);
+                        prop_assert!(joined.suspended_ids().is_empty());
+                        prop_assert_eq!(
+                            joined.counted_ids(),
+                            joined.entries().iter().map(entry_id).collect::<BTreeSet<_>>()
+                        );
+                        m = joined;
+                    }
+                }
                 let dir = tempfile::tempdir().unwrap();
                 let mut ms = 200_000u64;
                 let mut counted = m.counted_ids();
@@ -6271,6 +6479,7 @@ mod tests {
                         prop_assert!(!now.2.contains(&member.id));
                     }
                     prop_assert_eq!(&local_of(&m), &reference_local(&run, &m));
+                    pauses_resolve(&m, me_key)?;
                     (counted, judging, revoked) = now;
                 }
             }
