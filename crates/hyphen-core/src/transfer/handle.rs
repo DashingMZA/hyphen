@@ -35,7 +35,6 @@ use ::windows::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
     ERROR_NO_MORE_FILES, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
-use ::windows::Win32::Security::SECURITY_DESCRIPTOR;
 use ::windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
     FileFullDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandle,
@@ -49,6 +48,8 @@ use ::windows::Win32::Storage::FileSystem::{
     WRITE_DAC,
 };
 use ::windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+use super::acl::Descriptor;
 
 /// Every open but a created file shares everything, like `std` does.
 const SHARE_ALL: FILE_SHARE_MODE =
@@ -165,13 +166,12 @@ impl Dir {
     }
 
     /// [`Dir::create_dir`] with the security descriptor `security` given in
-    /// the create call itself: the folder never exists with another DACL. It
-    /// must stay valid for the call. A volume without access rights (FAT,
-    /// exFAT) ignores it.
+    /// the create call itself: the folder never exists with another DACL. A
+    /// volume without access rights (FAT, exFAT) ignores it.
     pub(crate) fn create_dir_secured(
         &self,
         name: &OsStr,
-        security: *const SECURITY_DESCRIPTOR,
+        security: &Descriptor,
     ) -> io::Result<Dir> {
         check_component(name, false)?;
         let file = open_below_with(
@@ -181,7 +181,7 @@ impl Dir {
             SHARE_ALL,
             FILE_CREATE,
             FILE_DIRECTORY_FILE.0,
-            security,
+            Some(security),
         )?;
         Ok(Dir { file })
     }
@@ -489,18 +489,10 @@ fn open_below(
     disposition: NTCREATEFILE_CREATE_DISPOSITION,
     options: u32,
 ) -> io::Result<File> {
-    open_below_with(
-        root,
-        name,
-        access,
-        share,
-        disposition,
-        options,
-        std::ptr::null(),
-    )
+    open_below_with(root, name, access, share, disposition, options, None)
 }
 
-/// [`open_below`] with the security descriptor `security` (null: the
+/// [`open_below`] with the security descriptor `security` (none: the
 /// inherited one) for an entry it creates.
 fn open_below_with(
     root: &File,
@@ -509,7 +501,7 @@ fn open_below_with(
     share: FILE_SHARE_MODE,
     disposition: NTCREATEFILE_CREATE_DISPOSITION,
     options: u32,
-    security: *const SECURITY_DESCRIPTOR,
+    security: Option<&Descriptor>,
 ) -> io::Result<File> {
     let mut wide: Vec<u16> = name.encode_wide().collect();
     let len =
@@ -524,15 +516,15 @@ fn open_below_with(
         RootDirectory: HANDLE(root.as_raw_handle()),
         ObjectName: &object_name,
         Attributes: OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: security,
+        SecurityDescriptor: security.map_or(std::ptr::null(), Descriptor::as_ptr),
         ..Default::default()
     };
     let mut handle = HANDLE::default();
     let mut status_block = IO_STATUS_BLOCK::default();
     let file_attributes: FILE_FLAGS_AND_ATTRIBUTES = FILE_ATTRIBUTE_NORMAL;
     // SAFETY: every pointer is valid for the call (`object_name` and the
-    // `wide` buffer it points to outlive it); the root handle is open for
-    // the lifetime of `root`.
+    // `wide` buffer it points to outlive it, and so does the borrowed security
+    // descriptor); the root handle is open for the lifetime of `root`.
     let status = unsafe {
         NtCreateFile(
             &mut handle,

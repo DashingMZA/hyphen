@@ -979,7 +979,7 @@ fn open_root(root: &Path) -> io::Result<Dir> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // Created private (see `make_private` for an existing one).
             let private = acl::private_descriptor()?;
-            match parent.create_dir_secured(name, private.as_ptr()) {
+            match parent.create_dir_secured(name, &private) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
