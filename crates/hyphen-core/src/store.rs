@@ -262,7 +262,7 @@ fn quarantine_at(path: &Path, unix_ms: u128) -> io::Result<PathBuf> {
 
 /// Renames `from` to `to`, failing with `AlreadyExists` if `to` exists.
 #[cfg(windows)]
-fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
@@ -283,7 +283,7 @@ fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// Renames `from` to `to`, failing with `AlreadyExists` if `to` exists (not
 /// atomic against a concurrent creator outside Windows).
 #[cfg(not(windows))]
-fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
     if to.symlink_metadata().is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }

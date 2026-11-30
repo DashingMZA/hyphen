@@ -199,8 +199,8 @@ use crate::wire::read_checked_frame;
 
 mod rotation;
 pub use rotation::{
-    RetiredNotReset, Rotation, RotationAborted, RotationBlock, RotationChanged, RotationExpect,
-    RotationInProgress, RotationInfo, RETIRED_LOG_PREFIX, RETIRE_WAIT,
+    RetiredNotReset, RetirementNotSaved, Rotation, RotationAborted, RotationBlock, RotationChanged,
+    RotationExpect, RotationInProgress, RotationInfo, RETIRED_LOG_PREFIX, RETIRE_WAIT,
 };
 
 /// First wait between two dial attempts to the same target.
@@ -724,6 +724,12 @@ impl NodeError {
     /// «Exiger un appairage direct» could not be turned on: its cause.
     pub fn strict_not_applied(&self) -> Option<MembershipError> {
         self.io_ref::<StrictNotApplied>().map(|s| s.cause)
+    }
+
+    /// A rotation confirmed as a retirement whose retirement could not be saved:
+    /// nothing changed.
+    pub fn is_retirement_not_saved(&self) -> bool {
+        self.io_is::<RetirementNotSaved>()
     }
 
     /// Refused while a rotation waits for its acknowledgement.
@@ -1278,15 +1284,18 @@ impl NodeHandle {
             .unwrap_or_else(|| Err(stopped()))
     }
 
-    /// [`NodeHandle::rotate_identity`] for what the user confirmed: confirmed as a
-    /// retirement that can no longer be made, nothing is done
-    /// (`NodeError::is_rotation_changed`: ask again); confirmed without one, it
-    /// retires anyway when it now can.
+    /// [`NodeHandle::rotate_identity`] for what the user confirmed, in `group`
+    /// ([`RotationInfo::group`]): another group now, or a retirement confirmed that
+    /// can no longer be made: nothing is done (`NodeError::is_rotation_changed`:
+    /// ask again); a retirement confirmed whose save fails: nothing changes
+    /// (`NodeError::is_retirement_not_saved`); confirmed without one, it retires
+    /// anyway when it now can.
     pub async fn rotate_identity_expecting(
         &self,
         expect: RotationExpect,
+        group: Option<crate::membership::GroupId>,
     ) -> Result<Rotation, NodeError> {
-        self.request(|reply| Cmd::RotateIdentity(Some(expect), reply))
+        self.request(|reply| Cmd::RotateIdentity(Some((expect, group)), reply))
             .await
             .unwrap_or_else(|| Err(stopped()))
     }
@@ -1462,7 +1471,7 @@ enum Cmd {
     ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
     RotationInfo(oneshot::Sender<RotationInfo>),
     RotateIdentity(
-        Option<RotationExpect>,
+        Option<(RotationExpect, Option<crate::membership::GroupId>)>,
         oneshot::Sender<Result<Rotation, NodeError>>,
     ),
     #[cfg(feature = "test-util")]

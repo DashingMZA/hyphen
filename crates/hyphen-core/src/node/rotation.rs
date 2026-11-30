@@ -23,8 +23,13 @@
 //! 3. `Membership::retire` on a copy (a chain first if needed), then the copy is
 //!    **saved**. A failed save drops the copy: nothing is sent, the retirement is
 //!    never kept pending as an unsaved state (unlike a revocation, it must not be
-//!    applied later behind the user's back), and the identity is reset
-//!    (`NotRetired`).
+//!    applied later behind the user's back). Confirmed as a retirement, nothing
+//!    else changes either (`RetirementNotSaved`: group and identity intact, the
+//!    user retries); otherwise the identity is reset (`NotRetired`). The only
+//!    reset without a retirement after one was confirmed is the end of the wait
+//!    without acknowledgement (plan decision 10).
+//!    A confirmation holds for one group: if the group is not the one it was
+//!    given for (or one appeared), nothing is done (`RotationChanged`).
 //! 4. The saved copy is adopted ([`State::adopt_retirement`], not `adopt`: this
 //!    machine is no longer active, but its connections stay open for the
 //!    acknowledgement, and no `SelfRevoked` is reported) and the log is sent to
@@ -109,6 +114,8 @@ pub struct RotationInfo {
     pub removed_elsewhere: bool,
     /// In a group: why this machine cannot sign its retirement at all.
     pub blocked: Option<RotationBlock>,
+    /// The group (id) this describes, if any: a confirmation holds for it only.
+    pub group: Option<GroupId>,
 }
 
 impl RotationInfo {
@@ -159,8 +166,26 @@ impl std::fmt::Display for RotationInProgress {
 
 impl std::error::Error for RotationInProgress {}
 
-/// A rotation confirmed as a retirement that can no longer retire: nothing was
-/// done (the user is asked again). See [`NodeError::is_rotation_changed`].
+/// A rotation confirmed as a retirement whose retirement could not be saved:
+/// nothing was signed, sent, left or reset. Carried as `NodeError::Io`; see
+/// [`NodeError::is_retirement_not_saved`]. Its text is the French message shown.
+#[derive(Debug)]
+pub struct RetirementNotSaved;
+
+impl std::fmt::Display for RetirementNotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Hyphen n'a pas pu enregistrer le retrait de l'ancienne clé (disque plein ou accès \
+             refusé) : rien n'a changé. Réessayez.",
+        )
+    }
+}
+
+impl std::error::Error for RetirementNotSaved {}
+
+/// What was confirmed no longer holds (the retirement confirmed can no longer be
+/// made, or the group is not the one confirmed): nothing was done (the user is
+/// asked again). See [`NodeError::is_rotation_changed`].
 #[derive(Debug)]
 pub struct RotationChanged;
 
@@ -266,6 +291,7 @@ impl State {
             reachable,
             removed_elsewhere: m.removed_elsewhere(),
             blocked,
+            group: m.group_id(),
         }
     }
 
@@ -281,14 +307,20 @@ impl State {
     /// See [`super::NodeHandle::rotate_identity_expecting`] and the module header.
     pub(super) fn rotate_identity(
         &mut self,
-        expect: Option<RotationExpect>,
+        expect: Option<(RotationExpect, Option<GroupId>)>,
         reply: oneshot::Sender<Result<Rotation, NodeError>>,
     ) {
         if let Err(e) = self.check_not_rotating() {
             let _ = reply.send(Err(e));
             return;
         }
-        match self.sign_retirement(expect) {
+        // A confirmation holds for the group it was given in (or for no group).
+        if expect.is_some_and(|(_, group)| group != self.membership.group_id()) {
+            tracing::info!("the group changed since the rotation was confirmed: nothing done");
+            let _ = reply.send(Err(NodeError::Io(io::Error::other(RotationChanged))));
+            return;
+        }
+        match self.sign_retirement(expect.map(|(e, _)| e)) {
             Err(e) => {
                 let _ = reply.send(Err(e));
             }
@@ -346,7 +378,13 @@ impl State {
         };
         if let Err(e) = self.save_group(&m) {
             tracing::warn!(kind = ?e.kind(), "retirement not saved: nothing sent");
-            return Ok(None);
+            // Confirmed as a retirement: nothing changes (the copy is dropped, the
+            // group and the identity stay); the user retries. Otherwise the plan's
+            // `NotRetired`.
+            return match wanted {
+                true => Err(NodeError::Io(io::Error::new(e.kind(), RetirementNotSaved))),
+                false => Ok(None),
+            };
         }
         tracing::info!(
             reachable = info.reachable,
@@ -487,15 +525,23 @@ fn set_aside_retired_log(dir: &Path) -> io::Result<()> {
         Ok(_) => {}
     }
     let ms = now_ms();
-    let target = (0u32..)
-        .map(|n| match n {
+    let mut target = None;
+    for n in 0u32.. {
+        let name = match n {
             0 => format!("{RETIRED_LOG_PREFIX}{ms}"),
             n => format!("{RETIRED_LOG_PREFIX}{ms}-{n}"),
-        })
-        .map(|name| dir.join(name))
-        .find(|p| p.symlink_metadata().is_err())
-        .expect("a free name");
-    std::fs::rename(&log, &target)?;
+        };
+        // Never replaces a file of that name, even one created meanwhile.
+        match crate::store::rename_without_replace(&log, &dir.join(&name)) {
+            Ok(()) => {
+                target = Some(dir.join(name));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let target = target.expect("a free name");
     for entry in std::fs::read_dir(dir)?.flatten() {
         let older = entry
             .file_name()

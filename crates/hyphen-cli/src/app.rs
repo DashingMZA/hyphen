@@ -14,6 +14,7 @@ use hyphen_core::config::Config;
 use hyphen_core::discovery::DiscoveredPeer;
 use hyphen_core::identity::DeviceId;
 use hyphen_core::instance::{InstanceLock, START_LOCK_WAIT};
+use hyphen_core::membership::GroupId;
 use hyphen_core::node::{
     Node, NodeError, NodeEvent, NodeHandle, NodeOptions, Rotation, RotationBlock, RotationExpect,
 };
@@ -29,7 +30,7 @@ use crate::command::{
 use crate::display::{
     connect_message, describe_error, describe_event_for, display_name, format_code, format_peers,
     is_silent, join_hint, nearby_empty_message, port_in_use, reset_warning, restart_for_config,
-    rotation_result, safe_name, stdin_error, ALREADY_RUNNING, CONFIG_RELOADED, HELP,
+    rotation_result, safe_name, stdin_error, AfterRotation, ALREADY_RUNNING, CONFIG_RELOADED, HELP,
     INVALID_CONFIG, OLD_GROUP_NOTICE, RETIRING,
 };
 use crate::input::ZeroizingLines;
@@ -279,7 +280,7 @@ struct Session {
     nearby: Vec<DiscoveredPeer>,
     /// `reset-identity` was typed: the next line is its confirmation, of what the
     /// warning announced (a retirement or not).
-    confirm_reset: Option<RotationExpect>,
+    confirm_reset: Option<(RotationExpect, Option<GroupId>)>,
     /// mDNS discovery runs (no `--no-mdns`).
     mdns: bool,
     /// `--port` chose the port (see `bind_for`).
@@ -292,10 +293,12 @@ impl Session {
     async fn ask_reset(&mut self) {
         let info = self.node.rotation_info().await;
         println!("{}", reset_warning(&info, &self.own_name().await));
-        self.confirm_reset = Some(match info.will_retire() {
+        let expect = match info.will_retire() {
             true => RotationExpect::Retirement,
             false => RotationExpect::NoRetirement,
-        });
+        };
+        // The answer holds for this group only.
+        self.confirm_reset = Some((expect, info.group));
     }
 
     /// This machine's name as the group shows it, else the configured one, else
@@ -317,7 +320,7 @@ impl Session {
 
     /// Runs one line. Returns `false` to leave the program.
     async fn handle_line(&mut self, line: &str) -> bool {
-        if let Some(expect) = self.confirm_reset.take() {
+        if let Some((expect, group)) = self.confirm_reset.take() {
             if !is_confirmation(line) {
                 println!("Réinitialisation annulée.");
                 return true;
@@ -335,26 +338,23 @@ impl Session {
                 display_name(&raw, &id.short())
             };
             let own = self.own_name().await;
-            // The old key may still be accepted somewhere: the user must check.
-            let check = info.in_group
-                && !matches!(
-                    info.blocked,
-                    Some(
-                        RotationBlock::Revoked
-                            | RotationBlock::NotAdmitted
-                            | RotationBlock::Saturated
-                    )
-                );
+            let after = match info.blocked {
+                _ if !info.in_group => AfterRotation::Plain,
+                Some(RotationBlock::Revoked | RotationBlock::NotAdmitted) => AfterRotation::Plain,
+                Some(RotationBlock::Saturated | RotationBlock::LogFull) => AfterRotation::NewGroup,
+                // The old key may still be accepted somewhere: the user must check.
+                Some(RotationBlock::Retired) | None => AfterRotation::Check,
+            };
             if info.will_retire() {
                 println!("{RETIRING}");
             }
-            return match self.node.rotate_identity_expecting(expect).await {
+            return match self.node.rotate_identity_expecting(expect, group).await {
                 Ok(rotation) => {
                     let machine = match &rotation {
                         Rotation::Retired { acked_by, .. } => name_of(*acked_by),
                         Rotation::NotRetired { .. } => String::new(),
                     };
-                    println!("{}", rotation_result(&rotation, check, &machine, &own));
+                    println!("{}", rotation_result(&rotation, after, &machine, &own));
                     false
                 }
                 Err(e) if e.is_rotation_changed() => {

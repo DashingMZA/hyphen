@@ -238,17 +238,19 @@ pub struct RotationAnswer {
 }
 
 /// « Nouvelle identité »: the old identity is retired first when a member can
-/// acknowledge it (up to `RETIRE_WAIT`), then the application restarts. `retire`:
-/// what the user confirmed (`RotationQuestion::retire`).
+/// acknowledge it (up to `RETIRE_WAIT`), then the application restarts. `retire`,
+/// `group`: what the user confirmed (`RotationQuestion::retire` and `::group`).
 #[tauri::command]
 pub async fn reset_identity(
     app: AppHandle,
     core: State<'_, AppCore>,
     retire: serde_json::Value,
+    group: serde_json::Value,
 ) -> Result<RotationAnswer, String> {
     refuse_if_restarting(&app)?;
     let retire: bool = parse(retire)?;
-    let rotated = match core.rotate_identity(retire).await? {
+    let group: Option<String> = parse(group)?;
+    let rotated = match core.rotate_identity(retire, group.as_deref()).await? {
         RotationOutcome::AskAgain(question) => {
             tracing::info!("rotation not done: asking again");
             return Ok(RotationAnswer {

@@ -27,10 +27,12 @@
     // The confirmation of « Nouvelle identité » (Hyphen words it for the group):
     // { confirm, retire }.
     identityRotationInfo: () => invoke("identity_rotation_info"),
-    // Retires the old identity first when it can. retire: what was confirmed.
+    // Retires the old identity first when it can. question: what was confirmed
+    // ({ retire, group }: for that group only).
     // Answers { banner } once done, or { again: { confirm, retire } } when the
     // retirement confirmed is no longer possible (nothing done: ask again).
-    resetIdentity: (retire) => invoke("reset_identity", { retire }),
+    resetIdentity: (question) =>
+      invoke("reset_identity", { retire: question.retire, group: question.group }),
     oldGroupClosed: () => invoke("old_group_closed"),
     appInfo: () => invoke("app_info"),
   };
@@ -510,7 +512,7 @@
       for (;;) {
         if (!window.confirm(question.confirm)) return;
         banner("machines-banniere", "Nouvelle identité en cours de création…", "info");
-        const answer = await api.resetIdentity(question.retire);
+        const answer = await api.resetIdentity(question);
         if (answer.again) {
           // Nothing was done: the retirement confirmed is no longer possible.
           banner("machines-banniere", "");

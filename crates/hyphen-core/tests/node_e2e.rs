@@ -5946,6 +5946,7 @@ async fn rotation_retires_the_old_identity() {
             reachable: 2,
             removed_elsewhere: false,
             blocked: None,
+            group: load_log(db.path(), b_old).group_id(),
         }
     );
     let rotation = rotate_within(&b, 2).await;
@@ -6146,6 +6147,7 @@ async fn a_rotation_interrupted_while_waiting_is_recoverable() {
             reachable: 0,
             removed_elsewhere: false,
             blocked: Some(RotationBlock::Retired),
+            group: load_log(db.path(), b_old).group_id(),
         }
     );
     let started = Instant::now();
@@ -6419,7 +6421,7 @@ async fn a_rotation_takes_no_less_safe_path_than_the_one_confirmed() {
     // Confirmed while nobody was connected: it now retires.
     let rotation = tokio::time::timeout(
         RETIRE_WAIT * time_scale() + secs(2),
-        b.rotate_identity_expecting(RotationExpect::NoRetirement),
+        b.rotate_identity_expecting(RotationExpect::NoRetirement, b.rotation_info().await.group),
     )
     .await
     .unwrap()
@@ -6435,7 +6437,7 @@ async fn a_rotation_takes_no_less_safe_path_than_the_one_confirmed() {
     eventually(secs(5), || async { c.rotation_info().await.reachable == 0 }).await;
     let c_old = c.device_id();
     let err = c
-        .rotate_identity_expecting(RotationExpect::Retirement)
+        .rotate_identity_expecting(RotationExpect::Retirement, c.rotation_info().await.group)
         .await
         .unwrap_err();
     assert!(err.is_rotation_changed(), "{err:?}");
@@ -6509,4 +6511,72 @@ async fn a_failure_after_the_acknowledgement_says_the_retirement_was_confirmed()
         matches!(rotation, Rotation::NotRetired { new_id } if new_id != b_old),
         "{rotation:?}"
     );
+}
+
+// --- Task 13 re-review ---
+
+/// I-new: a retirement confirmed but not saved changes nothing (nothing signed
+/// stays, group and identity intact, nothing sent); a retry then retires.
+#[tokio::test]
+async fn a_retirement_confirmed_but_not_saved_changes_nothing() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (a_id, b_old) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&b, a_id)).await;
+    let group = b.rotation_info().await.group;
+    assert!(group.is_some());
+    b.fail_next_saves(1).await;
+    let err = b
+        .rotate_identity_expecting(RotationExpect::Retirement, group)
+        .await
+        .unwrap_err();
+    assert!(err.is_retirement_not_saved(), "{err:?}");
+    assert_eq!(
+        err.to_string().trim_start_matches("i/o error: "),
+        "Hyphen n'a pas pu enregistrer le retrait de l'ancienne clé (disque plein ou accès \
+         refusé) : rien n'a changé. Réessayez."
+    );
+    assert_eq!(b.device_id(), b_old);
+    assert_eq!(identity_of(db.path(), "b").device_id(), b_old);
+    assert!(Membership::is_stored(db.path()), "the group was left");
+    let at_b = load_log(db.path(), b_old);
+    assert!(retirements_by(&at_b.entries(), b_old).is_empty());
+    assert!(at_b.is_active(&b_old));
+    assert!(b.rotation_info().await.will_retire());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(retirements_by(&load_log(da.path(), a_id).entries(), b_old).is_empty());
+    // Retried: retires.
+    let rotation = tokio::time::timeout(
+        RETIRE_WAIT * time_scale() + secs(2),
+        b.rotate_identity_expecting(RotationExpect::Retirement, group),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(rotation, Rotation::Retired { acked_by, .. } if acked_by == a_id),
+        "{rotation:?}"
+    );
+}
+
+/// M2: what was confirmed holds for one group: if the group changed since (here
+/// one appeared), nothing is done and the user is asked again.
+#[tokio::test]
+async fn a_rotation_confirmed_for_another_group_does_nothing() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let b_old = b.device_id();
+    let confirmed = b.rotation_info().await;
+    assert!(!confirmed.in_group && confirmed.group.is_none());
+    pair(&a, &b).await;
+    for expect in [RotationExpect::NoRetirement, RotationExpect::Retirement] {
+        let err = b
+            .rotate_identity_expecting(expect, confirmed.group)
+            .await
+            .unwrap_err();
+        assert!(err.is_rotation_changed(), "{expect:?}: {err:?}");
+    }
+    assert_eq!(identity_of(db.path(), "b").device_id(), b_old);
+    assert!(Membership::is_stored(db.path()));
 }

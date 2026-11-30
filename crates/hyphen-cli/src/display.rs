@@ -305,9 +305,12 @@ pub fn reset_warning(info: &RotationInfo, nom: &str) -> String {
             None => format!(
                 "Attention : cette machine va quitter son groupe et recevoir une nouvelle \
                  identité.\nL'ancienne identité sera d'abord retirée auprès de {} machine(s) \
-                 connectée(s) du groupe : même copiée, l'ancienne clé ne sera alors plus jamais \
-                 acceptée dans ce groupe ; {PAIR}",
-                info.reachable
+                 connectée(s) du groupe : si l'une d'elles le confirme (jusqu'à 10 secondes \
+                 d'attente), l'ancienne clé, même copiée, ne sera plus jamais acceptée dans ce \
+                 groupe ; sinon, vérifiez ensuite depuis une autre machine du groupe que \
+                 « {nom} » n'y figure plus. Puis {}",
+                info.reachable,
+                &PAIR[3..]
             ),
         }
     };
@@ -333,12 +336,27 @@ pub fn display_name(raw: &str, fallback: &str) -> String {
     }
 }
 
+/// What `reset-identity` says after a rotation that retired nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterRotation {
+    /// Nothing to check (no group, or this machine was no longer a member).
+    Plain,
+    /// The old key may still be accepted: check from another machine.
+    Check,
+    /// The group log is full or saturated: a new group is needed.
+    NewGroup,
+}
+
 /// What `reset-identity` did (the node retires the old identity first when a
-/// connected member can confirm it). `in_group`: the old key may still be accepted
-/// by a group (it was a member, or the log is full) and the user must check;
+/// connected member can confirm it). `after`: what to say when nothing was retired;
 /// `machine`: the name of the machine that confirmed, `nom`: this machine's name
 /// (both shown as given, cleaned).
-pub fn rotation_result(rotation: &Rotation, in_group: bool, machine: &str, nom: &str) -> String {
+pub fn rotation_result(
+    rotation: &Rotation,
+    after: AfterRotation,
+    machine: &str,
+    nom: &str,
+) -> String {
     const NEXT: &str = "Relancez hyphen, puis appairez cette machine avec `add` ou `join`.";
     match rotation {
         Rotation::Retired { new_id, .. } => format!(
@@ -346,7 +364,12 @@ pub fn rotation_result(rotation: &Rotation, in_group: bool, machine: &str, nom: 
             safe_name(machine),
             new_id.short()
         ),
-        Rotation::NotRetired { new_id } if in_group => format!(
+        Rotation::NotRetired { new_id } if after == AfterRotation::NewGroup => format!(
+            "Nouvelle identité créée ({}). Le journal du groupe étant plein, relancez hyphen, \
+             puis créez un nouveau groupe (`add`) et ajoutez-y vos machines.",
+            new_id.short()
+        ),
+        Rotation::NotRetired { new_id } if after == AfterRotation::Check => format!(
             "Nouvelle identité créée ({}), mais le retrait de l'ancienne n'a pas été confirmé : \
              vérifiez depuis une autre machine du groupe que « {} » n'y figure plus, sinon \
              retirez-la. {NEXT}",
@@ -564,6 +587,7 @@ pub fn describe_error(error: &NodeError) -> String {
         e if e.is_group_not_saved() => GROUP_NOT_SAVED.to_string(),
         // Its text is the French message.
         NodeError::Io(e) if error.is_rotation_in_progress() => e.to_string(),
+        NodeError::Io(e) if error.is_retirement_not_saved() => e.to_string(),
         e if e.is_rotation_aborted() => "Le groupe a changé pendant la création de la nouvelle identité : rien n'a été réinitialisé. Réessayez."
             .to_string(),
         e if e.is_rotation_changed() => {
@@ -702,10 +726,26 @@ mod tests {
             reachable,
             removed_elsewhere,
             blocked,
+            group: None,
         };
-        let promise = "ne sera alors plus jamais acceptée";
+        let promise = "ne sera plus jamais acceptée";
         let retire = reset_warning(&info(true, 2, false, None), "Portable");
         assert!(retire.contains("auprès de 2 machine(s)") && retire.contains(promise));
+        // Only if a member confirms it (re-review M1).
+        assert!(retire.contains("si l'une d'elles le confirme") && retire.contains("« Portable »"));
+        // A full log: a new group, never « remove it » (re-review M3).
+        let full = rotation_result(
+            &Rotation::NotRetired {
+                new_id: DeviceId([3; 32]),
+            },
+            AfterRotation::NewGroup,
+            "",
+            "Portable",
+        );
+        assert!(
+            full.contains("nouveau groupe") && !full.contains("retirez"),
+            "{full}"
+        );
         let alone = reset_warning(&info(true, 0, false, None), "Portable");
         assert!(!alone.contains(promise) && !alone.contains("ne la reconnaîtront plus"));
         assert!(alone.contains("restera acceptée") && alone.contains("« Portable »"));
@@ -741,7 +781,7 @@ mod tests {
             new_id: new,
         };
         assert_eq!(
-            rotation_result(&retired, true, "Bureau\u{202e}", "Portable"),
+            rotation_result(&retired, AfterRotation::Check, "Bureau\u{202e}", "Portable"),
             format!(
                 "Ancienne identité retirée (confirmé par « Bureau »). Nouvelle identité créée \
                  ({}). {next}",
@@ -750,7 +790,7 @@ mod tests {
         );
         let not = Rotation::NotRetired { new_id: new };
         assert_eq!(
-            rotation_result(&not, true, "", "Portable"),
+            rotation_result(&not, AfterRotation::Check, "", "Portable"),
             format!(
                 "Nouvelle identité créée ({}), mais le retrait de l'ancienne n'a pas été confirmé \
                  : vérifiez depuis une autre machine du groupe que « Portable » n'y figure plus, \
@@ -759,7 +799,7 @@ mod tests {
             )
         );
         assert_eq!(
-            rotation_result(&not, false, "", "Portable"),
+            rotation_result(&not, AfterRotation::Plain, "", "Portable"),
             format!("Nouvelle identité créée ({}). {next}", new.short())
         );
     }

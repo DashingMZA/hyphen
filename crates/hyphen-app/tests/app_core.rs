@@ -795,6 +795,7 @@ async fn rotation_info_counts_reachable_members() {
         RotationQuestion {
             confirm: ROTATION_NOT_IN_GROUP.to_string(),
             retire: false,
+            group: None,
         }
     );
     pair(&a, &b).await;
@@ -807,18 +808,17 @@ async fn rotation_info_counts_reachable_members() {
     let info = b.rotation_info().await;
     assert!(info.in_group && !info.removed_elsewhere);
     assert_eq!(info.reachable, 2);
-    assert_eq!(
-        b.rotation_question().await,
-        RotationQuestion {
-            confirm: rotation_reachable_text(2),
-            retire: true,
-        }
-    );
+    let question = b.rotation_question().await;
+    assert_eq!(question.confirm, rotation_reachable_text(2, "pc-b"));
+    assert!(question.retire && question.group.is_some());
     let rotated = done(
-        tokio::time::timeout(secs(RETIRE_WAIT.as_secs() + 2), b.rotate_identity(true))
-            .await
-            .unwrap()
-            .unwrap(),
+        tokio::time::timeout(
+            secs(RETIRE_WAIT.as_secs() + 2),
+            b.rotate_identity(true, question.group.as_deref()),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
     );
     assert!(!rotated.unconfirmed);
     assert!(
@@ -833,13 +833,19 @@ async fn rotation_info_counts_reachable_members() {
     let question = a.rotation_question().await;
     assert_eq!(question.confirm, rotation_unreachable_text("pc-a"));
     assert!(!question.retire);
-    let rotated = done(a.rotate_identity(false).await.unwrap());
+    let rotated = done(
+        a.rotate_identity(false, question.group.as_deref())
+            .await
+            .unwrap(),
+    );
     assert!(rotated.unconfirmed);
     assert_eq!(rotated.banner, rotation_not_retired_text("pc-a"));
     // A fresh machine: no group, nothing to retire.
     let dd = tempfile::tempdir().unwrap();
     let d = start("pc-d", dd.path()).await;
-    let rotated = done(d.rotate_identity(false).await.unwrap());
+    let question = d.rotation_question().await;
+    assert_eq!(question.group, None);
+    let rotated = done(d.rotate_identity(false, None).await.unwrap());
     assert!(!rotated.unconfirmed);
     assert_eq!(rotated.banner, IDENTITY_CREATED);
     for core in [a, b, d] {
@@ -866,7 +872,8 @@ async fn a_rotation_asks_again_when_its_retirement_is_no_longer_possible() {
         sees_connected(&b, &a).await && sees_connected(&c, &a).await
     })
     .await;
-    assert!(b.rotation_question().await.retire);
+    let confirmed = b.rotation_question().await;
+    assert!(confirmed.retire);
     a.revoke(&c.node().device_id().to_hex()).await.unwrap();
     eventually(secs(5), || async {
         c.rotation_info().await.blocked == Some(RotationBlock::Revoked)
@@ -875,7 +882,11 @@ async fn a_rotation_asks_again_when_its_retirement_is_no_longer_possible() {
     // A goes before the user confirms.
     a.shutdown().await;
     eventually(secs(5), || async { b.rotation_info().await.reachable == 0 }).await;
-    let RotationOutcome::AskAgain(question) = b.rotate_identity(true).await.unwrap() else {
+    let RotationOutcome::AskAgain(question) = b
+        .rotate_identity(true, confirmed.group.as_deref())
+        .await
+        .unwrap()
+    else {
         panic!("rotated without the retirement confirmed");
     };
     assert_eq!(
@@ -883,6 +894,7 @@ async fn a_rotation_asks_again_when_its_retirement_is_no_longer_possible() {
         RotationQuestion {
             confirm: rotation_unreachable_text("pc-b"),
             retire: false,
+            group: confirmed.group.clone(),
         }
     );
     assert!(b.rotation_info().await.in_group, "nothing was done");
@@ -890,10 +902,31 @@ async fn a_rotation_asks_again_when_its_retirement_is_no_longer_possible() {
     let question = c.rotation_question().await;
     assert_eq!(question.confirm, ROTATION_NOT_A_MEMBER);
     assert!(!question.retire);
-    let rotated = done(c.rotate_identity(false).await.unwrap());
+    let rotated = done(
+        c.rotate_identity(false, question.group.as_deref())
+            .await
+            .unwrap(),
+    );
+    // Answered for another group (here: none, as confirmed before a pairing): asked
+    // again, nothing done.
+    let de = tempfile::tempdir().unwrap();
+    let e = start("pc-e", de.path()).await;
+    let before = e.rotation_question().await;
+    pair(&b, &e).await;
+    let again = e
+        .rotate_identity(false, before.group.as_deref())
+        .await
+        .unwrap();
+    assert!(matches!(again, RotationOutcome::AskAgain(_)), "{again:?}");
+    assert!(e.rotation_info().await.in_group);
+    // A malformed group from the window: refused.
+    assert_eq!(
+        e.rotate_identity(false, Some("zz")).await.unwrap_err(),
+        hyphen_app::messages::BAD_REQUEST
+    );
     assert_eq!(rotated.banner, ROTATION_DONE_PAIR_AGAIN);
     assert!(!rotated.unconfirmed);
-    for core in [b, c] {
+    for core in [b, c, e] {
         core.shutdown().await;
     }
 }

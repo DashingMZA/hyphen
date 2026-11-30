@@ -309,7 +309,7 @@ fn the_identity_rotation_is_confirmed_with_hyphens_text() {
         .find("if (!window.confirm(question.confirm)) return;")
         .expect("no confirmation");
     let sent = rotate
-        .find("api.resetIdentity(question.retire)")
+        .find("api.resetIdentity(question)")
         .expect("no rotation, or not with what was confirmed");
     assert!(asked < confirmed && confirmed < sent);
     assert!(rotate.contains("banner(\"machines-banniere\", answer.banner, \"ok\")"));
@@ -321,7 +321,9 @@ fn the_identity_rotation_is_confirmed_with_hyphens_text() {
     assert_eq!(js.matches("api.resetIdentity(").count(), 1);
     assert_eq!(js.matches("api.identityRotationInfo(").count(), 1);
     assert!(js.contains(r#"invoke("identity_rotation_info")"#));
-    assert!(js.contains(r#"invoke("reset_identity", { retire })"#));
+    assert!(js.contains(
+        r#"invoke("reset_identity", { retire: question.retire, group: question.group })"#
+    ));
     let html = read("ui/index.html");
     // A distinctive part of each of the six texts (and of the not-in-group banner).
     for text in [

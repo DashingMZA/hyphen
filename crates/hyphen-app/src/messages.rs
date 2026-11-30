@@ -220,13 +220,16 @@ pub const ROTATION_NOT_IN_GROUP: &str = "Créer une nouvelle identité ? Les mac
 pub const IDENTITY_CREATED: &str = "Nouvelle identité créée : Hyphen redémarre.";
 
 /// Confirmation of « Nouvelle identité » in a group with `n` connected members:
-/// the old identity is retired first.
-pub fn rotation_reachable_text(n: usize) -> String {
+/// the old identity is retired first if one of them confirms it in time. `nom`:
+/// this machine's name, already cleaned.
+pub fn rotation_reachable_text(n: usize, nom: &str) -> String {
     format!(
         "Créer une nouvelle identité ? Hyphen retirera d'abord l'ancienne identité de cette \
-         machine auprès de {n} machine(s) connectée(s) du groupe : même copiée, l'ancienne clé \
-         ne sera alors plus jamais acceptée dans ce groupe. Cette machine quittera le groupe ; \
-         il faudra l'y rajouter (Ajouter une machine). Hyphen redémarrera."
+         machine auprès de {n} machine(s) connectée(s) du groupe : si l'une d'elles le confirme \
+         (Hyphen attend jusqu'à 10 secondes), l'ancienne clé, même copiée, ne sera plus jamais \
+         acceptée dans ce groupe ; sinon, Hyphen vous dira de vérifier depuis une autre machine \
+         du groupe que « {nom} » n'y figure plus. Cette machine quittera le groupe ; il faudra \
+         l'y rajouter (Ajouter une machine). Hyphen redémarrera."
     )
 }
 
@@ -303,9 +306,8 @@ pub fn rotation_self_retired_text(nom: &str) -> String {
 
 /// Confirmation of « Nouvelle identité » when this machine is no longer a member
 /// (removed by another one, or no longer admitted): nothing to retire.
-pub const ROTATION_NOT_A_MEMBER: &str = "Cette machine ne fait plus partie du groupe : son \
-     ancienne identité n'y est plus acceptée et il n'y a rien à retirer. Créer une nouvelle \
-     identité ? Il faudra ensuite rajouter cette machine depuis une autre machine du groupe \
+pub const ROTATION_NOT_A_MEMBER: &str = "Cette machine n'est plus membre du groupe : il n'y a \
+     rien à retirer. Créer une nouvelle identité ? Il faudra ensuite rajouter cette machine depuis une autre machine du groupe \
      (Ajouter une machine). Hyphen redémarrera.";
 /// Confirmation of « Nouvelle identité » in a saturated group.
 pub const ROTATION_SATURATED: &str = "Le journal du groupe est plein et ce groupe ne partage \
@@ -322,6 +324,9 @@ pub const ROTATION_DONE_PAIR_AGAIN: &str = "Nouvelle identité créée : rajoute
 /// After « Nouvelle identité » in a full or saturated group.
 pub const ROTATION_DONE_NEW_GROUP: &str = "Nouvelle identité créée : créez un nouveau groupe et \
      ajoutez-y vos machines. Hyphen redémarre.";
+/// A retirement confirmed that could not be saved: nothing changed.
+pub const RETIREMENT_NOT_SAVED: &str = "Hyphen n'a pas pu enregistrer le retrait de l'ancienne \
+     clé (disque plein ou accès refusé) : rien n'a changé. Réessayez.";
 /// A change refused while « Nouvelle identité » waits for another machine.
 pub const ROTATION_IN_PROGRESS: &str =
     "La création d'une nouvelle identité est en cours : réessayez dans quelques secondes.";
@@ -581,6 +586,7 @@ pub fn describe_error(error: &NodeError) -> String {
             .unwrap_or_default(),
         e if e.is_group_not_saved() => GROUP_NOT_SAVED.to_string(),
         e if e.is_rotation_in_progress() => ROTATION_IN_PROGRESS.to_string(),
+        e if e.is_retirement_not_saved() => RETIREMENT_NOT_SAVED.to_string(),
         e if e.is_rotation_aborted() => ROTATION_ABORTED.to_string(),
         e if e.is_rotation_changed() => ROTATION_CHANGED.to_string(),
         e if e.retired_not_reset().is_some() => e
@@ -1384,11 +1390,26 @@ mod tests {
     #[test]
     fn rotation_texts_are_exact() {
         assert_eq!(
-            rotation_reachable_text(2),
+            rotation_reachable_text(2, "Portable"),
             "Créer une nouvelle identité ? Hyphen retirera d'abord l'ancienne identité de cette \
-             machine auprès de 2 machine(s) connectée(s) du groupe : même copiée, l'ancienne clé \
-             ne sera alors plus jamais acceptée dans ce groupe. Cette machine quittera le groupe ; \
-             il faudra l'y rajouter (Ajouter une machine). Hyphen redémarrera."
+             machine auprès de 2 machine(s) connectée(s) du groupe : si l'une d'elles le confirme \
+             (Hyphen attend jusqu'à 10 secondes), l'ancienne clé, même copiée, ne sera plus jamais \
+             acceptée dans ce groupe ; sinon, Hyphen vous dira de vérifier depuis une autre \
+             machine du groupe que « Portable » n'y figure plus. Cette machine quittera le groupe \
+             ; il faudra l'y rajouter (Ajouter une machine). Hyphen redémarrera."
+        );
+        assert_eq!(
+            RETIREMENT_NOT_SAVED,
+            "Hyphen n'a pas pu enregistrer le retrait de l'ancienne clé (disque plein ou accès \
+             refusé) : rien n'a changé. Réessayez."
+        );
+        let not_saved = NodeError::Io(io::Error::other(hyphen_core::node::RetirementNotSaved));
+        assert_eq!(describe_error(&not_saved), RETIREMENT_NOT_SAVED);
+        assert_eq!(
+            ROTATION_NOT_A_MEMBER,
+            "Cette machine n'est plus membre du groupe : il n'y a rien à retirer. Créer une \
+             nouvelle identité ? Il faudra ensuite rajouter cette machine depuis une autre machine \
+             du groupe (Ajouter une machine). Hyphen redémarrera."
         );
         assert_eq!(
             rotation_unreachable_text("Portable"),

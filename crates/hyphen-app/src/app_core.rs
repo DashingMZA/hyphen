@@ -11,7 +11,7 @@ use std::sync::Arc;
 use hyphen_core::clipboard::Clipboard;
 use hyphen_core::config::Config;
 use hyphen_core::identity::DeviceId;
-use hyphen_core::membership::{EntryId, Membership, MembershipError};
+use hyphen_core::membership::{EntryId, GroupId, Membership, MembershipError};
 use hyphen_core::node::{
     MemberStatus, Node, NodeError, NodeHandle, NodeOptions, Rotation, RotationBlock,
     RotationExpect, RotationInfo,
@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use crate::messages::{
     describe_error, rotation_not_retired_text, rotation_reachable_text,
     rotation_removed_elsewhere_notice, rotation_removed_elsewhere_text, rotation_retired_text,
-    rotation_self_retired_text, rotation_unreachable_text, BAD_ADDRESS, CONFIG_PAUSED,
+    rotation_self_retired_text, rotation_unreachable_text, BAD_ADDRESS, BAD_REQUEST, CONFIG_PAUSED,
     IDENTITY_CREATED, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME, RESTART_FOR_PORT,
     ROTATION_DONE_NEW_GROUP, ROTATION_DONE_PAIR_AGAIN, ROTATION_LOG_FULL, ROTATION_NOT_A_MEMBER,
     ROTATION_NOT_IN_GROUP, ROTATION_SATURATED, UNKNOWN_HOST, UNKNOWN_MACHINE,
@@ -96,6 +96,9 @@ pub struct Rotated {
 pub struct RotationQuestion {
     pub confirm: String,
     pub retire: bool,
+    /// The group (hex id) the question is about, `None` outside any group: the
+    /// answer holds for it only.
+    pub group: Option<String>,
 }
 
 /// Outcome of [`AppCore::rotate_identity`].
@@ -463,22 +466,31 @@ impl AppCore {
                 }
                 None => match info.reachable {
                     0 => rotation_unreachable_text(&self.own_name().await),
-                    n => rotation_reachable_text(n),
+                    n => rotation_reachable_text(n, &self.own_name().await),
                 },
             }
         };
         RotationQuestion {
             confirm,
             retire: info.will_retire(),
+            group: info.group.map(|g| group_hex(&g)),
         }
     }
 
     /// A new identity whose old one is retired first when a member can acknowledge
     /// it (`NodeHandle::rotate_identity_expecting`); the shell then restarts the
-    /// application. `retire`: what the user confirmed ([`RotationQuestion::retire`]):
-    /// a retirement confirmed that is no longer possible does nothing and asks
-    /// again. `Ok`: what to tell the user, or what to ask.
-    pub async fn rotate_identity(&self, retire: bool) -> Result<RotationOutcome, String> {
+    /// application. `retire`, `group`: what the user confirmed ([`RotationQuestion`]):
+    /// a retirement confirmed that is no longer possible, or another group, does
+    /// nothing and asks again. `Ok`: what to tell the user, or what to ask.
+    pub async fn rotate_identity(
+        &self,
+        retire: bool,
+        group: Option<&str>,
+    ) -> Result<RotationOutcome, String> {
+        let group = match group {
+            None => None,
+            Some(hex) => Some(parse_group_hex(hex).ok_or_else(|| BAD_REQUEST.to_string())?),
+        };
         let info = self.rotation_info().await;
         // Names as the group knew them, before the group is left.
         let members = self.shared.node.members().await;
@@ -487,7 +499,12 @@ impl AppCore {
             true => RotationExpect::Retirement,
             false => RotationExpect::NoRetirement,
         };
-        let rotation = match self.shared.node.rotate_identity_expecting(expect).await {
+        let rotation = match self
+            .shared
+            .node
+            .rotate_identity_expecting(expect, group)
+            .await
+        {
             Ok(rotation) => rotation,
             Err(e) if e.is_rotation_changed() => {
                 let now = self.rotation_info().await;
@@ -566,4 +583,36 @@ fn preferred(addrs: &[SocketAddr]) -> Option<SocketAddr> {
         .find(|a| a.is_ipv4())
         .or_else(|| addrs.first())
         .copied()
+}
+
+/// A group id as the window carries it (lower-case hex).
+fn group_hex(id: &GroupId) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// [`group_hex`] read back; `None` if malformed.
+fn parse_group_hex(hex: &str) -> Option<GroupId> {
+    let hex = hex.trim();
+    let mut id = GroupId::default();
+    if hex.len() != 2 * id.len() || !hex.is_ascii() {
+        return None;
+    }
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_ids_round_trip_and_malformed_ones_are_refused() {
+        let id: GroupId = std::array::from_fn(|i| (i * 17) as u8);
+        assert_eq!(parse_group_hex(&group_hex(&id)), Some(id));
+        for bad in ["", "zz", &group_hex(&id)[1..], "é".repeat(16).as_str()] {
+            assert_eq!(parse_group_hex(bad), None, "{bad}");
+        }
+    }
 }
