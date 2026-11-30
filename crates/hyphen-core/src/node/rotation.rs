@@ -37,8 +37,10 @@
 //!    stale and merged again on the retired state, never adopted over it, and one
 //!    whose result arrives after the reset is dropped as another group's) and the log is sent to
 //!    every established connection; the pairing window closes. While the rotation
-//!    waits, nothing is shared with anybody (`sharing_stopped`), no connection is
-//!    accepted or dialed (this machine is not active), and every user action that
+//!    waits, nothing is shared with anybody (`sharing_stopped`), no new connection
+//!    is accepted or dialed (this machine is not active; a presenter whose log was
+//!    already being verified can still be judged, then its connection is closed,
+//!    since nothing is established for a machine that is not active), and every user action that
 //!    changes the group or its trust or opens pairing (leave, create the group or
 //!    open pairing, join, add, revoke, approve or switch sharing on, « Exiger un
 //!    appairage direct » on or off, a resume that reloads the settings, another
@@ -73,12 +75,13 @@
 //! that the old key stays accepted).
 //!
 //! Connections during the wait: they are kept for the acknowledgement. The
-//! rotation alone never cuts one (`cut_off_unshareable`: an offer already being
-//! written to a member it shares with, decided before the rotation, is finished,
-//! and the retirement log queued behind it then goes out), while nothing new is
+//! rotation alone never cuts one (`cut_off_unshareable`: offers queued or being
+//! written to a member it shares with, decided before the rotation, are written,
+//! and the retirement log queued behind them then goes out), while nothing new is
 //! offered, accepted, served or downloaded. Another reason to stop sharing with a
-//! peer (switched off, paused, unapproved, `StorageFailed`, saturated, overfull)
-//! still cuts that peer's offer and connection. A connection lost during the wait
+//! peer (switched off, paused by a pending revocation, unapproved, the user's
+//! pause, `StorageFailed`, saturated, overfull) still cuts that peer's offers,
+//! and its connection if one is being written. A connection lost during the wait
 //! is not re-established (this machine is not active: it neither accepts nor
 //! dials); with no other member answering, the rotation ends `NotRetired` at
 //! `RETIRE_WAIT`, and the window says the retirement was not confirmed.

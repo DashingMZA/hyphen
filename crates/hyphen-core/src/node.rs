@@ -12,14 +12,17 @@
 //! as an active member sends nothing at all until the peer's first frame, a log
 //! of at most 1 MiB received within 5 s, is accepted: merged into a copy of our
 //! log, it must keep our group, make the peer active and keep every member
-//! active today; otherwise the connection is closed with `CLOSE_NOT_MEMBER`.
+//! active today, and the result must be neither saturated nor overfull;
+//! otherwise the connection is closed with `CLOSE_NOT_MEMBER` (`CLOSE_BUSY`
+//! while a membership state waits to be saved).
 //! This lets a member introduced while we were offline reach us. A connection
 //! counts as established once the peer's compatible `Hello` arrives. When two
 //! connections to the same peer are established, the one dialed by the smaller
 //! device id is kept on both sides.
 //!
-//! Cost on the central task. No received log is merged here: member logs and
-//! presentations are merged on the blocking pool, one job at a time
+//! Cost on the central task. No log received from a member or a presenter is
+//! merged here: member logs and presentations are merged on the blocking pool,
+//! one job at a time
 //! (`budget::MergeQueue`: one pending log per peer, the newest by reception
 //! number, peers served in order; presentations in order; the two kinds
 //! alternate; both bounded in count and bytes, the running job included; past a
@@ -37,7 +40,11 @@
 //! adopted on this task during its run; the stored set only grows (to saturation,
 //! then freezes) and the other changes are user actions, so a log is redone at
 //! most once per such change and no livelock is possible. Nothing here awaits a
-//! job (it reports through the central channel). Saving `group.pb` (log and
+//! job (it reports through the central channel). One exception, deliberate:
+//! `finish_join` builds the log a host sent this machine (`Membership::from_entries`,
+//! then the join pin) here, once per join the user started, on a log the pairing
+//! frame cap bounds; there is no group yet whose base could change meanwhile, and
+//! the log must be saved and adopted before any other frame is handled. Saving `group.pb` (log and
 //! trust, at most about 620 KB, flushed, renamed with a bounded retry) stays here,
 //! deliberately: it happens only when the membership state changed, and doing it
 //! in order on this task means a stale save can never land after a newer one, and
