@@ -9,7 +9,7 @@
 
 Hyphen shares the clipboard between several Windows PCs on the same local network: copy on one PC, paste on another. Traffic is encrypted and authenticated (QUIC with mutual TLS); machines trust each other through pairing with a 6-digit code.
 
-**Status:** early version (0.1.x), Windows 11 only.
+**Status:** early version (0.2.x), Windows 11 only.
 
 > **Note:** the application's interface is currently in French only (translation is planned). In this document, UI labels and messages are quoted in French, as the app shows them, with an English translation in parentheses.
 
@@ -29,31 +29,46 @@ This first version is deliberately limited:
 - **text, HTML, RTF, images, files and folders**: text and images up to 2 MiB travel with the copy; images over 2 MiB, as well as files and folders (up to **50 MiB** and **10,000 items** per copy), are transferred on demand (see "Files and folders"); beyond that, nothing is shared and a message says so;
 - **Windows 11 only**;
 - **local network only** (no relaying over the Internet);
-- **10 machines at most** per group;
+- **10 machines** per group (see "Group changes" for the rare case of simultaneous pairings);
 - no virtual files (attachments copied from Outlook, for example): planned for a later version.
 
 Clipboard content never appears in the logs. Copies made from known password managers (KeePass, KeePassXC, 1Password, Bitwarden; the list can be edited in the settings or in `config.toml`) are not shared.
 
 ## Upgrading from 0.1.x
 
-Hyphen 0.2.0 uses a new group format and cannot talk to 0.1.0 or 0.1.1: a 0.1.x machine can neither connect to a 0.2.0 machine nor pair with it. When a pairing is attempted between the two, the 0.2.0 machine tells you that the other machine still runs 0.1.x (the 0.1.x machine only reports a failed pairing).
+Hyphen 0.2.0 uses a new group format and cannot talk to 0.1.0 or 0.1.1: a 0.1.x machine can neither connect to a 0.2.0 machine nor pair with it, and the two versions do not appear in each other's list of detected machines. When a pairing is attempted between the two (by typing the other machine's address), the 0.2.0 machine tells you that the other machine still runs 0.1.x (the 0.1.x machine only reports a failed pairing).
 
-After the update, each machine leaves its old group: the old group file is kept aside in the data folder (`membership-0.1.pb.old`, never read again) and a notification and a banner say so. To share the clipboard again:
+After the update, each machine leaves its old group: the old group file is kept aside in the data folder (`membership-0.1.pb.old`, never read again) and a notification and a banner say so. The list of machines with sharing switched off belonged to the old group and is cleared. To share the clipboard again:
 
-1. update Hyphen on every machine of the group;
+1. update Hyphen on every machine of the group (installed copies with automatic updates on are offered the update; it installs only when you click **Installer la mise à jour 0.2.0** ("Install update 0.2.0"));
 2. on one of them, create a new group by adding a machine (**Ajouter une machine** ("Add a machine"), or `add`);
 3. on each of the others, join it (**Rejoindre un groupe** ("Join a group"), or `join`).
 
 Machine identities are kept: there is no need to reset them. The set-aside file is deleted once the machine belongs to a new group.
 
+Before starting 0.2.0, quit any 0.1.x `hyphen.exe` or portable copy that uses the same data folder: the old and new versions do not see each other's "already running" lock, and the two would then run at the same time.
+
 ## Group changes and « Exiger un appairage direct »
 
-- With **« Exiger un appairage direct »** ("Require direct pairing"), a machine introduced by another one cannot change the group on this machine (add or remove machines) until you turn sharing on with it (**Machines** page), and changes made on top of its changes wait too, even when a machine you approved made them. Only additions and removals wait: an introduced machine joining the group (its record of the history it received when paired) is not a change, so it never makes later additions or removals by your other machines wait. Each waiting change is announced and listed on the **Machines** page; approving the machine it waits for applies it (« Approuver », or turning sharing on with it; both ask first when changes wait for it, because an approval cannot be undone within the group). Another machine can sign hundreds of such changes, so the page lists twenty, with an « Approuver » button for every machine any of them waits for. Waiting changes, machines joining and machines removed are also notified only a few at a time, each of the three on its own: in each 10-minute period, three one by one, then one count of the others. What stops sharing or removes this machine is always notified, except « more than 16 machines », which another machine can end and cause again at will: it is notified at most once in 10 minutes, and its banner stays as long as it holds. The confirmation of an approval shows the machine's name and its short identifier, since two machines can have the same name. If a waiting removal means the other machines have removed this one, or pauses sharing with a machine, the window says who asked for the removal and which machine to approve. If the option cannot be turned on (a full group log, for example), a notification and a banner say so. Turning the option off applies every waiting change on this machine at once, removals included: while changes wait, **Réglages** asks first, and declining leaves the option on and saves nothing.
-- A removal requested by a machine you have not approved pauses sharing with its target (and with any machine it would remove indirectly) until you decide; switching sharing back on does not lift the pause.
+- With **« Exiger un appairage direct »** ("Require direct pairing"), a machine introduced by another one cannot change the group on this machine (add or remove machines) until you turn sharing on with it (**Machines** page), and changes made on top of its changes wait too, even when a machine you approved made them. Only additions and removals wait: an introduced machine joining the group (its record of the history it received when paired) is not a change, so it never makes later additions or removals by your other machines wait. Each waiting change is announced and listed on the **Machines** page; approving the machine it waits for applies it (« Approuver », or turning sharing on with it; both ask first when changes wait for it, because an approval cannot be undone within the group). Another machine can sign hundreds of such changes, so the page lists twenty, with an « Approuver » button for every machine any of them waits for. Waiting changes, machines joining and machines removed are also notified only a few at a time, each of the three on its own: in each 10-minute period, three one by one, then one count of the others. The states in which Hyphen stops sharing with the whole group or this machine is no longer in it (revoked or no longer admitted, group that cannot be saved, full, damaged), and the option not being applied, are always notified; « more than 16 machines », which another machine can end and cause again at will, is notified at most once in 10 minutes, and its banner stays as long as it holds. A waiting removal, even one that pauses sharing with a machine or removes this one for the other machines, counts as a waiting change: in a burst it may only be counted in the summary, but the **Machines** page and the banners still show it. One exception to waiting: a machine that retires itself (**Nouvelle identité** ("New identity"), see "Revoked machine") is removed at once on every machine, approved or not, together with the machines it had added that its retirement did not know about. The confirmation of an approval shows the machine's name and its short identifier, since two machines can have the same name. If a waiting removal means the other machines have removed this one, or pauses sharing with a machine, the window says who asked for the removal and which machine to approve. If the option cannot be turned on (a full group log, for example), a notification and a banner say so. Turning the option off applies every waiting change on this machine at once, removals included: while changes wait, **Réglages** asks first, and declining leaves the option on and saves nothing. Machines whose sharing was switched off stay off: turn sharing on with each one you trust.
+- With the option, a removal that waits for your approval pauses sharing with its target (and with any machine it would remove indirectly), also after a restart; switching sharing back on does not lift the pause. A waiting removal cannot be refused: the pause ends when you approve the machine it waits for (the removal then applies), when you turn the option off (the removal applies too), or when you remove the target yourself. Without the option, a removal by any member applies at once.
 - A removed machine can never come back into the same group and can never add one, but a machine that has been removed (or whose key was stolen) can still remove others by naming an earlier state of the group. If that happens, leave the group on every machine and create a new one.
+- Machines that a removed machine had added stay in the group if the machine that removed it already knew about them (the **Machines** page flags them). Machines it added without the remover knowing (while the two were cut off from each other) leave the group with it; they can be added again.
 - A group of 10 machines refuses new ones, but simultaneous pairings on machines that cannot see each other can exceed 10. Above 16 machines, nothing is shared until you remove machines (from any member; removals keep working).
-- A group whose log is full (about a thousand additions and removals, possibly caused by a hostile machine) stops sharing and must be recreated.
-- Changes to the group are saved on disk before they take effect. If the disk refuses the save (full, access denied), nothing is shared until a save succeeds (Hyphen retries on its own). A damaged group file is set aside at start: pair the machine again from another one, or create a new group.
+- The group log holds 1,000 entries (additions, removals and a few internal ones). When it is full, nothing can be added or removed any more and no machine can join: create a new group. If it goes past that (possibly because of a hostile machine), the group stops sharing and must be recreated.
+- Changes to the group are saved on disk before they take effect. If the disk refuses the save (full, access denied), an approval, a pairing or the creation of a group is simply not made (Hyphen says so, and sharing goes on). If the change must not be lost (one received from another machine, a removal, turning « Exiger un appairage direct » on or off), nothing is shared until a save succeeds; Hyphen retries on its own. A damaged group file is set aside at start: pair the machine again from another one, or create a new group.
+
+## Known risks
+
+These limits are known and accepted; they are documented here rather than fixed:
+
+- **Update installer replaced before it starts.** After checking the signature of a downloaded update, Hyphen writes the installer to your temporary folder and starts it from there. A program already running under your Windows account could replace it in between. The installer runs without administrator rights, and such a program could already change the installed application anyway.
+- **Received files changed before you paste them.** The `recus` folder is private to your Windows account, not to Hyphen: a program running under your account can change received files before you paste them (as it could after).
+- **Large copies lost because of two hostile members.** Two group members acting together can hold, for about 20 seconds at a time, the memory this machine sets aside for large messages. A copy over 1 MiB sent to this machine meanwhile is lost: copy it again.
+- **New connections blocked by a device on the network.** A device on the local network with several real addresses can keep this machine from accepting new connections, pairings included, for as long as it keeps at it. Connections already established keep working, and this machine can still connect to the others.
+- **Very slow links.** On a link slower than about 1.7 Mbit/s, the first exchange between two machines may keep failing when the group log is large (hundreds of additions and removals).
+- **New identity not confirmed.** If the connection drops while **Nouvelle identité** waits for another machine, the retirement of the old key may not be confirmed. Hyphen then says so and tells you to check from another machine (see "Revoked machine").
+- **Turning « Exiger un appairage direct » off** applies every waiting change at once, removals included. The window asks first when changes wait.
 
 ## Building
 
@@ -77,7 +92,7 @@ Run `hyphen.exe` in a terminal on each PC, with the rights of a normal user (no 
 1. **Firewall (once per PC).** In a terminal opened **as administrator**, allow the program (replace `<path>` with the folder containing `hyphen.exe`):
 
    ```
-   netsh advfirewall firewall add rule name="Hyphen" dir=in action=allow program="<path>\hyphen.exe" profile=private,domain remoteip=localsubnet
+   netsh advfirewall firewall add rule name="Hyphen" dir=in action=allow protocol=UDP program="<path>\hyphen.exe" profile=private,domain remoteip=localsubnet
    ```
 
 2. **Check that the network uses the Private profile (on each PC).** Settings > Network & internet > Wi-Fi (or Ethernet) > connected network > Network profile type: **Private**. The firewall rule above only applies to the Private and Domain profiles: on a network with the Public profile, Windows blocks incoming connections and the machines cannot find each other (`join` then fails for lack of a response). Only choose Private on a trusted network (home, office), never on public Wi-Fi.
@@ -110,10 +125,12 @@ One command per line, typed in the `hyphen` window:
 | `help` | shows the help |
 | `quit` | quits (Ctrl+C and end of input also work) |
 
+`hyphen` has no command to approve a waiting change or to switch sharing with a machine on or off: use the application for that. It records approvals only for its own pairings (`add`, `join`).
+
 Launch options: `hyphen [--data-dir <folder>] [--port <n>] [--no-mdns] [--verbose]`.
 
 - `--data-dir`: data folder (see below);
-- `--port`: UDP listening port, takes precedence over `config.toml` (47600 by default);
+- `--port`: UDP listening port for this run only, taking precedence over `config.toml` (47600 by default); it is never written to `config.toml`;
 - `--no-mdns`: disables automatic discovery;
 - `--verbose`: detailed logs (`debug` level).
 
@@ -125,11 +142,13 @@ A machine excluded with `revoke` can never come back into the group with the sam
 2. restart `hyphen` (the program exits after the reset);
 3. pair it again (`add` on a machine in the group, `join` on this one).
 
-A new identity is also how to replace a key you think was copied. On a machine that is still a member, `reset-identity` (and **Nouvelle identité** in the window) first retires the old identity: the old key signs its own permanent removal, sends it to the connected members and waits up to 10 seconds for one of them to confirm it has applied and saved it (also a member with « Exiger un appairage direct » that never approved this machine). From then on no machine of the group accepts the old key again, even a copy of it. If no member is connected, or none confirms in time, nothing proves the retirement: Hyphen says so, and you should remove this machine's old entry from another machine of the group (**Machines**, « Révoquer »). Either way, this machine then has to be paired again.
+A new identity is also how to replace a key you think was copied. On a machine that is still a member, `reset-identity` (and **Nouvelle identité** in the window) first retires the old identity: the old key signs its own permanent removal, sends it to the connected members and waits up to 10 seconds for one of them to confirm it has applied and saved it (also a member with « Exiger un appairage direct » that never approved this machine). Nothing is shared while it waits. Each machine of the group refuses the old key from the moment it receives the retirement: at once for the one that confirmed it, then the others as they exchange their group logs with it; a machine that has not received it yet still accepts the old key. A copy of the old key can then never add a machine or come back but, like any removed key, it can still remove machines by naming an earlier state of the group, passed on by a machine that has not heard of the retirement. If you believe the key was stolen, leave the group on every machine and create a new one. Machines that this one had added without the retirement knowing about them (added while cut off) leave the group too and must be added again.
+
+If no member is connected, if the connection drops during the wait, or if none confirms in time, nothing proves the retirement: Hyphen says so (a message that stays until you close it), and you should check from another machine of the group that this machine's old entry is gone, otherwise remove it there (**Machines**, « Révoquer »). Either way, this machine then has to be paired again.
 
 ## Where the data lives
 
-Everything is stored locally in `%LOCALAPPDATA%\HyphenData` (never in the roaming profile): the machine's identity (private key protected by Windows DPAPI, tied to your account), the group log and `config.toml`.
+Everything is stored locally in `%LOCALAPPDATA%\HyphenData` (never in the roaming profile): the machine's identity (private key protected by Windows DPAPI, tied to your account), the group log (`group.pb`, which also holds this machine's « Exiger un appairage direct » approvals), `config.toml`, and `instance.lock`, which keeps a second Hyphen of the same Windows user from using the same folder.
 
 `config.toml` is edited through the application's settings window, **Réglages** ("Settings"), or by hand with both the application and `hyphen` stopped. It contains, among other things, the machine name, the port, the list of excluded applications and the addresses added with `connect`.
 
@@ -142,7 +161,7 @@ Files or folders copied in File Explorer on one PC can be pasted on another: in 
 - `"differe"` (default): nothing is downloaded at copy time; Windows requests the content when an application pastes (delayed rendering), and the paste waits for the transfer (10 s at most, otherwise it fails with a message). Opening Win+V or right-clicking in a folder without pasting does not trigger any download;
 - `"immediat"`: files are downloaded as soon as the copy is received, then placed on the clipboard. Choose this if the spike tests (`docs/superpowers/specs/2026-11-26-spike-results.md`) show delayed renderings triggered without any paste, or File Explorer freezing for up to 4 s during the paste. Nothing is placed before the transfer completes (60 s at most); if the transfer fails, nothing is placed and a message "Fichiers reçus non transférés : …" ("Received files not transferred: …") (or "Image reçue non transférée : …", "Received image not transferred: …") says so. A copy made in the meantime (on this PC or another) wins: the transfer in progress is abandoned, without a message. The expiry delay of the text accompanying a large image only starts once both text and image are placed.
 
-**Where received files go.** In `%LOCALAPPDATA%\HyphenData\recus\<copy identifier>\`. Pasting in File Explorer copies them from there to the chosen folder. This folder is emptied when a new copy replaces the previous one (on this PC or another), and at the latest 24 h after reception. Exception: if you copy received files (taken from `recus`) on this PC to send them on, the folder they come from is kept as long as they are offered to the other machines. If that copy mixes files from several received folders, no folder is emptied at that point; the purge of folders older than 24 h takes care of them later.
+**Where received files go.** In `%LOCALAPPDATA%\HyphenData\recus\<copy identifier>\`. Pasting in File Explorer copies them from there to the chosen folder. This folder is emptied when a new copy replaces the previous one (on this PC or another), and at the latest 24 h after reception. Exception: if you copy received files (taken from `recus`) on this PC to send them on, the folder they come from is kept as long as they are offered to the other machines. If that copy mixes files from several received folders, no folder is emptied at that point; the purge of folders older than 24 h takes care of them later. The `recus` folder is private to you (see [installation.md §2](docs/installation.md#2-where-the-program-and-the-data-go)): permissions added to it are removed before the next reception.
 
 **Security.** Every received file carries the Mark-of-the-Web (Internet zone, like a download): SmartScreen and Office Protected View apply. Dangerous names (`..`, absolute paths, reserved names such as `CON`, alternate data streams) are refused, never rewritten.
 
@@ -151,7 +170,8 @@ Files or folders copied in File Explorer on one PC can be pasted on another: in 
 - symbolic links and junctions are not followed: a copy that contains any is refused (a message says so);
 - OneDrive files present on disk are shared; "online-only" files (not downloaded) are refused, so as not to trigger their download;
 - files compressed by Windows (WOF, "compact") and deduplicated files are shared normally;
-- if the source file is modified or deleted between the copy and the paste, the paste fails with a message, without leaving a partial file.
+- if the source file is modified or deleted between the copy and the paste, the paste fails with a message, without leaving a partial file;
+- while Hyphen examines copied files (right after the copy), the folders that contain them, up to the drive root, cannot be renamed or moved.
 
 If the source machine has copied something else or has shut down, the paste fails with a notification (in under 10 s). Closing `hyphen` while a received copy has not yet been pasted empties the clipboard: no "ghost" file that cannot be pasted is left behind.
 
@@ -163,11 +183,6 @@ Text received from another machine is cleared from the clipboard after **60 seco
 
 Received formatting (HTML, RTF) expires with the text. A received image is not cleared: not after the delay, not when `hyphen` stops, not at the next launch; nor is it placed in the Windows history. This also holds for a large image transferred on demand: when the text accompanying it expires, the image remains available for pasting. The only exception: when `hyphen` stops, an image or files received on demand and not yet pasted are removed from the clipboard, since they could no longer be transferred. Received files do not expire (only the purge of `recus` removes them).
 
-A machine still running a previous version receives what its version understands:
-
-- version without rich formats (protocol 1.1): only the text of copies (no formatting or images); an image-only copy is not sent to it;
-- version with rich formats but without files (protocol 1.2): text, HTML, RTF and images up to 2 MiB; it receives neither files nor folders, nor large images (a copy of files is not sent to it; from a text + large image copy, it only receives the text).
-
 ## Tests
 
 The automated tests are run with:
@@ -176,7 +191,7 @@ The automated tests are run with:
 cargo test --workspace --all-features
 ```
 
-A GitHub Actions CI (`.github/workflows/ci.yml`, on `windows-latest`) checks formatting (`cargo fmt`), runs `cargo clippy` with `-D warnings` and runs `cargo test --workspace` on every push and pull request; a separate release workflow builds the releases. Property tests (`proptest`) on the decoding of messages, file lists, clipboard formats and the group log are part of that test suite, so the decoders are exercised in CI at every push and pull request. Long fuzzing campaigns with `cargo-fuzz` (nightly toolchain) are optional and described in [`fuzz/README.md`](fuzz/README.md).
+A GitHub Actions CI (`.github/workflows/ci.yml`, on `windows-latest`) checks formatting (`cargo fmt`), runs `cargo clippy` with `-D warnings` and runs `cargo test --workspace` on pushes to `main` and `dev`, on pull requests and on manual runs; it also checks that `aws-lc` is not in the dependency tree and runs `cargo-deny`. A separate release workflow builds the releases. Property tests (`proptest`) on the decoding of messages, file lists, clipboard formats and the group log are part of that test suite, so the decoders are exercised in CI on each of those runs. Long fuzzing campaigns with `cargo-fuzz` (nightly toolchain) are optional and described in [`fuzz/README.md`](fuzz/README.md).
 
 ## Manual tests
 

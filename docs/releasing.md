@@ -20,9 +20,14 @@ How updates work:
   and relaunches the application). Nothing is installed without that click;
 - what an installed version downloads is bounded: `latest.json` up to 64 KiB and the
   installer up to 200 MiB (beyond that the request stops and nothing is installed). Both
-  follow at most 10 redirects and refuse one from `https` to `http`. A connection must open
-  within 30 s and a server silent for 60 s is given up; `latest.json` has 30 s in all and
-  the installer, which goes through a temporary file, 30 minutes;
+  follow at most 10 redirects and refuse one from `https` to `http`. For `latest.json`, a
+  connection must open within 15 s, a server silent for 20 s is given up, and the request
+  has 30 s in all. The installer, which goes through a temporary file, has 30 s to connect,
+  60 s of silence and 30 minutes in all;
+- accepted risk: after the signature check, the updater plugin writes the installer to the
+  user's temporary folder and starts it from there. A program already running as the same
+  user could replace it in between. The installer runs without elevation, and such a program
+  could already change the installed application;
 - the signature must also cover the announced version (`requireSignedVersion`): a
   modified `latest.json` cannot make the application reinstall an older signed version;
 - unchecking **Installer les mises à jour automatiquement** ("Install updates
@@ -36,7 +41,7 @@ Two workflows are provided in `.github/workflows/`:
 - **`ci.yml`**: on every push to `main` or `dev` and on every pull request, on
   Windows, it checks formatting, runs clippy (`-D warnings`) and `cargo test --workspace`,
   with NSIS required for the firewall hook test, then checks that aws-lc
-  is not in the dependency tree.
+  is not in the dependency tree; separate jobs run `cargo-deny` (`deny.toml`).
 - **`release.yml`**: when a `v<version>` tag is pushed (the version in
   `crates/hyphen-app/Cargo.toml`, otherwise the workflow stops), it builds the installer with
   the address `https://github.com/<repo>/releases/latest/download/latest.json`, signs it for
@@ -96,8 +101,12 @@ In two situations a release is signed and published with **no approval**:
 - the environment holds the signing secrets but has **no required reviewer**.
 
 So set the required reviewer (step 2) **before** adding the secrets to the environment
-(step 4).
+(step 4). The first tag that uses these three jobs is `v0.2.0`: do all these steps before
+pushing it.
 
+0. Check that the repository is public (or set `RELEASE_REPO` and `RELEASE_TOKEN`, see the
+   table below) and that the repository variable `UPDATER_PUBKEY` is set: without it the
+   build stops.
 1. *Settings › Environments › New environment*: name `release`.
 2. *Required reviewers*: add your account (do not enable "Prevent self-review" if you release
    alone), then **save the protection rules** and check that the reviewer is listed.

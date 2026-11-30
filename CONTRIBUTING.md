@@ -64,8 +64,9 @@ which ones you ran.
   (see [`docs/releasing.md`](docs/releasing.md)).
 - Anything decoded from the network or from disk must be bounded and must not panic. Add a
   property test (`proptest`) for new decoders.
-- Keep the wire protocol backward compatible, or bump the protocol version and handle older peers
-  (see how protocol 1.1 and 1.2 peers are served in the README).
+- Keep the wire protocol backward compatible within a major version (peers announce a major and a
+  minor version), or bump the major version and tell users what to do (as 0.2.0 did: see
+  "Upgrading from 0.1.x" in the README).
 - New dependencies: prefer well-maintained crates; `aws-lc` must stay out of the dependency tree
   (CI checks it).
 
