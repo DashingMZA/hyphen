@@ -45,15 +45,27 @@
 //! as anything a peer or the user observed. Task 11 moves the merge of member
 //! logs off this task and hands its result to `commit`.
 //!
-//! When a save fails (disk full, ACL): a local operation returns
-//! `NodeError::is_group_not_saved` and nothing changes; a merged or presented
-//! state is kept as `unsaved` (never adopted), later merges go into it, and the
-//! node enters `StorageFailed`: nothing is shared with anybody (see below), the
+//! When a save fails (disk full, ACL): an approval, a host pairing, a join or the
+//! group's creation returns `NodeError::is_group_not_saved` and nothing changes
+//! (sharing goes on). A merged or presented state, a local revocation and
+//! «Exiger un appairage direct» turned on or off (`commit_local`: changes that
+//! must not be lost) are kept as `unsaved` (never adopted; a revocation or
+//! option change returns `GroupStopped::StorageFailed`), later changes go into
+//! it, and the node enters `StorageFailed`: nothing is shared with anybody (see
+//! below), the
 //! connections and log exchanges continue, the save is retried every `SAVE_RETRY`
 //! and before each local operation, `NodeEvent::StorageFailed` once per episode.
-//! The first save that succeeds adopts the state (events then fire). `leave`,
-//! `reset_identity` and a join drop an unsaved state; a retry adopts it only in
-//! the group (`group_gen`) it was built in.
+//! The first save that succeeds adopts the state (events then fire). The
+//! episode is exactly `unsaved.is_some()`. `leave` (and `reset_identity`) drops
+//! an unsaved state only once `group.pb` is deleted (a failed delete keeps the
+//! group, the state and the episode), a join replaces it; a retry adopts it only
+//! in the group (`group_gen`) it was built in.
+//!
+//! «Exiger un appairage direct» from `config.toml` (settings, a repaired file,
+//! the start) that cannot apply for another reason (`LogFull`) leaves the option
+//! as stored: the setting in use goes back to it (and the file too, for a
+//! settings change, which saves `config.toml` first), the error is returned, and
+//! at start `NodeEvent::StrictNotApplied` is emitted.
 //!
 //! ## Who gets what (blocked peers, local trust, saturation)
 //!
@@ -296,6 +308,12 @@ pub enum NodeEvent {
     AdmissionLost {
         introducer: DeviceId,
     },
+    /// «Exiger un appairage direct» is on in `config.toml` but could not be applied
+    /// to the group at start (`cause`: `LogFull` for a full log): the option stays
+    /// off on this machine (the stored trust is unchanged).
+    StrictNotApplied {
+        cause: MembershipError,
+    },
     /// A paste of received files or of a large image failed (`differe`, once per
     /// attempt).
     TransferFailed(FetchFailure),
@@ -379,6 +397,26 @@ impl fmt::Display for GroupNotSaved {
 }
 
 impl std::error::Error for GroupNotSaved {}
+
+/// «Exiger un appairage direct» could not be turned on (`cause`, e.g. `LogFull`):
+/// the option stays off (the stored trust and `config.toml` keep the previous
+/// value).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StrictNotApplied {
+    pub cause: MembershipError,
+}
+
+impl fmt::Display for StrictNotApplied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "direct pairing requirement not applied: {:?}",
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for StrictNotApplied {}
 
 /// Pairing refused while the group shares nothing: more than `OVERFULL_MEMBERS`
 /// active members, or `group.pb` cannot be saved. (A saturated log refuses with
@@ -640,9 +678,15 @@ impl NodeError {
         self.io_is::<GroupNotSaved>()
     }
 
-    /// Pairing refused while the group shares nothing.
+    /// Pairing refused while the group shares nothing; also a local change kept
+    /// unsaved (`StorageFailed`: applied at the first successful save).
     pub fn group_stopped(&self) -> Option<GroupStopped> {
         self.io_ref::<GroupStopped>().copied()
+    }
+
+    /// «Exiger un appairage direct» could not be turned on: its cause.
+    pub fn strict_not_applied(&self) -> Option<MembershipError> {
+        self.io_ref::<StrictNotApplied>().map(|s| s.cause)
     }
 }
 
@@ -901,7 +945,8 @@ impl Node {
             config,
             paused,
             unsaved: None,
-            storage_failed: false,
+            storage_notified: false,
+            config_frozen: false,
             retry_scheduled: false,
             saturation_reported: false,
             overfull_reported: false,
@@ -1767,8 +1812,13 @@ struct State {
     /// A membership state computed but not saved (`StorageFailed`): never adopted
     /// until a save succeeds; later merges go into it, never into `membership`.
     unsaved: Option<Unsaved>,
-    /// A `StorageFailed` episode is under way (its event was emitted).
-    storage_failed: bool,
+    /// `NodeEvent::StorageFailed` was emitted for the current episode. The episode
+    /// itself is `unsaved.is_some()` (the only source of "storage failed", so the
+    /// status and the sharing stop can never disagree).
+    storage_notified: bool,
+    /// While set, members switched off by «Exiger un appairage direct» turning on
+    /// are not written to `config.toml` (a reload never rewrites the user's file).
+    config_frozen: bool,
     /// A `RetrySave` is scheduled.
     retry_scheduled: bool,
     /// `GroupSaturated` was emitted in this run.
@@ -2422,15 +2472,40 @@ impl State {
             return Err(MembershipError::AlreadyInGroup.into());
         }
         let restart_required = self.restart_required(&new);
-        // «Exiger un appairage direct» goes to the stored trust first (saved before
-        // it takes effect; turning it on pins, and `LogFull` refuses it: the option
-        // then stays off and nothing is saved).
-        self.apply_strict(new.require_direct_pairing, true)?;
-        // Members switched off by turning it on.
-        new.disabled_peers = self.config.disabled_peers.clone();
+        let strict = new.require_direct_pairing;
+        let previous = self.config.require_direct_pairing;
+        // config.toml first: a crash before the trust is saved leaves the user's
+        // latest intent in the file, which the next start applies.
         self.commit_config(new)?;
+        // Then «Exiger un appairage direct» goes to the stored trust (saved before it
+        // takes effect; turning it on pins).
+        match self.apply_strict(strict, true) {
+            Ok(()) => {}
+            // Kept unsaved, applied at the first successful save: the file keeps
+            // the intent.
+            Err(e) if e.group_stopped().is_some() => return Err(e),
+            // Not applicable (`LogFull`): the option stays as it was, in memory and
+            // in the file.
+            Err(e) => {
+                self.restore_strict_setting(previous, true);
+                return Err(e);
+            }
+        }
         tracing::info!(restart_required, "settings applied");
         Ok(Applied { restart_required })
+    }
+
+    /// `require_direct_pairing` back to `value` (the stored trust could not
+    /// follow); written to `config.toml` when `save`.
+    fn restore_strict_setting(&mut self, value: bool, save: bool) {
+        let mut back = self.config.clone();
+        back.require_direct_pairing = value;
+        if save {
+            if let Err(e) = back.save(&self.data_dir) {
+                tracing::warn!(kind = ?e.kind(), "cannot write the direct pairing setting back");
+            }
+        }
+        self.use_config(back);
     }
 
     /// Whether `new` takes a restart: its device name or port differs from the ones
@@ -2506,20 +2581,34 @@ impl State {
     /// nothing. Then sharing is switched off for the active members not approved
     /// (saved in `config.toml` when `save_config`).
     fn apply_strict(&mut self, on: bool, save_config: bool) -> Result<(), NodeError> {
-        if self.membership.group_id().is_none() || self.membership.trust().strict == on {
+        // The value in force: the unsaved state's when one is pending.
+        let current = match self.unsaved.as_ref() {
+            Some(u) if u.group_gen == self.group_gen => u.candidate.trust().strict,
+            _ => self.membership.trust().strict,
+        };
+        if self.membership.group_id().is_none() || current == on {
             return Ok(());
         }
-        self.flush_unsaved()?;
-        let mut m = self.membership.clone();
-        m.set_strict(on, &self.identity, now_ms())?;
-        self.save_group(&m).map_err(|e| not_saved(&e))?;
-        tracing::info!(on, "direct pairing requirement applied to the group");
-        self.adopt(m, Relay::All, true);
-        if on {
-            let unapproved = self.unapproved_members();
-            self.disable_peers_with(&unapproved, save_config);
+        let frozen = std::mem::replace(&mut self.config_frozen, !save_config);
+        let result = self.commit_local(
+            |m, identity| m.set_strict(on, identity, now_ms()).map(|_| ()),
+            Relay::All,
+        );
+        self.config_frozen = frozen;
+        match result {
+            Ok(()) => {
+                tracing::info!(on, "direct pairing requirement applied to the group");
+                Ok(())
+            }
+            // Pending (StorageFailed): applied at the first successful save.
+            Err(e) if e.group_stopped().is_some() => Err(e),
+            // Not applicable (`LogFull`...): the stored value stays.
+            Err(NodeError::Membership(cause)) => {
+                tracing::warn!(?cause, on, "direct pairing requirement not applied");
+                Err(NodeError::Io(io::Error::other(StrictNotApplied { cause })))
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     /// Active members other than this machine that are not approved.
@@ -2608,9 +2697,19 @@ impl State {
         self.use_config(new);
         // The stored trust changes only through `set_strict` (amendment 3): turning
         // it on pins first, saved before adopted; the approvals are not in
-        // config.toml at all. The file itself is not written here.
-        if let Err(e) = self.apply_strict(strict, false) {
-            tracing::warn!(error = %e, "direct pairing setting of config.toml not applied");
+        // config.toml at all. The file itself is not written here. A save failure
+        // keeps the change unsaved (StorageFailed, applied when saved); a change
+        // that cannot apply (`LogFull`) leaves the option as stored. Either way the
+        // resume is refused with that error (sharing stays paused; the settings
+        // read are in use, so resuming again then succeeds).
+        match self.apply_strict(strict, false) {
+            Ok(()) => {}
+            Err(e) if e.group_stopped().is_some() => return Err(e),
+            Err(e) => {
+                let stored = self.membership.trust().strict;
+                self.restore_strict_setting(stored, false);
+                return Err(e);
+            }
         }
         Ok(Applied { restart_required })
     }
@@ -3370,7 +3469,7 @@ impl State {
         GroupStatus {
             saturated: m.is_saturated(),
             overfull: m.is_overfull(),
-            storage_failed: self.storage_failed,
+            storage_failed: self.unsaved.is_some(),
             file_corrupt: self.group_file_corrupt,
             removed_elsewhere_by,
             pending,
@@ -3497,7 +3596,7 @@ impl State {
             if self.config.require_direct_pairing {
                 m.set_strict(true, &self.identity, now_ms())?;
             }
-            self.save_group(&m)?;
+            self.save_group(&m).map_err(|e| not_saved(&e))?;
             self.membership = m;
             tracing::info!("group created");
             self.group_created();
@@ -3676,18 +3775,44 @@ impl State {
         }
     }
 
-    /// Signs a revocation of `id` on a copy, saves it, then adopts it (the event,
-    /// the revoked peer's connections closed, the log relayed). Allowed while
-    /// overfull (that is how the group recovers).
+    /// Signs a revocation of `id` (allowed while overfull: that is how the group
+    /// recovers). A change that must not be lost: see [`State::commit_local`].
     fn revoke(&mut self, id: DeviceId) -> Result<(), NodeError> {
-        self.flush_unsaved()?;
-        let mut m = self.membership.clone();
-        m.revoke(&self.identity, id, now_ms())
-            .map_err(|e| self.membership_error(e))?;
-        self.save_group(&m).map_err(|e| not_saved(&e))?;
+        self.commit_local(|m, identity| m.revoke(identity, id, now_ms()), Relay::All)?;
         tracing::info!(peer = %id.short(), "member revoked");
-        self.adopt(m, Relay::All, true);
         Ok(())
+    }
+
+    /// A local change that must not be lost (a revocation, «Exiger un appairage
+    /// direct» on or off), applied to the unsaved state of this group if there is
+    /// one (it already holds everything adopted), else to a copy of the adopted
+    /// state; saved, then adopted. If the save fails, the changed state becomes the
+    /// unsaved state (`StorageFailed`: nothing is shared with anybody, retried,
+    /// adopted at the first successful save) and the error says so
+    /// (`GroupStopped::StorageFailed`). A refused change (membership error) leaves
+    /// everything as it was.
+    fn commit_local(
+        &mut self,
+        change: impl FnOnce(&mut Membership, &Identity) -> Result<(), MembershipError>,
+        relay: Relay,
+    ) -> Result<(), NodeError> {
+        let mut m = match self.unsaved.as_ref() {
+            Some(u) if u.group_gen == self.group_gen => u.candidate.clone(),
+            _ => self.membership.clone(),
+        };
+        change(&mut m, &self.identity).map_err(|e| self.membership_error(e))?;
+        match self.save_group(&m) {
+            Ok(()) => {
+                self.unsaved = None;
+                self.end_storage_failure();
+                self.adopt(m, relay, true);
+                Ok(())
+            }
+            Err(e) => {
+                self.storage_failure(m, &e);
+                Err(group_stopped(GroupStopped::StorageFailed))
+            }
+        }
     }
 
     fn leave(&mut self) -> Result<(), NodeError> {
@@ -3695,14 +3820,23 @@ impl State {
         // running can no longer add its joiner (also by `reset_identity`, which
         // leaves first), even if deleting the log fails below.
         self.group_gen += 1;
+        if let Err(e) = Membership::delete(&self.data_dir) {
+            // Still in this group: its unsaved state (and the episode) stays valid
+            // for it, and is saved and adopted by the next retry.
+            let gen = self.group_gen;
+            if let Some(u) = self.unsaved.as_mut() {
+                u.group_gen = gen;
+            }
+            tracing::warn!(kind = ?e.kind(), "cannot delete group.pb: still in the group");
+            return Err(e.into());
+        }
         // An unsaved state belongs to the group left: never saved or adopted.
         self.unsaved = None;
-        Membership::delete(&self.data_dir)?;
         self.close_all(0);
         // `group.pb` held the trust: the approvals go with the group.
         self.membership = Membership::empty();
         self.window = None;
-        self.storage_failed = false;
+        self.storage_notified = false;
         self.saturation_reported = false;
         self.overfull_reported = false;
         self.reported_pending.clear();
@@ -3818,8 +3952,8 @@ impl State {
             candidate,
             group_gen: self.group_gen,
         });
-        if !self.storage_failed {
-            self.storage_failed = true;
+        if !self.storage_notified {
+            self.storage_notified = true;
             self.emit(NodeEvent::StorageFailed);
         }
         self.refresh_blocked(false);
@@ -3836,10 +3970,10 @@ impl State {
     /// The `StorageFailed` episode is over (a save succeeded, or the unsaved state
     /// was dropped by a leave).
     fn end_storage_failure(&mut self) {
-        if self.storage_failed {
+        if self.storage_notified {
             tracing::info!("group saved again");
         }
-        self.storage_failed = false;
+        self.storage_notified = false;
     }
 
     /// Retries saving the unsaved state; adopted only in the group it was built in.
@@ -3976,6 +4110,7 @@ impl State {
             .map(|m| (m.id, m))
             .collect();
         let was_saturated = self.membership.is_saturated();
+        let was_strict = self.membership.trust().strict;
         self.membership = new;
         if self.membership.is_saturated() {
             if !was_saturated {
@@ -3995,15 +4130,22 @@ impl State {
             .filter(|id| **id != me && !self.membership.is_active(id))
             .copied()
             .collect();
-        // «Exiger un appairage direct»: members not approved get nothing.
+        // «Exiger un appairage direct»: members not approved get nothing (those who
+        // joined now; every active one when the option was just turned on, also by
+        // a retry adopting a pending change).
         if self.membership.trust().strict {
             let approved = &self.membership.trust().approved;
-            let unapproved: Vec<DeviceId> = joined
-                .iter()
-                .map(|m| m.id)
-                .filter(|id| !approved.contains(id))
-                .collect();
-            self.disable_peers(&unapproved);
+            let unapproved: Vec<DeviceId> = if was_strict {
+                joined
+                    .iter()
+                    .map(|m| m.id)
+                    .filter(|id| !approved.contains(id))
+                    .collect()
+            } else {
+                self.unapproved_members()
+            };
+            let save = !self.config_frozen;
+            self.disable_peers_with(&unapproved, save);
         }
         if announce {
             for info in &joined {
@@ -4218,8 +4360,21 @@ impl State {
         }
         if self.membership.group_id().is_some() && !self.config.invalid_on_disk {
             let strict = self.config.require_direct_pairing;
-            if let Err(e) = self.apply_strict(strict, true) {
-                tracing::warn!(error = %e, "direct pairing setting not applied to the group");
+            match self.apply_strict(strict, true) {
+                // A save failure already put the node in StorageFailed (reported).
+                Ok(()) => {}
+                Err(e) if e.group_stopped().is_some() => {}
+                Err(e) => {
+                    // The option stays as stored (config.toml keeps the user's
+                    // setting: the next start tries again); the user is told.
+                    let stored = self.membership.trust().strict;
+                    self.restore_strict_setting(stored, false);
+                    if let Some(cause) = e.strict_not_applied() {
+                        self.emit(NodeEvent::StrictNotApplied { cause });
+                    } else {
+                        tracing::warn!(error = %e, "direct pairing setting not applied");
+                    }
+                }
             }
         }
         self.report_pending();

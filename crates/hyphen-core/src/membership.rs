@@ -365,7 +365,7 @@ pub struct MemberInfo {
     pub introducer_revoked: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MembershipError {
     NoGroup,
     AlreadyInGroup,

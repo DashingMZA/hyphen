@@ -102,6 +102,17 @@ pub const GROUP_OVERFULL: &str = "Le groupe compte plus de 16 machines (ajouts s
 pub const STORAGE_FAILED: &str = "Hyphen ne peut pas enregistrer l'état du groupe sur ce disque \
      (disque plein ou accès refusé). Par sécurité, plus rien n'est partagé tant que \
      l'enregistrement échoue ; Hyphen réessaie automatiquement.";
+/// A local change (an approval, a pairing, the creation of the group…) that could
+/// not be saved: it was not made.
+pub const GROUP_NOT_SAVED: &str = "Hyphen n'a pas pu enregistrer ce changement (disque plein \
+     ou accès refusé) : rien n'a changé. Réessayez.";
+
+/// « Exiger un appairage direct » could not be turned on; `cause`: the text of why
+/// (the full-log text for a full log).
+pub fn strict_not_applied_text(cause: &str) -> String {
+    format!("« Exiger un appairage direct » n'a pas pu être activé. {cause}")
+}
+
 /// `group.pb` was damaged and set aside at start.
 pub const GROUP_FILE_CORRUPT: &str = "Le fichier du groupe de cette machine est endommagé : \
      Hyphen l'a mis de côté et ne l'utilise plus. Pour retrouver le groupe, ajoutez à nouveau \
@@ -350,7 +361,11 @@ pub fn describe_error(error: &NodeError) -> String {
             .removed_elsewhere_by()
             .map(|r| removed_elsewhere_text(&r.by.iter().map(shown_name).collect::<Vec<_>>()))
             .unwrap_or_default(),
-        e if e.is_group_not_saved() => STORAGE_FAILED.to_string(),
+        e if e.is_group_not_saved() => GROUP_NOT_SAVED.to_string(),
+        e if e.strict_not_applied().is_some() => e
+            .strict_not_applied()
+            .map(|cause| strict_not_applied_text(&describe_error(&NodeError::Membership(cause))))
+            .unwrap_or_default(),
         e if e.group_stopped() == Some(GroupStopped::StorageFailed) => STORAGE_FAILED.to_string(),
         e if e.group_stopped() == Some(GroupStopped::Overfull) => GROUP_OVERFULL.to_string(),
         e if e.is_rename_pending() => RENAME_PENDING.to_string(),
@@ -507,6 +522,9 @@ pub fn toast_for(
         NodeEvent::StorageFailed => STORAGE_FAILED.to_string(),
         NodeEvent::GroupFileCorrupt => GROUP_FILE_CORRUPT.to_string(),
         NodeEvent::AdmissionLost { introducer } => admission_lost_text(&named(introducer)),
+        NodeEvent::StrictNotApplied { cause } => {
+            strict_not_applied_text(&describe_error(&NodeError::Membership(*cause)))
+        }
         NodeEvent::PeerConnected(_)
         | NodeEvent::PeerDisconnected(_)
         | NodeEvent::Skipped(SkipReason::RateLimited(_))
@@ -950,11 +968,37 @@ mod tests {
                        plein ou accès refusé). Par sécurité, plus rien n'est partagé tant que \
                        l'enregistrement échoue ; Hyphen réessaie automatiquement.";
         assert_eq!(body(NodeEvent::StorageFailed), some(storage));
+        // A local change kept unsaved (a removal, the direct pairing option).
+        assert_eq!(
+            describe_error(&NodeError::Io(io::Error::other(
+                GroupStopped::StorageFailed
+            ))),
+            storage
+        );
+        // A local change that was not made.
         assert_eq!(
             describe_error(&NodeError::Io(io::Error::other(
                 hyphen_core::node::GroupNotSaved
             ))),
-            storage
+            "Hyphen n'a pas pu enregistrer ce changement (disque plein ou accès refusé) : rien \
+             n'a changé. Réessayez."
+        );
+        let not_applied = "« Exiger un appairage direct » n'a pas pu être activé. Le journal du \
+                           groupe est plein : plus aucun ajout ni retrait n'est possible. Créez \
+                           un nouveau groupe sur une machine et ajoutez-y les autres.";
+        assert_eq!(
+            body(NodeEvent::StrictNotApplied {
+                cause: MembershipError::LogFull
+            }),
+            some(not_applied)
+        );
+        assert_eq!(
+            describe_error(&NodeError::Io(io::Error::other(
+                hyphen_core::node::StrictNotApplied {
+                    cause: MembershipError::LogFull
+                }
+            ))),
+            not_applied
         );
         assert_eq!(
             body(NodeEvent::GroupFileCorrupt),

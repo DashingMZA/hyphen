@@ -78,6 +78,7 @@ fn is_security(event: &NodeEvent) -> bool {
             | NodeEvent::StorageFailed
             | NodeEvent::GroupFileCorrupt
             | NodeEvent::AdmissionLost { .. }
+            | NodeEvent::StrictNotApplied { .. }
     )
 }
 
@@ -101,6 +102,7 @@ fn kind(event: &NodeEvent) -> &'static str {
         NodeEvent::StorageFailed => "storage_failed",
         NodeEvent::GroupFileCorrupt => "group_file_corrupt",
         NodeEvent::AdmissionLost { .. } => "admission_lost",
+        NodeEvent::StrictNotApplied { .. } => "strict_not_applied",
     }
 }
 

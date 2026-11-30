@@ -56,6 +56,13 @@ pub const GROUP_FILE_CORRUPT: &str = "Le fichier du groupe de cette machine est 
      cette machine depuis une autre machine du groupe (Ajouter une machine), ou créez un \
      nouveau groupe.";
 
+pub const GROUP_NOT_SAVED: &str = "Hyphen n'a pas pu enregistrer ce changement (disque plein \
+     ou accès refusé) : rien n'a changé. Réessayez.";
+
+pub fn strict_not_applied_text(cause: &str) -> String {
+    format!("« Exiger un appairage direct » n'a pas pu être activé. {cause}")
+}
+
 pub fn admission_lost_text(introducteur: &str) -> String {
     format!(
         "Cette machine ne fait plus partie du groupe : « {introducteur} », la machine qui \
@@ -291,6 +298,9 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
         NodeEvent::StorageFailed => STORAGE_FAILED.to_string(),
         NodeEvent::GroupFileCorrupt => GROUP_FILE_CORRUPT.to_string(),
         NodeEvent::AdmissionLost { introducer } => admission_lost_text(&name(introducer)),
+        NodeEvent::StrictNotApplied { cause } => {
+            strict_not_applied_text(&describe_error(&NodeError::Membership(*cause)))
+        }
     }
 }
 
@@ -398,7 +408,11 @@ pub fn describe_error(error: &NodeError) -> String {
             .removed_elsewhere_by()
             .map(|r| removed_elsewhere_text(&r.by.iter().map(shown).collect::<Vec<_>>()))
             .unwrap_or_default(),
-        e if e.is_group_not_saved() => STORAGE_FAILED.to_string(),
+        e if e.is_group_not_saved() => GROUP_NOT_SAVED.to_string(),
+        e if e.strict_not_applied().is_some() => e
+            .strict_not_applied()
+            .map(|cause| strict_not_applied_text(&describe_error(&NodeError::Membership(cause))))
+            .unwrap_or_default(),
         e if e.group_stopped() == Some(GroupStopped::StorageFailed) => STORAGE_FAILED.to_string(),
         e if e.group_stopped() == Some(GroupStopped::Overfull) => GROUP_OVERFULL.to_string(),
         // Already a complete French message.
@@ -663,6 +677,24 @@ mod tests {
         assert_eq!(
             describe_event(&NodeEvent::StorageFailed, name),
             STORAGE_FAILED
+        );
+        assert_eq!(
+            describe_error(&NodeError::Io(std::io::Error::other(
+                hyphen_core::node::GroupNotSaved
+            ))),
+            "Hyphen n'a pas pu enregistrer ce changement (disque plein ou accès refusé) : rien \
+             n'a changé. Réessayez."
+        );
+        assert_eq!(
+            describe_event(
+                &NodeEvent::StrictNotApplied {
+                    cause: hyphen_core::membership::MembershipError::LogFull
+                },
+                name
+            ),
+            "« Exiger un appairage direct » n'a pas pu être activé. Le journal du groupe est \
+             plein : plus aucun ajout ni retrait n'est possible. Créez un nouveau groupe sur une \
+             machine et ajoutez-y les autres."
         );
     }
 

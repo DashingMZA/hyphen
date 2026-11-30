@@ -5370,3 +5370,294 @@ async fn admission_lost_is_handled_like_a_revocation() {
     let saved = load_log(dx.path(), x_id);
     assert!(!saved.is_active(&x_id) && !saved.revoked().contains(&x_id));
 }
+
+// --- Review fixes of Task 10 (I1–I3, M1) ---
+
+use hyphen_core::node::GroupStopped;
+
+/// I1: a local revocation that cannot be saved is kept unsaved: nothing is shared
+/// with anybody (the machine being removed included) until a retry saves it.
+#[tokio::test]
+async fn a_failed_local_revocation_stops_sharing_until_saved() {
+    let mut f = saved_fixture().await;
+    let v_id = f.v_id;
+    let mut events = f.x.events();
+    f.x.fail_next_saves(1).await;
+    let err = f.x.revoke(v_id).await.unwrap_err();
+    assert_eq!(
+        err.group_stopped(),
+        Some(GroupStopped::StorageFailed),
+        "{err:?}"
+    );
+    expect_event(&mut events, secs(3), |e| *e == NodeEvent::StorageFailed).await;
+    assert!(f.x.group_status().await.storage_failed);
+    assert!(!drained(&mut events).iter().any(is_removal));
+    f.raw_h.drain();
+    f.raw_v.drain();
+    f.cx.copy_text("pending");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(f.raw_h.offered_texts().is_empty());
+    assert!(
+        f.raw_v.offered_texts().is_empty(),
+        "the machine being removed got the copy"
+    );
+    assert!(f.raw_v.conn.close_reason().is_none());
+    f.x.retry_save_now().await;
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(v_id)
+    })
+    .await;
+    let err = tokio::time::timeout(secs(3), f.raw_v.conn.closed())
+        .await
+        .expect("V still connected");
+    assert_eq!(close_code(err), CLOSE_REVOKED);
+    assert!(!f.x.group_status().await.storage_failed);
+    f.cx.copy_text("resumed");
+    eventually(secs(3), || {
+        let got = f.raw_h.offered_texts().contains(&"resumed".to_string());
+        async move { got }
+    })
+    .await;
+}
+
+/// I1: an approval that cannot be saved changes nothing (`GroupNotSaved`), and
+/// sharing goes on as before.
+#[tokio::test]
+async fn a_failed_approval_changes_nothing_and_sharing_goes_on() {
+    let mut f = saved_fixture().await;
+    let v_id = f.v_id;
+    let mut events = f.x.events();
+    f.x.fail_next_saves(1).await;
+    let err = f.x.set_peer_sharing(v_id, true).await.unwrap_err();
+    assert!(err.is_group_not_saved(), "{err:?}");
+    assert!(!f.x.group_status().await.storage_failed);
+    assert!(!load_log(f.dx.path(), f.x.device_id())
+        .trust()
+        .approved
+        .contains(&v_id));
+    f.cx.copy_text("still shared");
+    eventually(secs(3), || {
+        let got = f
+            .raw_h
+            .offered_texts()
+            .contains(&"still shared".to_string());
+        async move { got }
+    })
+    .await;
+    eventually(secs(3), || {
+        let got = f
+            .raw_v
+            .offered_texts()
+            .contains(&"still shared".to_string());
+        async move { got }
+    })
+    .await;
+    assert!(!drained(&mut events).contains(&NodeEvent::StorageFailed));
+}
+
+/// I2: a leave whose deletion fails keeps the group, the unsaved state and the
+/// episode: nothing is shared, and a retry still saves and adopts that state.
+#[tokio::test]
+async fn a_failed_leave_keeps_the_unsaved_state() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut f = saved_fixture().await;
+    let v_id = f.v_id;
+    let mut events = f.x.events();
+    f.x.fail_next_saves(usize::MAX).await;
+    f.raw_h.send(&sync_env(f.r_log.clone())).await;
+    expect_event(&mut events, secs(3), |e| *e == NodeEvent::StorageFailed).await;
+    // group.pb held open without delete sharing: the leave cannot delete it.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .open(f.dx.path().join("group.pb"))
+        .unwrap();
+    assert!(f.x.leave_group().await.is_err());
+    assert!(f.x.group_status().await.storage_failed);
+    assert!(f.x.members().await.iter().any(|m| m.info.id == v_id));
+    f.raw_h.drain();
+    f.raw_v.drain();
+    f.cx.copy_text("after a failed leave");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(f.raw_h.offered_texts().is_empty());
+    assert!(
+        f.raw_v.offered_texts().is_empty(),
+        "the revoked machine got the copy"
+    );
+    drop(lock);
+    f.x.fail_next_saves(0).await;
+    f.x.retry_save_now().await;
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(v_id)
+    })
+    .await;
+    assert!(!f.x.group_status().await.storage_failed);
+}
+
+/// A one-machine group of `dir`'s identity whose log is at `MAX_ENTRIES`: turning
+/// « Exiger un appairage direct » on (a pin) is `LogFull`.
+fn full_solo_group(dir: &Path) -> DeviceId {
+    use hyphen_core::membership::MAX_ENTRIES;
+    let id = identity_of(dir, "b");
+    let mut log = Membership::create_group(&id, "b", 1);
+    let n = MAX_ENTRIES - log.entries().len();
+    log.merge(checkpoint_padding(
+        &id,
+        &log.group_id().unwrap(),
+        log.heads()[0],
+        n,
+    ));
+    assert_eq!(log.entries().len(), MAX_ENTRIES);
+    log.save(dir).unwrap();
+    id.device_id()
+}
+
+/// I3 (b), M1: strict mode that cannot be turned on (a full log) stays off and is
+/// reported: at start (event), by `apply_config` (error, `config.toml` written
+/// back) and when resuming on a repaired `config.toml` (error).
+#[tokio::test]
+async fn strict_mode_that_cannot_be_turned_on_stays_off_and_is_reported() {
+    let db = tempfile::tempdir().unwrap();
+    let b_id = full_solo_group(db.path());
+    let (b, _cb) = start_at("b", db.path(), localhost(), strict("b")).await;
+    let mut first = b.events_since_start();
+    expect_event(&mut first, secs(3), |e| {
+        *e == NodeEvent::StrictNotApplied {
+            cause: MembershipError::LogFull,
+        }
+    })
+    .await;
+    assert!(!b.config().await.require_direct_pairing);
+    assert!(!load_log(db.path(), b_id).trust().strict);
+    // Through the settings: refused, the file says off again.
+    let err = b
+        .apply_config(Config {
+            require_direct_pairing: true,
+            ..b.config().await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.strict_not_applied(), Some(MembershipError::LogFull));
+    assert!(!b.config().await.require_direct_pairing);
+    assert!(!Config::load(db.path()).require_direct_pairing);
+    assert!(!load_log(db.path(), b_id).trust().strict);
+    // Through a repaired config.toml at resume.
+    let addr = b.local_addr();
+    b.shutdown().await;
+    let path = db.path().join("config.toml");
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let (b, _cb) = start_at(
+        "b",
+        db.path(),
+        addr,
+        Config {
+            device_name: "b".into(),
+            ..Config::load(db.path())
+        },
+    )
+    .await;
+    std::fs::write(
+        &path,
+        "device_name = \"b\"\nrequire_direct_pairing = true\n",
+    )
+    .unwrap();
+    let err = b.set_paused(false).await.unwrap_err();
+    assert_eq!(err.strict_not_applied(), Some(MembershipError::LogFull));
+    assert!(!b.config().await.require_direct_pairing);
+    assert!(!load_log(db.path(), b_id).trust().strict);
+}
+
+/// I3 (a), M1: a strict change (on or off) that cannot be saved is kept unsaved:
+/// nothing is shared until a retry saves it, `config.toml` keeps the user's
+/// latest intent; the same at start and when resuming on a repaired file.
+#[tokio::test]
+async fn a_strict_change_that_cannot_be_saved_stops_sharing_until_saved() {
+    let mut f = saved_fixture().await;
+    let x_id = f.x.device_id();
+    let stored = |dir: &Path| load_log(dir, x_id).trust().strict;
+    // On.
+    f.x.fail_next_saves(1).await;
+    let err =
+        f.x.apply_config(Config {
+            require_direct_pairing: true,
+            ..f.x.config().await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.group_stopped(),
+        Some(GroupStopped::StorageFailed),
+        "{err:?}"
+    );
+    assert!(Config::load(f.dx.path()).require_direct_pairing);
+    assert!(!stored(f.dx.path()));
+    assert!(f.x.group_status().await.storage_failed);
+    f.raw_h.drain();
+    f.cx.copy_text("unsaved strict");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(f.raw_h.offered_texts().is_empty());
+    f.x.retry_save_now().await;
+    assert!(stored(f.dx.path()));
+    assert!(!f.x.group_status().await.storage_failed);
+    // V (not approved) is switched off once it applies.
+    assert!(f.x.config().await.sharing_disabled(&f.v_id));
+    // Off: the stricter stored value stays until saved.
+    f.x.fail_next_saves(1).await;
+    let err =
+        f.x.apply_config(Config {
+            require_direct_pairing: false,
+            ..f.x.config().await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.group_stopped(), Some(GroupStopped::StorageFailed));
+    assert!(!Config::load(f.dx.path()).require_direct_pairing);
+    assert!(stored(f.dx.path()));
+    assert!(f.x.group_status().await.storage_failed);
+    f.x.retry_save_now().await;
+    assert!(!stored(f.dx.path()));
+    // Resuming on a repaired config.toml.
+    f.x.shutdown().await;
+    let path = f.dx.path().join("config.toml");
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let (x, _cx) = start_at(
+        "x",
+        f.dx.path(),
+        localhost(),
+        Config {
+            device_name: "x".into(),
+            ..Config::load(f.dx.path())
+        },
+    )
+    .await;
+    std::fs::write(
+        &path,
+        "device_name = \"x\"\nrequire_direct_pairing = true\n",
+    )
+    .unwrap();
+    x.fail_next_saves(1).await;
+    let err = x.set_paused(false).await.unwrap_err();
+    assert_eq!(err.group_stopped(), Some(GroupStopped::StorageFailed));
+    assert!(x.group_status().await.storage_failed);
+    x.retry_save_now().await;
+    assert!(stored(f.dx.path()));
+    // At start: group.pb read-only, config.toml says off (the stored trust is strict).
+    x.shutdown().await;
+    std::fs::write(&path, "device_name = \"x\"\n").unwrap();
+    let group = f.dx.path().join("group.pb");
+    let set_readonly = |on: bool| {
+        let mut p = std::fs::metadata(&group).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&group, p).unwrap();
+    };
+    set_readonly(true);
+    let (x, _cx) = start_at("x", f.dx.path(), localhost(), config("x")).await;
+    let mut first = x.events_since_start();
+    expect_event(&mut first, secs(5), |e| *e == NodeEvent::StorageFailed).await;
+    assert!(x.group_status().await.storage_failed);
+    assert!(stored(f.dx.path()));
+    set_readonly(false);
+    x.retry_save_now().await;
+    assert!(!stored(f.dx.path()));
+    assert!(!x.group_status().await.storage_failed);
+}
