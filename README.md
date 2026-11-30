@@ -41,7 +41,7 @@ Hyphen 0.2.0 uses a new group format and cannot talk to 0.1.0 or 0.1.1: a 0.1.x 
 After the update, each machine leaves its old group: the old group file is kept aside in the data folder (`membership-0.1.pb.old`, never read again) and a notification and a banner say so. The list of machines with sharing switched off belonged to the old group and is cleared. To share the clipboard again:
 
 1. update Hyphen on every machine of the group (installed copies with automatic updates on are offered the update; it installs only when you click the update item in the icon menu, which version 0.1.x, in French only, labels **Installer la mise à jour 0.2.0** ("Install update 0.2.0"));
-2. on one of them, create a new group by adding a machine (**Add a machine**, or `add`);
+2. on one of them, create a new group by adding a machine (**Add a machine**, then **Show a code**; or `add`);
 3. on each of the others, join it (**Join a group**, or `join`).
 
 Machine identities are kept: there is no need to reset them. The set-aside file is deleted once the machine belongs to a new group.
@@ -136,7 +136,7 @@ Launch options: `hyphen [--data-dir <folder>] [--port <n>] [--no-mdns] [--verbos
 
 ## Revoked machine
 
-A machine can be revoked only in a group of three or more: in a group of two, the window offers no **Revoke** button (and `revoke` is refused); to stop sharing with the other machine, leave the group (**Machines > Advanced > Leave the group**, or `leave`).
+A machine can be revoked only in a group of three or more: in a group of two, the window offers no **Revoke** button (and `revoke` is refused); to stop sharing with the other machine, leave the group (**Machines > Leave the group**, or `leave`).
 
 A machine excluded with `revoke` can never come back into the group with the same identity: a new pairing is refused with a message that starts "This machine was revoked from this group and cannot come back with its current identity." To add it back anyway:
 

@@ -487,6 +487,70 @@ fn the_window_offers_no_revocation_the_core_would_refuse() {
         .contains(r#"<p id="machines-deux" class="aide" data-i18n="ui-two-machines" hidden></p>"#));
 }
 
+/// The text of the function or handler of `app.js` that starts at `from` and ends
+/// before `to`.
+fn between<'a>(js: &'a str, from: &str, to: &str) -> &'a str {
+    let tail = &js[js.find(from).unwrap_or_else(|| panic!("{from}"))..];
+    &tail[..tail.find(to).unwrap_or_else(|| panic!("{to}"))]
+}
+
+/// The group's buttons are on the page (no collapsed section), and « Quitter le
+/// groupe » only while there is a group to leave.
+#[test]
+fn leaving_is_offered_only_in_a_group() {
+    let html = read("ui/index.html");
+    assert!(!html.contains("<details"), "the buttons are folded away");
+    assert!(html.contains(
+        r#"<button id="quitter-groupe" type="button" class="danger" data-i18n="ui-leave-group" hidden></button>"#
+    ));
+    assert!(html.contains(
+        r#"<button id="nouvelle-identite" type="button" class="danger" data-i18n="ui-new-identity"></button>"#
+    ));
+    let js = read("ui/app.js");
+    let show = between(&js, "function showMembership(", "function renderMembers(");
+    assert!(show.contains(r#"$("quitter-groupe").hidden = !inGroup;"#));
+    assert!(show.contains(r#"inGroup ? t("ui-alone-in-group") : t("ui-not-in-group")"#));
+    let group = between(&js, "function renderGroup(", "const groupShown");
+    assert!(group.contains("inGroup = group.inGroup;"));
+    assert!(group.contains("showMembership();"));
+}
+
+/// Opening a pairing creates a group when there is none, and a machine with a
+/// group cannot join another: only the button asks for a code, never the page.
+#[test]
+fn opening_the_add_page_creates_no_group() {
+    let js = read("ui/app.js");
+    let shown = between(&js, "onShow.ajouter = ", "onHide.ajouter = ");
+    assert!(!shown.contains("startPairing") && !shown.contains("openPairing"));
+    assert_eq!(
+        js.matches("startPairing").count(),
+        2,
+        "defined, and one caller"
+    );
+    assert!(js.contains(r#"$("nouveau-code").addEventListener("click", startPairing);"#));
+    assert_eq!(js.matches("api.openPairing(").count(), 1);
+    let html = read("ui/index.html");
+    assert!(html
+        .contains(r#"<button id="nouveau-code" type="button" data-i18n="ui-show-code"></button>"#));
+    assert!(html.contains(r#"data-i18n="ui-add-intro""#));
+}
+
+/// A machine with a group is told so as soon as the join page is shown, not after
+/// a code was typed; and the page keeps no earlier result.
+#[test]
+fn the_join_page_says_at_once_that_the_group_must_be_left() {
+    let js = read("ui/app.js");
+    let show = between(&js, "function showMembership(", "function renderMembers(");
+    assert!(show.contains(r#"$("rejoindre-deja").hidden = !inGroup;"#));
+    assert!(show.contains(r#"$("rejoindre-form").hidden = inGroup;"#));
+    let shown = between(&js, "onShow.rejoindre = ", "onHide.rejoindre = ");
+    assert!(shown.contains(r#"banner("rejoindre-banniere", "");"#));
+    assert!(shown.contains("refreshGroup();"));
+    assert!(read("ui/index.html").contains(
+        r#"<p id="rejoindre-deja" class="aide" data-i18n="ui-join-in-group" hidden></p>"#
+    ));
+}
+
 /// A reload of the settings reads the texts first, so that what it then says is in
 /// the new language; a change of language drops the banners written before it.
 #[test]

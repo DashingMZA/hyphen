@@ -145,6 +145,10 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   `reset-identity`, type `yes` (it was `oui`).
 - In a group of two machines, the **Machines** page no longer offers **Revoke**, which was
   always refused; it says to use **Leave the group** instead.
+- The window creates a group only when you click **Show a code** on **Add a machine**; opening
+  the page no longer does. **Join a group** says at once when the group must be left first.
+  **Leave the group** is shown only while there is a group, and it and **New identity** are no
+  longer folded under **Advanced**.
 - While a copy waits to be prepared, text and other copies that need no preparation are shared at
   once and replace it. Received files transferred on receipt may then reach the clipboard up to 60
   seconds late.

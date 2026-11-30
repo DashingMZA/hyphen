@@ -4,7 +4,7 @@
 
 language-name = Français
 
--new-code = Sur l'autre machine, cliquez sur « Ajouter une machine » pour obtenir un nouveau code.
+-new-code = Sur l'autre machine, ouvrez « Ajouter une machine » et cliquez sur « Afficher un code » pour obtenir un nouveau code.
 -sharing-stays-paused = Le partage restera suspendu tant qu'il est en attente.
 
 ## Tray icon
@@ -96,7 +96,7 @@ paused-other-authors = Partage suspendu : un retrait demandé par « { $authors 
 
 approve-confirm = Approuver « { $name } ({ $short }) » ? Les changements que cette machine a signés dans le groupe, retraits compris, s'appliqueront ici. Cette approbation ne peut pas être annulée tant que vous restez dans ce groupe.
 strict-off-confirm = Désactiver « Exiger un appairage direct » ? Tous les changements en attente s'appliqueront ici immédiatement, retraits compris.
-self-revoked = Cette machine a été révoquée du groupe. Machines > Avancé > Nouvelle identité pour la rajouter.
+self-revoked = Cette machine a été révoquée du groupe. Machines > Nouvelle identité pour la rajouter.
 
 ## Changes waiting for approval
 
@@ -163,7 +163,7 @@ error-not-member = Cette machine n'est pas (ou plus) membre du groupe.
 error-self-revoke = Impossible de révoquer cette machine elle-même : utilisez « Quitter le groupe ».
 error-last-peer = Impossible de révoquer la dernière machine du groupe.
 error-pair-wrong-code = Appairage refusé : code incorrect.
-error-pair-expired = Aucun code valide n'est ouvert sur l'autre machine : cliquez sur « Ajouter une machine » sur celle-ci.
+error-pair-expired = Aucun code valide n'est ouvert sur l'autre machine : sur celle-ci, ouvrez « Ajouter une machine » et cliquez sur « Afficher un code ».
 error-pair-too-many-attempts = Appairage refusé : trop de tentatives. { -new-code }
 error-pair-protocol = Appairage échoué : réponse inattendue.
 error-pair-io = Appairage échoué : connexion impossible ou interrompue.
@@ -280,9 +280,9 @@ ui-column-name = Nom
 ui-column-state = État
 ui-column-sharing = Partage
 ui-column-actions = Actions
-ui-no-other-machine = Aucune autre machine dans le groupe. Utilisez « Ajouter une machine » ou « Rejoindre un groupe ».
-ui-two-machines = Dans un groupe de deux machines, aucune ne peut être révoquée. Pour ne plus partager avec l'autre, utilisez « Quitter le groupe » (sous « Avancé »).
-ui-advanced = Avancé
+ui-not-in-group = Cette machine n'est dans aucun groupe. Pour en créer un, utilisez « Ajouter une machine » ; pour en rejoindre un, « Rejoindre un groupe ».
+ui-alone-in-group = Cette machine est seule dans son groupe. Pour en ajouter une, utilisez « Ajouter une machine ». Pour rejoindre un autre groupe, quittez d'abord celui-ci.
+ui-two-machines = Dans un groupe de deux machines, aucune ne peut être révoquée. Pour ne plus partager avec l'autre, utilisez « Quitter le groupe ».
 ui-leave-group = Quitter le groupe
 ui-new-identity = Nouvelle identité
 ui-introducer-revoked = introduite par une machine révoquée : à vérifier
@@ -306,9 +306,11 @@ ui-code-label = Code d'appairage :
 ui-code-countdown = Code valable encore { $minutes } min { $seconds } s.
 ui-add-help = Sur l'autre machine : Rejoindre un groupe, puis saisissez ce code.
 ui-code-expired = Code expiré
-ui-new-code = Nouveau code
+ui-add-intro = Cette page sert sur la machine qui en invite une autre : « Afficher un code » la fait entrer dans le groupe de cette machine (le groupe est créé s'il n'existe pas encore). Sur la machine à ajouter, ouvrez plutôt « Rejoindre un groupe ».
+ui-show-code = Afficher un code
 ui-member-joined = { $name } a rejoint le groupe.
 
+ui-join-in-group = Cette machine est dans un groupe. Pour en rejoindre un autre, quittez d'abord celui-ci (page Machines, « Quitter le groupe »).
 ui-join-machine = Machine du groupe
 ui-nearby-searching = Recherche des machines proches…
 ui-nearby-none = Aucune machine proche détectée pour l'instant. Vous pouvez saisir son adresse.

@@ -119,21 +119,19 @@
     </thead>
     <tbody id="machines-liste"></tbody>
   </table>
-  <p id="machines-vide" class="aide" hidden data-i18n="ui-no-other-machine"></p>
+  <p id="machines-vide" class="aide" hidden></p>
   <p id="machines-deux" class="aide" data-i18n="ui-two-machines" hidden></p>
-  <details class="avance">
-    <summary data-i18n="ui-advanced"></summary>
-    <div class="actions">
-      <button id="quitter-groupe" type="button" class="danger" data-i18n="ui-leave-group"></button>
-      <button id="nouvelle-identite" type="button" class="danger" data-i18n="ui-new-identity"></button>
-    </div>
-  </details>
+  <div class="actions gestion">
+    <button id="quitter-groupe" type="button" class="danger" data-i18n="ui-leave-group" hidden></button>
+    <button id="nouvelle-identite" type="button" class="danger" data-i18n="ui-new-identity"></button>
+  </div>
 </section>
 
 <!-- Add a machine -->
 <section id="ajouter" aria-labelledby="titre-ajouter" hidden>
   <h1 id="titre-ajouter" tabindex="-1" data-i18n="ui-page-add"></h1>
   <p id="ajouter-banniere" class="banner" hidden></p>
+  <p class="aide" data-i18n="ui-add-intro"></p>
   <div id="ajouter-code-bloc" hidden>
     <p class="code"><span class="visuellement-cache" data-i18n="ui-code-label"></span> <span id="ajouter-code"></span></p>
     <p id="ajouter-decompte" class="decompte" aria-live="off"></p>
@@ -141,7 +139,7 @@
   </div>
   <p id="ajouter-expire" class="expire" hidden data-i18n="ui-code-expired"></p>
   <div class="actions">
-    <button id="nouveau-code" type="button" hidden data-i18n="ui-new-code"></button>
+    <button id="nouveau-code" type="button" data-i18n="ui-show-code"></button>
   </div>
 </section>
 
@@ -149,6 +147,7 @@
 <section id="rejoindre" aria-labelledby="titre-rejoindre" hidden>
   <h1 id="titre-rejoindre" tabindex="-1" data-i18n="ui-page-join"></h1>
   <p id="rejoindre-banniere" class="banner" hidden></p>
+  <p id="rejoindre-deja" class="aide" data-i18n="ui-join-in-group" hidden></p>
   <form id="rejoindre-form" novalidate>
     <fieldset class="champ">
       <legend data-i18n="ui-join-machine"></legend>

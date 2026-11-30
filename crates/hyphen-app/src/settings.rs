@@ -402,6 +402,9 @@ pub struct HiddenPendingView {
 #[derive(Serialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupView {
+    /// This machine has a group, even one it is alone in (set by `AppCore`): it
+    /// can be left, and no other group can be joined before that.
+    pub in_group: bool,
     /// In the order they are shown.
     pub banners: Vec<BannerView>,
     /// At most [`PENDING_SHOWN`], the most urgent first.
@@ -502,6 +505,8 @@ pub fn group_view(status: &GroupStatus, me: &DeviceId) -> GroupView {
     ordered.sort_by_key(|notice| urgency(notice));
     let (shown, hidden) = ordered.split_at(ordered.len().min(PENDING_SHOWN));
     GroupView {
+        // Not part of the status: `AppCore::group_view` sets it.
+        in_group: false,
         banners,
         pending: shown
             .iter()

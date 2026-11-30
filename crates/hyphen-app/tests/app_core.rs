@@ -433,6 +433,21 @@ async fn sharing_toggle_and_revoke() {
     }
 }
 
+/// The window knows whether this machine has a group, also one it is alone in:
+/// « Quitter le groupe » is offered then, and joining another group is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_group_view_says_whether_this_machine_has_a_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = start("pc-a", dir.path()).await;
+    assert!(!a.group_view().await.in_group);
+    // Alone in the group a pairing code creates.
+    a.open_pairing().await.unwrap();
+    assert!(a.group_view().await.in_group);
+    a.leave_group().await.unwrap();
+    assert!(!a.group_view().await.in_group);
+    a.shutdown().await;
+}
+
 /// What the window offers agrees with what the core accepts: no revocation in a
 /// group of two, one from three machines on.
 #[tokio::test(flavor = "multi_thread")]

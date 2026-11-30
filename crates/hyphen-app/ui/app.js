@@ -443,12 +443,27 @@
     return [row, detail];
   }
 
+  // What the pages show depends on whether this machine has a group (also one it
+  // is alone in) and on how many other machines the list holds.
+  let inGroup = false;
+  let otherMachines = 0;
+
+  function showMembership() {
+    $("quitter-groupe").hidden = !inGroup;
+    $("machines-vide").textContent = inGroup ? t("ui-alone-in-group") : t("ui-not-in-group");
+    $("machines-vide").hidden = otherMachines > 0;
+    // A machine with a group cannot join another: said before anything is typed.
+    $("rejoindre-deja").hidden = !inGroup;
+    $("rejoindre-form").hidden = inGroup;
+  }
+
   function renderMembers(members) {
     const others = members.filter((m) => !m.isSelf);
     keepingFocus($("machines-liste"), $("titre-machines"),
       () => $("machines-liste").replaceChildren(...members.flatMap(memberRows)));
     $("machines-table").hidden = others.length === 0;
-    $("machines-vide").hidden = others.length > 0;
+    otherMachines = others.length;
+    showMembership();
     // Other machines, none revocable: a group of two. Says what to do instead.
     $("machines-deux").hidden = others.length === 0 || others.some((m) => m.revocable);
   }
@@ -505,6 +520,8 @@
 
   /** The banners are not announced again: the notifications of Hyphen say it. */
   function renderGroup(group) {
+    inGroup = group.inGroup;
+    showMembership();
     $("bannieres-groupe").replaceChildren(...group.banners.map((b) =>
       el("p", { className: b.error ? "banner erreur" : "banner", text: b.text })));
     const hidden = group.hidden;
@@ -651,12 +668,17 @@
     $("ajouter-code-bloc").hidden = true;
   }
 
+  /** No code: the button that asks for one. */
+  function offerCode() {
+    $("nouveau-code").hidden = false;
+  }
+
   function tickPairing() {
     const left = Math.max(0, Math.ceil((pairingDeadline - Date.now()) / 1000));
     if (left === 0) {
       clearCode();
       $("ajouter-expire").hidden = false;
-      $("nouveau-code").hidden = false;
+      offerCode();
       return;
     }
     const min = Math.floor(left / 60);
@@ -697,7 +719,7 @@
     } catch (e) {
       if (stale()) return;
       banner("ajouter-banniere", errorText(e), "erreur");
-      $("nouveau-code").hidden = false;
+      offerCode();
     }
   }
 
@@ -712,7 +734,7 @@
         banner("ajouter-banniere", arrived.map((m) => t("ui-member-joined", { name: m.name })).join("\n"), "ok");
         // The code has been used: another machine needs a new one.
         clearCode();
-        $("nouveau-code").hidden = false;
+        offerCode();
       }
     } catch (e) {
       banner("ajouter-banniere", errorText(e), "erreur");
@@ -722,7 +744,11 @@
   onShow.ajouter = (again) => {
     // Shown again while a code is still counting down: keep that code.
     if (again && pairingTimer !== null) return;
-    startPairing();
+    // Nothing is asked of Hyphen yet: a pairing creates a group when there is
+    // none, and a machine with a group cannot join another.
+    banner("ajouter-banniere", "");
+    $("ajouter-expire").hidden = true;
+    offerCode();
   };
   onHide.ajouter = () => {
     pairingGeneration++;
@@ -822,7 +848,10 @@
     }
   }
 
-  onShow.rejoindre = () => {
+  onShow.rejoindre = (again) => {
+    // An earlier result must not pass for the state of now.
+    if (!again) banner("rejoindre-banniere", "");
+    refreshGroup();
     if (nearbyTimer === null) {
       refreshNearby();
       nearbyTimer = setInterval(refreshNearby, NEARBY_EVERY_MS);

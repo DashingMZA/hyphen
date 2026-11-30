@@ -14,7 +14,7 @@
 # The name of this language, in this language (shown in the language list).
 language-name = English
 
--new-code = On the other machine, click "Add a machine" to get a new code.
+-new-code = On the other machine, open "Add a machine" and click "Show a code" to get a new code.
 -sharing-stays-paused = Sharing stays paused while it is pending.
 
 ## Tray icon
@@ -112,7 +112,7 @@ paused-other-authors = Sharing paused: a removal requested by "{ $authors }", wa
 
 approve-confirm = Approve "{ $name } ({ $short })"? The changes this machine has signed in the group, removals included, will apply here. This approval cannot be undone while you stay in this group.
 strict-off-confirm = Turn off "Require direct pairing"? All pending changes will apply here immediately, removals included.
-self-revoked = This machine was revoked from the group. Machines > Advanced > New identity to add it again.
+self-revoked = This machine was revoked from the group. Machines > New identity to add it again.
 
 ## Changes waiting for approval
 
@@ -179,7 +179,7 @@ error-not-member = This machine is not (or no longer) a member of the group.
 error-self-revoke = This machine cannot revoke itself: use "Leave the group".
 error-last-peer = The last machine of the group cannot be revoked.
 error-pair-wrong-code = Pairing refused: wrong code.
-error-pair-expired = No valid code is open on the other machine: click "Add a machine" on it.
+error-pair-expired = No valid code is open on the other machine: on it, open "Add a machine" and click "Show a code".
 error-pair-too-many-attempts = Pairing refused: too many attempts. { -new-code }
 error-pair-protocol = Pairing failed: unexpected answer.
 error-pair-io = Pairing failed: the connection could not be made or was interrupted.
@@ -301,10 +301,10 @@ ui-column-name = Name
 ui-column-state = Status
 ui-column-sharing = Sharing
 ui-column-actions = Actions
-ui-no-other-machine = No other machine in the group. Use "Add a machine" or "Join a group".
+ui-not-in-group = This machine is in no group. To create one, use "Add a machine"; to join one, "Join a group".
+ui-alone-in-group = This machine is alone in its group. To add one, use "Add a machine". To join another group, leave this one first.
 # Shown instead of the "Revoke" button in a group of two machines.
-ui-two-machines = In a group of two machines, neither can be revoked. To stop sharing with the other one, use "Leave the group" under "Advanced".
-ui-advanced = Advanced
+ui-two-machines = In a group of two machines, neither can be revoked. To stop sharing with the other one, use "Leave the group".
 ui-leave-group = Leave the group
 ui-new-identity = New identity
 ui-introducer-revoked = introduced by a revoked machine: check it
@@ -330,9 +330,11 @@ ui-code-label = Pairing code:
 ui-code-countdown = Code valid for another { $minutes } min { $seconds } s.
 ui-add-help = On the other machine: Join a group, then type this code.
 ui-code-expired = Code expired
-ui-new-code = New code
+ui-add-intro = Use this page on the machine that invites another one: "Show a code" lets it into this machine's group (the group is created if there is none yet). On the machine to be added, open "Join a group" instead.
+ui-show-code = Show a code
 ui-member-joined = { $name } joined the group.
 
+ui-join-in-group = This machine is in a group. To join another one, leave this one first (Machines page, "Leave the group").
 ui-join-machine = Machine of the group
 ui-nearby-searching = Looking for nearby machines…
 ui-nearby-none = No nearby machine detected for now. You can enter its address.
