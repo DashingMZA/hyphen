@@ -864,7 +864,10 @@ async fn an_old_file_next_to_a_group_keeps_disabled_peers() {
     let (b, _cb) = start_at("b", db.path(), localhost(), Config::load(db.path())).await;
     assert_eq!(b.members().await.len(), 1, "the 0.2.0 group is kept");
     assert!(!b.old_group_closed().await);
-    assert!(!db.path().join("membership.pb").exists(), "not set aside");
+    assert!(
+        !db.path().join("membership.pb").exists(),
+        "the 0.1.x file was left in place instead of being set aside"
+    );
     assert_eq!(b.config().await.disabled_peers, off);
     assert_eq!(Config::load(db.path()).disabled_peers, off);
 }
