@@ -5792,8 +5792,9 @@ mod tests {
                 1 => Just(Step::SaveLoad),
                 2 => (any::<usize>(), 0..KEYS, any::<bool>())
                     .prop_map(|(signer, subject, retire)| Step::Remote { signer, subject, retire }),
-                2 => (0..4u8, 0..HONEST).prop_map(|(kind, subject)| Step::Mine { kind, subject }),
-                1 => (any::<usize>(), prop::option::of(0..KEYS))
+                4 => (prop_oneof![Just(0u8), 0..4u8], 0..HONEST)
+                    .prop_map(|(kind, subject)| Step::Mine { kind, subject }),
+                3 => (any::<usize>(), prop::option::weighted(0.25, 0..KEYS))
                     .prop_map(|(signer, subject)| Step::Hostile { signer, subject }),
             ]
         }
@@ -6159,15 +6160,23 @@ mod tests {
                 seed in any::<u64>(),
                 me in 0..HONEST,
                 strict in any::<bool>(),
-                steps in prop::collection::vec(step(), 1..24),
+                approve_founder in any::<bool>(),
+                steps in prop::collection::vec(step(), 1..40),
             ) {
                 let run = run(&script);
                 let me_key = &run.keys[me];
                 let mut batches = deliveries(&run, seed).into_iter();
+                // Approving the founder (as a joiner whose host is the founder does)
+                // makes `me` a member more often, so that it gets removed elsewhere.
+                let approved = if approve_founder {
+                    BTreeSet::from([run.keys[0].device_id()])
+                } else {
+                    BTreeSet::new()
+                };
                 let mut m = Membership::from_entries(vec![run.genesis.clone()]).with_trust(LocalTrust {
                     me: Some(me_key.device_id()),
                     strict,
-                    approved: BTreeSet::new(),
+                    approved,
                 });
                 let dir = tempfile::tempdir().unwrap();
                 let mut ms = 200_000u64;
@@ -6223,15 +6232,31 @@ mod tests {
                         }
                         Step::Mine { kind, subject } => {
                             let before = m.entries();
+                            // An Add names a key that could still be admitted, when one exists.
+                            let candidates: Vec<usize> = (0..HONEST)
+                                .filter(|&k| {
+                                    let id = run.keys[k].device_id();
+                                    !m.is_active(&id) && !m.revoked().contains(&id)
+                                })
+                                .collect();
+                            let subject = if kind == 0 && !candidates.is_empty() {
+                                candidates[subject % candidates.len()]
+                            } else {
+                                subject
+                            };
                             if sign_mine(&mut m, me_key, kind, run.keys[subject].device_id(), ms) {
                                 let log = m.entries();
                                 let stored: BTreeSet<EntryId> = log.iter().map(entry_id).collect();
                                 let mut reference = Reference::new(&run.genesis, &log);
+                                let global_active = reference.state().active;
                                 for e in new_entries(&before, &m) {
                                     let id = entry_id(&e);
                                     prop_assert!(reference.is_valid(&id), "not globally valid");
-                                    if matches!(decoded(&e).kind, Some(Kind::Add(_))) {
+                                    if let Some(Kind::Add(a)) = decoded(&e).kind {
                                         prop_assert!(reference.sound(&id, &stored), "not globally sound");
+                                        // It admits its subject on every machine, as the UI says.
+                                        let subject = DeviceId::from_slice(&a.subject).unwrap();
+                                        prop_assert!(global_active.contains(&subject), "not admitted globally");
                                     }
                                 }
                             }
