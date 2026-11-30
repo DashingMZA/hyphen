@@ -174,8 +174,6 @@ async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
 
     // The events of the start (a damaged group file, a saturated or overfull
     // group, pending changes) were emitted before anyone could subscribe.
-    // The events of the start (a damaged group file, a saturated or overfull
-    // group, pending changes) were emitted before anyone could subscribe.
     let printer = tokio::spawn(print_events(node.clone(), node.events_since_start()));
     let result = command_loop(&node, mdns, port_overridden).await;
 

@@ -124,6 +124,9 @@
 //! resetting or rotating the identity are refused (`JoinInProgress`): the host
 //! has already saved this machine as a member, so a join whose result could not
 //! be adopted would leave it there as a member that never comes, holding a slot.
+//! A join is bounded as a whole (`JOIN_TIMEOUT`, then `TransportError::TimedOut`),
+//! so a host that never answers, or never lets it open a stream, cannot keep
+//! `joining` set.
 //!
 //! Identity rotation (`node/rotation.rs`, the design there): the retirement is
 //! signed on a copy and saved before it is adopted and sent; a failed save sends
@@ -345,6 +348,10 @@ const EVENT_CAPACITY: usize = 2 * MAX_ENTRIES;
 /// Bound on one QUIC connection attempt (an unreachable address would otherwise
 /// wait for the idle timeout).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on a whole join (`join_remote`): the connection, then the four steps of
+/// the pairing exchange, each bounded by `PAIR_STEP_TIMEOUT`. Whatever the host
+/// does (never granting a stream, say), the join ends and `joining` is cleared.
+const JOIN_TIMEOUT: Duration = CONNECT_TIMEOUT.saturating_add(PAIR_STEP_TIMEOUT.saturating_mul(4));
 /// The peer's stream and `Hello` must arrive within this delay.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// A peer we do not know must present its log (first frame) within this delay.
@@ -1248,6 +1255,7 @@ impl Node {
             peers: HashMap::new(),
             standby: HashMap::new(),
             standby_timeout: STANDBY_TIMEOUT,
+            join_timeout: JOIN_TIMEOUT,
             window: None,
             window_gen: 0,
             outdated_notice_gen: None,
@@ -1769,6 +1777,13 @@ impl NodeHandle {
             .await;
     }
 
+    /// Test helper: replaces `JOIN_TIMEOUT` for the joins started afterwards.
+    #[cfg(feature = "test-util")]
+    pub async fn set_join_timeout(&self, timeout: Duration) {
+        self.request(|reply| Cmd::SetJoinTimeout(timeout, reply))
+            .await;
+    }
+
     /// Test helper: open connections to `peer` (established, standby and
     /// awaiting `Hello`).
     #[cfg(feature = "test-util")]
@@ -1919,6 +1934,8 @@ enum Cmd {
     DownloadReportsWaiting(oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
     SetStandbyTimeout(Duration, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    SetJoinTimeout(Duration, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     DownloadsDone(oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
@@ -2567,6 +2584,8 @@ struct State {
     standby: HashMap<u64, ConnInfo>,
     /// `STANDBY_TIMEOUT` (shorter in tests, `set_standby_timeout`).
     standby_timeout: Duration,
+    /// `JOIN_TIMEOUT` (shorter in tests, `set_join_timeout`).
+    join_timeout: Duration,
     window: Option<PairingWindow>,
     window_gen: u64,
     /// `window_gen` of the last `OutdatedPairingAttempt` (one per window).
@@ -3347,6 +3366,11 @@ impl State {
             #[cfg(feature = "test-util")]
             Cmd::ServesStarted(reply) => {
                 let _ = reply.send(self.serves_started);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::SetJoinTimeout(timeout, reply) => {
+                self.join_timeout = timeout;
+                let _ = reply.send(());
             }
             #[cfg(feature = "test-util")]
             Cmd::SetStandbyTimeout(timeout, reply) => {
@@ -4782,6 +4806,7 @@ impl State {
         let me = self.me;
         let name = self.device_name.clone();
         let group_gen = self.group_gen;
+        let deadline = self.join_timeout;
         // Cleared by `JoinDone`, or by `JoinLost` if the task ends without one.
         self.joining = true;
         self.tasks.spawn(async move {
@@ -4789,7 +4814,12 @@ impl State {
                 tx: tx.clone(),
                 sent: false,
             };
-            let result = join_remote(&transport, addr, &code, me, &name).await;
+            // Bounded as a whole (`JOIN_TIMEOUT`): opening the stream, for one, is
+            // not bounded by the steps.
+            let result =
+                tokio::time::timeout(deadline, join_remote(&transport, addr, &code, me, &name))
+                    .await
+                    .unwrap_or(Err(TransportError::TimedOut.into()));
             guard.done(Msg::JoinDone {
                 addr,
                 group_gen,

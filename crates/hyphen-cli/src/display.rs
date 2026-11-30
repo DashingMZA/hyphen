@@ -342,10 +342,10 @@ pub fn reset_warning(info: &RotationInfo, nom: &str) -> String {
                  identité.\nL'ancienne identité sera d'abord retirée auprès de {} machine(s) \
                  connectée(s) du groupe : si l'une d'elles le confirme (jusqu'à 10 secondes \
                  d'attente), chaque machine du groupe qui reçoit ce retrait n'acceptera plus \
-                 l'ancienne clé comme membre ; une copie de cette clé pourrait toutefois encore \
-                 retirer des machines : si elle a été volée, créez un nouveau groupe ; sinon, \
-                 vérifiez ensuite depuis une autre machine du groupe que « {nom} » n'y figure \
-                 plus. Puis {}",
+                 l'ancienne clé comme membre ; sinon, vérifiez ensuite depuis une autre machine \
+                 du groupe que « {nom} » n'y figure plus. Une copie de l'ancienne clé pourrait \
+                 toutefois encore retirer des machines : si elle a été volée, créez un nouveau \
+                 groupe. Puis {}",
                 info.reachable,
                 &PAIR[3..]
             ),
@@ -781,7 +781,13 @@ mod tests {
         assert!(retire.contains("auprès de 2 machine(s)") && retire.contains(promise));
         // Never more than the code does: a copy of the key can still remove.
         assert!(!retire.contains("plus jamais"));
-        assert!(retire.contains("une copie de cette clé pourrait toutefois encore retirer"));
+        let copy = retire
+            .find("Une copie de l'ancienne clé pourrait toutefois encore retirer")
+            .expect(&retire);
+        // « sinon » belongs to the confirmation, not to the stolen key.
+        let otherwise = retire.find("; sinon, vérifiez").expect(&retire);
+        assert!(otherwise < copy, "{retire}");
+        assert!(retire[copy..].contains("si elle a été volée, créez un nouveau groupe."));
         // Only if a member confirms it (re-review M1).
         assert!(retire.contains("si l'une d'elles le confirme") && retire.contains("« Portable »"));
         // A full log: a new group, never « remove it » (re-review M3).

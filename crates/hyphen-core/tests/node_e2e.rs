@@ -4108,6 +4108,38 @@ async fn group_changes_are_refused_while_a_join_is_in_progress() {
     b.shutdown().await;
 }
 
+/// A join is bounded as a whole: a hostile host that completes the handshake but
+/// never lets the joiner open a stream ends it with the timeout error, and the
+/// join no longer blocks pairing (nor leave, reset or rotation).
+#[tokio::test]
+async fn a_join_to_a_host_granting_no_stream_times_out() {
+    let (b, _cb, _db) = spawn("b").await;
+    let host = Identity::generate("h");
+    let raw = Transport::bind_granting_no_streams(&host, localhost()).unwrap();
+    let addr = raw.local_addr();
+    let holder = tokio::spawn(async move {
+        // Accepted and kept open, never a stream.
+        let inc = raw.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        drop(inc);
+    });
+    b.set_join_timeout(secs(1)).await;
+    let r = tokio::time::timeout(secs(5), b.join(addr, "123456"))
+        .await
+        .expect("the join never ended");
+    assert!(
+        matches!(
+            r,
+            Err(NodeError::Transport(
+                hyphen_core::transport::TransportError::TimedOut
+            ))
+        ),
+        "{r:?}"
+    );
+    b.open_pairing().await.unwrap();
+    holder.abort();
+}
+
 /// Every end of a join clears its "in progress" state: a failed join (wrong
 /// code), then pairing works.
 #[tokio::test]

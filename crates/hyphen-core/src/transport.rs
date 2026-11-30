@@ -189,6 +189,10 @@ fn record(negotiated: &Negotiated, alpn: Alpn) {
 }
 
 fn transport_config() -> Arc<quinn::TransportConfig> {
+    Arc::new(base_transport_config())
+}
+
+fn base_transport_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     config.keep_alive_interval(Some(KEEP_ALIVE));
     config.max_idle_timeout(Some(
@@ -200,7 +204,7 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     // unidirectional streams.
     config.max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into());
     config.max_concurrent_uni_streams(0u32.into());
-    Arc::new(config)
+    config
 }
 
 fn tls_error(e: rustls::Error) -> TransportError {
@@ -210,13 +214,33 @@ fn tls_error(e: rustls::Error) -> TransportError {
 impl Transport {
     /// Binds the UDP socket. Must be called within a Tokio runtime.
     pub fn bind(identity: &Identity, addr: SocketAddr) -> Result<Self, TransportError> {
+        Self::bind_with(identity, addr, transport_config())
+    }
+
+    /// Test helper: binds like [`Transport::bind`], but the connections it accepts
+    /// never let the peer open a stream (a hostile pairing host).
+    #[cfg(feature = "test-util")]
+    pub fn bind_granting_no_streams(
+        identity: &Identity,
+        addr: SocketAddr,
+    ) -> Result<Self, TransportError> {
+        let mut config = base_transport_config();
+        config.max_concurrent_bidi_streams(0u32.into());
+        Self::bind_with(identity, addr, Arc::new(config))
+    }
+
+    fn bind_with(
+        identity: &Identity,
+        addr: SocketAddr,
+        config: Arc<quinn::TransportConfig>,
+    ) -> Result<Self, TransportError> {
         let key = tls::certified_key(identity.cert_der(), &identity.private_key_pkcs8())
             .map_err(tls_error)?;
         let crypto = tls::server_config(key.clone(), SERVER_ALPNS).map_err(tls_error)?;
         let crypto = QuicServerConfig::try_from(crypto)
             .map_err(|e| TransportError::Bind(io::Error::other(e)))?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        server.transport_config(transport_config());
+        server.transport_config(config);
         let endpoint = quinn::Endpoint::server(server, addr).map_err(TransportError::Bind)?;
 
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
