@@ -27,7 +27,7 @@ body:
     id: version
     attributes:
       label: Hyphen version
-      description: Shown in the "À propos" (About) page of the app.
+      description: Shown on the "About" page of the app.
     validations:
       required: true
   - type: input

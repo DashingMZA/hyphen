@@ -7,7 +7,7 @@ Hyphen installs **per user**, without administrator rights. Only the firewall ru
 Run `Hyphen_<version>_x64-setup.exe` from the session of the user who will use it.
 
 - No elevation prompt (UAC) appears: the NSIS installer runs in "current user" mode.
-- The installer is in French, with no language choice.
+- The installer is in French when Windows is displayed in French, and in English otherwise. It does not ask for a language.
 - WebView2 is already present on Windows 11. If it were missing, the installer downloads and runs Microsoft's official installer, silently.
 - A "Hyphen" entry is added to the Start menu.
 
@@ -40,7 +40,7 @@ The installer is produced in `target\release\bundle\nsis\Hyphen_<version>_x64-se
 | What | Where |
 |---|---|
 | Program | `%LOCALAPPDATA%\Hyphen\hyphen-app.exe`, with the uninstaller next to it |
-| Data | `%LOCALAPPDATA%\HyphenData\`: machine identity (private key protected by DPAPI), group log (`group.pb`, with this machine's « Exiger un appairage direct » approvals), `config.toml`, `instance.lock`, received files (`recus\`), logs (`journaux\`), WebView2 profile (`webview\`) |
+| Data | `%LOCALAPPDATA%\HyphenData\`: machine identity (private key protected by DPAPI), group log (`group.pb`, with this machine's **Require direct pairing** approvals), `config.toml`, `instance.lock`, received files (`recus\`), logs (`journaux\`), WebView2 profile (`webview\`) |
 
 The two folders are separate: **`Hyphen`** holds the program, **`HyphenData`** holds the data. Nothing is written to the roaming profile.
 
@@ -106,27 +106,29 @@ The rule above does not apply to the Public profile: the machines do not find ea
 
 ## 5. First launch and pairing
 
-1. Launch Hyphen from the Start menu. The icon appears in the notification area (grey: no machine connected). If the machine is in no group, the window opens on **Rejoindre un groupe** ("Join a group").
-2. On the first PC (A): icon menu > **Ajouter une machine…** ("Add a machine…"). A 6-digit code is displayed; it is valid for 2 minutes.
-3. On the second PC (B): **Rejoindre un groupe…** ("Join a group…"), choose A in the list of detected machines (or enter its address, for example `192.168.1.20` or `pc-bureau:47600`), then enter the code.
-4. **B a rejoint le groupe.** ("B joined the group.") is displayed on A. The icon turns green on both sides.
+1. Launch Hyphen from the Start menu. The icon appears in the notification area (grey: no machine connected). If the machine is in no group, the window opens on **Join a group**.
+2. On the first PC (A): icon menu > **Add a machine…**. A 6-digit code is displayed; it is valid for 2 minutes.
+3. On the second PC (B): **Join a group…**, choose A in the list of detected machines (or enter its address, for example `192.168.1.20` or `office-pc:47600`), then enter the code.
+4. **B joined the group.** is displayed on A. The icon turns green on both sides.
 
 On subsequent launches, the machines reconnect on their own.
+
+The application follows the Windows display language: English or French, with English as the fallback. To choose the language yourself, pick it in the **Language** list of the **Settings** page (**Same as Windows**, **English** or **Français**) and click **Save**: it applies at once, without a restart.
 
 Each Windows user of a PC runs their own Hyphen, with their own data folder. Two users signed in at the same time cannot share a UDP port: the second Hyphen to start shows a message naming the port in use and the `config.toml` in which to choose another one.
 
 ## 6. Updates and policy key
 
-The release version checks for updates 60 s after startup, then every 24 h. It downloads the installer, verifies its signature, then offers **Installer la mise à jour x.y.z** ("Install update x.y.z") in the icon menu. Updates can be disabled:
+The release version checks for updates 60 s after startup, then every 24 h. It downloads the installer, verifies its signature, then offers **Install update x.y.z** in the icon menu. Updates can be disabled:
 
-- by the user, with the **Installer les mises à jour automatiquement** ("Install updates automatically") checkbox in the settings;
+- by the user, with the **Install updates automatically** checkbox in the settings;
 - by IT, with the value `DisableUpdates` = 1 (DWORD) under `HKLM\Software\Policies\Hyphen`. The same value under `HKCU\Software\Policies\Hyphen`, also deployed by IT (a standard account cannot write under `Policies`), has the same effect for a single user.
 
 The commands, the exact effect and how versions are released are described in [`releasing.md`](releasing.md) (steps 5 and 4), with one accepted risk: between the signature check and its start, the downloaded installer sits in your temporary folder, where a program already running under your account could replace it.
 
 ## 7. Automatic startup
 
-The **Lancer Hyphen à l'ouverture de session** ("Launch Hyphen at sign-in") checkbox in the settings is checked by default. It writes, for the user only, the value `Hyphen` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with the data `"<program folder>\hyphen-app.exe" --demarrage`. At session startup, the application then sits in the notification area without opening a window.
+The **Start Hyphen at sign-in** checkbox in the settings is checked by default. It writes, for the user only, the value `Hyphen` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with the data `"<program folder>\hyphen-app.exe" --demarrage`. At session startup, the application then sits in the notification area without opening a window.
 
 Check:
 
@@ -138,16 +140,16 @@ Unchecking the box and saving removes the value.
 
 ## 8. Uninstall
 
-1. Quit Hyphen (icon menu > **Quitter** ("Quit")).
+1. Quit Hyphen (icon menu > **Quit**).
 2. Settings > Apps > Installed apps > Hyphen > Uninstall (no administrator rights are requested).
 
-The uninstaller also removes the `Hyphen` automatic startup value from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (NSIS hook `crates/hyphen-app/windows/hooks.nsh`): Windows no longer tries to launch a deleted program. Check: `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` reports that the property does not exist. If an update goes through this same uninstaller, the relaunched application writes the value again at startup, as long as the **Lancer Hyphen à l'ouverture de session** checkbox is checked.
+The uninstaller also removes the `Hyphen` automatic startup value from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (NSIS hook `crates/hyphen-app/windows/hooks.nsh`): Windows no longer tries to launch a deleted program. Check: `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` reports that the property does not exist. If an update goes through this same uninstaller, the relaunched application writes the value again at startup, as long as the **Start Hyphen at sign-in** checkbox is checked.
 
-The uninstaller's **supprimer les données de l'application** ("delete the application data") checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again (except a 0.1.x group, which 0.2.0 no longer uses: see [Upgrading from 0.1.x](../README.md#upgrading-from-01x)).
+The uninstaller's **Delete the application data** checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again (except a 0.1.x group, which 0.2.0 no longer uses: see [Upgrading from 0.1.x](../README.md#upgrading-from-01x)).
 
 To erase everything:
 
-1. before uninstalling, leave the group (**Machines** > **Avancé** ("Advanced") > **Quitter le groupe** ("Leave the group")), or revoke the machine from another one;
+1. before uninstalling, leave the group (**Machines** > **Advanced** > **Leave the group**), or revoke the machine from another one;
 2. after uninstalling, delete the `%LOCALAPPDATA%\HyphenData` folder;
 3. as administrator, remove the firewall rule (`Remove-NetFirewallRule -DisplayName "Hyphen"`).
 
@@ -157,4 +159,4 @@ To erase everything:
 
 ## 10. Rich formats (HTML, RTF)
 
-Hyphen passes HTML and RTF on as they were copied: it does not filter their content. They can contain links to external images or pages (loaded by the application that pastes, which reveals your address to the site concerned) and, for RTF, objects or fields that some word processors interpret. A compromised machine of the group could take advantage of this. If you often paste into applications that interpret these formats, or if you trust one member of the group less, turn on **Texte seul** ("Text only") in the settings: only plain text is then sent and accepted.
+Hyphen passes HTML and RTF on as they were copied: it does not filter their content. They can contain links to external images or pages (loaded by the application that pastes, which reveals your address to the site concerned) and, for RTF, objects or fields that some word processors interpret. A compromised machine of the group could take advantage of this. If you often paste into applications that interpret these formats, or if you trust one member of the group less, turn on **Text only** in the settings: only plain text is then sent and accepted.

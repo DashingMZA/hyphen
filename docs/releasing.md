@@ -10,11 +10,10 @@ How updates work:
 - a release build knows the address of `latest.json` and the update public key
   **at compile time** (`HYPHEN_UPDATE_ENDPOINT`, `HYPHEN_UPDATER_PUBKEY`);
   a build compiled without these variables never contacts any server
-  (**Mises à jour automatiques non configurées pour cette version.**, "Automatic updates
-  not configured for this version.");
+  (**Automatic updates are not configured for this version.**);
 - the application checks `latest.json` 60 s after startup, then every 24 h,
   downloads the installer, **verifies its signature** with the embedded public key, then
-  offers **Installer la mise à jour x.y.z** ("Install update x.y.z") in the icon menu. The
+  offers **Install update x.y.z** in the icon menu. The
   installer is not kept in memory: on click, the application downloads it again,
   **verifies it again**, then installs it (the NSIS installer runs in `passive` mode
   and relaunches the application). Nothing is installed without that click;
@@ -30,14 +29,15 @@ How updates work:
   could already change the installed application;
 - 0.2.0 is a breaking release: it cannot talk to 0.1.x, and every group must be recreated
   (see README, Upgrading from 0.1.x). Installed 0.1.x copies are offered it automatically
-  and show only **Mise à jour 0.2.0 prête.**: `latest.json` carries no release notes, so the
-  warning at the top of the CHANGELOG section is seen only on the Release page. Publish it
-  when users can update all their machines;
+  and show only a notification with the version number, in French since 0.1.x has no other
+  language (**Mise à jour 0.2.0 prête.**, "Update 0.2.0 is ready."): `latest.json` carries no
+  release notes, so the warning at the top of the CHANGELOG section is seen only on the
+  Release page. Publish it when users can update all their machines;
 - the signature must also cover the announced version (`requireSignedVersion`): a
   modified `latest.json` cannot make the application reinstall an older signed version;
-- unchecking **Installer les mises à jour automatiquement** ("Install updates
-  automatically") also withdraws an update already offered; the `DisableUpdates` registry
-  value (step 5) cuts everything off, including installing an update already offered.
+- unchecking **Install updates automatically** also withdraws an update already offered; the
+  `DisableUpdates` registry value (step 5) cuts everything off, including installing an update
+  already offered.
 
 ## 0. Automatic release (GitHub Actions)
 
@@ -363,9 +363,10 @@ Pop-Location
 - Upload the installer (under the same name as in `latest.json`), the `.sig`,
   then **last** the new `latest.json`.
 - Test from a previously installed version: 60 s after it starts, it
-  must display **Mise à jour x.y.z prête.** ("Update x.y.z ready."), then the menu item
-  **Installer la mise à jour x.y.z**; after the click, the installer runs and the
-  application restarts in the new version (**À propos** ("About") page).
+  must display **Update x.y.z is ready.**, then the menu item
+  **Install update x.y.z**; after the click, the installer runs and the
+  application restarts in the new version (**About** page). A 0.1.x copy shows these texts
+  in French.
 
 ## 5. Managed machines (Intune / GPO)
 
@@ -392,11 +393,10 @@ reg add HKLM\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f
 
 - Only the DWORD value `1` disables updates; any other value or another type is ignored.
 - Effect: no check and no download; an update already downloaded
-  can no longer be installed (**Mise à jour bloquée par la stratégie de l'organisation.**,
-  "Update blocked by the organisation's policy."); the **Installer les mises à jour
-  automatiquement** checkbox is greyed out in the settings and the **À propos** page
-  shows **Mises à jour automatiques désactivées par la stratégie de l'organisation
-  (Intune / GPO).** ("Automatic updates disabled by the organisation's policy (Intune / GPO).").
+  can no longer be installed (**Update blocked by your organization's policy.**); the
+  **Install updates automatically** checkbox is greyed out in the settings and the **About**
+  page shows **Automatic updates are turned off by your organization's policy
+  (Intune / GPO).**
 - To lift the policy:
   `reg delete HKLM\Software\Policies\Hyphen /v DisableUpdates /f`.
 
@@ -407,16 +407,16 @@ check, against a local server, that an installer that was modified or signed wit
 key is rejected. Do it once more end to end with a real installed version:
 
 1. Generate a **throwaway key** outside the repository:
-   `cargo tauri signer generate -w "$env:TEMP\autre.key"`.
+   `cargo tauri signer generate -w "$env:TEMP\other.key"`.
 2. Sign the published installer with this other key:
-   `cargo tauri signer sign -f "$env:TEMP\autre.key" --app-version <version> "<installer>"`.
+   `cargo tauri signer sign -f "$env:TEMP\other.key" --app-version <version> "<installer>"`.
 3. Publish a test `latest.json` whose `signature` is the content of this new
    `.sig` (at a test address, or temporarily in place of the real one).
 4. Start an installed version: after 60 s, the log
    `%LOCALAPPDATA%\HyphenData\journaux\hyphen-app.log.<date>` contains
    `update download refused` with `kind="signature"`, no "ready" notification
    appears and nothing is installed.
-5. Put the real `latest.json` back and delete `autre.key`.
+5. Put the real `latest.json` back and delete `other.key`.
 
 Do the same with `DisableUpdates` = 1 (step 5): the log shows
 `update check skipped` and no request reaches the server.

@@ -10,11 +10,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [0.2.0] - 2026-11-30
 
 **Read this before updating.** Installed 0.1.x copies are offered this version automatically
-(unless updates are turned off); it installs only when you click **Installer la mise à jour
-0.2.0**, and the application shows only the version number, not these notes. Machines running
+(unless updates are turned off); it installs only when you click the update item in the icon
+menu (version 0.1.x is in French only: **Installer la mise à jour 0.2.0**, "Install update
+0.2.0"), and the application shows only the version number, not these notes. Machines running
 0.1.x and 0.2.0 cannot talk to each other, and an old group is not carried over: update every
-machine, create a new group on one of them (**Ajouter une machine**), then add every other
-machine again (**Rejoindre un groupe** on each). Machine identities are kept. Before starting
+machine, create a new group on one of them (**Add a machine**), then add every other
+machine again (**Join a group** on each). Machine identities are kept. Before starting
 0.2.0, quit any 0.1.x `hyphen.exe` or portable copy that uses the same data folder: the two
 versions do not see that the other one is running. See "Upgrading from 0.1.x" in the README.
 
@@ -42,9 +43,9 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
 - The group log holds 1,000 entries. When it is full, no machine can be added, removed or join
   any more: create a new group. A log pushed past that (by a hostile machine, for example) stops
   the group: nothing is shared any more.
-- « Exiger un appairage direct » (require direct pairing): an addition or a removal made by a
+- **Require direct pairing**: an addition or a removal made by a
   machine you have not approved, and every change built on top of it, has no effect on this
-  machine until you approve that machine (**Approuver**, or turning sharing on with it; both ask
+  machine until you approve that machine (**Approve**, or turning sharing on with it; both ask
   first, since an approval cannot be undone while you stay in the group). A machine joining the
   group is not such a change and never makes others wait. A machine that retires its own identity
   is removed everywhere at once. A waiting removal pauses sharing with its target, and with any
@@ -52,7 +53,7 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   Turning the option off applies every waiting change at once, removals included; the window asks
   first.
 - Copies being sent to a machine, and downloads from it, stop as soon as sharing with it is no
-  longer allowed (switched off, paused or removed). « Mettre en pause » stops file and image
+  longer allowed (switched off, paused or removed). **Pause** stops file and image
   transfers already running, in both directions, and drops copies waiting to be sent.
 - Each reception gets a folder of its own. A machine that reuses the identifier of another
   machine's copy can no longer reach, publish or remove that copy's received files, and a late
@@ -64,7 +65,7 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   cannot be saved (one received from another machine, a removal, turning the direct pairing option
   on or off), nothing is shared until a save succeeds; Hyphen retries on its own. A save that may
   have reached the disk without being confirmed is never reported as "nothing changed": it is kept,
-  nothing is shared until Hyphen confirms it, and **Nouvelle identité** says that the retirement of
+  nothing is shared until Hyphen confirms it, and **New identity** says that the retirement of
   the old key may already be recorded.
 - While a join request is in progress, adding a machine, creating a group, joining again, leaving
   or changing identity is refused, so the host no longer keeps a member that never arrives. A join
@@ -72,7 +73,7 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   answering.
 - The group file (`group.pb`, which now also holds your direct pairing approvals) is checked as a
   whole at start: a damaged file is set aside, not used, and the window says how to recover.
-- **Nouvelle identité** and the command-line `reset-identity` first retire the old identity when
+- **New identity** and the command-line `reset-identity` first retire the old identity when
   this machine is a member and another member is connected: the old key signs its own permanent
   removal, and Hyphen waits up to 10 seconds for a member to confirm it. Each machine refuses the
   old key once it has received the retirement; a copy of the key can then never add a machine or
@@ -117,11 +118,18 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
 
 ### Added
 
+- The application is available in English as well as French: tray menu and tooltip,
+  notifications, message boxes, settings window and error messages. It follows the Windows
+  display language, with English as the fallback; the new **Language** list in the settings
+  (**Same as Windows**, **English**, **Français**; `language` in `config.toml`) overrides it and
+  applies on save, without a restart. `CONTRIBUTING.md` explains how to add a language.
+- The installer is in English as well as French, following the Windows language, without
+  asking.
 - Banners on every page of the window while the group cannot be saved, is full, has more than 16
   machines or a damaged file, while this machine is revoked, no longer admitted or removed by the
   other machines, and while the direct pairing option could not be turned on.
 - The **Machines** page lists the changes waiting for approval (twenty at most, with an
-  **Approuver** button for every machine any of them waits for), and says why sharing with a
+  **Approve** button for every machine any of them waits for), and says why sharing with a
   paused machine is suspended and who asked for it. The confirmation of an approval shows the
   machine's short identifier.
 - Waiting changes, machines joining and machines removed are notified at most three at a time of
@@ -133,6 +141,8 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
 
 ### Changed
 
+- The `hyphen` command-line tool is now in English only (it was in French). To confirm
+  `reset-identity`, type `yes` (it was `oui`).
 - While a copy waits to be prepared, text and other copies that need no preparation are shared at
   once and replace it. Received files transferred on receipt may then reach the clipboard up to 60
   seconds late.

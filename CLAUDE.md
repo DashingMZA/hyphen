@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Hyphen shares the clipboard between up to 10 Windows 11 PCs on the same LAN (QUIC with mutual TLS, pairing by 6-digit code). Windows only: Win32 clipboard, DPAPI, Windows firewall. The scope is deliberately small; widening it (Internet relay, other platforms) needs a discussion first.
 
-The project language is **English** (code, comments, commits, docs), but the UI is French only: user-facing strings live mainly in `hyphen-app/src/` (`messages.rs`, `tray_model.rs`, `update.rs`), `hyphen-app/ui/` and `hyphen-cli/src/display.rs`.
+The project language is **English** (code, comments, commits, docs). The app's UI is localized (English, the reference, and French; see "UI texts" below); the `hyphen` CLI is English only (mainly `hyphen-cli/src/display.rs`).
 
 ## Commands
 
@@ -60,17 +60,24 @@ The `//!` header of each module is its design document (protocol steps, invarian
 
 ### App: testable logic apart from Tauri
 
-Everything in `hyphen-app/src/` outside `shell/` is free of UI libraries (`app_core` drives the node, `tray_model` computes what the tray shows, `settings`, `update`, `download`). `shell/` is the Tauri glue. `shell/commands.rs` holds what the settings window can invoke: mostly thin wrappers over `AppCore` methods (plus `app_info`), with French error messages. Other `AppCore` methods (start, status, pause, shutdown) have no command.
+Everything in `hyphen-app/src/` outside `shell/` is free of UI libraries (`app_core` drives the node, `tray_model` computes what the tray shows, `settings`, `update`, `download`). `shell/` is the Tauri glue. `shell/commands.rs` holds what the settings window can invoke: mostly thin wrappers over `AppCore` methods (plus `app_info` and `ui_strings`), with error messages in the current language. Other `AppCore` methods (start, status, pause, shutdown) have no command.
 
 `ui/` is static HTML/CSS/JS with no bundler or npm. No WebView exists until a window is opened.
 
 Some tests in `hyphen-app/tests/` are text checks that constrain non-Rust files:
 
-- `ui_static.rs`: every invoked command exists, no HTML built from strings (peer-chosen names are text), no external resources;
+- `ui_static.rs`: every invoked command exists, no HTML built from strings (peer-chosen names are text), no external resources, no UI text outside the catalogs, every text key the window asks for exists and every `ui-` message is used;
 - `conf.rs`: `tauri.conf.json`, capabilities (minimal permissions, strict CSP) and the installer hooks;
 - `workflows.rs`: `.github/workflows` (actions pinned by SHA, per-job least privilege, updater signing key reachable only by the `sign` job).
 
 The updater (`shell/updater.rs` + `download.rs`) makes its own size- and time-bounded requests and does not call the Tauri plugin's `check` or `download`, which buffer without limit.
+
+### UI texts
+
+- All app texts are in the Fluent catalogs `hyphen-app/locales/{en,fr}/hyphen.ftl` (`i18n.rs`), never literals in Rust or `ui/`; add each new message to both. A catalog is offered only if it has every English message (see "Translating Hyphen" in `CONTRIBUTING.md`). The installer's own texts are in `windows/hooks.nsh`.
+- In Rust, `tr!("key", name = value)` checks the key and argument names against the English catalog at compile time.
+- The current language is process-wide. The crate's unit tests start in French (`cfg(test)`) and assert exact French texts; integration tests that do so call `hyphen_app::i18n::set_language("fr")` first. Tests about another language use their own `i18n::load` loader and never change it.
+- The window gets its `ui-…` messages (plain variables, no selectors) from the `ui_strings` command and applies them through `data-i18n`, `data-i18n-label`, `data-i18n-placeholder` or `t("ui-…")` in `app.js`.
 
 ## Rules that matter here
 
