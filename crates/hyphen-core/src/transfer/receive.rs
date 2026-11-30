@@ -28,9 +28,16 @@
 //! written along with the folder itself, never redirect a write outside the
 //! offer tree. [`OfferDir::finish`] then walks the tree again from the offer
 //! folder's path, without following: every folder and file must still be the
-//! one made (identity), so the paths handed to the clipboard lead to what was
-//! written and marked (a later change is the same user's local processes'
-//! business). The leftover removal before creation, the removals of
+//! one made (identity), and every folder of the tree, the offer folder
+//! included, must hold only the names made in it (listed through its handle,
+//! bounded by the manifest's own size), so the paths handed to the clipboard
+//! lead to what was written and marked, and nothing else (a file planted in a
+//! received folder, by another account that can write in a custom data folder
+//! for instance, would be pasted along without Mark-of-the-Web). This holds up
+//! to the publication: what anyone with write access to `recus` changes in the
+//! folder afterwards is not watched, so a data folder that other accounts can
+//! write to remains unsafe for received files (they can also change a file's
+//! bytes or its mark). The leftover removal before creation, the removals of
 //! `release`/`discard` and the purges stay path-based: they rename and remove
 //! entries of `recus` without following links. On a network share the
 //! redirector resolves relative opens by path on the server, so there this
@@ -76,11 +83,12 @@
 //! is removed in place (same blocking-pool rule, outside the registry lock)
 //! and is unregistered afterwards, so even then nothing races.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -420,10 +428,11 @@ impl OfferDir {
     /// `create`. Files missing or a failed write -> `Corrupt`, and the folder is removed.
     /// Before the paths are handed out, the tree they name is walked again from the
     /// offer folder's path, without following anything: the offer folder, every folder
-    /// and every file must still be the one made here (identity). One renamed or
-    /// replaced (by a junction, a link or another file) since -> `Io`, and the folder is
+    /// and every file must still be the one made here (identity), and every folder must
+    /// hold no other name than those made in it. One renamed or replaced (by a junction,
+    /// a link or another file), or any name added, since -> `Io`, and the folder is
     /// removed: the clipboard never gets a path that leads elsewhere, or to a file
-    /// without its mark. Blocking (one open per entry).
+    /// without its mark. Blocking (one open per entry, one listing per folder).
     pub fn finish(mut self) -> Result<Vec<PathBuf>, FetchFailure> {
         if self.failed || self.next != self.manifest.files().count() {
             return Err(FetchFailure::Corrupt);
@@ -451,19 +460,22 @@ impl OfferDir {
         if Some(handle::identity(offer.as_file())?) != self.offer_id {
             return Err(io::Error::other("the offer folder was replaced"));
         }
+        let made = made_names(&self.manifest);
+        only_made(&offer, made.get(&[][..]))?;
         let mut chain = Chain::new(Arc::new(offer));
         let mut files = self.file_ids.iter();
         for e in self.manifest.entries() {
             match e.kind {
                 EntryKind::Dir => {
-                    chain.to(&e.path, &folder_ids(&self.folder_ids, &e.path)?)?;
+                    let folder = chain.to(&e.path, &folder_ids(&self.folder_ids, &e.path)?)?;
+                    only_made(&folder, made.get(e.path.as_slice()))?;
                 }
                 EntryKind::File { .. } => {
                     let Some((last, up)) = e.path.split_last() else {
                         return Err(io::Error::from(io::ErrorKind::InvalidInput));
                     };
                     let parent = chain.to(up, &folder_ids(&self.folder_ids, up)?)?;
-                    let file = parent.open_file(OsStr::new(last), false)?;
+                    let file = parent.open_attributes(OsStr::new(last))?;
                     if Some(&handle::identity(&file)?) != files.next() {
                         return Err(io::Error::other("a received file was replaced"));
                     }
@@ -483,6 +495,46 @@ impl OfferDir {
             return;
         }
         let _ = tokio::task::spawn_blocking(move || release(dir, key, None)).await;
+    }
+}
+
+/// The names made in each received folder (the offer folder is the empty path):
+/// the last component of every manifest entry, under the path of its folder.
+fn made_names(manifest: &FileManifest) -> HashMap<&[String], HashSet<&str>> {
+    let mut made: HashMap<&[String], HashSet<&str>> = HashMap::new();
+    for e in manifest.entries() {
+        if let Some((last, up)) = e.path.split_last() {
+            made.entry(up).or_default().insert(last.as_str());
+        }
+    }
+    made
+}
+
+/// Lists `folder` through its handle: every name in it must be one of `made`
+/// (`None`: no name at all). Bounded: the listing stops at the first other name,
+/// so it never goes past `made.len()` + 1 entries. The names compare exactly, as
+/// created (a case variant can only exist in a case-sensitive folder, where it is
+/// another file).
+fn only_made(folder: &Dir, made: Option<&HashSet<&str>>) -> io::Result<()> {
+    let expected = made.map_or(0, HashSet::len);
+    let mut seen = 0usize;
+    let stray = folder.for_each(|listed| {
+        seen += 1;
+        let known = listed
+            .name
+            .to_str()
+            .is_some_and(|n| made.is_some_and(|m| m.contains(n)));
+        if known && seen <= expected {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    })?;
+    match stray {
+        Some(()) => Err(io::Error::other(
+            "a received folder holds a name not made here",
+        )),
+        None => Ok(()),
     }
 }
 
@@ -1152,6 +1204,75 @@ mod tests {
         fs::write(base.join("b"), b"b").unwrap();
         assert_eq!(od.finish(), Err(FetchFailure::Io));
         assert!(wait_gone(&base).await);
+    }
+
+    /// A name planted in a received folder before it is published (another user
+    /// writing in a shared `--data-dir`) was not made here and carries no mark:
+    /// published, it would be pasted with the rest. The finish refuses the offer.
+    #[tokio::test]
+    async fn a_name_planted_in_a_received_folder_fails_the_finish() {
+        let m = || {
+            FileManifest::new(vec![
+                dir(&["d"]),
+                dir(&["d", "empty"]),
+                file(&["d", "a"], b"aa"),
+                file(&["b"], b"b"),
+            ])
+            .unwrap()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let fill = || async {
+            let mut od = OfferDir::create(tmp.path(), O1, &m()).unwrap();
+            od.write_next(&mut &b"aa"[..]).await.unwrap();
+            od.write_next(&mut &b"b"[..]).await.unwrap();
+            od
+        };
+        // Nothing planted: published, the empty folder included.
+        let od = fill().await;
+        assert_eq!(od.finish().unwrap(), vec![base.join("d"), base.join("b")]);
+
+        type Plant = fn(&Path);
+        let plants: [(&str, Plant); 4] = [
+            ("file at the root", |b| {
+                fs::write(b.join("x.exe"), "x").unwrap()
+            }),
+            ("file in a folder", |b| {
+                fs::write(b.join("d").join("x.exe"), "x").unwrap()
+            }),
+            ("file in an empty folder", |b| {
+                fs::write(b.join("d").join("empty").join("x.exe"), "x").unwrap()
+            }),
+            ("folder in a folder", |b| {
+                fs::create_dir(b.join("d").join("x")).unwrap()
+            }),
+        ];
+        for (what, plant) in plants {
+            let od = fill().await;
+            plant(&base);
+            assert_eq!(od.finish(), Err(FetchFailure::Io), "{what}");
+            assert!(wait_gone(&base).await, "{what}");
+        }
+    }
+
+    /// The final check only reads identities (attribute access): a received file
+    /// that another process holds without sharing (an antivirus scanning it, say)
+    /// does not fail the download.
+    #[tokio::test]
+    async fn a_file_held_without_sharing_still_finishes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(base.join("b"))
+            .unwrap();
+        assert_eq!(od.finish().unwrap(), vec![base.join("d"), base.join("b")]);
+        drop(held);
     }
 
     /// Reads from `inner`, after checking once, at its first read, that

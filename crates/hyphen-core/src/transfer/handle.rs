@@ -43,8 +43,8 @@ use ::windows::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
     FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
 };
 use ::windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -160,6 +160,21 @@ impl Dir {
             FILE_OPEN_REPARSE_POINT.0
         };
         self.open_relative(name, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN, options)
+    }
+
+    /// Opens `name` below this one, without following it, for its attributes
+    /// and identity only (`FILE_READ_ATTRIBUTES`, plus the `SYNCHRONIZE` that
+    /// a synchronous handle needs; no data access). Such an open is not
+    /// subject to share modes: it works while another process holds the file
+    /// without sharing, and never blocks anyone.
+    pub(crate) fn open_attributes(&self, name: &OsStr) -> io::Result<File> {
+        self.open_relative(
+            name,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT.0,
+        )
     }
 
     /// Creates the file `name` below this one for writing (it must not
