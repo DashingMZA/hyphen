@@ -52,11 +52,20 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   Turning the option off applies every waiting change at once, removals included; the window asks
   first.
 - Copies being sent to a machine, and downloads from it, stop as soon as sharing with it is no
-  longer allowed (switched off, paused or removed).
+  longer allowed (switched off, paused or removed). « Mettre en pause » stops file and image
+  transfers already running, in both directions, and drops copies waiting to be sent.
+- Each reception gets a folder of its own. A machine that reuses the identifier of another
+  machine's copy can no longer reach, publish or remove that copy's received files, and a late
+  download result can no longer be used for that other copy.
 - Group changes are saved to disk before they take effect. If an approval, a pairing or a new
   group cannot be saved, it is not made and sharing goes on. If a change that must not be lost
   cannot be saved (one received from another machine, a removal, turning the direct pairing option
-  on or off), nothing is shared until a save succeeds; Hyphen retries on its own.
+  on or off), nothing is shared until a save succeeds; Hyphen retries on its own. A save that may
+  have reached the disk without being confirmed is never reported as "nothing changed": it is kept,
+  nothing is shared until Hyphen confirms it, and **Nouvelle identité** says that the retirement of
+  the old key may already be recorded.
+- While a join request is in progress, adding a machine, creating a group, joining again, leaving
+  or changing identity is refused, so the host no longer keeps a member that never arrives.
 - The group file (`group.pb`, which now also holds your direct pairing approvals) is checked as a
   whole at start: a damaged file is set aside, not used, and the window says how to recover.
 - **Nouvelle identité** and the command-line `reset-identity` first retire the old identity when
@@ -96,7 +105,10 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   `https` to `http` are refused and at most 10 are followed. Temporary files left by an
   interrupted download are removed at a later start.
 - At most four copies are prepared at the same time (image conversion, examination of copied
-  files), so that a disk or network share that does not answer cannot pile up work.
+  files), so that a disk or network share that does not answer cannot pile up work. Likewise, a
+  machine that asks again and again for files on a disk or share that stopped answering cannot
+  pile up stuck work on the machine that copied them: past a few requests it is told to retry
+  later.
 - The risks accepted in this version are listed in the README, section "Known risks".
 
 ### Added
@@ -135,6 +147,8 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   received folders is not covered).
 - The folder of a reception that could not be placed on the clipboard is removed with the next
   one.
+- The command line (`hyphen`) shows the alerts raised at start (damaged group file, full group,
+  more than 16 machines, changes waiting for approval).
 
 ## [0.1.1] - 2026-11-29
 
