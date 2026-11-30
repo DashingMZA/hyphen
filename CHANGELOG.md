@@ -112,6 +112,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   2 s and would be shared (not while sharing is paused, nor for an excluded application, nor for
   a copy text-only mode refuses). While a copy waits, received content that is transferred at
   reception may reach the clipboard up to 60 s late, since the local copy is given priority.
+- The `recus` folder is made private to the user before each reception, and a received
+  folder is pasted only if it holds exactly what was downloaded, each file with its size and
+  Mark-of-the-Web unchanged and no junction in it (matters for a `--data-dir` others can write).
 
 ### Changed
 

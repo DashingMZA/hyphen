@@ -26,15 +26,44 @@
 //! for a write: on a local volume, a folder renamed or replaced by a junction
 //! (by any local process) while the offer is filled can only move what is
 //! written along with the folder itself, never redirect a write outside the
-//! offer tree. [`OfferDir::finish`] then walks the tree again from the offer
-//! folder's path, without following: every folder and file must still be the
-//! one made (identity), so the paths handed to the clipboard lead to what was
-//! written and marked (a later change is the same user's local processes'
-//! business). The leftover removal before creation, the removals of
-//! `release`/`discard` and the purges stay path-based: they rename and remove
-//! entries of `recus` without following links. On a network share the
-//! redirector resolves relative opens by path on the server, so there this
-//! guarantee is only as good as the server's.
+//! offer tree. A folder held open for the next write, the offer folder
+//! included, must not have become a reparse point: an empty folder can be made
+//! a junction in place (`FSCTL_SET_REPARSE_POINT`, same file id) while it is
+//! held, as folder handles share write. [`OfferDir::finish`] then walks the
+//! tree again from the offer folder's path, without following: every folder
+//! and file must still be the one made (identity) and not a reparse point;
+//! every folder of the tree, the offer folder included, must hold only the
+//! names made in it (listed through its handle, bounded by the manifest's own
+//! size); every file must still have its size and its `Zone.Identifier` stream
+//! exactly as written. So the paths handed to the clipboard lead to what was
+//! written and marked, and nothing else (a file planted in a received folder
+//! would be pasted along without Mark-of-the-Web). The bytes are not hashed
+//! again: a rewrite of the same size before publication goes unseen by this
+//! check.
+//!
+//! Other accounts: `recus` is private (`transfer::acl`: protected DACL, full
+//! control for this user, `SYSTEM` and `Administrators` only, inherited
+//! below). A `recus` this module makes is created with that DACL in the create
+//! call itself, so it never exists with another one; an existing `recus` gets
+//! it again before every reception (any permission added since, by a backup
+//! or sync agent or another account, is removed), and one owned by another
+//! account is refused. So in a custom data folder that others can write to,
+//! no other account can open `recus` afresh, hence plant, swap or change
+//! anything in a received folder. What remains: a handle another account
+//! opened on a `recus` that existed with a wider DACL (before an upgrade, or
+//! before an added permission was removed) keeps the rights it was opened with
+//! until it is closed, as Windows checks access only at open. On a volume
+//! without access rights (FAT, exFAT) none of this is possible: receiving goes
+//! on, logged. What stays
+//! open is this same user's own processes: they can change a received folder
+//! after the final check, or a file's bytes (same size) before it; they are
+//! inside the trust boundary (they could equally change the files once pasted).
+//!
+//! The leftover removal before creation, the removals of `release`/`discard`
+//! and the purges stay path-based: they rename and remove entries of `recus`
+//! without following links. On a network share the redirector resolves
+//! relative opens by path on the server, so there this guarantee is only as
+//! good as the server's.
 //!
 //! Same offer twice: an offer folder being filled is registered in this
 //! process; a second `create` of the same offer fails (`Io`) until the first
@@ -74,13 +103,17 @@
 //! handle open inside, such as a file still being written by a cancelled
 //! `write_next` on the blocking pool), the folder stays registered while it
 //! is removed in place (same blocking-pool rule, outside the registry lock)
-//! and is unregistered afterwards, so even then nothing races.
+//! and is unregistered afterwards, so even then nothing races. A download that
+//! passed its final check stays registered until [`Finished::into_paths`] hands
+//! it over: a [`Finished`] dropped instead (the fetch cancelled while the check
+//! ran on the blocking pool) removes the folder the same way.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -88,7 +121,8 @@ use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::handle::{self, Dir, Identity};
+use super::acl::{self, Protection};
+use super::handle::{self, Dir, FileIdentity};
 use super::manifest::{EntryKind, FileManifest};
 use super::FetchFailure;
 use crate::clipboard::OfferId;
@@ -139,10 +173,10 @@ pub struct OfferDir {
     /// blocking pool (rebuilt from `offer` if that creation was cancelled).
     chain: Option<Chain>,
     /// Identity of the offer folder and of every manifest folder, as created.
-    offer_id: Option<Identity>,
-    folder_ids: HashMap<Vec<String>, Identity>,
+    offer_id: Option<FileIdentity>,
+    folder_ids: HashMap<Vec<String>, FileIdentity>,
     /// Identity of every file written, in `manifest.files()` order.
-    file_ids: Vec<Identity>,
+    file_ids: Vec<FileIdentity>,
     manifest: FileManifest,
     /// Index into `manifest.files()` of the next file to write.
     next: usize,
@@ -186,7 +220,11 @@ impl Chain {
     /// The folder `path` (below the offer folder): the open prefix is kept, the rest
     /// opened one component at a time relative to its parent, without following; the
     /// folder opened for `path[..=j]` must have the identity `ids[j]` (else an error).
-    fn to(&mut self, path: &[String], ids: &[Identity]) -> io::Result<Arc<Dir>> {
+    /// Every folder on the way, kept or opened, the offer folder included, must not
+    /// be a reparse point: an empty folder can be made a junction in place (same
+    /// identity, `FSCTL_SET_REPARSE_POINT`) while it is held, as folder handles
+    /// share write.
+    fn to(&mut self, path: &[String], ids: &[FileIdentity]) -> io::Result<Arc<Dir>> {
         let kept = self
             .dirs
             .iter()
@@ -194,8 +232,13 @@ impl Chain {
             .take_while(|((name, _), p)| name == *p)
             .count();
         self.dirs.truncate(kept);
+        plain_handle(self.offer.as_file())?;
+        for (_, d) in &self.dirs {
+            plain_handle(d.as_file())?;
+        }
         for (j, name) in path.iter().enumerate().skip(kept) {
             let opened = self.last().open_dir(OsStr::new(name))?;
+            plain_handle(opened.as_file())?;
             if Some(&handle::identity(opened.as_file())?) != ids.get(j) {
                 return Err(io::Error::other("a received folder was replaced"));
             }
@@ -210,7 +253,10 @@ impl Chain {
 }
 
 /// The identities recorded for each prefix `path[..=j]` of a folder path.
-fn folder_ids(ids: &HashMap<Vec<String>, Identity>, path: &[String]) -> io::Result<Vec<Identity>> {
+fn folder_ids(
+    ids: &HashMap<Vec<String>, FileIdentity>,
+    path: &[String],
+) -> io::Result<Vec<FileIdentity>> {
     (1..=path.len())
         .map(|k| {
             ids.get(&path[..k])
@@ -417,11 +463,24 @@ impl OfferDir {
     /// `create`. Files missing or a failed write -> `Corrupt`, and the folder is removed.
     /// Before the paths are handed out, the tree they name is walked again from the
     /// offer folder's path, without following anything: the offer folder, every folder
-    /// and every file must still be the one made here (identity). One renamed or
-    /// replaced (by a junction, a link or another file) since -> `Io`, and the folder is
-    /// removed: the clipboard never gets a path that leads elsewhere, or to a file
-    /// without its mark. Blocking (one open per entry).
-    pub fn finish(mut self) -> Result<Vec<PathBuf>, FetchFailure> {
+    /// and every file must still be the one made here (identity), none a reparse point,
+    /// every folder must hold no other name than those made in it, and every file its
+    /// size and its mark as written. One renamed, replaced (by a junction, a link or
+    /// another file) or made a junction in place, any name added, or a file's size or
+    /// mark changed since -> `Io`, and the folder is removed: the clipboard never gets a
+    /// path that leads elsewhere, or to a file without its mark. Blocking (two opens per
+    /// file, one per folder and one listing per folder).
+    pub fn finish(self) -> Result<Vec<PathBuf>, FetchFailure> {
+        self.finish_held().map(Finished::into_paths)
+    }
+
+    /// [`OfferDir::finish`] in two steps: the check, then [`Finished::into_paths`],
+    /// which hands the folder over. Until then the folder stays registered, and a
+    /// `Finished` dropped without being handed over (its receiver gone: the fetch
+    /// was cancelled while this ran on the blocking pool) removes it like a failed
+    /// download, instead of leaving a complete folder nobody uses until the next
+    /// purge.
+    pub fn finish_held(mut self) -> Result<Finished, FetchFailure> {
         if self.failed || self.next != self.manifest.files().count() {
             return Err(FetchFailure::Corrupt);
         }
@@ -435,35 +494,37 @@ impl OfferDir {
             .top_level()
             .map(|i| self.shown.join(&entries[i].path[0]))
             .collect();
-        self.finished = true;
         self.drop_handles();
-        self.dir = PathBuf::new(); // the folder stays
-        live().retain(|k| *k != self.key);
-        Ok(paths)
+        Ok(Finished { od: self, paths })
     }
 
     /// The check of [`OfferDir::finish`].
     fn verify(&self) -> io::Result<()> {
         let offer = Dir::open_path_no_follow(&self.dir)?;
+        plain_handle(offer.as_file())?;
         if Some(handle::identity(offer.as_file())?) != self.offer_id {
             return Err(io::Error::other("the offer folder was replaced"));
         }
+        let made = made_names(&self.manifest);
+        only_made(&offer, made.get(&[][..]))?;
         let mut chain = Chain::new(Arc::new(offer));
         let mut files = self.file_ids.iter();
         for e in self.manifest.entries() {
             match e.kind {
                 EntryKind::Dir => {
-                    chain.to(&e.path, &folder_ids(&self.folder_ids, &e.path)?)?;
+                    let folder = chain.to(&e.path, &folder_ids(&self.folder_ids, &e.path)?)?;
+                    only_made(&folder, made.get(e.path.as_slice()))?;
                 }
-                EntryKind::File { .. } => {
+                EntryKind::File { size, .. } => {
                     let Some((last, up)) = e.path.split_last() else {
                         return Err(io::Error::from(io::ErrorKind::InvalidInput));
                     };
                     let parent = chain.to(up, &folder_ids(&self.folder_ids, up)?)?;
-                    let file = parent.open_file(OsStr::new(last), false)?;
+                    let file = parent.open_attributes(OsStr::new(last))?;
                     if Some(&handle::identity(&file)?) != files.next() {
                         return Err(io::Error::other("a received file was replaced"));
                     }
+                    check_written(&file, size)?;
                 }
             }
         }
@@ -480,6 +541,104 @@ impl OfferDir {
             return;
         }
         let _ = tokio::task::spawn_blocking(move || release(dir, key, None)).await;
+    }
+}
+
+/// `Err` when the handle `file` is a reparse point (a junction or link made in
+/// place keeps the identity of what was there).
+fn plain_handle(file: &fs::File) -> io::Result<()> {
+    if is_reparse(&file.metadata()?) {
+        Err(io::Error::other("a received entry became a reparse point"))
+    } else {
+        Ok(())
+    }
+}
+
+/// A received file, opened for its attributes, is still as written: a plain file
+/// (no reparse point, not a folder) of `size` bytes whose `Zone.Identifier` stream
+/// is exactly [`ZONE_IDENTIFIER`]. Cheap: the bytes themselves are not hashed again
+/// (a same-size rewrite goes unseen; see the module doc).
+fn check_written(file: &fs::File, size: u64) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if is_reparse(&meta) || !meta.is_file() || meta.len() != size {
+        return Err(io::Error::other("a received file changed"));
+    }
+    let mark = handle::open_stream(file, OsStr::new(ZONE_STREAM))?;
+    let mut read = Vec::with_capacity(ZONE_IDENTIFIER.len() + 1);
+    io::Read::read_to_end(
+        &mut io::Read::take(mark, ZONE_IDENTIFIER.len() as u64 + 1),
+        &mut read,
+    )?;
+    if read != ZONE_IDENTIFIER.as_bytes() {
+        return Err(io::Error::other("a received file's mark changed"));
+    }
+    Ok(())
+}
+
+/// The names made in each received folder (the offer folder is the empty path):
+/// the last component of every manifest entry, under the path of its folder.
+fn made_names(manifest: &FileManifest) -> HashMap<&[String], HashSet<&str>> {
+    let mut made: HashMap<&[String], HashSet<&str>> = HashMap::new();
+    for e in manifest.entries() {
+        if let Some((last, up)) = e.path.split_last() {
+            made.entry(up).or_default().insert(last.as_str());
+        }
+    }
+    made
+}
+
+/// Lists `folder` through its handle: every name in it must be one of `made`
+/// (`None`: no name at all). Bounded: the listing stops at the first other name,
+/// so it never goes past `made.len()` + 1 entries. The names compare exactly, as
+/// created (a case variant can only exist in a case-sensitive folder, where it is
+/// another file).
+fn only_made(folder: &Dir, made: Option<&HashSet<&str>>) -> io::Result<()> {
+    let expected = made.map_or(0, HashSet::len);
+    let mut seen = 0usize;
+    let stray = folder.for_each(|listed| {
+        seen += 1;
+        let known = listed
+            .name
+            .to_str()
+            .is_some_and(|n| made.is_some_and(|m| m.contains(n)));
+        if known && seen <= expected {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    })?;
+    match stray {
+        Some(()) => Err(io::Error::other(
+            "a received folder holds a name not made here",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A received folder checked by [`OfferDir::finish_held`], not yet handed over.
+/// Dropped without [`Finished::into_paths`], it removes the folder.
+pub struct Finished {
+    od: OfferDir,
+    paths: Vec<PathBuf>,
+}
+
+impl fmt::Debug for Finished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Finished")
+            .field("paths", &self.paths.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Finished {
+    /// Hands the folder over: it stays (until a purge) and is unregistered; returns
+    /// the absolute paths of the top-level entries (CF_HDROP order).
+    pub fn into_paths(self) -> Vec<PathBuf> {
+        let Finished { mut od, paths } = self;
+        od.finished = true;
+        od.dir = PathBuf::new(); // the folder stays
+        live().retain(|k| *k != od.key);
+        paths
     }
 }
 
@@ -601,7 +760,11 @@ async fn write_data<R: AsyncRead + Unpin>(
 /// open nobody else can write it. A mark that cannot be written (no ADS support: FAT,
 /// exFAT) fails the download and removes the file. Returns the file and its identity.
 /// Blocking.
-fn create_marked(parent: &Dir, name: &OsStr, fail_mark: bool) -> io::Result<(fs::File, Identity)> {
+fn create_marked(
+    parent: &Dir,
+    name: &OsStr,
+    fail_mark: bool,
+) -> io::Result<(fs::File, FileIdentity)> {
     let file = parent.create_file(name)?;
     let marked = (|| {
         if fail_mark {
@@ -800,8 +963,8 @@ fn purge(
 /// Opens `root` (`recus`, a `\\?\` path) for `create`, making it and its parent
 /// (`HyphenData`) when missing. The parent, unless it is the volume root, is opened
 /// without following and must be a plain directory; `root` is opened relative to the
-/// parent's handle, without following, and must be a plain directory too. Nothing above
-/// the parent is checked. Blocking.
+/// parent's handle, without following, and must be a plain directory too; it is then made
+/// private ([`make_private`]). Nothing above the parent is checked or changed. Blocking.
 fn open_root(root: &Path) -> io::Result<Dir> {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
         // `root` is a volume root itself.
@@ -814,16 +977,60 @@ fn open_root(root: &Path) -> io::Result<Dir> {
     };
     let root = match parent.open_dir(name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match parent.create_dir(name) {
+            // Created private (see `make_private` for an existing one).
+            let private = acl::private_descriptor()?;
+            match parent.create_dir_secured(name, private.as_ptr()) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
+            #[cfg(test)]
+            tests::after_root_made(&parent, name);
             parent.open_dir(name)?
         }
         r => r?,
     };
-    plain(root)
+    let root = plain(root)?;
+    make_private(&parent, name, &root)?;
+    Ok(root)
+}
+
+/// Logged once per process: received files on a volume without access rights.
+static NO_ACLS_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Gives `recus` (`name` in `parent`, opened as `root`) its private DACL
+/// (`transfer::acl`), checked before every reception and set when it differs:
+/// a `recus` that cannot be made private on a volume that keeps access rights
+/// (owned by another account, access denied) refuses the reception, since its
+/// received folders could then be changed by others before they are published.
+/// A volume without access rights (FAT, exFAT) cannot be protected at all:
+/// receiving there goes on, with a warning in the logs (once per process), as
+/// refusing would break every reception into such a data folder.
+fn make_private(parent: &Dir, name: &OsStr, root: &Dir) -> io::Result<()> {
+    let secured = parent.open_dir_security(name)?;
+    if handle::identity(&secured)? != handle::identity(root.as_file())? {
+        return Err(io::Error::other("the receive folder was replaced"));
+    }
+    match acl::protect(&secured) {
+        Ok(Protection::Applied) => {
+            tracing::info!("receive folder made private to this user");
+            Ok(())
+        }
+        Ok(Protection::Already) => Ok(()),
+        Ok(Protection::NoAcls) => {
+            if !NO_ACLS_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "the receive folder's volume keeps no access rights: received files are \
+                     not protected from other accounts"
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!(kind = ?e.kind(), "the receive folder cannot be made private");
+            Err(e)
+        }
+    }
 }
 
 /// The folder `path` opened without following, made first when missing.
@@ -1145,6 +1352,279 @@ mod tests {
         fs::write(base.join("b"), b"b").unwrap();
         assert_eq!(od.finish(), Err(FetchFailure::Io));
         assert!(wait_gone(&base).await);
+    }
+
+    /// A name planted in a received folder before it is published (another user
+    /// writing in a shared `--data-dir`) was not made here and carries no mark:
+    /// published, it would be pasted with the rest. The finish refuses the offer.
+    #[tokio::test]
+    async fn a_name_planted_in_a_received_folder_fails_the_finish() {
+        let m = || {
+            FileManifest::new(vec![
+                dir(&["d"]),
+                dir(&["d", "empty"]),
+                file(&["d", "a"], b"aa"),
+                file(&["b"], b"b"),
+            ])
+            .unwrap()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let fill = || async {
+            let mut od = OfferDir::create(tmp.path(), O1, &m()).unwrap();
+            od.write_next(&mut &b"aa"[..]).await.unwrap();
+            od.write_next(&mut &b"b"[..]).await.unwrap();
+            od
+        };
+        // Nothing planted: published, the empty folder included.
+        let od = fill().await;
+        assert_eq!(od.finish().unwrap(), vec![base.join("d"), base.join("b")]);
+
+        type Plant = fn(&Path);
+        let plants: [(&str, Plant); 4] = [
+            ("file at the root", |b| {
+                fs::write(b.join("x.exe"), "x").unwrap()
+            }),
+            ("file in a folder", |b| {
+                fs::write(b.join("d").join("x.exe"), "x").unwrap()
+            }),
+            ("file in an empty folder", |b| {
+                fs::write(b.join("d").join("empty").join("x.exe"), "x").unwrap()
+            }),
+            ("folder in a folder", |b| {
+                fs::create_dir(b.join("d").join("x")).unwrap()
+            }),
+        ];
+        for (what, plant) in plants {
+            let od = fill().await;
+            plant(&base);
+            assert_eq!(od.finish(), Err(FetchFailure::Io), "{what}");
+            assert!(wait_gone(&base).await, "{what}");
+        }
+    }
+
+    /// Turns the empty folder `dir` into a junction to `target` in place
+    /// (`FSCTL_SET_REPARSE_POINT`): same file id, now a reparse point. It works
+    /// while the download holds the folder open (folder handles share write).
+    fn junction_in_place(dir: &Path, target: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::IO::DeviceIoControl;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const BACKUP_SEMANTICS_OPEN_REPARSE: u32 = 0x0200_0000 | 0x0020_0000;
+        let mut sub: Vec<u16> = r"\??\".encode_utf16().collect();
+        sub.extend(
+            std::path::absolute(target)
+                .unwrap()
+                .as_os_str()
+                .encode_wide(),
+        );
+        // Substitute name, NUL, empty print name, NUL.
+        let mut names = sub.clone();
+        names.extend([0, 0]);
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        buf.extend(((8 + names.len() * 2) as u16).to_le_bytes());
+        buf.extend(0u16.to_le_bytes());
+        for v in [0u16, (sub.len() * 2) as u16, (sub.len() * 2 + 2) as u16, 0] {
+            buf.extend(v.to_le_bytes());
+        }
+        buf.extend(names.iter().flat_map(|c| c.to_le_bytes()));
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(BACKUP_SEMANTICS_OPEN_REPARSE)
+            .open(dir)
+            .unwrap();
+        // SAFETY: the handle is open; `buf` is valid for the length passed.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(f.as_raw_handle()),
+                FSCTL_SET_REPARSE_POINT,
+                Some(buf.as_ptr().cast()),
+                buf.len() as u32,
+                None,
+                0,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+    }
+
+    /// An empty received folder turned into a junction in place keeps its id:
+    /// the final check refuses it as a reparse point, so no published path leads
+    /// outside the tree.
+    #[tokio::test]
+    async fn a_folder_made_a_junction_in_place_is_not_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("T");
+        fs::create_dir(&t).unwrap();
+        fs::write(t.join("outside.exe"), "x").unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let m = FileManifest::new(vec![dir(&["e"]), file(&["b"], b"b")]).unwrap();
+        let mut od = OfferDir::create(tmp.path(), O1, &m).unwrap();
+        junction_in_place(&base.join("e"), &t);
+        assert!(
+            base.join("e").join("outside.exe").exists(),
+            "not a junction"
+        );
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        assert_eq!(od.finish(), Err(FetchFailure::Io));
+        assert!(wait_gone(&base).await);
+        assert!(
+            t.join("outside.exe").exists(),
+            "removed through the junction"
+        );
+
+        // A folder held open for the next write is checked too.
+        let m = FileManifest::new(vec![dir(&["d"]), file(&["d", "f"], b"f")]).unwrap();
+        let mut od = OfferDir::create(tmp.path(), O1, &m).unwrap();
+        junction_in_place(&base.join("d"), &t);
+        assert_eq!(od.write_next(&mut &b"f"[..]).await, Err(FetchFailure::Io));
+        od.discard().await;
+        let mut left: Vec<_> = fs::read_dir(&t)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["outside.exe"]);
+    }
+
+    /// A received file changed after it was written (its size, or its mark
+    /// removed or rewritten) is not published.
+    #[tokio::test]
+    async fn a_file_changed_after_writing_is_not_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 4] = [
+            ("bytes added", |f| {
+                let mut w = fs::OpenOptions::new().append(true).open(f).unwrap();
+                io::Write::write_all(&mut w, b"b").unwrap();
+            }),
+            ("mark removed", |f| {
+                let mut s = f.as_os_str().to_owned();
+                s.push(":Zone.Identifier");
+                fs::remove_file(s).unwrap();
+            }),
+            ("mark rewritten", |f| {
+                let mut s = f.as_os_str().to_owned();
+                s.push(":Zone.Identifier");
+                fs::write(s, "[ZoneTransfer]\r\nZoneId=1\r\n").unwrap();
+            }),
+            ("mark extended", |f| {
+                let mut s = f.as_os_str().to_owned();
+                s.push(":Zone.Identifier");
+                let mut w = fs::OpenOptions::new().append(true).open(s).unwrap();
+                io::Write::write_all(&mut w, b"x").unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+            od.write_next(&mut &b"aa"[..]).await.unwrap();
+            od.write_next(&mut &b"b"[..]).await.unwrap();
+            assert_eq!(motw_of(&base.join("b")).unwrap(), ZONE_IDENTIFIER);
+            change(&base.join("b"));
+            assert_eq!(od.finish(), Err(FetchFailure::Io), "{what}");
+            assert!(wait_gone(&base).await, "{what}");
+        }
+    }
+
+    thread_local! {
+        /// The DACL of `recus` read right after `open_root` made it.
+        static MADE_DACL: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_root_made(parent: &Dir, name: &OsStr) {
+        let dacl = acl::dacl_sddl(&parent.open_dir_security(name).unwrap()).unwrap();
+        MADE_DACL.with(|d| *d.borrow_mut() = Some(dacl));
+    }
+
+    /// A `recus` made by `open_root` is private from its creation: no other
+    /// account can open it between its creation and the reception's re-apply.
+    #[test]
+    fn the_receive_root_is_created_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("HyphenData").join(RECEIVED_DIR);
+        drop(OfferDir::create(&root, O1, &sample()).unwrap());
+        let made = MADE_DACL.with(|d| d.borrow_mut().take()).expect("not made");
+        let (protected, aces) = acl::parse_dacl(&made).unwrap();
+        assert!(protected, "{made}");
+        assert_eq!(aces.len(), 3, "{made}");
+        assert!(aces.iter().all(|a| !a.contains("ID;")), "{made}");
+    }
+
+    /// `recus` is made private before anything is received into it, made or
+    /// found; the data folder above it keeps its own DACL.
+    #[test]
+    fn the_receive_root_is_private_to_this_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("HyphenData");
+        let root = data.join(RECEIVED_DIR);
+        let sddl = |parent: &Path, name: &str| {
+            let d = Dir::open_path(parent).unwrap();
+            acl::dacl_sddl(&d.open_dir_security(OsStr::new(name)).unwrap()).unwrap()
+        };
+        // Made by `create`.
+        drop(OfferDir::create(&root, O1, &sample()).unwrap());
+        assert!(sddl(&data, RECEIVED_DIR).starts_with("D:P"));
+        let data_dacl = sddl(tmp.path(), "HyphenData");
+        assert!(!data_dacl.starts_with("D:P"), "{data_dacl}");
+        // Found with an ordinary inherited DACL (an older version made it).
+        let other = tmp.path().join("other");
+        fs::create_dir_all(other.join(RECEIVED_DIR)).unwrap();
+        assert!(!sddl(&other, RECEIVED_DIR).starts_with("D:P"));
+        drop(OfferDir::create(&other.join(RECEIVED_DIR), O1, &sample()).unwrap());
+        assert!(sddl(&other, RECEIVED_DIR).starts_with("D:P"));
+        assert_eq!(sddl(tmp.path(), "HyphenData"), data_dacl);
+    }
+
+    /// A verified download whose result is never taken (the fetch cancelled while
+    /// `finish` ran on the blocking pool) is removed like a failed one, and its offer
+    /// can be created again.
+    #[tokio::test]
+    async fn a_finished_download_never_handed_over_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let finished = od.finish_held().unwrap();
+        assert!(base.join("b").exists());
+        drop(finished);
+        assert!(wait_gone(&base).await);
+        // Handed over: the folder stays.
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let paths = od.finish_held().unwrap().into_paths();
+        assert_eq!(paths, vec![base.join("d"), base.join("b")]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(base.join("b").exists());
+    }
+
+    /// The final check only reads identities (attribute access): a received file
+    /// that another process holds without sharing (an antivirus scanning it, say)
+    /// does not fail the download.
+    #[tokio::test]
+    async fn a_file_held_without_sharing_still_finishes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(base.join("b"))
+            .unwrap();
+        assert_eq!(od.finish().unwrap(), vec![base.join("d"), base.join("b")]);
+        drop(held);
     }
 
     /// Reads from `inner`, after checking once, at its first read, that
