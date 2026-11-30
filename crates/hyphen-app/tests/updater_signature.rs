@@ -1030,10 +1030,14 @@ fn time_limits() {
         Timeouts::MANIFEST,
         Timeouts {
             connect: secs(30),
-            idle: secs(60),
+            idle: secs(20),
             total: secs(30),
         }
     );
+    // No partial limit is looser than the whole one.
+    for t in [Timeouts::MANIFEST, Timeouts::INSTALLER] {
+        assert!(t.idle <= t.total && t.connect <= t.total, "{t:?}");
+    }
     assert_eq!(
         Timeouts::INSTALLER,
         Timeouts {

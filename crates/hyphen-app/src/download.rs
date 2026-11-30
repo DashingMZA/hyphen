@@ -40,16 +40,17 @@ pub struct Timeouts {
 }
 
 impl Timeouts {
-    /// The manifest, a small document.
+    /// The manifest, a small document. No partial limit is looser than the whole.
     pub const MANIFEST: Self = Self {
         connect: Duration::from_secs(30),
-        idle: Duration::from_secs(60),
+        idle: Duration::from_secs(20),
         total: Duration::from_secs(30),
     };
     /// The installer: a slow line may take long, a silent server is given up.
     pub const INSTALLER: Self = Self {
+        connect: Duration::from_secs(30),
+        idle: Duration::from_secs(60),
         total: INSTALLER_TIMEOUT,
-        ..Self::MANIFEST
     };
 }
 
