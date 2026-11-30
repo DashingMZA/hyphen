@@ -39,9 +39,10 @@ pub const DOWNLOAD_DEADLINE: Duration = Duration::from_millis(9_500);
 pub const IMMEDIATE_DEADLINE: Duration = Duration::from_secs(60);
 /// How often old received folders are swept.
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
-/// Most serves running at once on a source.
+/// Most serves running at once on a source. A cancelled serve counts until its
+/// blocking file work has returned (see `fetch::ServeSlot`).
 pub const MAX_SERVES: usize = 4;
-/// Most serves running at once for one peer.
+/// Most serves running at once for one peer (counted the same way).
 pub const MAX_SERVES_PER_PEER: usize = 2;
 
 /// On-demand image, validated (size 1..=MAX_TRANSFER_BYTES, dimensions_allowed, 32-byte hash).

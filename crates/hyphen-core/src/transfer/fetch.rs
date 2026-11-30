@@ -10,6 +10,18 @@
 //! The source decides what a request gets ([`ServeJob`]); this module never
 //! trusts the peer for anything but the bytes it checks (sizes, BLAKE3, PNG
 //! header). Nothing here logs a name, a path or content.
+//!
+//! Blocking work of a serve (the pre-check, each open, each read of a source
+//! file) runs on the blocking pool, and every such job holds a clone of the
+//! serve's [`ServeSlot`] until it returns. A read on a disk or network share
+//! that stops answering cannot be interrupted: when the serve is cancelled
+//! (its connection closed, its deadline passed, its peer blocked), the job
+//! goes on detached, and the slot (the node's serve quota, `MAX_SERVES` and
+//! `MAX_SERVES_PER_PEER`) stays taken until it really ends. Repeated requests
+//! of a peer therefore never pile up blocking jobs beyond those caps: past
+//! them the peer is answered `Busy`, and the blocking pool stays available for
+//! merges and preparations. File bytes are read with explicit blocking reads,
+//! not through `tokio::fs`, whose reads would go on detached without the slot.
 
 use std::fmt;
 use std::future::Future;
@@ -122,6 +134,93 @@ impl fmt::Debug for ServeJob {
     }
 }
 
+/// What a serve holds for as long as it, or any blocking job it started, runs:
+/// typically the node's serve quota, released when the last clone is dropped.
+/// Every blocking job of a serve keeps a clone until it returns, so a cancelled
+/// serve whose job is stuck on a hung read keeps its quota taken.
+#[derive(Clone)]
+pub struct ServeSlot {
+    _held: Arc<dyn std::any::Any + Send + Sync>,
+    #[cfg(any(test, feature = "test-util"))]
+    stall: Option<Arc<IoStall>>,
+}
+
+impl ServeSlot {
+    pub fn new<T: Send + Sync + 'static>(held: T) -> ServeSlot {
+        ServeSlot {
+            _held: Arc::new(held),
+            #[cfg(any(test, feature = "test-util"))]
+            stall: None,
+        }
+    }
+
+    /// Test hook: every blocking job of this serve waits at `stall` while it is on.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_stall(mut self, stall: Arc<IoStall>) -> ServeSlot {
+        self.stall = Some(stall);
+        self
+    }
+
+    /// Called at the start of each blocking job (on the blocking pool).
+    fn blocking_start(&self) {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(stall) = &self.stall {
+            stall.pass();
+        }
+    }
+}
+
+impl fmt::Debug for ServeSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServeSlot").finish_non_exhaustive()
+    }
+}
+
+/// Test hook: a disk that stops answering. While on, every serve blocking job
+/// that reaches it waits (on its blocking-pool thread) until it is turned off.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+pub struct IoStall {
+    on: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl IoStall {
+    pub fn set(&self, on: bool) {
+        *self
+            .on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = on;
+        self.changed.notify_all();
+    }
+
+    /// Blocking jobs waiting at the stall now.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn pass(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut on = self
+            .on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*on {
+            return;
+        }
+        self.waiting.fetch_add(1, SeqCst);
+        while *on {
+            on = self
+                .changed
+                .wait(on)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        self.waiting.fetch_sub(1, SeqCst);
+    }
+}
+
 /// Server side: first frame of a fetch stream (bounded by MAX_REQUEST_FRAME; the caller
 /// applies REQUEST_TIMEOUT). A frame that is not a `FetchRequest` is an `Io` error
 /// (`InvalidData`): drop the stream.
@@ -153,9 +252,14 @@ pub async fn refuse<W: AsyncWrite + Unpin>(send: &mut W, status: FetchStatus) ->
 ///
 /// Every file is opened again with `open_unchanged` just before it is streamed
 /// (a change since the pre-check -> Err) and at most its recorded size is read.
-/// A `File` index out of range -> `BadRequest`. The file checks run on the
-/// blocking pool. Not time-bounded: see [`serve_stream`].
-pub async fn serve<W: AsyncWrite + Unpin>(send: &mut W, job: ServeJob) -> io::Result<()> {
+/// A `File` index out of range -> `BadRequest`. The file checks and reads run on
+/// the blocking pool, each job holding a clone of `slot` until it returns (see
+/// the module doc). Not time-bounded: see [`serve_stream`].
+pub async fn serve<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    job: ServeJob,
+    slot: &ServeSlot,
+) -> io::Result<()> {
     match job {
         ServeJob::Image(png) => {
             write_status(send, FetchStatus::Ok).await?;
@@ -166,26 +270,45 @@ pub async fn serve<W: AsyncWrite + Unpin>(send: &mut W, job: ServeJob) -> io::Re
         }
         ServeJob::AllFiles(files) => {
             let range = 0..files.sources.len();
-            serve_files(send, files, range).await
+            serve_files(send, files, range, slot).await
         }
         ServeJob::File(files, i) => {
             if i >= files.sources.len() {
                 return refuse(send, FetchStatus::BadRequest).await;
             }
-            serve_files(send, files, i..i + 1).await
+            serve_files(send, files, i..i + 1, slot).await
         }
     }
+}
+
+/// Runs `f` on the blocking pool with a clone of `slot` held until `f` returns,
+/// whether or not the caller still waits for it.
+async fn blocking<T, F>(slot: &ServeSlot, f: F) -> io::Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let slot = slot.clone();
+    tokio::task::spawn_blocking(move || {
+        slot.blocking_start();
+        let out = f();
+        drop(slot); // only now: the job really ended
+        out
+    })
+    .await
+    .map_err(io::Error::other)
 }
 
 async fn serve_files<W: AsyncWrite + Unpin>(
     send: &mut W,
     files: Arc<LocalFiles>,
     range: Range<usize>,
+    slot: &ServeSlot,
 ) -> io::Result<()> {
     let unchanged = {
         let files = files.clone();
         let range = range.clone();
-        tokio::task::spawn_blocking(move || {
+        blocking(slot, move || {
             if range == (0..files.sources.len()) {
                 all_unchanged(&files)
             } else {
@@ -194,8 +317,7 @@ async fn serve_files<W: AsyncWrite + Unpin>(
                     .all(|s| matches!(open_unchanged(s), Ok(Some(_))))
             }
         })
-        .await
-        .map_err(io::Error::other)?
+        .await?
     };
     if !unchanged {
         return refuse(send, FetchStatus::Changed).await;
@@ -205,14 +327,23 @@ async fn serve_files<W: AsyncWrite + Unpin>(
     for i in range {
         let src = files.sources[i].clone();
         let size = src.size;
-        let file = tokio::task::spawn_blocking(move || open_unchanged(&src))
-            .await
-            .map_err(io::Error::other)??
+        let file = blocking(slot, move || open_unchanged(&src))
+            .await??
             .ok_or_else(|| io::Error::other("a source file changed"))?;
-        let mut reader = tokio::fs::File::from_std(file).take(size);
+        let mut reader = io::Read::take(file, size);
         let mut left = size;
         while left > 0 {
-            let n = reader.read(&mut buf).await?;
+            // A blocking read of at most CHUNK bytes; the reader and the buffer
+            // go to the job and come back with its result.
+            let (r, b, n) = blocking(slot, move || {
+                let mut b = buf;
+                let mut r = reader;
+                let n = io::Read::read(&mut r, &mut b);
+                (r, b, n)
+            })
+            .await?;
+            (reader, buf) = (r, b);
+            let n = n?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -242,16 +373,18 @@ async fn write_status<W: AsyncWrite + Unpin>(send: &mut W, status: FetchStatus) 
 /// runs [`serve`] within `deadline` (the node passes `IMMEDIATE_DEADLINE`) and
 /// resets the stream on an error or on expiry (`TimedOut`). Dropping or
 /// aborting the future resets it too, so an aborted serve never looks like a
-/// finished one.
+/// finished one. `slot` is released once this returns (or is dropped) and every
+/// blocking job it started has ended.
 pub async fn serve_stream(
     send: quinn::SendStream,
     job: ServeJob,
     deadline: Duration,
+    slot: ServeSlot,
 ) -> io::Result<()> {
     let mut guard = ResetOnDrop(Some(send));
     let send = guard.0.as_mut().expect("set above");
     let _ = send.set_priority(FETCH_PRIORITY);
-    match tokio::time::timeout(deadline, serve(send, job)).await {
+    match tokio::time::timeout(deadline, serve(send, job, &slot)).await {
         Ok(Ok(())) => {
             // Finished: dropping it lets the buffered bytes go out.
             guard.0.take();
@@ -644,7 +777,7 @@ mod tests {
             let req = read_request(&mut sr).await.unwrap();
             let (offer, wanted) = parse_request(&req).unwrap();
             assert_eq!(offer, OFFER);
-            serve(&mut ss, job).await.unwrap();
+            serve(&mut ss, job, &ServeSlot::new(())).await.unwrap();
             wanted
         })
     }
@@ -782,7 +915,7 @@ mod tests {
             at: 1,
             calls: 0,
         };
-        let err = serve(&mut sink, ServeJob::AllFiles(files))
+        let err = serve(&mut sink, ServeJob::AllFiles(files), &ServeSlot::new(()))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
@@ -797,7 +930,7 @@ mod tests {
             at: 2,
             calls: 0,
         };
-        let err = serve(&mut sink, ServeJob::File(files, 1))
+        let err = serve(&mut sink, ServeJob::File(files, 1), &ServeSlot::new(()))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
@@ -892,6 +1025,85 @@ mod tests {
             Err(FetchFailure::SourceGone)
         );
         assert!(!root.join(offer_dir_name(OFFER)).exists());
+    }
+
+    /// Sets its flag when dropped.
+    struct Released(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// C3: a serve cancelled while its blocking job is stuck keeps its slot until
+    /// the job really ends, for the pre-check and for a read alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_serve_keeps_its_slot_until_its_blocking_job_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        for at_write in [false, true] {
+            let stall = Arc::new(IoStall::default());
+            let released = Arc::new(AtomicBool::new(false));
+            let slot = ServeSlot::new(Released(released.clone())).with_stall(Arc::clone(&stall));
+            // Stall at once (the pre-check), or after the status was written
+            // (the open or a read of the first file).
+            let gate = Arc::clone(&stall);
+            if !at_write {
+                gate.set(true);
+            }
+            let mut sink = StallOnWrite {
+                stall: at_write.then_some(gate),
+            };
+            let job = ServeJob::AllFiles(files.clone());
+            let serving = tokio::spawn(async move {
+                let _ = serve(&mut sink, job, &slot).await;
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while stall.waiting() == 0 {
+                assert!(Instant::now() < deadline, "no blocking job stalled");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            serving.abort();
+            let _ = serving.await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !released.load(SeqCst),
+                "the slot was released while its blocking job still ran"
+            );
+            stall.set(false);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !released.load(SeqCst) {
+                assert!(Instant::now() < deadline, "the slot was never released");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(stall.waiting(), 0);
+        }
+    }
+
+    /// Swallows everything; turns `stall` on at the first write (the status).
+    struct StallOnWrite {
+        stall: Option<Arc<IoStall>>,
+    }
+
+    impl AsyncWrite for StallOnWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(stall) = self.stall.take() {
+                stall.set(true);
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
     }
 
     #[tokio::test]
@@ -996,6 +1208,7 @@ mod tests {
                 fetch_send,
                 ServeJob::Image(Bytes::from(png)),
                 Duration::from_secs(60),
+                ServeSlot::new(()),
             ));
             let started = go_rx.await.unwrap();
             write_frame(&mut ctl_send, &hello()).await.unwrap();
@@ -1045,6 +1258,7 @@ mod tests {
                 send,
                 ServeJob::Image(server_png.clone()),
                 Duration::from_millis(200),
+                ServeSlot::new(()),
             )
             .await;
             assert_eq!(timed.unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -1053,8 +1267,13 @@ mod tests {
             read_request(&mut recv).await.unwrap();
             let mut tasks = ServeTasks::new();
             tasks.spawn(async move {
-                let _ =
-                    serve_stream(send, ServeJob::Image(server_png), Duration::from_secs(60)).await;
+                let _ = serve_stream(
+                    send,
+                    ServeJob::Image(server_png),
+                    Duration::from_secs(60),
+                    ServeSlot::new(()),
+                )
+                .await;
             });
             assert_eq!(tasks.len(), 1);
             tokio::time::sleep(Duration::from_millis(200)).await;

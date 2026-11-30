@@ -2707,6 +2707,109 @@ async fn fetches_are_refused_unless_for_the_current_offer() {
     drop((raw, raw2, send));
 }
 
+/// Lifts `stall_serve_io` when dropped (also on a failed assertion), so the
+/// runtime never waits forever for a stalled blocking job.
+struct LiftStall(NodeHandle);
+
+impl Drop for LiftStall {
+    fn drop(&mut self) {
+        self.0.stall_serve_io(false);
+    }
+}
+
+/// C3: a member asks for a file of a source whose disk stopped answering, drops
+/// its connection (the serve is cancelled, its blocking job is not) and asks
+/// again, many times. The blocking jobs left running never exceed its serve
+/// quota: past it the source answers `Busy`. A membership merge still runs on the
+/// (small) blocking pool, and the quota comes back once the disk answers again.
+#[test]
+fn stuck_serves_cannot_pile_up_blocking_jobs() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(stuck_serves_body());
+    rt.shutdown_timeout(Duration::from_secs(10));
+}
+
+async fn stuck_serves_body() {
+    use hyphen_core::transfer::MAX_SERVES_PER_PEER;
+    const ROUNDS: usize = 10;
+    let ((a, ca, da), (raw, conn0, identity), mut offers) = raw_member(3).await;
+    let c_id = identity.device_id();
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    let offer = tokio::time::timeout(Duration::from_secs(3), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    conn0.close(0u32.into(), b"");
+    eventually(secs(3), || async { !connected_to(&a, c_id).await }).await;
+
+    let _lift = LiftStall(a.clone());
+    a.stall_serve_io(true);
+    let (mut stuck, mut busy) = (0usize, 0usize);
+    for round in 0..ROUNDS {
+        let (conn, _ctl) = raw_conn_with(&raw, &a, &hello_now()).await;
+        eventually(secs(3), || connected_to(&a, c_id)).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        hyphen_proto::write_frame(&mut send, &fetch_env(&offer.id, Item::AllFiles(true)))
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let status = tokio::time::timeout(
+            Duration::from_secs(1),
+            hyphen_proto::read_frame_max(&mut recv, MAX_REQUEST_FRAME),
+        )
+        .await;
+        match status {
+            Err(_) => stuck += 1, // granted, its pre-check hangs
+            Ok(Ok(Envelope {
+                body: Some(Body::FetchResponse(r)),
+            })) if r.status == 3 => busy += 1,
+            Ok(Ok(_)) => panic!("round {round}: not a Busy answer"),
+            Ok(Err(e)) => panic!("round {round}: stuck {stuck}, busy {busy}, stream failed: {e}"),
+        }
+        // The member goes away: the serve is cancelled with its connection.
+        conn.close(0u32.into(), b"");
+        eventually(secs(3), || async { !connected_to(&a, c_id).await }).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stalled = a.serve_io_stalled();
+    assert!(
+        stalled <= MAX_SERVES_PER_PEER,
+        "{stalled} blocking jobs left running (stuck {stuck}, busy {busy})"
+    );
+    assert_eq!(stuck, MAX_SERVES_PER_PEER, "busy {busy}");
+    assert_eq!(busy, ROUNDS - MAX_SERVES_PER_PEER);
+    assert_eq!(a.serving(c_id).await, MAX_SERVES_PER_PEER);
+
+    // A member's log is still merged on the blocking pool.
+    let (conn, mut ctl) = raw_conn_with(&raw, &a, &hello_now()).await;
+    eventually(secs(3), || connected_to(&a, c_id)).await;
+    let before = jobs_run(&a).await;
+    let log = load_log(da.path(), a.device_id()).entries();
+    hyphen_proto::write_frame(&mut ctl, &sync_env(log))
+        .await
+        .unwrap();
+    job_started(&a, before).await;
+    merges_idle(&a).await;
+
+    // The disk answers again: the jobs end, the quota comes back.
+    a.stall_serve_io(false);
+    eventually(secs(5), || async {
+        a.serve_io_stalled() == 0 && a.serving(c_id).await == 0
+    })
+    .await;
+    assert_eq!(
+        raw_fetch(&conn, &offer.id, Item::AllFiles(true)).await,
+        (0, tree_bytes())
+    );
+    drop((raw, ctl));
+}
+
 #[tokio::test]
 async fn older_peers_get_no_file_parts() {
     let ((_a, ca, _da), (_raw, _conn, _identity), mut offers) = raw_member(2).await;

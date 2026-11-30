@@ -191,9 +191,27 @@
 //! offer, to the live connection of an active member, for an item we captured
 //! (else `Gone`), within `MAX_SERVES` / `MAX_SERVES_PER_PEER` (else `Busy`); a
 //! serve runs under `IMMEDIATE_DEADLINE` and is aborted when its connection closes
-//! or its peer is revoked or blocked. Received on-demand parts are downloaded into one receive
+//! or its peer is revoked or blocked. Its slot (`ServeGuard`) is held by the serve
+//! and by each blocking job it starts (`fetch::ServeSlot`), so it is freed only once
+//! the serve is over and its file checks or reads have really returned: a source
+//! file on a share that stopped answering keeps the slot of a cancelled serve, and
+//! a member reconnecting and asking again is answered `Busy` instead of piling up
+//! detached jobs on the blocking pool (C3). Received on-demand parts are downloaded into one receive
 //! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
 //! render callback (`differe`), or at once (`immediat`).
+//!
+//! Blocking-pool work a peer can cause, and its bound: serves (above, at most
+//! `MAX_SERVES` jobs, `MAX_SERVES_PER_PEER` per peer, even when cancelled); merges
+//! of logs and presentations (one job at a time, `MergeQueue`); downloads (the
+//! current remote offer and at most `MAX_DRAINING` drained ones, each with at most
+//! one blocking job at a time: folder creation, a file creation, the final check,
+//! the image hash, a removal). A cancelled download's job goes on detached, but it
+//! works on our own receive folder (local disk, at most one file creation, a check
+//! walking at most `MAX_ENTRIES` entries, or a hash of at most 50 MiB) and ends by
+//! itself; new downloads follow offers, which `sync.rs` rate-limits per peer
+//! (`RATE_LIMIT_OFFERS` per `RATE_LIMIT_WINDOW`), as are the purges a placement
+//! starts. A peer cannot make those jobs wait on a disk it controls. Local copies'
+//! preparations are bounded by `MAX_PREPARATIONS`; clipboard calls run one at a time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -233,9 +251,11 @@ use crate::sync::{
     offer_for_minor, LocalCopy, RemoteParts, Served, SkipReason, SyncConfig, SyncEffect,
     SyncEngine, SyncInput,
 };
+#[cfg(feature = "test-util")]
+use crate::transfer::fetch::IoStall;
 use crate::transfer::fetch::{
     fetch_files, fetch_image, parse_request, read_request, refuse, serve_stream, FetchStatus,
-    ServeJob, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
+    ServeJob, ServeSlot, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
 };
 use crate::transfer::receive::{
     purge_except_at, purge_older_than, PurgeEpoch, PURGE_AGE, RECEIVED_DIR,
@@ -1088,6 +1108,8 @@ impl Node {
         let recus = data_dir.join(RECEIVED_DIR);
         let recus = std::path::absolute(&recus).unwrap_or(recus);
         tasks.spawn(sweep_received(recus.clone()));
+        #[cfg(feature = "test-util")]
+        let serve_io_stall = Arc::new(IoStall::default());
 
         let state = State {
             me,
@@ -1098,6 +1120,8 @@ impl Node {
             port_overridden,
             #[cfg(feature = "test-util")]
             serve_hold: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-util")]
+            serve_io_stall: Arc::clone(&serve_io_stall),
             #[cfg(feature = "test-util")]
             download_hold: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-util")]
@@ -1187,6 +1211,8 @@ impl Node {
                 events,
                 first_events: Mutex::new(Some(first_events)),
                 central: Mutex::new(Some(central)),
+                #[cfg(feature = "test-util")]
+                serve_io_stall,
             }),
         })
     }
@@ -1196,6 +1222,9 @@ struct Inner {
     me: DeviceId,
     local_addr: SocketAddr,
     tx: mpsc::UnboundedSender<Msg>,
+    /// Test hook shared with the central task (`stall_serve_io`).
+    #[cfg(feature = "test-util")]
+    serve_io_stall: Arc<IoStall>,
     events: broadcast::Sender<NodeEvent>,
     /// The receiver created with the channel, holding the events since start (the
     /// last `EVENT_CAPACITY`); handed out once by `events_since_start`.
@@ -1323,6 +1352,20 @@ impl NodeHandle {
         self.request(|reply| Cmd::QueuedFrames(peer, reply))
             .await
             .unwrap_or_default()
+    }
+
+    /// Test helper: while `stalled`, every blocking job of a serve (file checks,
+    /// opens, reads) waits on its blocking-pool thread, as on a disk or network
+    /// share that stopped answering; `false` lets them go on.
+    #[cfg(feature = "test-util")]
+    pub fn stall_serve_io(&self, stalled: bool) {
+        self.inner.serve_io_stall.set(stalled);
+    }
+
+    /// Test helper: blocking jobs of serves waiting at `stall_serve_io` now.
+    #[cfg(feature = "test-util")]
+    pub fn serve_io_stalled(&self) -> usize {
+        self.inner.serve_io_stall.waiting()
     }
 
     /// Test helper: serves of `peer` running now (`serving_by_peer`).
@@ -1931,13 +1974,18 @@ fn merge_received(base: &mut Membership, entries: Vec<SignedEntry>, central: &At
 }
 
 /// Holds one serve slot of `peer`; frees it (`ServeDone`) when dropped, however the
-/// serve ends (done, failed, aborted), so the counters cannot leak.
+/// serve ends (done, failed, aborted), so the counters cannot leak. Wrapped in the
+/// serve's `ServeSlot`, it is dropped only once every blocking job of the serve
+/// has returned as well.
 struct ServeGuard {
     tx: mpsc::UnboundedSender<Msg>,
     peer: DeviceId,
     /// Test hook (`hold_serves`): the serve waits while it reads `true`.
     #[cfg(feature = "test-util")]
     hold: tokio::sync::watch::Receiver<bool>,
+    /// Test hook (`stall_serve_io`): the serve's blocking jobs wait while it is on.
+    #[cfg(feature = "test-util")]
+    io_stall: Arc<IoStall>,
 }
 
 impl Drop for ServeGuard {
@@ -2247,6 +2295,8 @@ struct State {
     /// Test hook: while `true`, granted serves wait before streaming.
     #[cfg(feature = "test-util")]
     serve_hold: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "test-util")]
+    serve_io_stall: Arc<IoStall>,
     /// Test hook: while `true`, a finished download waits before reporting.
     #[cfg(feature = "test-util")]
     download_hold: tokio::sync::watch::Sender<bool>,
@@ -3736,6 +3786,8 @@ impl State {
                 peer,
                 #[cfg(feature = "test-util")]
                 hold: self.serve_hold.subscribe(),
+                #[cfg(feature = "test-util")]
+                io_stall: Arc::clone(&self.serve_io_stall),
             };
             (job, guard)
         });
@@ -6619,10 +6671,18 @@ async fn serve_fetch(
             let mut guard = guard;
             #[cfg(feature = "test-util")]
             let _ = guard.hold.wait_for(|held| !*held).await;
-            if let Err(e) = serve_stream(send, job, IMMEDIATE_DEADLINE).await {
+            #[cfg(feature = "test-util")]
+            let stall = Arc::clone(&guard.io_stall);
+            // The serve slot is held by this serve and by every blocking job it
+            // starts: one stuck on a hung read keeps it after the serve is
+            // cancelled, so detached jobs never exceed `MAX_SERVES` /
+            // `MAX_SERVES_PER_PEER` (C3).
+            let slot = ServeSlot::new(guard);
+            #[cfg(feature = "test-util")]
+            let slot = slot.with_stall(stall);
+            if let Err(e) = serve_stream(send, job, IMMEDIATE_DEADLINE, slot).await {
                 tracing::debug!(peer = %peer.short(), kind = ?e.kind(), "serve ended early");
             }
-            drop(guard); // the serve slot is held until here
         }
         Ok(Err(status)) => {
             let _ = tokio::time::timeout(REQUEST_TIMEOUT, refuse(&mut send, status)).await;
