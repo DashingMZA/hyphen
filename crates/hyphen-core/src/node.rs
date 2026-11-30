@@ -18,15 +18,45 @@
 //! connections to the same peer are established, the one dialed by the smaller
 //! device id is kept on both sides.
 //!
-//! Cost on the central task: the log presented by a peer we do not know (up to
-//! 1 MiB of entries to verify) is merged on the blocking pool, at most
-//! `MAX_PRESENTING` at a time. A member's log is merged here: entries we already
-//! store are skipped before any signature check, so only new entries (a join, a
-//! revocation) are verified. Saving `group.pb` (log and trust, at most about
-//! 620 KB, flushed, renamed with a bounded retry) stays here too, deliberately:
-//! it happens only when the membership state changed, and doing it in order on
-//! this task means a stale save can never land after a newer one, and user
-//! commands (pairing, revoke, approvals) can report a failed save.
+//! Cost on the central task. No received log is merged here: member logs and
+//! presentations are merged on the blocking pool, one job at a time
+//! (`budget::MergeQueue`: one pending log per peer, the newest by reception
+//! number, peers served in order; presentations in order; the two kinds
+//! alternate; both bounded in count and bytes, the running job included; past a
+//! bound the connection is closed with `CLOSE_BUSY` and the peer resends its whole
+//! log when it reconnects). A job works on a copy of the merge base (the unsaved
+//! state of this group if there is one, else the adopted state) taken with
+//! `group_gen` and `membership_version`; its result is adopted only if both still
+//! match (and the group is the same): another group's result is dropped (a
+//! presentation's presenter closed); a result made stale by a change of the base
+//! (a local operation, a trust change, an adopted merge or presentation, a failed
+//! save) is redone off this task — a member's log queued again with its own
+//! reception number (kept only if no newer log of that peer waits or runs: Codex
+//! N7), a presentation at most `MAX_PRESENTATION_RERUNS` times (then `CLOSE_SLOW`).
+//! Progress: with one job at a time a result is stale only because of a change
+//! adopted on this task during its run; the stored set only grows (to saturation,
+//! then freezes) and the other changes are user actions, so a log is redone at
+//! most once per such change and no livelock is possible. Nothing here awaits a
+//! job (it reports through the central channel). Saving `group.pb` (log and
+//! trust, at most about 620 KB, flushed, renamed with a bounded retry) stays here,
+//! deliberately: it happens only when the membership state changed, and doing it
+//! in order on this task means a stale save can never land after a newer one, and
+//! user commands (pairing, revoke, approvals) can report a failed save.
+//!
+//! Inbound budgets (`budget.rs`): every frame a connection reads takes a permit
+//! (bytes and a frame of its connection's budget; large frames also bytes of the
+//! node's global budget) once its length is known, and its body must then arrive
+//! within `FRAME_BODY_DEADLINE`, else the connection is closed with `CLOSE_SLOW`
+//! and the permit dropped. The permit travels with the frame and is released once
+//! the frame is handled (frames parked while a presentation is verified keep it).
+//! A connection whose own budget stays full for `INBOUND_STALL` (its earlier
+//! frames not handled) is closed with `CLOSE_SLOW`. The wait for the next length
+//! prefix stays unbounded once `Hello` was seen: idle members are normal.
+//! Incoming connections of unknown peers are bounded per address
+//! (`MAX_PRESENTING_PER_ADDR`, the slot held by the connection, then by its
+//! presentation's work item until it is destroyed), handshakes by the transport,
+//! and sends of a saturated log by `MAX_SATURATED_SENDS` (each within
+//! `FRAME_BODY_DEADLINE`).
 //!
 //! ## Group membership: saved before observable (Codex review 4, B)
 //!
@@ -42,8 +72,8 @@
 //! connection closed or accepted, no offer gated or allowed by it, no log sent
 //! (every `MembershipSync` carries the adopted, saved state), no `PairResult`,
 //! no join reported. A crash at any point leaves on disk a state at least as large
-//! as anything a peer or the user observed. Task 11 moves the merge of member
-//! logs off this task and hands its result to `commit`.
+//! as anything a peer or the user observed. A member's log merged off this task
+//! is handed to `commit` (see "Cost on the central task").
 //!
 //! When a save fails (disk full, ACL): an approval, a host pairing, a join or the
 //! group's creation returns `NodeError::is_group_not_saved` and nothing changes
@@ -154,6 +184,11 @@ use quinn::{Connection, SendStream};
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
+use crate::budget::{
+    scaled, Busy, ConnBudget, FramePermit, HandshakeGuard, HandshakeQuota, InboundBudget, MergeJob,
+    MergeQueue, PresentationItem, CONN_INBOUND_BYTES, CONN_INBOUND_FRAMES, FRAME_BODY_DEADLINE,
+    GLOBAL_INBOUND_BYTES, MAX_SATURATED_SENDS,
+};
 use crate::clipboard::{
     Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, OfferId, OnDemand, Render,
     RenderKind, Rendered,
@@ -186,7 +221,7 @@ use crate::transport::{
     CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SATURATED,
     CLOSE_SLOW,
 };
-use crate::wire::read_checked_frame;
+use crate::wire::{read_budgeted_frame, ReadError};
 
 /// First wait between two dial attempts to the same target.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -213,6 +248,14 @@ const _: () = assert!(crate::membership::MAX_LOG_BYTES <= MAX_PRESENTATION_BYTES
 /// identity: awaiting their presentation or having it verified. Past it, new ones
 /// are closed at once with `CLOSE_NOT_MEMBER` (they retry later).
 const MAX_PRESENTING: usize = 4;
+/// Presenting connections of unknown peers from one IP address at once: awaiting
+/// their presentation, or whose presented log waits for (or is in) its merge (the
+/// work item holds the slot until it is destroyed, also after its connection
+/// closed). Past it, a new one is closed at once with `CLOSE_NOT_MEMBER`.
+const MAX_PRESENTING_PER_ADDR: usize = 2;
+/// Times a presentation's merge is redone because our log changed during it;
+/// past it the presenter is closed with `CLOSE_SLOW` (it retries later).
+const MAX_PRESENTATION_RERUNS: u8 = 2;
 /// Incoming connections of one member awaiting its `Hello` at once; past it a new
 /// one is closed at once with `CLOSE_DUPLICATE` (each waits at most `HELLO_TIMEOUT`).
 const MAX_PENDING_PER_PEER: usize = 2;
@@ -1020,6 +1063,21 @@ impl Node {
             delivering,
             downloads_done: 0,
             loop_turns: 0,
+            inbound: InboundBudget::new(GLOBAL_INBOUND_BYTES),
+            presenting_slots: HandshakeQuota::new(usize::MAX, MAX_PRESENTING_PER_ADDR),
+            max_presenting: MAX_PRESENTING,
+            merges: MergeQueue::new(),
+            membership_version: 0,
+            rx_seq: 0,
+            saturated_sends: Arc::new(tokio::sync::Semaphore::new(MAX_SATURATED_SENDS)),
+            merge_jobs: Arc::new(AtomicUsize::new(0)),
+            central_merges: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "test-util")]
+            merge_hold: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-util")]
+            frames_stalled: false,
+            #[cfg(feature = "test-util")]
+            parked: VecDeque::new(),
         };
         let central = tokio::spawn(state.run(msg_rx));
         tracing::info!(id = %me.short(), %local_addr, "node started");
@@ -1152,6 +1210,50 @@ impl NodeHandle {
         self.request(|reply| Cmd::Serving(peer, reply))
             .await
             .unwrap_or_default()
+    }
+
+    /// Test helper: while `stalled`, the central task parks every received frame
+    /// (keeping its inbound budget) instead of handling it; `false` handles the
+    /// parked frames in order.
+    #[cfg(feature = "test-util")]
+    pub async fn stall_frames(&self, stalled: bool) {
+        self.request(|reply| Cmd::StallFrames(stalled, reply)).await;
+    }
+
+    /// Test helper: while `held`, finished membership merge jobs (member logs and
+    /// presentations) wait before reporting their result.
+    #[cfg(feature = "test-util")]
+    pub async fn hold_merges(&self, held: bool) {
+        self.request(|reply| Cmd::HoldMerges(held, reply)).await;
+    }
+
+    /// Test helper: the queue of membership merges now.
+    #[cfg(feature = "test-util")]
+    pub async fn merge_queue(&self) -> MergeQueueState {
+        self.request(Cmd::MergeQueue).await.unwrap_or_default()
+    }
+
+    /// Test helper: replaces `MAX_PRESENTING_PER_ADDR` and `MAX_PRESENTING`.
+    #[cfg(feature = "test-util")]
+    pub async fn set_presenting_limits(&self, per_addr: usize, total: usize) {
+        self.request(|reply| Cmd::SetPresentingLimits(per_addr, total, reply))
+            .await;
+    }
+
+    /// Test helper: replaces the bound on queued member-log bytes.
+    #[cfg(feature = "test-util")]
+    pub async fn set_log_queue_bytes(&self, bytes: usize) {
+        self.request(|reply| Cmd::SetLogQueueBytes(bytes, reply))
+            .await;
+    }
+
+    /// Test helper: signs a checkpoint on this machine's heads (a local change of
+    /// the stored set, saved then adopted like a revocation).
+    #[cfg(feature = "test-util")]
+    pub async fn checkpoint(&self) -> Result<(), NodeError> {
+        self.request(Cmd::Checkpoint)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
     }
 
     async fn request<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Option<T> {
@@ -1353,8 +1455,44 @@ impl NodeHandle {
     }
 }
 
+/// Test helper: the queue of membership merges ([`NodeHandle::merge_queue`]).
+#[cfg(feature = "test-util")]
+#[derive(Clone, Debug, Default)]
+pub struct MergeQueueState {
+    /// Presentations waiting (the running one excluded), and their bytes.
+    pub presentations: usize,
+    pub presentation_bytes: usize,
+    /// Presentations alive (waiting or running), and their bytes.
+    pub live_presentations: usize,
+    pub live_presentation_bytes: usize,
+    /// Member logs waiting, in queue order: the peer and the entry count.
+    pub logs: Vec<(DeviceId, usize)>,
+    /// Bytes counted against the member-log bound (the running log included).
+    pub log_bytes: usize,
+    /// Jobs refused as busy so far.
+    pub busy: usize,
+    /// A merge job is running (or holds its result: `hold_merges`).
+    pub running: bool,
+    /// Merge jobs run on the blocking pool so far.
+    pub jobs_run: usize,
+    /// Membership merges of received logs run on the central task (always 0).
+    pub central_merges: usize,
+}
+
 enum Cmd {
     OpenPairing(oneshot::Sender<Result<PairingCode, NodeError>>),
+    #[cfg(feature = "test-util")]
+    StallFrames(bool, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    HoldMerges(bool, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    MergeQueue(oneshot::Sender<MergeQueueState>),
+    #[cfg(feature = "test-util")]
+    SetPresentingLimits(usize, usize, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    SetLogQueueBytes(usize, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    Checkpoint(oneshot::Sender<Result<(), NodeError>>),
     Join {
         addr: SocketAddr,
         code: PairingCode,
@@ -1437,10 +1575,13 @@ enum Msg {
         target: DialTarget,
         result: Result<(Connection, DeviceId), TransportError>,
     },
+    /// A frame read on connection `gen`, with its inbound budget (released once
+    /// the frame was handled, or when it is dropped unhandled).
     Frame {
         peer: DeviceId,
         gen: u64,
         env: Envelope,
+        permit: Option<FramePermit>,
     },
     ConnClosed {
         peer: DeviceId,
@@ -1459,11 +1600,21 @@ enum Msg {
         window_gen: u64,
         paired: bool,
     },
-    /// A presented log merged off the central task (`None` if that task failed):
-    /// the base entries it was merged into, and the result.
+    /// A presented log merged off the central task into a copy of the log as it
+    /// was at `group_gen` and `version` (`checked` is `None` if the merge failed).
     Presented {
         gen: u64,
-        checked: Option<(Vec<SignedEntry>, Membership)>,
+        group_gen: u64,
+        version: u64,
+        item: PresentationItem,
+        checked: Option<Membership>,
+    },
+    /// A member's log merged off the central task (see [`Merged`]).
+    Merged(Box<Merged>),
+    /// A merge job ended without reporting (it panicked or was aborted): the next
+    /// one may start; `gen`, a presentation's connection, is closed.
+    MergeLost {
+        gen: Option<u64>,
     },
     JoinDone {
         addr: SocketAddr,
@@ -1505,6 +1656,60 @@ enum Msg {
         peer: DeviceId,
         gen: u64,
     },
+}
+
+/// A member's log `log`, received from `from` with reception number `seq`, merged
+/// off the central task into a copy of the merge base (the unsaved state of this
+/// group if there was one: `had_unsaved`, else the adopted state) as it was at
+/// `group_gen` and `version`. `result`: the candidate and whether its stored set
+/// changed (`MergeOutcome::changed`); `None` if the merge failed.
+struct Merged {
+    from: DeviceId,
+    seq: u64,
+    group_gen: u64,
+    version: u64,
+    had_unsaved: bool,
+    log: Vec<SignedEntry>,
+    result: Option<(Membership, bool)>,
+}
+
+/// Reports a merge job's end to the central task: its result, or `MergeLost` if
+/// it is dropped without one (panic, abort), so the queue never waits forever.
+struct MergeReport {
+    tx: mpsc::UnboundedSender<Msg>,
+    gen: Option<u64>,
+    sent: bool,
+}
+
+impl MergeReport {
+    fn send(mut self, msg: Msg) {
+        self.sent = true;
+        let _ = self.tx.send(msg);
+    }
+}
+
+impl Drop for MergeReport {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.tx.send(Msg::MergeLost { gen: self.gen });
+        }
+    }
+}
+
+thread_local! {
+    /// Set while the central task handles a message (test counter of merges of
+    /// received logs run there, which must stay 0).
+    static ON_CENTRAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Merges `entries` into `base`: the one place a received log (a member's or a
+/// presented one) is merged. Runs on the blocking pool; counts a run on the
+/// central task in `central` (never expected).
+fn merge_received(base: &mut Membership, entries: Vec<SignedEntry>, central: &AtomicUsize) -> bool {
+    if ON_CENTRAL.with(std::cell::Cell::get) {
+        central.fetch_add(1, Ordering::SeqCst);
+    }
+    base.merge(entries).changed
 }
 
 /// Holds one serve slot of `peer`; frees it (`ServeDone`) when dropped, however the
@@ -1692,21 +1897,22 @@ struct DialState {
 }
 
 /// Frames received while a presentation is verified, bounded in count and bytes.
+/// Each keeps its inbound budget (amendment 4) until it is replayed or dropped.
 #[derive(Default)]
 struct EarlyFrames {
-    frames: Vec<Envelope>,
+    frames: Vec<(Envelope, Option<FramePermit>)>,
     bytes: usize,
 }
 
 impl EarlyFrames {
     /// Buffers `env`; `false` (nothing kept) once a bound would be exceeded.
-    fn push(&mut self, env: Envelope) -> bool {
+    fn push(&mut self, env: Envelope, permit: Option<FramePermit>) -> bool {
         let len = prost::Message::encoded_len(&env);
         if self.frames.len() >= MAX_EARLY_FRAMES || self.bytes + len > MAX_EARLY_BYTES {
             return false;
         }
         self.bytes += len;
-        self.frames.push(env);
+        self.frames.push((env, permit));
         true
     }
 }
@@ -1749,6 +1955,10 @@ struct ConnInfo {
     /// (blocked, or the group shares nothing); the writer then drops any `Offer`
     /// still queued instead of writing it.
     blocked: Arc<AtomicBool>,
+    /// An unknown peer's incoming connection: its address's presentation slot
+    /// (`MAX_PRESENTING_PER_ADDR`), moved into the presentation's work item when
+    /// the presented log arrives.
+    slot: Option<HandshakeGuard>,
     /// Test hook (`stall_writer`): the writer waits before each frame while `true`.
     #[cfg(feature = "test-util")]
     stall: tokio::sync::watch::Sender<bool>,
@@ -1948,6 +2158,33 @@ struct State {
     downloads_done: usize,
     /// Wakes of the central loop (test helper: an idle node must not spin).
     loop_turns: u64,
+    /// Inbound frame budget shared by every connection (`budget.rs`).
+    inbound: Arc<InboundBudget>,
+    /// Presentation slots per address (`MAX_PRESENTING_PER_ADDR`).
+    presenting_slots: Arc<HandshakeQuota>,
+    /// `MAX_PRESENTING` (raised by a test hook).
+    max_presenting: usize,
+    /// Membership merges waiting for (or in) the blocking pool, one at a time.
+    merges: MergeQueue<Vec<SignedEntry>>,
+    /// Incremented whenever the merge base changes: the adopted state (adopt, leave,
+    /// a new group) or the unsaved one (`StorageFailed`). A merge result built from
+    /// another version is stale.
+    membership_version: u64,
+    /// Reception number of the last `MembershipSync` received.
+    rx_seq: u64,
+    /// Connections being sent the saturated log (`MAX_SATURATED_SENDS`).
+    saturated_sends: Arc<tokio::sync::Semaphore>,
+    /// Merge jobs run so far, and merges of received logs run on this task (tests).
+    merge_jobs: Arc<AtomicUsize>,
+    central_merges: Arc<AtomicUsize>,
+    /// Test hook `hold_merges`.
+    #[cfg(feature = "test-util")]
+    merge_hold: tokio::sync::watch::Sender<bool>,
+    /// Test hook `stall_frames`: while set, received frames are parked here.
+    #[cfg(feature = "test-util")]
+    frames_stalled: bool,
+    #[cfg(feature = "test-util")]
+    parked: VecDeque<(DeviceId, u64, Envelope, Option<FramePermit>)>,
 }
 
 /// A membership state that could not be saved yet, with the `group_gen` it was
@@ -2190,6 +2427,12 @@ impl State {
     }
 
     fn handle(&mut self, msg: Msg) {
+        ON_CENTRAL.with(|c| c.set(true));
+        self.handle_msg(msg);
+        ON_CENTRAL.with(|c| c.set(false));
+    }
+
+    fn handle_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Cmd(cmd) => self.on_command(cmd),
             Msg::Incoming(inc) => self.on_incoming(inc),
@@ -2239,7 +2482,20 @@ impl State {
             }
             Msg::Expired(offer) => self.feed(SyncInput::ExpiryDue(offer)),
             Msg::Dialed { target, result } => self.on_dialed(target, result),
-            Msg::Frame { peer, gen, env } => self.on_frame(peer, gen, env),
+            Msg::Frame {
+                peer,
+                gen,
+                env,
+                permit,
+            } => {
+                #[cfg(feature = "test-util")]
+                if self.frames_stalled {
+                    self.parked.push_back((peer, gen, env, permit));
+                    return;
+                }
+                // The permit is released once the frame was handled (or parked).
+                self.on_frame(peer, gen, env, permit);
+            }
             Msg::ConnClosed { peer, gen } => self.on_conn_closed(peer, gen),
             Msg::PairAdd {
                 peer,
@@ -2263,7 +2519,24 @@ impl State {
                 window_gen,
                 paired,
             } => self.on_pair_done(window, window_gen, paired),
-            Msg::Presented { gen, checked } => self.on_presented(gen, checked),
+            Msg::Presented {
+                gen,
+                group_gen,
+                version,
+                item,
+                checked,
+            } => self.on_presented(gen, (group_gen, version), item, checked),
+            Msg::Merged(merged) => self.on_merged(*merged),
+            Msg::MergeLost { gen } => {
+                tracing::warn!("a membership merge job ended without a result");
+                if let Some(info) = gen.and_then(|g| self.verifying.remove(&g)) {
+                    self.early_frames.remove(&info.gen);
+                    info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+                }
+                if let Some(job) = self.merges.done() {
+                    self.start_merge(job);
+                }
+            }
             Msg::JoinDone {
                 addr,
                 group_gen,
@@ -2381,6 +2654,66 @@ impl State {
             }
             Cmd::ApproveSigner(id, reply) => {
                 let _ = reply.send(self.approve_signer(id));
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::StallFrames(stalled, reply) => {
+                self.frames_stalled = stalled;
+                if !stalled {
+                    while let Some((peer, gen, env, permit)) = self.parked.pop_front() {
+                        self.on_frame(peer, gen, env, permit);
+                    }
+                }
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::HoldMerges(held, reply) => {
+                self.merge_hold.send_replace(held);
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::MergeQueue(reply) => {
+                let (presentations, presentation_bytes) = self.merges.queued_presentations();
+                let (live_presentations, live_presentation_bytes) =
+                    self.merges.live_presentations();
+                let (queued, log_bytes) = self.merges.queued_logs();
+                let logs = queued
+                    .into_iter()
+                    .map(|(peer, _)| {
+                        let n = self.merges.pending_log(&peer).map_or(0, Vec::len);
+                        (peer, n)
+                    })
+                    .collect();
+                let _ = reply.send(MergeQueueState {
+                    presentations,
+                    presentation_bytes,
+                    live_presentations,
+                    live_presentation_bytes,
+                    logs,
+                    log_bytes,
+                    busy: self.merges.busy_count(),
+                    running: self.merges.is_running(),
+                    jobs_run: self.merge_jobs.load(Ordering::SeqCst),
+                    central_merges: self.central_merges.load(Ordering::SeqCst),
+                });
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::SetPresentingLimits(per_addr, total, reply) => {
+                self.presenting_slots.set_per_ip(per_addr);
+                self.max_presenting = total;
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::SetLogQueueBytes(bytes, reply) => {
+                self.merges.set_log_cap(bytes);
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::Checkpoint(reply) => {
+                let result = self.commit_local(
+                    |m, identity| m.checkpoint(identity, now_ms()).map(|_| ()),
+                    Relay::All,
+                );
+                let _ = reply.send(result);
             }
             #[cfg(feature = "test-util")]
             Cmd::FailNextSaves(n, reply) => {
@@ -3648,6 +3981,9 @@ impl State {
             }
             self.save_group(&m).map_err(|e| not_saved(&e))?;
             self.membership = m;
+            // Nothing queued or running belongs to this group.
+            self.membership_version += 1;
+            self.merges.clear();
             tracing::info!("group created");
             self.group_created();
         }
@@ -3791,8 +4127,10 @@ impl State {
             now_ms(),
         )?;
         self.save_group(&m).map_err(|e| not_saved(&e))?;
-        // A join replaces nothing: no unsaved state of an earlier group survives.
+        // A join replaces nothing: no unsaved state of an earlier group survives,
+        // nor any merge queued for it (`adopt` below bumps the version).
         self.unsaved = None;
+        self.merges.clear();
         self.group_created();
         tracing::info!(members = m.active_members().len(), "joined group");
         // Members we got with the log were not paired with us (F2): no event here.
@@ -3872,14 +4210,19 @@ impl State {
             if let Some(u) = self.unsaved.as_mut() {
                 u.group_gen = gen;
             }
+            self.membership_version += 1;
             tracing::warn!(kind = ?e.kind(), "cannot delete group.pb: still in the group");
             return Err(e.into());
         }
-        // An unsaved state belongs to the group left: never saved or adopted.
+        // An unsaved state belongs to the group left: never saved or adopted; nor
+        // is any merge queued or running for it (a running one is judged stale by
+        // `group_gen` when it reports).
         self.unsaved = None;
+        self.merges.clear();
         self.close_all(0);
         // `group.pb` held the trust: the approvals go with the group.
         self.membership = Membership::empty();
+        self.membership_version += 1;
         self.window = None;
         self.storage_notified = false;
         self.saturation_reported = false;
@@ -3922,31 +4265,184 @@ impl State {
         Ok(())
     }
 
-    /// A member's log: merged into a candidate (the unsaved state of this group if
-    /// there is one, never the adopted state), which is saved and only then
-    /// adopted (`commit`). Task 11 moves the merge itself off this task and calls
-    /// `commit` with its result.
-    fn on_membership(&mut self, from: DeviceId, entries: Vec<SignedEntry>) {
-        let (mut candidate, had_unsaved) = match self.unsaved.take() {
-            Some(u) if u.group_gen == self.group_gen => (u.candidate, true),
-            _ => (self.membership.clone(), false),
+    /// A member's log, received on connection `gen`: queued for an off-task merge
+    /// (`MergeQueue::push_log`, with its reception number); never merged here.
+    /// A full queue closes the connection with `CLOSE_BUSY` (the peer resends its
+    /// whole log when it reconnects).
+    fn on_membership(&mut self, from: DeviceId, gen: u64, entries: Vec<SignedEntry>) {
+        self.rx_seq += 1;
+        let seq = self.rx_seq;
+        self.push_member_log(from, Some(gen), seq, entries);
+    }
+
+    /// The state merges build on: the unsaved state of this group if there is one
+    /// (never the adopted state then), else the adopted state.
+    fn merge_base(&self) -> (&Membership, bool) {
+        match self.unsaved.as_ref() {
+            Some(u) if u.group_gen == self.group_gen => (&u.candidate, true),
+            _ => (&self.membership, false),
+        }
+    }
+
+    fn push_member_log(
+        &mut self,
+        from: DeviceId,
+        gen: Option<u64>,
+        seq: u64,
+        log: Vec<SignedEntry>,
+    ) {
+        // A saturated log merges nothing (membership rule 6).
+        if self.merge_base().0.is_saturated() {
+            return;
+        }
+        match self.merges.push_log(from, seq, log) {
+            Ok(Some(job)) => self.start_merge(job),
+            Ok(None) => {}
+            Err(Busy) => {
+                tracing::warn!(peer = %from.short(), "membership merge queue full: connection closed");
+                self.close_busy(from, gen);
+            }
+        }
+    }
+
+    /// Closes connection `gen` of `peer` (its connection in use if `None`) with
+    /// `CLOSE_BUSY`.
+    fn close_busy(&mut self, peer: DeviceId, gen: Option<u64>) {
+        let Some(gen) = gen.or_else(|| self.peers.get(&peer).map(|c| c.gen)) else {
+            return;
         };
-        let outcome = candidate.merge(entries);
-        // By content, not by length: at the entry cap a revocation replaces a
-        // dropped entry and leaves the length unchanged.
-        if !outcome.changed && !had_unsaved {
+        let other = self
+            .pending
+            .remove(&gen)
+            .or_else(|| self.standby.remove(&gen));
+        if let Some(c) = other {
+            c.abort_serves();
+            c.conn.close(CLOSE_BUSY.into(), b"busy");
             return;
         }
-        // A new change is also a new attempt to save (an unchanged unsaved state
-        // waits for its retry).
-        if !outcome.changed {
-            self.unsaved = Some(Unsaved {
-                candidate,
-                group_gen: self.group_gen,
-            });
-            return;
+        if self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
+            if let Some(c) = self.peers.remove(&peer) {
+                c.abort_serves();
+                c.conn.close(CLOSE_BUSY.into(), b"busy");
+            }
+            self.promote_or_disconnect(peer);
         }
-        self.commit(candidate, Relay::Except(from));
+    }
+
+    /// Starts `job` on the blocking pool, on a copy of the merge base taken now
+    /// with the current `group_gen` and `membership_version`. The result comes back
+    /// as `Msg::Merged` / `Msg::Presented` (or `MergeLost`); nothing here waits for
+    /// it (the job reports through the central channel: awaiting it here could
+    /// deadlock).
+    fn start_merge(&mut self, job: MergeJob<Vec<SignedEntry>, PresentationItem>) {
+        let (group_gen, version) = (self.group_gen, self.membership_version);
+        let jobs = Arc::clone(&self.merge_jobs);
+        let central = Arc::clone(&self.central_merges);
+        #[cfg(feature = "test-util")]
+        let mut hold = self.merge_hold.subscribe();
+        let (base, had_unsaved) = match &job {
+            MergeJob::Log { .. } => {
+                let (base, had_unsaved) = self.merge_base();
+                (base.clone(), had_unsaved)
+            }
+            // Presentations are refused while a state is unsaved (`on_presented`).
+            MergeJob::Presentation { .. } => (self.membership.clone(), false),
+        };
+        let report = MergeReport {
+            tx: self.msg_tx.clone(),
+            gen: match &job {
+                MergeJob::Presentation { gen, .. } => Some(*gen),
+                MergeJob::Log { .. } => None,
+            },
+            sent: false,
+        };
+        self.tasks.spawn(async move {
+            let entries = match &job {
+                MergeJob::Log { log, .. } => log.clone(),
+                MergeJob::Presentation { item, .. } => item.entries.clone(),
+            };
+            let merged = tokio::task::spawn_blocking(move || {
+                jobs.fetch_add(1, Ordering::SeqCst);
+                let mut candidate = base;
+                let changed = merge_received(&mut candidate, entries, &central);
+                (candidate, changed)
+            })
+            .await
+            .ok();
+            #[cfg(feature = "test-util")]
+            let _ = hold.wait_for(|held| !*held).await;
+            let msg = match job {
+                MergeJob::Log { peer, seq, log } => Msg::Merged(Box::new(Merged {
+                    from: peer,
+                    seq,
+                    group_gen,
+                    version,
+                    had_unsaved,
+                    log,
+                    result: merged,
+                })),
+                MergeJob::Presentation { gen, item } => Msg::Presented {
+                    gen,
+                    group_gen,
+                    version,
+                    item,
+                    checked: merged.map(|(candidate, _)| candidate),
+                },
+            };
+            report.send(msg);
+        });
+    }
+
+    /// A member's log merged off this task. Adopted only if nothing changed the
+    /// merge base meanwhile: same `group_gen`, same group, same
+    /// `membership_version`; then, when its stored set changed (v0.1.1's
+    /// `MergeOutcome::changed`), saved and only then adopted (`commit`). A stale
+    /// version: the log is queued again with its own reception number (kept only
+    /// if no newer log of that peer waits: Codex N7). A stale group: dropped
+    /// (Codex #8). Then the next job starts.
+    fn on_merged(&mut self, m: Merged) {
+        let mut next = self.merges.done();
+        let Merged {
+            from,
+            seq,
+            group_gen,
+            version,
+            had_unsaved,
+            log,
+            result,
+        } = m;
+        match result {
+            None => tracing::warn!(peer = %from.short(), "membership merge failed"),
+            Some((candidate, _))
+                if group_gen != self.group_gen
+                    || candidate.group_id() != self.membership.group_id() =>
+            {
+                tracing::debug!(peer = %from.short(), "merge of a group left dropped");
+            }
+            Some((candidate, _)) if version != self.membership_version => {
+                tracing::debug!(peer = %from.short(), "log changed during a merge: redone");
+                drop(candidate);
+                if !self.merge_base().0.is_saturated() {
+                    match self.merges.push_log(from, seq, log) {
+                        Ok(Some(job)) => next = Some(job),
+                        Ok(None) => {}
+                        Err(Busy) => self.close_busy(from, None),
+                    }
+                }
+            }
+            Some((candidate, changed)) => {
+                if changed {
+                    if had_unsaved {
+                        // Replaced by its own extension (saved, or unsaved again).
+                        self.unsaved = None;
+                    }
+                    self.commit(candidate, Relay::Except(from));
+                }
+            }
+        }
+        if let Some(job) = next {
+            self.start_merge(job);
+        }
     }
 
     /// Saves `candidate` (log and trust, flushed), then adopts it. Nothing derived
@@ -3998,6 +4494,8 @@ impl State {
             candidate,
             group_gen: self.group_gen,
         });
+        // The merge base changed.
+        self.membership_version += 1;
         if !self.storage_notified {
             self.storage_notified = true;
             self.emit(NodeEvent::StorageFailed);
@@ -4026,7 +4524,10 @@ impl State {
     fn retry_unsaved(&mut self) {
         match self.unsaved.take() {
             Some(u) if u.group_gen == self.group_gen => self.commit(u.candidate, Relay::All),
-            _ => {
+            other => {
+                if other.is_some() {
+                    self.membership_version += 1; // a stale unsaved state dropped
+                }
                 self.end_storage_failure();
                 self.refresh_blocked(false);
             }
@@ -4054,54 +4555,97 @@ impl State {
     /// `Hello` are queued.
     ///
     /// The merge (one signature check per unknown entry, up to 1 MiB of them) runs
-    /// on the blocking pool, not on this task; [`State::on_presented`] decides.
-    fn on_presentation(&mut self, info: ConnInfo, entries: Vec<SignedEntry>) {
+    /// on the blocking pool, not on this task, through the merge queue
+    /// (`push_presentation`: bounded in count and bytes; beyond, the presenter is
+    /// closed with `CLOSE_BUSY` at once); [`State::on_presented`] decides. The
+    /// work item owns the connection's presentation slot until it is destroyed.
+    fn on_presentation(&mut self, mut info: ConnInfo, entries: Vec<SignedEntry>) {
         let gen = info.gen;
-        self.verifying.insert(gen, info);
-        let mut candidate = self.membership.clone();
-        let tx = self.msg_tx.clone();
-        self.tasks.spawn(async move {
-            let checked = tokio::task::spawn_blocking(move || {
-                let base = candidate.entries();
-                candidate.merge(entries);
-                (base, candidate)
-            })
-            .await
-            .ok();
-            let _ = tx.send(Msg::Presented { gen, checked });
-        });
+        let item = PresentationItem::new(entries, info.slot.take());
+        match self.merges.push_presentation(gen, item) {
+            Ok(job) => {
+                self.verifying.insert(gen, info);
+                if let Some(job) = job {
+                    self.start_merge(job);
+                }
+            }
+            Err(Busy) => {
+                tracing::debug!(peer = %info.peer.short(), "presentation queue full");
+                info.conn.close(CLOSE_BUSY.into(), b"busy");
+            }
+        }
     }
 
     /// Verdict on a presented log merged off this task into a copy of the log as
-    /// it was (`base`). If our log changed meanwhile, its current entries are
-    /// merged into the candidate too (only the new ones need a signature check).
-    fn on_presented(&mut self, gen: u64, checked: Option<(Vec<SignedEntry>, Membership)>) {
+    /// it was at `group_gen` and `version`. A stale group closes the presenter
+    /// (`CLOSE_NOT_MEMBER`); a log changed meanwhile (a local operation, a trust
+    /// change, an adopted merge: `membership_version`) re-runs the merge on the
+    /// blocking pool against the current log, at most `MAX_PRESENTATION_RERUNS`
+    /// times (then `CLOSE_SLOW`); nothing is merged here. Then the next job starts.
+    fn on_presented(
+        &mut self,
+        gen: u64,
+        (group_gen, version): (u64, u64),
+        mut item: PresentationItem,
+        checked: Option<Membership>,
+    ) {
+        let mut next = self.merges.done();
+        let stale = checked.as_ref().is_some_and(|c| {
+            version != self.membership_version || c.trust() != self.membership.trust()
+        });
+        let same_group = group_gen == self.group_gen;
+        if same_group && stale && self.unsaved.is_none() && self.verifying.contains_key(&gen) {
+            if item.reruns < MAX_PRESENTATION_RERUNS {
+                item.reruns += 1;
+                tracing::debug!("log changed during a presentation check: redone");
+                // Already counted in the queue's bounds: never refused.
+                if let Ok(Some(job)) = self.merges.push_presentation(gen, item) {
+                    next = Some(job);
+                }
+            } else if let Some(info) = self.verifying.remove(&gen) {
+                tracing::debug!(peer = %info.peer.short(), "presentation redone too often");
+                self.early_frames.remove(&gen);
+                info.conn.close(CLOSE_SLOW.into(), b"too slow");
+            }
+        } else {
+            // The item (its slot, its place in the queue) goes once judged.
+            drop(item);
+            self.judge_presentation(gen, same_group, checked);
+        }
+        if let Some(job) = next {
+            self.start_merge(job);
+        }
+    }
+
+    /// Accepts or refuses a presentation whose merge is current (see
+    /// [`State::on_presented`]).
+    fn judge_presentation(&mut self, gen: u64, same_group: bool, checked: Option<Membership>) {
         let Some(mut info) = self.verifying.remove(&gen) else {
             return; // Closed meanwhile.
         };
         let early = self.early_frames.remove(&gen).unwrap_or_default();
         let peer = info.peer;
-        let Some((base, mut candidate)) = checked else {
+        let Some(candidate) = checked else {
             tracing::warn!(peer = %peer.short(), "presentation check failed");
             info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
             return;
         };
-        // The candidate carries the trust of when the check started: after a trust
-        // change it would undo that change (rule 9), and while the group cannot be
-        // saved nothing new is accepted. The presenter retries later.
-        if self.unsaved.is_some() || candidate.trust() != self.membership.trust() {
+        if !same_group || candidate.group_id() != self.membership.group_id() {
+            tracing::debug!(peer = %peer.short(), "presentation of a group left refused");
+            info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
+        // While the group cannot be saved nothing new is accepted. The presenter
+        // retries later.
+        if self.unsaved.is_some() {
             tracing::debug!(peer = %peer.short(), "presentation deferred");
             info.conn.close(CLOSE_BUSY.into(), b"busy");
             return;
         }
         let current = self.membership.entries();
-        if base != current {
-            candidate.merge(current.clone());
-        }
         // Accepted only if the candidate keeps the group, makes the peer active,
         // keeps every member active today, and is neither saturated nor overfull.
         let accepted = candidate.group_id().is_some()
-            && candidate.group_id() == self.membership.group_id()
             && !candidate.is_saturated()
             && !candidate.is_overfull()
             && candidate.is_active(&peer)
@@ -4134,9 +4678,10 @@ impl State {
             return;
         }
         self.pending.insert(info.gen, info);
-        // Frames the peer sent meanwhile (typically its `Hello`), in order.
-        for env in early.frames {
-            self.on_frame(peer, gen, env);
+        // Frames the peer sent meanwhile (typically its `Hello`), in order, each
+        // with its inbound budget.
+        for (env, permit) in early.frames {
+            self.on_frame(peer, gen, env, permit);
         }
     }
 
@@ -4158,6 +4703,8 @@ impl State {
         let was_saturated = self.membership.is_saturated();
         let was_strict = self.membership.trust().strict;
         self.membership = new;
+        // Every merge started on the previous state is now stale.
+        self.membership_version += 1;
         if self.membership.trust().strict {
             self.strict_not_applied = None;
         }
@@ -4283,10 +4830,19 @@ impl State {
             conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
             return;
         }
+        // At most MAX_SATURATED_SENDS at once (after the handshake quotas), each
+        // bounded by FRAME_BODY_DEADLINE; beyond, closed at once without the log
+        // (the peer retries later).
+        let Ok(permit) = Arc::clone(&self.saturated_sends).try_acquire_owned() else {
+            tracing::debug!(peer = %peer.short(), "saturated log not sent: too many sends");
+            conn.close(CLOSE_SATURATED.into(), b"saturated");
+            return;
+        };
         let sync = self.sync_envelope();
         self.tasks.spawn(async move {
+            let _permit = permit; // released however this task ends
             let mut send = None;
-            let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
+            let _ = tokio::time::timeout(scaled(FRAME_BODY_DEADLINE), async {
                 write_on(&conn, &mut send, &sync).await?;
                 if let Some(stream) = send.as_mut() {
                     let _ = stream.finish();
@@ -4550,9 +5106,18 @@ impl State {
         // Incoming connections of unknown peers cost a verification each: bounded,
         // one per identity so a single stranger cannot take every slot. (Our own
         // dials are bounded by the dial schedule.)
+        // Also bounded per address (MAX_PRESENTING_PER_ADDR): the slot is held by the
+        // connection, then by its presentation's work item until it is destroyed.
+        let mut slot = None;
         if !authorized && dial.is_none() {
             let same_peer = self.presenting().any(|c| c.peer == peer);
-            if same_peer || self.presenting().count() >= MAX_PRESENTING {
+            slot = if same_peer || self.presenting().count() >= self.max_presenting {
+                None
+            } else {
+                self.presenting_slots
+                    .try_acquire(conn.remote_address().ip())
+            };
+            if slot.is_none() {
                 tracing::debug!(peer = %peer.short(), same_peer, "unknown peer presentation refused");
                 conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
                 return;
@@ -4596,11 +5161,12 @@ impl State {
                 rx: stall_rx,
             },
         };
+        let budget = self.inbound.conn(CONN_INBOUND_BYTES, CONN_INBOUND_FRAMES);
         self.tasks.spawn(run_conn(
             (conn.clone(), peer, gen),
             (!authorized, Arc::clone(&admitted)),
             out,
-            self.msg_tx.clone(),
+            (self.msg_tx.clone(), budget),
             Arc::clone(&serves),
         ));
         self.pending.insert(
@@ -4619,17 +5185,22 @@ impl State {
                 serves,
                 standby_since: None,
                 blocked,
+                slot,
                 #[cfg(feature = "test-util")]
                 stall,
             },
         );
     }
 
-    fn on_frame(&mut self, peer: DeviceId, gen: u64, env: Envelope) {
+    /// Handles one received frame; `permit` (its inbound budget) is released when
+    /// this returns, except for a frame parked while a presentation is verified,
+    /// which keeps it until replayed or dropped.
+    fn on_frame(&mut self, peer: DeviceId, gen: u64, env: Envelope, permit: Option<FramePermit>) {
         if self.verifying.contains_key(&gen) {
             let early = self.early_frames.entry(gen).or_default();
-            if !early.push(env) {
+            if !early.push(env, permit) {
                 self.early_frames.remove(&gen);
+                self.merges.forget(gen);
                 if let Some(info) = self.verifying.remove(&gen) {
                     tracing::debug!(peer = %peer.short(), "too much sent before acceptance");
                     info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
@@ -4653,7 +5224,7 @@ impl State {
             }
             // A member's log may come before its `Hello`.
             if let Some(Body::Membership(sync)) = env.body {
-                self.on_membership(peer, sync.entries);
+                self.on_membership(peer, gen, sync.entries);
                 return;
             }
             // Fetch messages belong on fetch streams: ignored on the control stream.
@@ -4698,7 +5269,7 @@ impl State {
             return; // Stale connection (replaced or closed).
         }
         match env.body {
-            Some(Body::Membership(sync)) => self.on_membership(peer, sync.entries),
+            Some(Body::Membership(sync)) => self.on_membership(peer, gen, sync.entries),
             // Also frames parked or queued before the peer became blocked.
             Some(Body::Offer(offer)) if self.shares_with(peer) => {
                 self.feed(SyncInput::Remote { from: peer, offer });
@@ -4808,6 +5379,9 @@ impl State {
 
     fn on_conn_closed(&mut self, peer: DeviceId, gen: u64) {
         self.early_frames.remove(&gen);
+        // A closed presenter's pending presentation goes (its slot and bytes with
+        // it); a running one finishes and is dropped (`verifying` no longer has it).
+        self.merges.forget(gen);
         let other = self
             .pending
             .remove(&gen)
@@ -5607,15 +6181,17 @@ async fn serve_fetch(
 /// streams (see [`accept_fetches`]). Frames are read in one future and written
 /// from `out` in another. `presentation`: the peer is unknown and its first frame
 /// (its log) is bounded by `PRESENTATION_TIMEOUT` and `MAX_PRESENTATION_BYTES`.
+/// Every frame read takes its inbound budget from `budget` (`budget.rs`).
 async fn run_conn(
     (conn, peer, gen): (Connection, DeviceId, u64),
     (presentation, admitted): (bool, Arc<AtomicBool>),
     out: WriterIn,
-    tx: mpsc::UnboundedSender<Msg>,
+    (tx, budget): (mpsc::UnboundedSender<Msg>, ConnBudget),
     serves: Arc<Mutex<ServeTasks>>,
 ) {
+    let reader = (&tx, &budget);
     tokio::join!(
-        read_loop(&conn, peer, gen, (presentation, &admitted), &tx, &serves),
+        read_loop(&conn, peer, gen, (presentation, &admitted), reader, &serves),
         write_loop(&conn, out)
     );
     // However the connection ended, its serves stop with it.
@@ -5627,12 +6203,31 @@ async fn read_loop(
     peer: DeviceId,
     gen: u64,
     presentation: (bool, &AtomicBool),
-    tx: &mpsc::UnboundedSender<Msg>,
+    reader: (&mpsc::UnboundedSender<Msg>, &ConnBudget),
     serves: &Mutex<ServeTasks>,
 ) {
-    let code = read_frames(conn, peer, gen, presentation, tx, serves).await;
+    let tx = reader.0;
+    // Not raced against `conn.closed()`: frames the peer flushed before closing
+    // (a revocation's log) are still read. A read waiting on the global budget
+    // notices a close only once granted, which the holders' `FRAME_BODY_DEADLINE`
+    // bounds.
+    let code = read_frames(conn, peer, gen, presentation, reader, serves).await;
     conn.close(code.into(), b"");
     let _ = tx.send(Msg::ConnClosed { peer, gen });
+}
+
+/// The close code of a failed frame read.
+fn read_failure(e: &ReadError, peer: DeviceId) -> u32 {
+    match e {
+        ReadError::Slow => {
+            tracing::debug!(peer = %peer.short(), "frame budget stalled or body too slow");
+            CLOSE_SLOW
+        }
+        ReadError::Frame(e) => {
+            tracing::debug!(peer = %peer.short(), error = %e, "control stream ended");
+            0
+        }
+    }
 }
 
 /// Forwards the peer's frames until its stream ends; returns the close code. Once
@@ -5643,7 +6238,7 @@ async fn read_frames(
     peer: DeviceId,
     gen: u64,
     (presentation, admitted): (bool, &AtomicBool),
-    tx: &mpsc::UnboundedSender<Msg>,
+    (tx, budget): (&mpsc::UnboundedSender<Msg>, &ConnBudget),
     serves: &Mutex<ServeTasks>,
 ) -> u32 {
     let (first_wait, first_max, refused) = if presentation {
@@ -5658,7 +6253,7 @@ async fn read_frames(
     let first = tokio::time::timeout(first_wait, async {
         // The send half of the peer's stream is unused: we answer on our own stream.
         let (_unused, mut recv) = conn.accept_bi().await.ok()?;
-        let frame = read_checked_frame(&mut recv, |_| first_max).await;
+        let frame = read_budgeted_frame(&mut recv, |_| first_max, Some(budget)).await;
         Some((recv, frame))
     })
     .await;
@@ -5670,26 +6265,42 @@ async fn read_frames(
             return refused;
         }
     };
+    if let Err(ReadError::Slow) = frame {
+        return read_failure(&ReadError::Slow, peer);
+    }
     if presentation && !matches!(frame, Ok(Some(_))) {
         tracing::debug!(peer = %peer.short(), "unusable presentation");
         return refused;
     }
-    let control = control_frames(recv, frame, peer, gen, (presentation, admitted), tx);
+    let control = control_frames(
+        recv,
+        frame,
+        peer,
+        gen,
+        (presentation, admitted),
+        (tx, budget),
+    );
     tokio::select! {
         code = control => code,
         never = accept_fetches(conn, peer, gen, tx, serves) => match never {},
     }
 }
 
-/// The control stream after its first frame (`frame`): forwards each frame until
-/// the stream ends; returns the close code.
+/// A frame read on the control stream, with its inbound budget.
+type ReadFrame = Result<Option<(Envelope, Option<FramePermit>)>, ReadError>;
+
+/// The control stream after its first frame (`frame`): forwards each frame (with
+/// its permit) until the stream ends; returns the close code. Every body is read
+/// under `FRAME_BODY_DEADLINE` once its budget is granted (`CLOSE_SLOW` past it);
+/// the wait for the next length prefix stays unbounded once `Hello` was seen
+/// (idle members are normal).
 async fn control_frames(
     mut recv: quinn::RecvStream,
-    mut frame: Result<Option<Envelope>, FrameError>,
+    mut frame: ReadFrame,
     peer: DeviceId,
     gen: u64,
     (presentation, admitted): (bool, &AtomicBool),
-    tx: &mpsc::UnboundedSender<Msg>,
+    (tx, budget): (&mpsc::UnboundedSender<Msg>, &ConnBudget),
 ) -> u32 {
     let refused = if presentation { CLOSE_NOT_MEMBER } else { 0 };
     // Until its `Hello`, the peer is bounded by `HELLO_TIMEOUT`.
@@ -5697,9 +6308,15 @@ async fn control_frames(
     let mut hello_seen = false;
     loop {
         match frame {
-            Ok(Some(env)) => {
+            Ok(Some((env, permit))) => {
                 hello_seen |= matches!(env.body, Some(Body::Hello(_)));
-                if tx.send(Msg::Frame { peer, gen, env }).is_err() {
+                let msg = Msg::Frame {
+                    peer,
+                    gen,
+                    env,
+                    permit,
+                };
+                if tx.send(msg).is_err() {
                     return 0;
                 }
             }
@@ -5711,22 +6328,19 @@ async fn control_frames(
             }
             // A presenting peer not admitted yet is refused whatever it announced;
             // within MAX_FRAME_LEN, TooLarge can only come from the small limit.
-            Err(FrameError::TooLarge(len))
+            Err(ReadError::Frame(FrameError::TooLarge(len)))
                 if presentation
                     && (!admitted.load(Ordering::SeqCst) || len <= hyphen_proto::MAX_FRAME_LEN) =>
             {
                 tracing::debug!(peer = %peer.short(), len, "frame too large before admission");
                 return refused;
             }
-            Err(e) => {
-                tracing::debug!(peer = %peer.short(), error = %e, "control stream ended");
-                return 0;
-            }
+            Err(e) => return read_failure(&e, peer),
         }
         frame = if hello_seen {
-            read_frame_admitted(&mut recv, presentation, admitted).await
+            read_frame_admitted(&mut recv, presentation, admitted, Some(budget)).await
         } else {
-            let next = read_frame_admitted(&mut recv, presentation, admitted);
+            let next = read_frame_admitted(&mut recv, presentation, admitted, Some(budget));
             match tokio::time::timeout_at(hello_deadline, next).await {
                 Ok(frame) => frame,
                 Err(_) => {
@@ -5741,15 +6355,18 @@ async fn control_frames(
 /// Reads one frame whose size limit is decided when its length prefix has
 /// arrived, from `admitted` at that moment: a large frame sent right after
 /// the peer was accepted is not refused because the limit was read earlier.
-/// `Ok(None)`: an offer refused by the pre-scan (see [`read_checked_frame`]).
+/// `Ok(None)`: an offer refused by the pre-scan (see [`read_budgeted_frame`]).
 async fn read_frame_admitted<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
     presentation: bool,
     admitted: &AtomicBool,
-) -> Result<Option<Envelope>, FrameError> {
-    read_checked_frame(r, |_| {
-        next_frame_limit(presentation, admitted.load(Ordering::SeqCst))
-    })
+    budget: Option<&ConnBudget>,
+) -> ReadFrame {
+    read_budgeted_frame(
+        r,
+        |_| next_frame_limit(presentation, admitted.load(Ordering::SeqCst)),
+        budget,
+    )
     .await
 }
 
@@ -6011,15 +6628,15 @@ mod tests {
     fn early_frames_are_bounded_in_count_and_bytes() {
         let mut small = EarlyFrames::default();
         for _ in 0..MAX_EARLY_FRAMES {
-            assert!(small.push(hello_of(1)));
+            assert!(small.push(hello_of(1), None));
         }
-        assert!(!small.push(hello_of(1)), "count bound");
+        assert!(!small.push(hello_of(1), None), "count bound");
         let mut big = EarlyFrames::default();
-        assert!(big.push(hello_of(60 * 1024)));
-        assert!(big.push(hello_of(60 * 1024)));
-        assert!(big.push(hello_of(60 * 1024)));
-        assert!(big.push(hello_of(60 * 1024)));
-        assert!(!big.push(hello_of(60 * 1024)), "byte bound");
+        assert!(big.push(hello_of(60 * 1024), None));
+        assert!(big.push(hello_of(60 * 1024), None));
+        assert!(big.push(hello_of(60 * 1024), None));
+        assert!(big.push(hello_of(60 * 1024), None));
+        assert!(!big.push(hello_of(60 * 1024), None), "byte bound");
         assert!(big.bytes <= MAX_EARLY_BYTES);
         assert_eq!(big.frames.len(), 4);
     }
@@ -6780,25 +7397,26 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(256 * 1024);
         write_frame(&mut a, &big).await.unwrap();
         assert!(matches!(
-            read_frame_admitted(&mut b, true, &admitted).await,
-            Err(FrameError::TooLarge(_))
+            read_frame_admitted(&mut b, true, &admitted, None).await,
+            Err(ReadError::Frame(FrameError::TooLarge(_)))
         ));
         // The read starts before admission; the peer is admitted before the
         // frame arrives: the frame is accepted.
         let admitted = std::sync::Arc::new(AtomicBool::new(false));
         let (mut a, mut b) = tokio::io::duplex(256 * 1024);
         let flag = std::sync::Arc::clone(&admitted);
-        let reader = tokio::spawn(async move { read_frame_admitted(&mut b, true, &flag).await });
+        let reader =
+            tokio::spawn(async move { read_frame_admitted(&mut b, true, &flag, None).await });
         tokio::task::yield_now().await;
         admitted.store(true, Ordering::SeqCst);
         write_frame(&mut a, &big).await.unwrap();
-        assert_eq!(reader.await.unwrap().unwrap(), Some(big));
+        assert_eq!(reader.await.unwrap().unwrap().map(|(e, _)| e), Some(big));
         // Clean EOF at a frame boundary.
         let (a, mut b) = tokio::io::duplex(64);
         drop(a);
         assert!(matches!(
-            read_frame_admitted(&mut b, false, &AtomicBool::new(true)).await,
-            Err(FrameError::Closed)
+            read_frame_admitted(&mut b, false, &AtomicBool::new(true), None).await,
+            Err(ReadError::Frame(FrameError::Closed))
         ));
     }
 
@@ -7019,11 +7637,14 @@ mod tests {
         write_frame(&mut a, &hello_of(3)).await.unwrap();
         let admitted = AtomicBool::new(true);
         assert!(matches!(
-            read_frame_admitted(&mut b, false, &admitted).await,
+            read_frame_admitted(&mut b, false, &admitted, None).await,
             Ok(None)
         ));
         assert_eq!(
-            read_frame_admitted(&mut b, false, &admitted).await.unwrap(),
+            read_frame_admitted(&mut b, false, &admitted, None)
+                .await
+                .unwrap()
+                .map(|(e, _)| e),
             Some(hello_of(3))
         );
     }

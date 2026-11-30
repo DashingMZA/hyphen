@@ -314,21 +314,22 @@ async fn closed_quickly(conn: &quinn::Connection) -> u32 {
 async fn excess_unauthorized_connections_are_closed_at_once() {
     let (a, _ca, _da) = spawn("a").await;
     a.open_pairing().await.unwrap(); // a group: unknown peers may present
-                                     // Four strangers that never present hold every presentation slot...
+                                     // Strangers that never present hold every presentation slot of their address
+                                     // (all test peers share 127.0.0.1: MAX_PRESENTING_PER_ADDR = 2)...
     let mut silent = Vec::new();
     let mut raws = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..2 {
         let raw = Transport::bind(&Identity::generate("x"), localhost()).unwrap();
         silent.push(silent_conn(&raw, &a).await);
         raws.push(raw);
     }
-    // ...so a fifth is closed right away, not after the 5 s presentation delay.
-    let fifth = Transport::bind(&Identity::generate("y"), localhost()).unwrap();
+    // ...so a third is closed right away, not after the 5 s presentation delay.
+    let third = Transport::bind(&Identity::generate("y"), localhost()).unwrap();
     let started = Instant::now();
-    let conn = silent_conn(&fifth, &a).await;
+    let conn = silent_conn(&third, &a).await;
     assert_eq!(closed_quickly(&conn).await, CLOSE_NOT_MEMBER);
     assert!(started.elapsed() < Duration::from_secs(3));
-    // The four silent ones are still open (until their own delay ends).
+    // The silent ones are still open (until their own delay ends).
     assert!(silent.iter().all(|c| c.close_reason().is_none()));
 }
 
@@ -5716,7 +5717,7 @@ async fn removed_elsewhere_names_the_authors_and_whom_to_approve() {
 #[tokio::test]
 async fn a_refusal_from_the_unsaved_state_names_the_machines() {
     let (a, _ca, da) = spawn("a").await;
-    let (b, _cb, _db) = spawn_with("b", strict("b")).await;
+    let (b, _cb, db) = spawn_with("b", strict("b")).await;
     let (c, _cc, _dc) = spawn("c").await;
     let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
     pair(&a, &b).await;
@@ -5727,9 +5728,11 @@ async fn a_refusal_from_the_unsaved_state_names_the_machines() {
         async move { held }
     })
     .await;
-    // B knows C before saves start failing.
+    // B knows C, and has saved C's join pin, before saves start failing (merges
+    // run off the central task: C's admission and its pin can be adopted apart).
     eventually(secs(5), || async {
         b.members().await.iter().any(|m| m.info.id == c_id)
+            && !checkpoints_by(&load_log(db.path(), b_id).entries(), c_id).is_empty()
     })
     .await;
     b.fail_next_saves(usize::MAX).await;
@@ -5891,4 +5894,603 @@ async fn strict_not_applied_is_reported_while_it_holds() {
     b.apply_config(with(true, b.config().await)).await.unwrap();
     b.open_pairing().await.unwrap();
     assert_eq!(b.group_status().await.strict_not_applied, None);
+}
+
+// --- Inbound budgets, handshake quotas, merges off the central task (Task 11) ---
+
+use hyphen_core::transport::{CLOSE_BUSY, CLOSE_SLOW};
+
+/// `n` members of `a`'s group, each paired then stopped: their identities, for raw
+/// clients (and the folders that keep them).
+async fn offline_members(a: &NodeHandle, n: usize) -> Vec<(Identity, TempDir)> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        let name = format!("m{i}");
+        let (m, _cm, dm) = spawn(&name).await;
+        pair(a, &m).await;
+        let id = m.device_id();
+        eventually(secs(3), || connected_to(a, id)).await;
+        m.shutdown().await;
+        eventually(secs(3), || async { !connected_to(a, id).await }).await;
+        out.push((identity_of(dm.path(), &name), dm));
+    }
+    out
+}
+
+/// Merge jobs `node` started so far.
+async fn jobs_run(node: &NodeHandle) -> usize {
+    node.merge_queue().await.jobs_run
+}
+
+/// Waits until `node` runs no merge and has none queued (before holding them,
+/// so that the held job is the next one).
+async fn merges_idle(node: &NodeHandle) {
+    eventually(secs(5), || async {
+        let q = node.merge_queue().await;
+        !q.running && q.logs.is_empty() && q.presentations == 0
+    })
+    .await;
+}
+
+/// Waits until `node` has started more than `before` merge jobs.
+async fn job_started(node: &NodeHandle, before: usize) {
+    eventually(secs(5), || async { jobs_run(node).await > before }).await;
+}
+
+/// The log `node` saved in `dir`, evaluated for `node`.
+fn saved_log(node: &NodeHandle, dir: &Path) -> Membership {
+    load_log(dir, node.device_id())
+}
+
+#[tokio::test]
+async fn flooding_member_is_closed_and_others_are_unaffected() {
+    let [(a, ca, _da), (b, cb, _db), (_c, _cc, dc)] = three_connected().await;
+    a.stall_frames(true).await;
+    // A second, raw connection of member C floods A with small offers.
+    let c_identity = identity_of(dc.path(), "c");
+    let mut raw = RawPeer::connect(&c_identity, &a, &[hello_now()]).await;
+    let started = Instant::now();
+    for i in 0..100u8 {
+        raw.send(&text_offer(i, "flood")).await;
+    }
+    let err = tokio::time::timeout(secs(2 + 5), raw.conn.closed())
+        .await
+        .expect("the flooding connection was not closed");
+    assert_eq!(close_code(err), CLOSE_SLOW);
+    assert!(started.elapsed() < secs(2 + 5));
+    a.stall_frames(false).await;
+    // B's next text reaches A.
+    cb.copy_text("from b");
+    eventually(secs(3), || async {
+        ca.current_text().as_deref() == Some("from b")
+    })
+    .await;
+    assert!(connected_to(&a, b.device_id()).await);
+}
+
+#[tokio::test]
+async fn unfinished_frame_bodies_release_the_budget() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b.device_id())).await;
+    let members = offline_members(&a, 2).await;
+    // C and D: members that announce a 16 MiB frame, send 1 KiB of it, and stay
+    // connected (QUIC keep-alive): together they hold the whole global budget.
+    let mut raws = Vec::new();
+    for (identity, _) in &members {
+        let mut raw = RawPeer::connect(identity, &a, &[hello_now()]).await;
+        eventually(secs(3), || connected_to(&a, identity.device_id())).await;
+        raw.send
+            .write_all(&(hyphen_proto::MAX_FRAME_LEN as u32).to_be_bytes())
+            .await
+            .unwrap();
+        raw.send.write_all(&[0u8; 1024]).await.unwrap();
+        raws.push(raw);
+    }
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A small frame never waits for the global budget.
+    cb.copy_text("small");
+    eventually(secs(2), || async {
+        ca.current_text().as_deref() == Some("small")
+    })
+    .await;
+    // A large one waits until the unfinished bodies time out.
+    let big = "x".repeat(1024 * 1024);
+    cb.copy_text(&big);
+    eventually(secs(2 + 5), || async {
+        ca.current_text().map(|t| t.len()) == Some(big.len())
+    })
+    .await;
+    for raw in &raws {
+        let err = tokio::time::timeout(secs(2 + 5), raw.conn.closed())
+            .await
+            .expect("an unfinished body kept its connection");
+        assert_eq!(close_code(err), CLOSE_SLOW);
+    }
+    assert!(started.elapsed() < secs(2 + 5) + Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn revocation_applies_while_member_logs_are_queued() {
+    let (a, _ca, da) = spawn("a").await;
+    let members = offline_members(&a, 2).await;
+    let b = &members[0].0;
+    let b_id = b.device_id();
+    let mut raw = RawPeer::connect(b, &a, &[hello_now()]).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    // 20 distinct full logs in a burst, each with one more checkpoint of B.
+    let log = saved_log(&a, da.path());
+    let gid = log.group_id().unwrap();
+    let chain = chain_after(b, &gid, &log.heads(), 20);
+    for k in 1..=20 {
+        let mut entries = log.entries();
+        entries.extend_from_slice(&chain[..k]);
+        raw.send(&sync_env(entries)).await;
+    }
+    a.revoke(b_id).await.unwrap();
+    let err = tokio::time::timeout(secs(5), raw.conn.closed())
+        .await
+        .expect("B still connected");
+    assert_eq!(close_code(err), CLOSE_REVOKED);
+    // Once every queued log was merged, B is still revoked.
+    eventually(secs(10), || async {
+        let q = a.merge_queue().await;
+        q.logs.is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!a.members().await.iter().any(|m| m.info.id == b_id));
+    assert!(saved_log(&a, da.path()).revoked().contains(&b_id));
+}
+
+/// A and B connected; B pairs a new machine; A holds the merge of B's new log.
+/// Returns A, B, X's id and X.
+async fn held_new_log() -> (Spawned, Spawned, DeviceId, Spawned) {
+    let a = spawn("a").await;
+    let b = spawn("b").await;
+    pair(&a.0, &b.0).await;
+    eventually(secs(3), || connected_to(&a.0, b.0.device_id())).await;
+    merges_idle(&a.0).await;
+    a.0.hold_merges(true).await;
+    let before = jobs_run(&a.0).await;
+    let x = spawn("x").await;
+    let x_id = x.0.device_id();
+    pair(&b.0, &x.0).await;
+    job_started(&a.0, before).await;
+    (a, b, x_id, x)
+}
+
+#[tokio::test]
+async fn stale_merge_after_leaving_is_dropped() {
+    for variant in ["leave", "new group", "reset identity"] {
+        let ((a, _ca, da), _b, x_id, _x) = held_new_log().await;
+        let mut events = a.events();
+        match variant {
+            "leave" => a.leave_group().await.unwrap(),
+            "new group" => {
+                a.leave_group().await.unwrap();
+                a.open_pairing().await.unwrap();
+            }
+            _ => {
+                a.reset_identity().await.unwrap();
+            }
+        }
+        a.hold_merges(false).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let joined = drained(&mut events)
+            .into_iter()
+            .any(|e| matches!(e, NodeEvent::MemberJoined { .. }));
+        assert!(!joined, "{variant}: the stale merge raised an event");
+        assert!(
+            !a.members().await.iter().any(|m| m.info.id == x_id),
+            "{variant}: the stale merge was adopted"
+        );
+        if variant == "new group" {
+            let log = saved_log(&a, da.path());
+            assert_eq!(
+                log.entries().len(),
+                1,
+                "{variant}: B's entries in the new group"
+            );
+            assert_eq!(a.members().await.len(), 1);
+        } else {
+            assert!(a.members().await.is_empty(), "{variant}");
+            assert!(
+                !Membership::is_stored(da.path()),
+                "{variant}: group.pb saved"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn merge_against_a_changed_log_is_redone_off_task() {
+    let ((a, _ca, da), _b, x_id, _x) = held_new_log().await;
+    let before = a.merge_queue().await;
+    assert_eq!(before.central_merges, 0);
+    // A adds D locally while B's log L1 is being merged.
+    let (d, _cd, _dd) = spawn("d").await;
+    pair(&a, &d).await;
+    let d_id = d.device_id();
+    a.hold_merges(false).await;
+    eventually(secs(5), || async {
+        let log = saved_log(&a, da.path());
+        log.is_active(&x_id) && log.is_active(&d_id)
+    })
+    .await;
+    let after = a.merge_queue().await;
+    assert!(after.jobs_run > before.jobs_run, "the merge was not redone");
+    assert_eq!(
+        after.central_merges, 0,
+        "a log was merged on the central task"
+    );
+}
+
+#[tokio::test]
+async fn an_older_log_never_replaces_a_newer_one() {
+    let (a, _ca, da) = spawn("a").await;
+    let members = offline_members(&a, 2).await;
+    let (b, c_id) = (&members[0].0, members[1].0.device_id());
+    let b_id = b.device_id();
+    let mut raw = RawPeer::connect(b, &a, &[hello_now()]).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    let log = saved_log(&a, da.path());
+    let mut l1 = log.entries();
+    l1.extend(chain_after(b, &log.group_id().unwrap(), &log.heads(), 1));
+    let mut l2m = Membership::from_entries(l1.clone());
+    l2m.revoke(b, c_id, 900).unwrap();
+    let l2 = l2m.entries();
+    merges_idle(&a).await;
+    a.hold_merges(true).await;
+    let before = jobs_run(&a).await;
+    raw.send(&sync_env(l1.clone())).await;
+    job_started(&a, before).await;
+    // A local change: the running merge of L1 is now stale.
+    a.checkpoint().await.unwrap();
+    raw.send(&sync_env(l2.clone())).await;
+    eventually(secs(3), || async {
+        a.merge_queue().await.logs == vec![(b_id, l2.len())]
+    })
+    .await;
+    a.hold_merges(false).await;
+    eventually(secs(5), || async {
+        !a.members().await.iter().any(|m| m.info.id == c_id)
+    })
+    .await;
+    assert!(saved_log(&a, da.path()).revoked().contains(&c_id));
+}
+
+#[tokio::test]
+async fn merges_progress_under_local_changes() {
+    let (a, _ca, da) = spawn("a").await;
+    let members = offline_members(&a, 1).await;
+    let b = &members[0].0;
+    let b_id = b.device_id();
+    let mut raw = RawPeer::connect(b, &a, &[hello_now()]).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    let x_id = Identity::generate("x").device_id();
+    let mut lb = Membership::from_entries(saved_log(&a, da.path()).entries());
+    lb.add(b, x_id, "x", 900).unwrap();
+    let started = Instant::now();
+    let a2 = a.clone();
+    let local = tokio::spawn(async move {
+        for _ in 0..20 {
+            a2.checkpoint().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100) * time_scale()).await;
+        }
+    });
+    raw.send(&sync_env(lb.entries())).await;
+    eventually(secs(2 + 5), || async {
+        a.members().await.iter().any(|m| m.info.id == x_id)
+    })
+    .await;
+    assert!(started.elapsed() < secs(2 + 5));
+    local.await.unwrap();
+    assert!(saved_log(&a, da.path()).is_active(&x_id));
+}
+
+/// `{g, o1 … on}` with `oj = O:CP[g]`: a presentation of checkpoints signed by a
+/// stranger (well signed, invalid: O is not a member).
+fn stranger_checkpoints(log: &Membership, o: &Identity, n: usize) -> Vec<SignedEntry> {
+    let gid = log.group_id().unwrap();
+    let genesis: Vec<SignedEntry> = log
+        .entries()
+        .into_iter()
+        .filter(|e| decoded(e).parents.is_empty())
+        .collect();
+    let g = entry_id(&genesis[0]);
+    let mut out = genesis;
+    out.extend((0..n).map(|i| {
+        v2_signed(
+            o,
+            &hyphen_proto::v1::Entry {
+                group_id: gid.to_vec(),
+                created_ms: 1_000 + i as u64,
+                kind: Some(hyphen_proto::v1::entry::Kind::Checkpoint(
+                    hyphen_proto::v1::Checkpoint {},
+                )),
+                parents: vec![g.to_vec()],
+            },
+        )
+    }));
+    out
+}
+
+#[tokio::test]
+async fn presentation_queue_is_bounded_and_forgets_closed_presenters() {
+    const PRESENTERS: usize = 30;
+    const ENTRIES: usize = 200;
+    let (a, _ca, da) = spawn("a").await;
+    a.open_pairing().await.unwrap();
+    let log = saved_log(&a, da.path());
+    let before = log.entries();
+    // Every presenter comes from 127.0.0.1: the per-address bound is raised.
+    a.set_presenting_limits(64, 64).await;
+    let presenters: Vec<(Identity, Vec<SignedEntry>)> = {
+        let log = log.clone();
+        tokio::task::spawn_blocking(move || {
+            (0..PRESENTERS)
+                .map(|i| {
+                    let o = Identity::generate(&format!("o{i}"));
+                    let entries = stranger_checkpoints(&log, &o, ENTRIES);
+                    (o, entries)
+                })
+                .collect()
+        })
+        .await
+        .unwrap()
+    };
+    merges_idle(&a).await;
+    a.hold_merges(true).await;
+    let mut open = Vec::new();
+    let mut busy = 0;
+    for (o, entries) in &presenters {
+        let raw = Transport::bind(o, localhost()).unwrap();
+        let conn = silent_conn(&raw, &a).await;
+        let live = a.merge_queue().await.live_presentations;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        hyphen_proto::write_frame(&mut send, &sync_env(entries.clone()))
+            .await
+            .unwrap();
+        // Queued, or refused at once.
+        eventually(secs(5), || async {
+            conn.close_reason().is_some() || a.merge_queue().await.live_presentations > live
+        })
+        .await;
+        let q = a.merge_queue().await;
+        assert!(q.live_presentations <= 8, "{q:?}");
+        assert!(q.live_presentation_bytes <= 8 * 1024 * 1024, "{q:?}");
+        assert!(q.presentations < 8, "{q:?}");
+        if let Some(reason) = conn.close_reason() {
+            assert_eq!(close_code(reason), CLOSE_BUSY);
+            busy += 1;
+        } else {
+            open.push((raw, conn, send));
+        }
+    }
+    assert_eq!(open.len(), 8);
+    assert_eq!(busy, PRESENTERS - 8);
+    // The presenters close: their pending items go, the running one stays.
+    for (_, conn, _) in &open {
+        conn.close(0u32.into(), b"");
+    }
+    eventually(secs(5), || async {
+        let q = a.merge_queue().await;
+        q.presentations == 0 && q.presentation_bytes == 0 && q.live_presentations == 1
+    })
+    .await;
+    a.hold_merges(false).await;
+    eventually(secs(5), || async {
+        a.merge_queue().await.live_presentations == 0
+    })
+    .await;
+    assert_eq!(saved_log(&a, da.path()).entries(), before);
+    // A real member then connects normally.
+    let d = Identity::generate("d");
+    let (_raw, _conn, _send) = present_then(&a, da.path(), &d, vec![hello_now()], 0).await;
+    eventually(secs(5), || connected_to(&a, d.device_id())).await;
+}
+
+#[tokio::test]
+async fn member_log_queue_is_bounded() {
+    let (a, _ca, da) = spawn("a").await;
+    let members = offline_members(&a, 3).await;
+    let log = saved_log(&a, da.path());
+    let gid = log.group_id().unwrap();
+    // Large logs: padded with well-signed outsider entries (never stored).
+    let padding = outsider_padding(&gid, log.heads()[0], 900);
+    let mut raws = Vec::new();
+    for (m, _) in &members {
+        let raw = RawPeer::connect(m, &a, &[hello_now()]).await;
+        eventually(secs(3), || connected_to(&a, m.device_id())).await;
+        raws.push(raw);
+    }
+    merges_idle(&a).await;
+    a.hold_merges(true).await;
+    let mut newest = Vec::new();
+    for ((m, _), raw) in members.iter().zip(raws.iter_mut()) {
+        let chain = chain_after(m, &gid, &log.heads(), 10);
+        let mut last = 0;
+        for k in 1..=10 {
+            let mut entries = log.entries();
+            entries.extend_from_slice(&chain[..k]);
+            entries.extend_from_slice(&padding);
+            last = entries.len();
+            raw.send(&sync_env(entries)).await;
+        }
+        newest.push((m.device_id(), last));
+    }
+    eventually(secs(5), || async {
+        let q = a.merge_queue().await;
+        let mut logs = q.logs.clone();
+        logs.sort();
+        let mut want = newest.clone();
+        want.sort();
+        logs == want
+    })
+    .await;
+    let q = a.merge_queue().await;
+    assert!(q.log_bytes <= 16 * 1024 * 1024, "{q:?}");
+    assert_eq!(q.central_merges, 0);
+}
+
+#[tokio::test]
+async fn a_busy_peer_reconnects_and_resends_its_log() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    let b_id = b.device_id();
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    let members = offline_members(&a, 1).await;
+    let c_id = members[0].0.device_id();
+    eventually(secs(3), || async {
+        b.members().await.iter().any(|m| m.info.id == c_id)
+    })
+    .await;
+    let mut events = a.events();
+    // A's queue refuses every member log: B's next log closes it (CLOSE_BUSY).
+    a.set_log_queue_bytes(1).await;
+    b.revoke(c_id).await.unwrap();
+    eventually(secs(5), || async { a.merge_queue().await.busy > 0 }).await;
+    a.set_log_queue_bytes(16 * 1024 * 1024).await;
+    // B reconnects and resends its whole log: the revocation applies at A.
+    expect_event(&mut events, secs(10), |e| {
+        *e == NodeEvent::MemberRevoked(c_id)
+    })
+    .await;
+    eventually(secs(10), || connected_to(&a, b_id)).await;
+}
+
+#[tokio::test]
+async fn saturated_log_senders_are_bounded() {
+    let (a, _ca, da) = spawn("a").await;
+    let members = offline_members(&a, 1).await;
+    let c = &members[0].0;
+    let mut events = a.events();
+    let full = saturating(&saved_log(&a, da.path()), c);
+    let _raw = RawPeer::connect(c, &a, &[sync_env(full)]).await;
+    expect_event(&mut events, secs(5), |e| *e == NodeEvent::GroupSaturated).await;
+    // Ten connections of a machine the log names that read (almost) nothing.
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(quinn::VarInt::from_u32(1024));
+    transport.receive_window(quinn::VarInt::from_u32(1024));
+    let mut client = quinn::ClientConfig::new(Arc::new(raw::client_config(c, &[ALPN_SYNC])));
+    client.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client(localhost()).unwrap();
+    endpoint.set_default_client_config(client);
+    let started = Instant::now();
+    let mut watchers = Vec::new();
+    for _ in 0..10 {
+        let conn = endpoint
+            .connect(a.local_addr(), raw::SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        let connected = Instant::now();
+        watchers.push(tokio::spawn(async move {
+            // The node's stream, if it opens one, is kept unread (dropping it
+            // would stop it, ending the node's send early).
+            let streamed = conn.clone();
+            let stream = tokio::spawn(async move {
+                let held = streamed.accept_bi().await.ok();
+                let _ = streamed.closed().await;
+                held.is_some()
+            });
+            let err = conn.closed().await;
+            (close_code(err), connected.elapsed(), stream.await.unwrap())
+        }));
+    }
+    let bound = secs(2) + Duration::from_secs(5);
+    let mut sent = 0;
+    let mut at_once = 0;
+    for w in watchers {
+        let (code, took, streamed) = tokio::time::timeout(bound + secs(1), w)
+            .await
+            .expect("a connection was kept open")
+            .unwrap();
+        assert_eq!(code, CLOSE_SATURATED);
+        assert!(took <= bound, "closed after {took:?}");
+        sent += usize::from(streamed);
+        if !streamed && took < secs(1) {
+            at_once += 1;
+        }
+    }
+    assert!(sent <= 4, "{sent} connections were sent the log");
+    assert!(at_once >= 6, "only {at_once} closed at once");
+    assert!(started.elapsed() <= bound + secs(2));
+}
+
+#[tokio::test]
+async fn one_address_holds_at_most_two_presentation_slots() {
+    let (a, _ca, _da) = spawn("a").await;
+    a.open_pairing().await.unwrap();
+    let mut kept = Vec::new();
+    for name in ["x", "y"] {
+        let raw = Transport::bind(&Identity::generate(name), localhost()).unwrap();
+        kept.push((silent_conn(&raw, &a).await, raw));
+    }
+    let third = Transport::bind(&Identity::generate("z"), localhost()).unwrap();
+    let started = Instant::now();
+    let conn = silent_conn(&third, &a).await;
+    assert_eq!(closed_quickly(&conn).await, CLOSE_NOT_MEMBER);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(kept.iter().all(|(c, _)| c.close_reason().is_none()));
+}
+
+#[tokio::test]
+async fn parked_frames_do_not_stall_the_hello() {
+    let (a, _ca, da) = spawn("a").await;
+    a.open_pairing().await.unwrap();
+    merges_idle(&a).await;
+    a.hold_merges(true).await;
+    let before = jobs_run(&a).await;
+    // An honest presenter: its log, its Hello, and the most frames that may wait
+    // with it while the log is verified.
+    let d = Identity::generate("d");
+    let frames = vec![hello_now(); 8];
+    let (_raw, conn, _send) = present_then(&a, da.path(), &d, frames, 0).await;
+    job_started(&a, before).await;
+    // Well past the stall time, the parked frames keep their budget...
+    tokio::time::sleep(secs(2) + Duration::from_secs(1)).await;
+    assert!(
+        conn.close_reason().is_none(),
+        "closed while its log was verified"
+    );
+    // ...and the Hello among them establishes the connection.
+    a.hold_merges(false).await;
+    eventually(secs(5), || connected_to(&a, d.device_id())).await;
+}
+
+/// Codex Task 10 M8: a trust change made while a presentation is checked is kept.
+#[tokio::test]
+async fn a_trust_change_during_a_presentation_check_is_kept() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let (a_id, c_id) = (a.device_id(), c.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b.device_id())).await;
+    // C joins through B: A stores C's pin but never approved C.
+    pair(&b, &c).await;
+    eventually(secs(5), || {
+        let held = !checkpoints_by(&load_log(da.path(), a_id).entries(), c_id).is_empty();
+        async move { held }
+    })
+    .await;
+    assert!(!load_log(da.path(), a_id).trust().approved.contains(&c_id));
+    merges_idle(&a).await;
+    a.hold_merges(true).await;
+    let before = jobs_run(&a).await;
+    let d = Identity::generate("d");
+    let (_raw, _conn, _send) = present_then(&a, da.path(), &d, vec![hello_now()], 0).await;
+    job_started(&a, before).await;
+    // The trust changes while D's presentation is checked.
+    a.approve_signer(c_id).await.unwrap();
+    a.hold_merges(false).await;
+    eventually(secs(5), || connected_to(&a, d.device_id())).await;
+    assert!(load_log(da.path(), a_id).trust().approved.contains(&c_id));
+    assert!(load_log(da.path(), a_id).is_active(&d.device_id()));
 }

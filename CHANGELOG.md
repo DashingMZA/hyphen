@@ -107,6 +107,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   2 s and would be shared (not while sharing is paused, nor for an excluded application, nor for
   a copy text-only mode refuses). While a copy waits, received content that is transferred at
   reception may reach the clipboard up to 60 s late, since the local copy is given priority.
+- Received data waiting to be handled is bounded: per connection (16 MiB, 64 messages) and,
+  for large messages, for all connections together (32 MiB); a message must arrive in full
+  within 30 s of its start. A machine that sends faster than it is handled, or leaves a
+  message unfinished, is disconnected; small messages (texts, small copies, group changes)
+  never wait behind large ones. Incoming connections are bounded while they are being
+  established (32 at once, 8 per address, 10 s each), as are unknown machines presenting their
+  group (2 per address) and the machines being sent a full group log (4 at once). Group logs
+  received from other machines are now checked one at a time in the background, so a large or
+  hostile log never delays sharing; a log checked while the group changed is checked again.
 
 ### Changed
 

@@ -2,7 +2,10 @@
 //! with device identities.
 //!
 //! `accept` performs no membership check: deciding whether a peer is allowed is the
-//! caller's job.
+//! caller's job. Incoming handshakes are bounded: at most `MAX_HANDSHAKES` in
+//! progress, `MAX_HANDSHAKES_PER_IP` from one address (beyond, the connection is
+//! refused before any handshake work), each within `HANDSHAKE_TIMEOUT`
+//! (`budget.rs`).
 //!
 //! ALPNs (Hyphen 0.2.0): `hyphen/2` (sync) and `hyphen-pair/2` (pairing). Hyphen
 //! 0.1.x spoke `hyphen/1` and `hyphen-pair/1`: a 0.1.x machine therefore fails at the
@@ -26,6 +29,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 use tokio::sync::{mpsc, Mutex};
 
+use crate::budget::{HandshakeQuota, HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP};
 use crate::identity::{device_id_from_cert, DeviceId, Identity};
 use crate::tls;
 
@@ -309,14 +313,26 @@ async fn accept_loop(
     tx: mpsc::Sender<Incoming>,
     #[cfg(feature = "test-util")] negotiated: Negotiated,
 ) {
+    // Handshakes in progress are bounded in total and per address; each is bounded
+    // in time. The guard lives until the handshake ends, failed ones included (a
+    // 0.1.x client fails it).
+    let quota = HandshakeQuota::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
     while let Some(incoming) = endpoint.accept().await {
+        let remote = incoming.remote_address();
+        let Some(guard) = quota.try_acquire(remote.ip()) else {
+            tracing::debug!(%remote, "too many handshakes in progress; connection refused");
+            incoming.refuse();
+            continue;
+        };
         let tx = tx.clone();
         #[cfg(feature = "test-util")]
         let negotiated = negotiated.clone();
         // Each handshake runs on its own task so a slow peer does not block others.
         tokio::spawn(async move {
-            let remote = incoming.remote_address();
-            match handshake(incoming).await {
+            let outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await;
+            drop(guard);
+            let outcome = outcome.unwrap_or(Err(TransportError::TimedOut));
+            match outcome {
                 Ok(inc) => {
                     #[cfg(feature = "test-util")]
                     record(&negotiated, inc.alpn);
