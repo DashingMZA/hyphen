@@ -360,11 +360,16 @@ mod tests {
         let read = dacl_sddl(&dir).unwrap();
         let (protected, aces) = parse_dacl(&read).unwrap();
         assert!(protected, "{read}");
-        let want: BTreeSet<String> = [user.as_str(), "SY", "BA"]
-            .iter()
-            .map(|p| format!("A;OICI;FA;;;{p}"))
-            .collect();
-        let aces: BTreeSet<String> = aces.into_iter().map(str::to_owned).collect();
+        // Windows writes some accounts as aliases (the built-in administrator,
+        // under which CI runs, is `LA`): the expected DACL, written here on its
+        // own, goes through the same conversion.
+        let want = Descriptor::from_sddl(&format!(
+            "D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        ))
+        .unwrap();
+        let want = dacl_sddl_of(want.0 .0).unwrap();
+        let (_, want) = parse_dacl(&want).unwrap();
+        assert_eq!(want.len(), 3, "{read}");
         assert_eq!(aces, want, "{read}");
         assert_eq!(protect(&dir).unwrap(), Protection::Already);
         assert_eq!(dacl_sddl(parent.as_file()).unwrap(), parent_before);
