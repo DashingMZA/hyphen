@@ -7,6 +7,9 @@
 //! `WM_APP` message and block until it answers.
 //!
 //! Clipboard text is never logged; temporary UTF-16 buffers are wiped after use.
+//!
+//! Virtual files (`OnDemand::Virtual`) are not supported yet: such a write fails
+//! with `Unsupported` and leaves the clipboard untouched.
 
 use std::time::Duration;
 
@@ -586,7 +589,8 @@ mod imp {
     /// What `write_remote_on_demand` hands to the clipboard thread: the inline payloads,
     /// plus `Preferred DropEffect` and CF_HDROP for immediate files (the drop effect
     /// alone for delayed files: CF_HDROP is declared), and the delayed kinds. A delayed
-    /// image replaces any inline one. Nothing at all: `InvalidData`.
+    /// image replaces any inline one. Nothing at all: `InvalidData`. Virtual files:
+    /// `Unsupported`.
     fn on_demand_parts(
         content: &ClipboardContent,
         on_demand: OnDemand,
@@ -625,6 +629,12 @@ mod imp {
                     image,
                     render,
                 })
+            }
+            OnDemand::Virtual { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "virtual files are not supported yet",
+                ));
             }
         };
         if payloads.0.is_empty() && delayed.is_none() {
@@ -911,7 +921,8 @@ mod imp {
         /// `Files` or the delayed formats for `Deferred` (declared with no data; Windows
         /// asks for them with `WM_RENDERFORMAT` on the first paste), and
         /// `Preferred DropEffect = DROPEFFECT_COPY` whenever CF_HDROP is written or
-        /// declared. Nothing to write at all (`InvalidData`) leaves the clipboard untouched.
+        /// declared. Nothing to write at all (`InvalidData`) leaves the clipboard untouched,
+        /// as does `Virtual`, not supported yet (`Unsupported`).
         fn write_remote_on_demand(
             &self,
             offer: OfferId,
@@ -2014,6 +2025,34 @@ mod imp {
                 let err = on_demand_parts(&empty, nothing).err().unwrap();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             }
+        }
+
+        #[test]
+        fn on_demand_parts_do_not_support_virtual_files_yet() {
+            use crate::clipboard::{FileStream, OpenFile};
+            use crate::transfer::manifest::{EntryKind, FileEntry, FileManifest};
+            struct NoFile;
+            impl OpenFile for NoFile {
+                fn open(&self, _: OfferId, _: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
+                    Err(FetchFailure::SourceGone)
+                }
+            }
+            let manifest = FileManifest::new(vec![FileEntry {
+                path: vec!["a".into()],
+                kind: EntryKind::File {
+                    size: 1,
+                    hash: None,
+                },
+            }])
+            .unwrap();
+            let files = OnDemand::Virtual {
+                manifest,
+                open: Arc::new(NoFile),
+            };
+            let err = on_demand_parts(&ClipboardContent::default(), files)
+                .err()
+                .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         }
 
         fn tiny_png() -> Bytes {

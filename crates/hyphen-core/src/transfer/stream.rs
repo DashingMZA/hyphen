@@ -2,7 +2,8 @@
 //! when it pastes virtual files.
 //!
 //! [`file_stream`] gives three things: a blocking [`FileStreamReader`] (for a
-//! thread outside the runtime), a [`StreamAbort`] handle, and the *pump*, a
+//! thread outside the runtime; the clipboard sees it as a
+//! [`FileStream`]), a [`StreamAbort`] handle, and the *pump*, a
 //! future the caller runs where it wants (the node: among its tasks, so that it
 //! can stop it). This module knows nothing of the node or of COM.
 //!
@@ -62,7 +63,7 @@ use tokio::time::timeout;
 
 use super::fetch::{open, start, Tracked, CHUNK, REQUEST_TIMEOUT};
 use super::{FetchFailure, HASH_LEN, LARGE_IDLE_TIMEOUT};
-use crate::clipboard::OfferId;
+use crate::clipboard::{FileStream, OfferId};
 
 /// Blocks of [`CHUNK`] bytes that wait for the reader, at most (2 MiB per stream).
 pub const STREAM_QUEUE: usize = 8;
@@ -162,6 +163,13 @@ impl FileStreamReader {
         self.failure = Some(failure);
         self.block = Bytes::new();
         failure
+    }
+}
+
+impl FileStream for FileStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, FetchFailure> {
+        // The inherent method: it takes precedence over this one.
+        FileStreamReader::read(self, buf)
     }
 }
 
@@ -1213,6 +1221,27 @@ mod tests {
         let (mut reader, _, end) = drain(s.reader).await;
         assert_eq!(end, Ok(()));
         assert_eq!(reader.read(&mut []), Ok(0));
+    }
+
+    /// What the clipboard reads a virtual file through: the same stream.
+    #[tokio::test]
+    async fn the_reader_is_a_file_stream() {
+        let data = noise(CHUNK + 9, 13);
+        let s = started(data.len(), hash_of(&data), NO_HURRY).await;
+        let _source = feed(s.source.0, data.clone(), true);
+        let mut file: Box<dyn FileStream> = Box::new(s.reader);
+        let reading = tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break Ok(got),
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(f) => break Err(f),
+                }
+            }
+        });
+        assert!(within("the file", reading).await.unwrap() == Ok(data));
     }
 
     /// Over QUIC, against the real source: a whole file, then a reset after
