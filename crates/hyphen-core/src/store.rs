@@ -147,9 +147,15 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 
 /// Writes `bytes` to a temporary file next to `path`, flushes it to disk, renames
 /// it over `path` in one step and flushes the renamed file again. After a crash
-/// `path` holds the old or the new content, complete; that the last save itself
-/// survives a crash relies on the flush after the rename. Creates the parent
-/// directory if needed.
+/// `path` is expected to hold the old or the new content, complete (power cuts are
+/// not tested); that the last save itself survives a crash relies on the flush
+/// after the rename. Creates the parent directory if needed.
+///
+/// A reader never gets partial content, but this is not atomic for a concurrent
+/// open: under heavy load, Windows can make one fail with "not found" or "access
+/// denied" for a short while during a successful replace. Hyphen does not read a
+/// file it may be saving: while a node runs, saves and the `config.toml` reload
+/// are on its central task, and the other reads happen when no node runs.
 ///
 /// Two kinds of failure: before the rename, `path` keeps the old content (no
 /// temporary file is left); after it (the final flush failed), `path` already
@@ -437,11 +443,15 @@ mod tests {
         );
     }
 
-    /// A reader never sees a missing or partial file while it is replaced (NTFS:
-    /// the replace is one rename over the existing file, never delete-then-rename).
+    /// A concurrent reader never gets partial content, and after every save,
+    /// successful or not, the file is there, whole. An open made during a replace
+    /// may fail for a short while (see [`write_atomic`]): that must not last.
     #[test]
-    fn a_reader_never_sees_a_missing_or_partial_file_during_saves() {
+    fn a_reader_never_sees_a_partial_file_and_every_save_leaves_a_whole_one() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        // Far longer than a replace takes, even on a loaded machine.
+        const LONGEST_GAP: Duration = Duration::from_secs(10);
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("group.pb");
         let (a, b) = (vec![0xAA; 64 * 1024], vec![0xBB; 96 * 1024]);
@@ -450,21 +460,49 @@ mod tests {
         let (saved, failed, reads) = std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 let mut reads = 0u32;
+                let mut unreadable_since = None;
                 while !done.load(Ordering::Relaxed) {
                     match std::fs::read(&p) {
-                        Ok(bytes) => assert!(bytes == a || bytes == b, "partial file read"),
-                        Err(e) => panic!("the file could not be read: {:?}", e.kind()),
+                        Ok(bytes) => {
+                            assert!(bytes == a || bytes == b, "partial file read");
+                            unreadable_since = None;
+                            reads += 1;
+                        }
+                        Err(e) => {
+                            assert!(
+                                matches!(
+                                    e.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                                ),
+                                "the file could not be read: {:?}",
+                                e.kind()
+                            );
+                            let since = *unreadable_since.get_or_insert_with(Instant::now);
+                            assert!(since.elapsed() < LONGEST_GAP, "the file stayed unreadable");
+                        }
                     }
-                    reads += 1;
                 }
                 reads
             });
             let (mut saved, mut failed) = (0u32, 0u32);
+            let mut current = &a;
             for i in 0..200 {
-                match write_atomic(&p, if i % 2 == 0 { &b } else { &a }) {
-                    Ok(()) => saved += 1,
-                    Err(_) => failed += 1,
+                let next = if i % 2 == 0 { &b } else { &a };
+                match write_atomic(&p, next) {
+                    Ok(()) => {
+                        saved += 1;
+                        current = next;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        if replaced_unflushed(&e) {
+                            current = next;
+                        }
+                    }
                 }
+                // Only this thread changes the file: this is what a save leaves.
+                let left = std::fs::read(&p).expect("no readable file after a save");
+                assert!(left == *current, "wrong content after save {i}");
             }
             done.store(true, Ordering::Relaxed);
             (saved, failed, reader.join().unwrap())
