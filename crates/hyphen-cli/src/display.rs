@@ -341,9 +341,11 @@ pub fn reset_warning(info: &RotationInfo, nom: &str) -> String {
                 "Attention : cette machine va quitter son groupe et recevoir une nouvelle \
                  identité.\nL'ancienne identité sera d'abord retirée auprès de {} machine(s) \
                  connectée(s) du groupe : si l'une d'elles le confirme (jusqu'à 10 secondes \
-                 d'attente), l'ancienne clé, même copiée, ne sera plus jamais acceptée dans ce \
-                 groupe ; sinon, vérifiez ensuite depuis une autre machine du groupe que \
-                 « {nom} » n'y figure plus. Puis {}",
+                 d'attente), chaque machine du groupe qui reçoit ce retrait n'acceptera plus \
+                 l'ancienne clé comme membre ; une copie de cette clé pourrait toutefois encore \
+                 retirer des machines : si elle a été volée, créez un nouveau groupe ; sinon, \
+                 vérifiez ensuite depuis une autre machine du groupe que « {nom} » n'y figure \
+                 plus. Puis {}",
                 info.reachable,
                 &PAIR[3..]
             ),
@@ -773,9 +775,12 @@ mod tests {
             blocked,
             group: None,
         };
-        let promise = "ne sera plus jamais acceptée";
+        let promise = "n'acceptera plus l'ancienne clé comme membre";
         let retire = reset_warning(&info(true, 2, false, None), "Portable");
         assert!(retire.contains("auprès de 2 machine(s)") && retire.contains(promise));
+        // Never more than the code does: a copy of the key can still remove.
+        assert!(!retire.contains("plus jamais"));
+        assert!(retire.contains("une copie de cette clé pourrait toutefois encore retirer"));
         // Only if a member confirms it (re-review M1).
         assert!(retire.contains("si l'une d'elles le confirme") && retire.contains("« Portable »"));
         // A full log: a new group, never « remove it » (re-review M3).
