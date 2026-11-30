@@ -101,7 +101,9 @@
 //! as stored: the setting in use goes back to it (and the file too, for a
 //! settings change, which saves `config.toml` first), the error is returned, and
 //! at start `NodeEvent::StrictNotApplied` is emitted. While it holds,
-//! `GroupStatus::strict_not_applied` says so (see there for when it ends).
+//! `GroupStatus::strict_not_applied` says so (see there for when it ends). A
+//! change from a repaired file kept unsaved (`StorageFailed`) still does not write
+//! `config.toml` when a retry, or a later change built on it, adopts it.
 //!
 //! Events: the channel holds the largest burst one state change can cause (a
 //! pending change each), so a burst never pushes out the events before it, and
@@ -2148,6 +2150,8 @@ struct State {
     storage_notified: bool,
     /// While set, members switched off by «Exiger un appairage direct» turning on
     /// are not written to `config.toml` (a reload never rewrites the user's file).
+    /// An unsaved state keeps it (`Unsaved::config_frozen`) for the retry that
+    /// adopts it, or a later change built on it.
     config_frozen: bool,
     /// A `RetrySave` is scheduled.
     retry_scheduled: bool,
@@ -2313,6 +2317,9 @@ fn removals_behind(state: &Membership, subject: DeviceId) -> PeerPaused {
 struct Unsaved {
     candidate: Membership,
     group_gen: u64,
+    /// `State::config_frozen` of the changes it holds (a strict change read from a
+    /// repaired `config.toml`): whoever adopts it later does not write the file.
+    config_frozen: bool,
 }
 
 /// How long an unsaved membership state waits before the next save attempt.
@@ -4346,23 +4353,33 @@ impl State {
         change: impl FnOnce(&mut Membership, &Identity) -> Result<(), MembershipError>,
         relay: Relay,
     ) -> Result<(), NodeError> {
-        let mut m = match self.unsaved.as_ref() {
-            Some(u) if u.group_gen == self.group_gen => u.candidate.clone(),
-            _ => self.membership.clone(),
+        let (mut m, frozen) = match self.unsaved.as_ref() {
+            Some(u) if u.group_gen == self.group_gen => (u.candidate.clone(), u.config_frozen),
+            _ => (self.membership.clone(), false),
         };
         change(&mut m, &self.identity).map_err(|e| self.membership_error(e, &m))?;
-        match self.save_group(&m) {
+        self.with_frozen(frozen, |s| match s.save_group(&m) {
             Ok(()) => {
-                self.unsaved = None;
-                self.end_storage_failure();
-                self.adopt(m, relay, true);
+                s.unsaved = None;
+                s.end_storage_failure();
+                s.adopt(m, relay, true);
                 Ok(())
             }
             Err(e) => {
-                self.storage_failure(m, &e);
+                s.storage_failure(m, &e);
                 Err(group_stopped(GroupStopped::StorageFailed))
             }
-        }
+        })
+    }
+
+    /// Runs `f` with `config_frozen` also set when `frozen` (the unsaved state the
+    /// change builds on was frozen: see `Unsaved::config_frozen`).
+    fn with_frozen<R>(&mut self, frozen: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.config_frozen;
+        self.config_frozen |= frozen;
+        let result = f(self);
+        self.config_frozen = before;
+        result
     }
 
     fn leave(&mut self) -> Result<(), NodeError> {
@@ -4600,11 +4617,12 @@ impl State {
             }
             Some((candidate, changed)) => {
                 if changed {
+                    let mut frozen = false;
                     if had_unsaved {
                         // Replaced by its own extension (saved, or unsaved again).
-                        self.unsaved = None;
+                        frozen = self.unsaved.take().is_some_and(|u| u.config_frozen);
                     }
-                    self.commit(candidate, Relay::Except(from));
+                    self.with_frozen(frozen, |s| s.commit(candidate, Relay::Except(from)));
                 }
             }
         }
@@ -4661,6 +4679,7 @@ impl State {
         self.unsaved = Some(Unsaved {
             candidate,
             group_gen: self.group_gen,
+            config_frozen: self.config_frozen,
         });
         // The merge base changed.
         self.membership_version += 1;
@@ -4691,7 +4710,9 @@ impl State {
     /// Retries saving the unsaved state; adopted only in the group it was built in.
     fn retry_unsaved(&mut self) {
         match self.unsaved.take() {
-            Some(u) if u.group_gen == self.group_gen => self.commit(u.candidate, Relay::All),
+            Some(u) if u.group_gen == self.group_gen => {
+                self.with_frozen(u.config_frozen, |s| s.commit(u.candidate, Relay::All));
+            }
             other => {
                 if other.is_some() {
                     self.membership_version += 1; // a stale unsaved state dropped

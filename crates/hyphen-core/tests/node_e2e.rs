@@ -4767,6 +4767,51 @@ async fn repaired_config_applies_its_strict_setting_monotonically() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), repaired);
 }
 
+/// The repaired file turns the option on but `group.pb` cannot be saved: the retry
+/// that adopts it later still does not rewrite the file (the members switched off
+/// are kept in memory until the next save of the settings).
+#[tokio::test]
+async fn a_repaired_strict_setting_saved_by_a_retry_does_not_rewrite_the_file() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let (b_id, c_id) = (b.device_id(), c.device_id());
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    eventually(secs(5), || async {
+        b.members().await.iter().any(|m| m.info.id == c_id)
+    })
+    .await;
+    let addr = b.local_addr();
+    b.shutdown().await;
+    let path = db.path().join("config.toml");
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let (b, _cb) = start_at(
+        "b",
+        db.path(),
+        addr,
+        Config {
+            device_name: "b".into(),
+            ..Config::load(db.path())
+        },
+    )
+    .await;
+    let repaired = "device_name = \"b\"\nrequire_direct_pairing = true\n";
+    std::fs::write(&path, repaired).unwrap();
+    b.fail_next_saves(1).await;
+    let err = b.set_paused(false).await.unwrap_err();
+    assert!(err.group_stopped().is_some(), "{err:?}");
+    assert!(!load_log(db.path(), b_id).trust().strict);
+    b.retry_save_now().await;
+    eventually(secs(3), || async { !b.group_status().await.storage_failed }).await;
+    assert!(load_log(db.path(), b_id).trust().strict);
+    assert!(
+        b.config().await.sharing_disabled(&c_id),
+        "C not switched off"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), repaired);
+}
+
 #[tokio::test]
 async fn leaving_the_group_clears_approvals() {
     let (a, _ca, _da) = spawn("a").await;
