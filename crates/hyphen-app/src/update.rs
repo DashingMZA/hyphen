@@ -7,6 +7,8 @@ use std::time::Duration;
 use base64::Engine;
 use windows_registry::{Type, CURRENT_USER, LOCAL_MACHINE};
 
+use crate::tr;
+
 /// The `latest.json` URL, set by the release build (`docs/releasing.md`).
 pub const BUILD_ENDPOINT: Option<&str> = option_env!("HYPHEN_UPDATE_ENDPOINT");
 /// The updater public key (content of `hyphen-updater.key.pub`), set by the release build.
@@ -129,28 +131,33 @@ pub fn policy_disables() -> bool {
 }
 
 /// Toast when the click on « Installer la mise à jour » meets the policy.
-pub const BLOCKED_BY_POLICY: &str = "Mise à jour bloquée par la stratégie de l'organisation.";
+pub fn blocked_by_policy() -> String {
+    tr!("update-blocked-by-policy")
+}
+
 /// The installer could not be started: the application restarts as it was.
-pub const INSTALL_FAILED: &str = "La mise à jour n'a pas pu être installée. Hyphen \
-     redémarre dans sa version actuelle.";
+pub fn install_failed() -> String {
+    tr!("update-install-failed")
+}
 
 /// Toast once an update is downloaded and its signature verified.
 pub fn ready_toast(version: &str) -> String {
-    format!("Mise à jour {version} prête.")
+    tr!("update-ready", version = version)
 }
 
 /// The download at the click failed (network, or the package no longer matches its
 /// signature): nothing was installed and the application keeps running.
-pub const DOWNLOAD_FAILED: &str = "La mise à jour n'a pas pu être téléchargée ou vérifiée. \
-     Rien n'a été installé ; nouvel essai lors de la prochaine vérification.";
+pub fn download_failed() -> String {
+    tr!("update-download-failed")
+}
 
 /// What a click on « Installer la mise à jour » may do under `p` (policy and setting
 /// read at the click). `Err(Some(text))`: refused with a toast; `Err(None)`: refused
 /// silently (the setting was turned off). Either way the offer is dropped.
-pub fn install_gate(p: UpdatePolicy) -> Result<(), Option<&'static str>> {
+pub fn install_gate(p: UpdatePolicy) -> Result<(), Option<String>> {
     match p {
         UpdatePolicy::Enabled => Ok(()),
-        UpdatePolicy::DisabledByPolicy => Err(Some(BLOCKED_BY_POLICY)),
+        UpdatePolicy::DisabledByPolicy => Err(Some(blocked_by_policy())),
         UpdatePolicy::DisabledBySetting | UpdatePolicy::NotConfigured => Err(None),
     }
 }
@@ -160,7 +167,7 @@ pub fn install_gate(p: UpdatePolicy) -> Result<(), Option<&'static str>> {
 pub enum GateOutcome<E> {
     /// The policy or the setting forbids the install (`Some`: toast text, see
     /// [`install_gate`]).
-    Refused(Option<&'static str>),
+    Refused(Option<String>),
     /// The download or its verification failed.
     Failed(E),
 }
@@ -185,19 +192,11 @@ where
 /// policy, then the setting, win over a ready update.
 pub fn status_text(p: UpdatePolicy, ready: Option<&str>) -> String {
     match (p, ready) {
-        (UpdatePolicy::DisabledByPolicy, _) => "Mises à jour automatiques désactivées par la \
-             stratégie de l'organisation (Intune / GPO)."
-            .to_string(),
-        (UpdatePolicy::DisabledBySetting, _) => {
-            "Mises à jour automatiques désactivées dans les réglages.".to_string()
-        }
-        (UpdatePolicy::NotConfigured, _) => {
-            "Mises à jour automatiques non configurées pour cette version.".to_string()
-        }
-        (UpdatePolicy::Enabled, Some(v)) => {
-            format!("Mise à jour {v} prête : menu de l'icône > Installer la mise à jour.")
-        }
-        (UpdatePolicy::Enabled, None) => "Mises à jour automatiques activées.".to_string(),
+        (UpdatePolicy::DisabledByPolicy, _) => tr!("update-status-policy"),
+        (UpdatePolicy::DisabledBySetting, _) => tr!("update-status-setting"),
+        (UpdatePolicy::NotConfigured, _) => tr!("update-status-not-configured"),
+        (UpdatePolicy::Enabled, Some(v)) => tr!("update-status-ready", version = v),
+        (UpdatePolicy::Enabled, None) => tr!("update-status-enabled"),
     }
 }
 
@@ -386,7 +385,10 @@ mod tests {
     fn install_is_gated_by_policy_then_setting() {
         use UpdatePolicy::*;
         assert_eq!(install_gate(Enabled), Ok(()));
-        assert_eq!(install_gate(DisabledByPolicy), Err(Some(BLOCKED_BY_POLICY)));
+        assert_eq!(
+            install_gate(DisabledByPolicy),
+            Err(Some(blocked_by_policy()))
+        );
         assert_eq!(install_gate(DisabledBySetting), Err(None));
         assert_eq!(install_gate(NotConfigured), Err(None));
         // The setting turned off after the check: the click is refused.
@@ -424,7 +426,7 @@ mod tests {
     async fn install_is_refused_when_policy_turns_on_during_the_download() {
         let (_, policy) = scripted(&[UpdatePolicy::Enabled, UpdatePolicy::DisabledByPolicy]);
         let out = gated_download(policy, async { Ok::<_, ()>(vec![1u8]) }).await;
-        assert_eq!(out, Err(GateOutcome::Refused(Some(BLOCKED_BY_POLICY))));
+        assert_eq!(out, Err(GateOutcome::Refused(Some(blocked_by_policy()))));
     }
 
     #[tokio::test]
@@ -443,7 +445,7 @@ mod tests {
             Ok::<_, ()>(vec![1u8])
         })
         .await;
-        assert_eq!(out, Err(GateOutcome::Refused(Some(BLOCKED_BY_POLICY))));
+        assert_eq!(out, Err(GateOutcome::Refused(Some(blocked_by_policy()))));
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }

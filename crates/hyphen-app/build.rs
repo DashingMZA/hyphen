@@ -22,5 +22,7 @@ fn main() {
             manifest.display()
         );
     }
+    // A catalog added or changed rebuilds the embedded texts.
+    println!("cargo:rerun-if-changed=locales");
     tauri_build::build()
 }

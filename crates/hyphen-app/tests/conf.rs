@@ -63,7 +63,8 @@ fn installer_is_per_user_nsis() {
         .is_some_and(|s| !s.is_empty()));
     let nsis = &b["windows"]["nsis"];
     assert_eq!(nsis["installMode"], json!("currentUser"));
-    assert_eq!(nsis["languages"], json!(["French"]));
+    // No selector: NSIS follows the Windows language, else the first one.
+    assert_eq!(nsis["languages"], json!(["English", "French"]));
     assert_eq!(nsis["displayLanguageSelector"], json!(false));
     assert_eq!(nsis["startMenuFolder"], json!("Hyphen"));
     assert_eq!(
@@ -212,6 +213,13 @@ fn installer_adds_the_narrow_rule_and_warns_about_broader_ones() {
     // Never prompts in silent (managed) installs.
     let body = macro_body("NSIS_HOOK_POSTINSTALL");
     let silent = at(body, "${IfNot} ${Silent}");
+    // Written for silent installs too: without it, their uninstaller asks for a
+    // language.
+    let language = at(
+        body,
+        r#"WriteRegStr HKCU "${MANUPRODUCTKEY}" "Installer Language" "$LANGUAGE""#,
+    );
+    assert!(language < silent, "{body}");
     let checked = at(body, "!insertmacro HYPHEN_FW_RUN_CHECK");
     let decoded = at(body, "!insertmacro HYPHEN_FW_DECODE");
     assert!(silent < checked && checked < decoded, "{body}");
@@ -226,9 +234,20 @@ fn installer_adds_the_narrow_rule_and_warns_about_broader_ones() {
     let broad = at(body, "${If} $3 != 0");
     let log = broad + at(&body[broad..], "DetailPrint");
     let interactive = at(body, "${If} $PassiveMode <> 1");
-    let dialog = at(
-        body,
-        r#"MessageBox MB_OK|MB_ICONEXCLAMATION "${HYPHEN_FW_BROAD_WARNING}""#,
+    let dialog = at(body, r#"MessageBox MB_OK|MB_ICONEXCLAMATION "$1""#);
+    let picked = at(body, "!insertmacro HYPHEN_PICK $1 HYPHEN_FW_BROAD_WARNING");
+    assert!(interactive < picked && picked < dialog, "{body}");
+    // English unless the installer runs in French.
+    let pick = macro_body("HYPHEN_PICK OUT NAME");
+    let english = at(pick, "StrCpy ${OUT} `${${NAME}_EN}`");
+    let french = at(pick, "${If} $LANGUAGE == ${HYPHEN_LANGID_FRENCH}");
+    assert!(
+        english < french && french < at(pick, "StrCpy ${OUT} `${${NAME}_FR}`"),
+        "{pick}"
+    );
+    assert_eq!(
+        define("HYPHEN_LANGID_FRENCH"),
+        "!define HYPHEN_LANGID_FRENCH 1036"
     );
     assert!(
         decoded < missing
@@ -245,11 +264,16 @@ fn installer_adds_the_narrow_rule_and_warns_about_broader_ones() {
         "{text}"
     );
 
-    let warning = define("HYPHEN_FW_BROAD_WARNING");
-    assert!(warning.contains("profil Public"), "{warning}");
-    assert!(warning.contains("Broad firewall rules"), "{warning}");
-    // The user may decline the elevation prompt: no claim that a rule was added.
-    assert!(!warning.contains("ajoute"), "{warning}");
+    for (name, profile, claim) in [
+        ("HYPHEN_FW_BROAD_WARNING_EN", "Public profile", "added"),
+        ("HYPHEN_FW_BROAD_WARNING_FR", "profil Public", "ajoute"),
+    ] {
+        let warning = define(name);
+        assert!(warning.contains(profile), "{warning}");
+        assert!(warning.contains("Broad firewall rules"), "{warning}");
+        // The user may decline the elevation prompt: no claim that a rule was added.
+        assert!(!warning.contains(claim), "{warning}");
+    }
     // The section the dialog names exists.
     let guide = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/installation.md"),

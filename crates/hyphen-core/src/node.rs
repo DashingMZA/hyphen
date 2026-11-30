@@ -533,7 +533,7 @@ pub struct MemberStatus {
     pub unapproved: bool,
 }
 
-/// A device and the raw name the log gives it (empty when none): French texts name
+/// A device and the raw name the log gives it (empty when none): user-facing texts name
 /// machines that may no longer be members. Cleaned by whoever shows it.
 pub type NamedDevice = (DeviceId, String);
 
@@ -683,7 +683,7 @@ pub struct GroupStatus {
     pub paused: Vec<PeerPaused>,
 }
 
-/// A pending change with the names its French text needs.
+/// A pending change with the names its user-facing text needs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingNotice {
     pub change: PendingChange,
@@ -760,14 +760,13 @@ impl From<io::Error> for NodeError {
 
 /// `open_pairing` / `join` refused: a new device name is saved and takes effect only
 /// after a restart (pairing would otherwise announce the old one). Carried as
-/// `NodeError::Io`; see [`NodeError::is_rename_pending`]. Its text is the French
-/// message shown to the user.
+/// `NodeError::Io`; see [`NodeError::is_rename_pending`].
 #[derive(Debug)]
 pub struct RenamePending;
 
 impl fmt::Display for RenamePending {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Redémarrez Hyphen pour appliquer le nouveau nom avant d'appairer.")
+        f.write_str("a new device name applies after a restart: restart before pairing")
     }
 }
 
@@ -794,7 +793,7 @@ pub struct IdentityReset;
 
 impl fmt::Display for IdentityReset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("identité réinitialisée : relancez hyphen avant d'appairer cette machine")
+        f.write_str("identity reset: restart before pairing this machine")
     }
 }
 
@@ -802,17 +801,13 @@ impl std::error::Error for IdentityReset {}
 
 /// `join` cancelled: this machine left the group or reset its identity while the
 /// join waited for its host; nothing received was saved. Carried as
-/// `NodeError::Io`; see [`NodeError::is_join_cancelled`]. Its text is the French
-/// message shown to the user.
+/// `NodeError::Io`; see [`NodeError::is_join_cancelled`].
 #[derive(Debug)]
 pub struct JoinCancelled;
 
 impl fmt::Display for JoinCancelled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "Appairage annulé : cette machine a quitté le groupe ou changé d'identité pendant \
-             l'appairage.",
-        )
+        f.write_str("join cancelled: this machine left the group or changed identity while joining")
     }
 }
 
@@ -820,14 +815,13 @@ impl std::error::Error for JoinCancelled {}
 
 /// Refused while a join of this machine waits for its host: opening pairing (or
 /// creating a group), another join, leaving, resetting or rotating the identity.
-/// Carried as `NodeError::Io`; see [`NodeError::is_join_in_progress`]. Its text
-/// is the French message shown to the user.
+/// Carried as `NodeError::Io`; see [`NodeError::is_join_in_progress`].
 #[derive(Debug)]
 pub struct JoinInProgress;
 
 impl fmt::Display for JoinInProgress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Une demande pour rejoindre un groupe est en cours : attendez sa fin.")
+        f.write_str("a join is in progress: wait for it to end")
     }
 }
 

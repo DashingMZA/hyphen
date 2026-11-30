@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,99 +9,105 @@
 <script src="app.js" defer></script>
 </head>
 <body>
-<nav class="sections" aria-label="Pages">
-  <a href="#reglages">Réglages</a>
-  <a href="#machines">Machines</a>
-  <a href="#ajouter">Ajouter une machine</a>
-  <a href="#rejoindre">Rejoindre un groupe</a>
-  <a href="#a-propos">À propos</a>
+<nav class="sections" data-i18n-label="ui-nav-label">
+  <a href="#reglages" data-i18n="ui-page-settings"></a>
+  <a href="#machines" data-i18n="ui-page-machines"></a>
+  <a href="#ajouter" data-i18n="ui-page-add"></a>
+  <a href="#rejoindre" data-i18n="ui-page-join"></a>
+  <a href="#a-propos" data-i18n="ui-page-about"></a>
 </nav>
 
 <main>
 <div id="annonce-polie" class="visuellement-cache" role="status" aria-live="polite"></div>
 <div id="annonce-urgente" class="visuellement-cache" role="alert" aria-live="assertive"></div>
-<p id="sans-tauri" class="banner erreur" role="alert" hidden>Cette page ne fonctionne que dans la fenêtre de Hyphen.</p>
+<p id="sans-tauri" class="banner erreur" role="alert" hidden>This page only works in the Hyphen window.</p>
 <!-- The states of the group that hold now, in order (app.js; texts from Hyphen) -->
 <div id="bannieres-groupe"></div>
-<!-- A Hyphen 0.1.x group was set aside (text in app.js) -->
+<!-- A Hyphen 0.1.x group was set aside -->
 <p id="ancien-groupe" class="banner" hidden></p>
 
-<!-- Réglages -->
+<!-- Settings -->
 <section id="reglages" aria-labelledby="titre-reglages" hidden>
-  <h1 id="titre-reglages" tabindex="-1">Réglages</h1>
+  <h1 id="titre-reglages" tabindex="-1" data-i18n="ui-page-settings"></h1>
   <p id="reglages-banniere" class="banner" hidden></p>
   <form id="reglages-form" novalidate>
     <div class="champ">
-      <label for="deviceName">Nom de la machine</label>
+      <label for="language" data-i18n="ui-language"></label>
+      <select id="language" name="language" aria-describedby="err-language"></select>
+      <p id="err-language" class="erreur-champ" hidden></p>
+    </div>
+
+    <div class="champ">
+      <label for="deviceName" data-i18n="ui-device-name"></label>
       <input id="deviceName" name="deviceName" type="text" maxlength="64" required autocomplete="off" aria-describedby="deviceName-aide err-deviceName">
-      <p id="deviceName-aide" class="aide" hidden>Quittez le groupe pour renommer cette machine.</p>
+      <p id="deviceName-aide" class="aide" hidden data-i18n="ui-device-name-help"></p>
       <p id="err-deviceName" class="erreur-champ" hidden></p>
     </div>
 
     <div class="champ">
-      <label for="port">Port réseau (UDP)</label>
+      <label for="port" data-i18n="ui-port"></label>
       <input id="port" name="port" type="number" min="1" max="65535" step="1" required aria-describedby="err-port">
       <p id="err-port" class="erreur-champ" hidden></p>
     </div>
 
     <div class="champ">
-      <label for="fileCapMib">Taille maximale des fichiers et des grandes images (Mio, 1 à 50)</label>
+      <label for="fileCapMib" data-i18n="ui-file-cap"></label>
       <input id="fileCapMib" name="fileCapMib" type="number" min="1" max="50" step="1" required aria-describedby="plafonds err-fileCapMib">
-      <p id="plafonds" class="aide">Contenu joint : 2 Mio au plus ; fichiers : 10 000 éléments au plus.</p>
+      <p id="plafonds" class="aide" data-i18n="ui-file-cap-help"></p>
       <p id="err-fileCapMib" class="erreur-champ" hidden></p>
     </div>
 
     <div class="champ">
       <input id="textExpiryEnabled" name="textExpiryEnabled" type="checkbox">
-      <label for="textExpiryEnabled" class="en-ligne">Effacer le texte reçu après un délai</label>
+      <label for="textExpiryEnabled" class="en-ligne" data-i18n="ui-text-expiry"></label>
       <p id="err-textExpiryEnabled" class="erreur-champ" hidden></p>
     </div>
     <div class="champ retrait">
-      <label for="textExpirySecs">Délai d'effacement (secondes, 10 à 600)</label>
+      <label for="textExpirySecs" data-i18n="ui-text-expiry-secs"></label>
       <input id="textExpirySecs" name="textExpirySecs" type="number" min="10" max="600" step="1" required aria-describedby="err-textExpirySecs">
       <p id="err-textExpirySecs" class="erreur-champ" hidden></p>
     </div>
 
     <div class="champ">
-      <label for="excludedApps">Applications exclues (une par ligne, par exemple KeePass.exe)</label>
+      <label for="excludedApps" data-i18n="ui-excluded-apps"></label>
       <textarea id="excludedApps" name="excludedApps" rows="4" spellcheck="false" aria-describedby="err-excludedApps"></textarea>
       <p id="err-excludedApps" class="erreur-champ" hidden></p>
     </div>
 
     <fieldset class="champ" aria-describedby="err-fileTransfer">
-      <legend>Collage des fichiers</legend>
-      <div><input id="fileTransfer-differe" name="fileTransfer" type="radio" value="differe"><label for="fileTransfer-differe" class="en-ligne">à la demande (recommandé)</label></div>
-      <div><input id="fileTransfer-immediat" name="fileTransfer" type="radio" value="immediat"><label for="fileTransfer-immediat" class="en-ligne">dès la réception</label></div>
+      <legend data-i18n="ui-file-transfer"></legend>
+      <div><input id="fileTransfer-differe" name="fileTransfer" type="radio" value="differe"><label for="fileTransfer-differe" class="en-ligne" data-i18n="ui-file-transfer-deferred"></label></div>
+      <div><input id="fileTransfer-immediat" name="fileTransfer" type="radio" value="immediat"><label for="fileTransfer-immediat" class="en-ligne" data-i18n="ui-file-transfer-immediate"></label></div>
       <p id="err-fileTransfer" class="erreur-champ" hidden></p>
     </fieldset>
 
     <fieldset class="champ">
-      <legend>Options</legend>
-      <div><input id="textOnly" name="textOnly" type="checkbox"><label for="textOnly" class="en-ligne">Texte seul : ne partager ni fichiers, ni images, ni mise en forme</label></div>
+      <legend data-i18n="ui-options"></legend>
+      <div><input id="textOnly" name="textOnly" type="checkbox"><label for="textOnly" class="en-ligne" data-i18n="ui-text-only"></label></div>
       <p id="err-textOnly" class="erreur-champ" hidden></p>
-      <div><input id="requireDirectPairing" name="requireDirectPairing" type="checkbox"><label for="requireDirectPairing" class="en-ligne">Exiger un appairage direct (une machine introduite par une autre reste sans partage jusqu'à votre accord)</label></div>
+      <div><input id="requireDirectPairing" name="requireDirectPairing" type="checkbox"><label for="requireDirectPairing" class="en-ligne" data-i18n="ui-direct-pairing"></label></div>
       <p id="err-requireDirectPairing" class="erreur-champ" hidden></p>
-      <div><input id="notifyReceived" name="notifyReceived" type="checkbox"><label for="notifyReceived" class="en-ligne">Prévenir quand un contenu est reçu d'une autre machine</label></div>
+      <div><input id="notifyReceived" name="notifyReceived" type="checkbox"><label for="notifyReceived" class="en-ligne" data-i18n="ui-notify-received"></label></div>
       <p id="err-notifyReceived" class="erreur-champ" hidden></p>
-      <div><input id="autostart" name="autostart" type="checkbox"><label for="autostart" class="en-ligne">Lancer Hyphen à l'ouverture de session</label></div>
+      <div><input id="autostart" name="autostart" type="checkbox"><label for="autostart" class="en-ligne" data-i18n="ui-autostart"></label></div>
       <p id="err-autostart" class="erreur-champ" hidden></p>
-      <div><input id="updatesEnabled" name="updatesEnabled" type="checkbox" aria-describedby="updates-verrou"><label for="updatesEnabled" class="en-ligne">Installer les mises à jour automatiquement</label></div>
-      <p id="updates-verrou" class="aide" hidden>Désactivé par la stratégie de l'organisation.</p>
+      <div><input id="updatesEnabled" name="updatesEnabled" type="checkbox" aria-describedby="updates-verrou"><label for="updatesEnabled" class="en-ligne" data-i18n="ui-updates"></label></div>
+      <p id="updates-verrou" class="aide" hidden data-i18n="ui-updates-locked"></p>
       <p id="err-updatesEnabled" class="erreur-champ" hidden></p>
     </fieldset>
 
     <div class="actions">
-      <button id="reglages-enregistrer" type="submit">Enregistrer</button>
+      <button id="reglages-enregistrer" type="submit" data-i18n="ui-save"></button>
     </div>
   </form>
 </section>
 
 <!-- Machines -->
 <section id="machines" aria-labelledby="titre-machines" hidden>
-  <h1 id="titre-machines" tabindex="-1">Machines</h1>
+  <h1 id="titre-machines" tabindex="-1" data-i18n="ui-page-machines"></h1>
   <p id="machines-banniere" class="banner" hidden></p>
   <div id="attente" class="attente" hidden>
-    <h2 id="titre-attente">Changements en attente de votre approbation</h2>
+    <h2 id="titre-attente" data-i18n="ui-pending-title"></h2>
     <ul id="attente-liste" aria-labelledby="titre-attente"></ul>
     <!-- The changes not listed: how many, and the approvals none listed offers -->
     <p id="attente-reste" hidden></p>
@@ -109,76 +115,76 @@
   </div>
   <table id="machines-table">
     <thead>
-      <tr><th scope="col">Nom</th><th scope="col">État</th><th scope="col">Partage</th><th scope="col"><span class="visuellement-cache">Actions</span></th></tr>
+      <tr><th scope="col" data-i18n="ui-column-name"></th><th scope="col" data-i18n="ui-column-state"></th><th scope="col" data-i18n="ui-column-sharing"></th><th scope="col"><span class="visuellement-cache" data-i18n="ui-column-actions"></span></th></tr>
     </thead>
     <tbody id="machines-liste"></tbody>
   </table>
-  <p id="machines-vide" class="aide" hidden>Aucune autre machine dans le groupe. Utilisez « Ajouter une machine » ou « Rejoindre un groupe ».</p>
+  <p id="machines-vide" class="aide" hidden data-i18n="ui-no-other-machine"></p>
   <details class="avance">
-    <summary>Avancé</summary>
+    <summary data-i18n="ui-advanced"></summary>
     <div class="actions">
-      <button id="quitter-groupe" type="button" class="danger">Quitter le groupe</button>
-      <button id="nouvelle-identite" type="button" class="danger">Nouvelle identité</button>
+      <button id="quitter-groupe" type="button" class="danger" data-i18n="ui-leave-group"></button>
+      <button id="nouvelle-identite" type="button" class="danger" data-i18n="ui-new-identity"></button>
     </div>
   </details>
 </section>
 
-<!-- Ajouter une machine -->
+<!-- Add a machine -->
 <section id="ajouter" aria-labelledby="titre-ajouter" hidden>
-  <h1 id="titre-ajouter" tabindex="-1">Ajouter une machine</h1>
+  <h1 id="titre-ajouter" tabindex="-1" data-i18n="ui-page-add"></h1>
   <p id="ajouter-banniere" class="banner" hidden></p>
   <div id="ajouter-code-bloc" hidden>
-    <p class="code"><span class="visuellement-cache">Code d'appairage : </span><span id="ajouter-code"></span></p>
+    <p class="code"><span class="visuellement-cache" data-i18n="ui-code-label"></span> <span id="ajouter-code"></span></p>
     <p id="ajouter-decompte" class="decompte" aria-live="off"></p>
-    <p>Sur l'autre machine : Rejoindre un groupe, puis saisissez ce code.</p>
+    <p data-i18n="ui-add-help"></p>
   </div>
-  <p id="ajouter-expire" class="expire" hidden>Code expiré</p>
+  <p id="ajouter-expire" class="expire" hidden data-i18n="ui-code-expired"></p>
   <div class="actions">
-    <button id="nouveau-code" type="button" hidden>Nouveau code</button>
+    <button id="nouveau-code" type="button" hidden data-i18n="ui-new-code"></button>
   </div>
 </section>
 
-<!-- Rejoindre un groupe -->
+<!-- Join a group -->
 <section id="rejoindre" aria-labelledby="titre-rejoindre" hidden>
-  <h1 id="titre-rejoindre" tabindex="-1">Rejoindre un groupe</h1>
+  <h1 id="titre-rejoindre" tabindex="-1" data-i18n="ui-page-join"></h1>
   <p id="rejoindre-banniere" class="banner" hidden></p>
   <form id="rejoindre-form" novalidate>
     <fieldset class="champ">
-      <legend>Machine du groupe</legend>
+      <legend data-i18n="ui-join-machine"></legend>
       <div id="proches-liste"></div>
-      <p id="proches-vide" class="aide">Recherche des machines proches…</p>
-      <div><input id="cible-adresse" name="cible" type="radio" value="adresse"><label for="cible-adresse" class="en-ligne">Adresse (IP ou nom, port facultatif)</label></div>
+      <p id="proches-vide" class="aide" data-i18n="ui-nearby-searching"></p>
+      <div><input id="cible-adresse" name="cible" type="radio" value="adresse"><label for="cible-adresse" class="en-ligne" data-i18n="ui-join-by-address"></label></div>
       <div class="retrait">
-        <label for="adresse" class="visuellement-cache">Adresse de la machine</label>
-        <input id="adresse" name="adresse" type="text" autocomplete="off" spellcheck="false" placeholder="192.168.1.5 ou pc-bureau:47600">
+        <label for="adresse" class="visuellement-cache" data-i18n="ui-address-label"></label>
+        <input id="adresse" name="adresse" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="ui-address-placeholder">
       </div>
     </fieldset>
     <div class="champ">
-      <label for="code">Code à 6 chiffres affiché sur l'autre machine</label>
+      <label for="code" data-i18n="ui-join-code"></label>
       <input id="code" name="code" type="text" inputmode="numeric" autocomplete="off" maxlength="9" required>
     </div>
     <div class="actions">
-      <button id="rejoindre-bouton" type="submit">Rejoindre</button>
+      <button id="rejoindre-bouton" type="submit" data-i18n="ui-join"></button>
     </div>
   </form>
 </section>
 
-<!-- À propos -->
+<!-- About -->
 <section id="a-propos" aria-labelledby="titre-a-propos" hidden>
-  <h1 id="titre-a-propos" tabindex="-1">À propos</h1>
+  <h1 id="titre-a-propos" tabindex="-1" data-i18n="ui-page-about"></h1>
   <p id="a-propos-banniere" class="banner" hidden></p>
   <dl class="infos">
-    <dt>Version</dt><dd id="version">…</dd>
-    <dt>Mises à jour</dt><dd id="etat-mise-a-jour">…</dd>
+    <dt data-i18n="ui-version"></dt><dd id="version">…</dd>
+    <dt data-i18n="ui-update-status"></dt><dd id="etat-mise-a-jour">…</dd>
   </dl>
-  <h2>Deskflow (clavier et souris partagés)</h2>
-  <p>Si vous utilisez Deskflow avec Hyphen, vérifiez ces trois points :</p>
+  <h2 data-i18n="ui-deskflow-title"></h2>
+  <p data-i18n="ui-deskflow-intro"></p>
   <ul class="liste-controle">
-    <li><strong>TLS activé</strong>, et l'empreinte du certificat comparée sur les deux machines lors du premier appairage ;</li>
-    <li><strong>partage du presse-papiers désactivé</strong> dans Deskflow (Réglages du serveur), sinon les deux outils écrivent le presse-papiers et se renvoient les copies ;</li>
-    <li><strong>réseau local seulement</strong> : n'ouvrez jamais le port de Deskflow hors du réseau local (pare-feu, profil Privé).</li>
+    <li><strong data-i18n="ui-deskflow-tls-title"></strong><span data-i18n="ui-deskflow-tls"></span></li>
+    <li><strong data-i18n="ui-deskflow-clipboard-title"></strong><span data-i18n="ui-deskflow-clipboard"></span></li>
+    <li><strong data-i18n="ui-deskflow-lan-title"></strong><span data-i18n="ui-deskflow-lan"></span></li>
   </ul>
-  <p class="aide">Le serveur Deskflow peut taper au clavier sur les autres machines : protégez-le comme un accès complet. Le guide détaillé est dans la documentation Deskflow de Hyphen.</p>
+  <p class="aide" data-i18n="ui-deskflow-warning"></p>
 </section>
 </main>
 </body>

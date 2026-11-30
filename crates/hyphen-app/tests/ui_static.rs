@@ -214,7 +214,7 @@ fn the_window_reloads_settings_replaced_from_outside() {
 fn the_window_reports_the_old_group_and_old_joiners() {
     let js = read("ui/app.js");
     assert!(js.contains(r#"invoke("old_group_closed")"#));
-    assert!(js.contains(hyphen_app::messages::OLD_GROUP_BANNER));
+    assert!(js.contains(r#"t("ui-old-group-banner")"#));
     assert!(js.contains(r#"const EVENT_ANCIENNE_VERSION = "hyphen://ancienne-version";"#));
     assert!(js.contains("T.event.listen(EVENT_ANCIENNE_VERSION, onAncienneVersion)"));
     let tray = read("src/shell/tray.rs");
@@ -246,23 +246,6 @@ fn the_window_shows_the_group_states() {
         "attente-autres",
     ] {
         assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
-    }
-    // A distinctive part of each text: not copied (or reworded around it) in the page.
-    for text in [
-        "ne peut pas enregistrer",
-        "Le journal du groupe est plein",
-        "plus de 16 machines",
-        "est endommagé",
-        "retrait attend votre approbation",
-        "Partage suspendu :",
-        "Cette approbation ne peut pas",
-        "demandé le retrait",
-        "en attente.\"",
-        "autres changements",
-        "pas pu être activé",
-    ] {
-        assert!(!js.contains(text), "app.js holds « {text} »");
-        assert!(!html.contains(text), "index.html holds « {text} »");
     }
     let confirm = js
         .find("if (!window.confirm(device.confirm)) return;")
@@ -310,7 +293,7 @@ fn turning_strict_off_asks_when_changes_wait() {
         .expect("the option is not put back on");
     let sent = save.find("api.saveSettings(").unwrap();
     assert!(read_at < asked && asked < kept_on && kept_on < sent);
-    assert!(!js.contains("s'appliqueront ici"), "text copied in app.js");
+    assert!(js.contains("window.confirm(group.strictOffConfirm)"));
     // `config.toml` read again during the wait: the form read before is stale and
     // is not saved over it (the reload shows the new values; the user saves again).
     let generation = save
@@ -363,27 +346,130 @@ fn the_identity_rotation_is_confirmed_with_hyphens_text() {
     assert!(js.contains(
         r#"invoke("reset_identity", { retire: question.retire, group: question.group })"#
     ));
-    let html = read("ui/index.html");
-    // A distinctive part of each of the six texts (and of the not-in-group banner).
-    for text in [
-        "retirera d'abord l'ancienne identité",
-        "Aucune autre machine du groupe n'est connectée",
-        "l'ancienne identité ne peut pas être retirée par cette machine",
-        "Les machines qui connaissaient l'ancienne",
-        "Ancienne identité retirée",
-        "le retrait de l'ancienne n'a pas été confirmé",
-        "Nouvelle identité créée",
-        "a déjà signé son retrait",
-        "rien à retirer",
-        "aucune machine ne peut plus être retirée",
-        "est en cours : réessayez",
-        "rajoutez cette machine",
-        "rien n'a été réinitialisé",
-        "confirmez de nouveau",
-    ] {
-        assert!(!js.contains(text), "app.js holds « {text} »");
-        assert!(!html.contains(text), "index.html holds « {text} »");
+}
+
+/// Every text of the window comes from the catalogs: none is copied in the page
+/// or its script, in any language.
+#[test]
+fn the_window_holds_no_copy_of_a_catalog_text() {
+    let page = format!("{}\n{}", read("ui/index.html"), read("ui/app.js"));
+    // The one text shown when Hyphen cannot be asked for any.
+    let page = page.replace("This page only works in the Hyphen window.", "");
+    for language in hyphen_app::i18n::offered() {
+        let loader = hyphen_app::i18n::load(&language.tag);
+        for (key, text) in hyphen_app::i18n::all_texts(&loader) {
+            // Short words (« Machines ») also appear as identifiers or comments.
+            if text.chars().count() >= 24 {
+                assert!(
+                    !page.contains(&text),
+                    "{}: the window copies {key}",
+                    language.tag
+                );
+            }
+        }
     }
+}
+
+/// The page itself holds no visible text: only `data-i18n` references.
+#[test]
+fn the_page_has_no_text_of_its_own() {
+    let html = read("ui/index.html");
+    let mut rest = html.as_str();
+    let mut texts = Vec::new();
+    while let Some(open) = rest.find('<') {
+        let text = rest[..open].trim();
+        if !text.is_empty() {
+            texts.push(text.to_string());
+        }
+        rest = &rest[open..];
+        let end = if rest.starts_with("<!--") {
+            rest.find("-->").expect("unterminated comment") + 3
+        } else {
+            rest.find('>').expect("unterminated tag") + 1
+        };
+        rest = &rest[end..];
+    }
+    // « … » stands for a value not read yet.
+    texts.retain(|text| text != "…");
+    assert_eq!(
+        texts,
+        ["Hyphen", "This page only works in the Hyphen window."]
+    );
+}
+
+/// The keys the window asks for: `data-i18n…` attributes and `t("…")` calls.
+fn window_keys(html: &str, js: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for attribute in ["data-i18n", "data-i18n-label", "data-i18n-placeholder"] {
+        keys.extend(attribute_values(html, attribute));
+    }
+    for args in call_arguments(js, "t") {
+        if let Some(literal) = args.strip_prefix('"') {
+            keys.push(literal[..literal.find('"').expect("unterminated key")].to_string());
+        }
+    }
+    keys
+}
+
+#[test]
+fn every_text_the_window_asks_for_exists_and_every_one_is_used() {
+    let html = read("ui/index.html");
+    let js = read("ui/app.js");
+    let keys = window_keys(&html, &js);
+    assert!(keys.len() > 60);
+    let known = hyphen_app::i18n::ui_texts(&hyphen_app::i18n::load("en"));
+    for key in &keys {
+        assert!(known.contains_key(key), "unknown text {key}");
+    }
+    // `t(condition ? "a" : "b")` is not used: every key is a direct literal.
+    for key in known.keys() {
+        assert!(keys.contains(key), "text {key} is never shown");
+    }
+}
+
+/// The placeholders of a window text are the ones its call fills.
+#[test]
+fn every_placeholder_of_a_window_text_is_filled() {
+    let js = read("ui/app.js");
+    for (key, text) in hyphen_app::i18n::ui_texts(&hyphen_app::i18n::load("en")) {
+        let names: Vec<&str> = text
+            .split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once('}').map(|(name, _)| name))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let call = js
+            .find(&format!("t(\"{key}\", {{"))
+            .unwrap_or_else(|| panic!("{key} has placeholders but is not filled"));
+        let values = &js[call..];
+        let values = &values[..values.find('}').expect("unterminated values")];
+        for name in names {
+            assert!(
+                values.contains(&format!(" {name}")),
+                "{key}: {{{name}}} is not filled"
+            );
+        }
+    }
+}
+
+/// A language chosen elsewhere (a repaired config.toml) reaches the open window.
+#[test]
+fn the_window_follows_the_language() {
+    let js = read("ui/app.js");
+    assert!(js.contains(r#"const EVENT_LANGUE = "hyphen://langue";"#));
+    assert!(js.contains("T.event.listen(EVENT_LANGUE, onLangue)"));
+    assert!(js.contains(r#"invoke("ui_strings")"#));
+    let tray = read("src/shell/tray.rs");
+    assert!(tray.contains(r#"pub const LANGUAGE_EVENT: &str = "hyphen://langue";"#));
+    // A save reads the texts again before it shows its result.
+    let save = &js[js.find("async function saveSettings(").unwrap()..];
+    let reload = save
+        .find("await reloadTexts();")
+        .expect("no reload on save");
+    assert!(save.find("api.saveSettings(").unwrap() < reload);
+    assert!(reload < save.find(r#"t("ui-settings-saved")"#).unwrap());
 }
 
 /// The shell follows the events from the start of the node, through the reader

@@ -8571,8 +8571,8 @@ async fn a_retirement_confirmed_but_not_saved_changes_nothing() {
     assert!(err.is_retirement_not_saved(), "{err:?}");
     assert_eq!(
         err.to_string().trim_start_matches("i/o error: "),
-        "Hyphen n'a pas pu enregistrer le retrait de l'ancienne clé (disque plein ou accès \
-         refusé) : rien n'a changé. Réessayez."
+        "the old key's retirement could not be saved (disk full or access denied); nothing \
+         changed, try again"
     );
     assert_eq!(b.device_id(), b_old);
     assert_eq!(identity_of(db.path(), "b").device_id(), b_old);

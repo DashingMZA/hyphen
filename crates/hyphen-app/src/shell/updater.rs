@@ -21,9 +21,9 @@ use crate::download::{
 };
 use crate::shell::{message_box, tray};
 use crate::update::{
-    build_source, current_policy, gated_download, is_https, policy_disables, ready_toast,
-    status_text, GateOutcome, UpdatePolicy, UpdateSource, CHECK_DELAY, CHECK_INTERVAL,
-    DOWNLOAD_FAILED, INSTALL_FAILED,
+    build_source, current_policy, download_failed, gated_download, install_failed, is_https,
+    policy_disables, ready_toast, status_text, GateOutcome, UpdatePolicy, UpdateSource,
+    CHECK_DELAY, CHECK_INTERVAL,
 };
 
 const TITLE: &str = "Hyphen";
@@ -460,12 +460,12 @@ pub async fn install(app: &AppHandle, core: &AppCore) {
         Err(GateOutcome::Refused(text)) => {
             tracing::info!(policy = text.is_some(), "update install refused");
             if let Some(text) = text {
-                toast(app, text);
+                toast(app, &text);
             }
             return;
         }
         Err(GateOutcome::Failed(())) => {
-            toast(app, DOWNLOAD_FAILED);
+            toast(app, &download_failed());
             return;
         }
     };
@@ -483,7 +483,7 @@ pub async fn install(app: &AppHandle, core: &AppCore) {
             );
             // Modal: kept off the async workers.
             let _ =
-                tauri::async_runtime::spawn_blocking(|| message_box(INSTALL_FAILED, true)).await;
+                tauri::async_runtime::spawn_blocking(|| message_box(&install_failed(), true)).await;
             crate::shell::restart(app, core).await;
         }
     }

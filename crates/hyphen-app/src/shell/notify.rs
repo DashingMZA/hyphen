@@ -40,8 +40,8 @@ use tokio::sync::broadcast::{error::RecvError, Receiver};
 use crate::app_core::AppCore;
 use crate::deskflow;
 use crate::messages::{
-    joined_summary_text, pending_summary_text, removed_summary_text, toast_for, ReceivedLimiter,
-    Toast, ToastBudget, OLD_GROUP_NOTICE, TITLE,
+    joined_summary_text, old_group_notice, pending_summary_text, removed_summary_text, toast_for,
+    ReceivedLimiter, Toast, ToastBudget, TITLE,
 };
 
 /// Bound on the per-run sets and caches below (the group has 10 machines).
@@ -524,11 +524,11 @@ fn show(app: &AppHandle, toast: &Toast, what: &'static str) {
 pub async fn startup_notice(app: AppHandle, core: AppCore) {
     if let Some(body) = core.startup_notice().await {
         tracing::warn!("config.toml unreadable: sharing paused at start");
-        show_start_notice(&app, body);
+        show_start_notice(&app, &body);
     }
     if core.old_group_closed().await {
         tracing::info!("0.1.x group set aside: the user is told to create a new group");
-        show_start_notice(&app, OLD_GROUP_NOTICE);
+        show_start_notice(&app, &old_group_notice());
     }
 }
 

@@ -15,8 +15,9 @@ RequestExecutionLevel user
 SilentInstall silent
 InstallDir "$TEMP\hyphen hook test"
 
-; Declared by Tauri's installer template; the post-install hook reads it.
+; Declared by Tauri's installer template; the post-install hook reads them.
 Var PassiveMode
+!define MANUPRODUCTKEY "Software\hyphen-hook-test"
 
 ; Never called, so NSIS removes its code from hook-test.exe (warning 6010): it only
 ; proves that the whole post-install hook compiles. Never call it (elevated command).
