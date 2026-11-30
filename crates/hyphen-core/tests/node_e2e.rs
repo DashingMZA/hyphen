@@ -616,7 +616,17 @@ async fn raw_client(
     identity: &Identity,
     alpns: &[&[u8]],
 ) -> (quinn::Endpoint, Result<quinn::Connection, ConnectionError>) {
-    let mut endpoint = quinn::Endpoint::client(localhost()).unwrap();
+    raw_client_from(localhost(), addr, identity, alpns).await
+}
+
+/// [`raw_client`] bound to `bind` (another loopback address plays another machine).
+async fn raw_client_from(
+    bind: SocketAddr,
+    addr: SocketAddr,
+    identity: &Identity,
+    alpns: &[&[u8]],
+) -> (quinn::Endpoint, Result<quinn::Connection, ConnectionError>) {
+    let mut endpoint = quinn::Endpoint::client(bind).unwrap();
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(raw::client_config(
         identity, alpns,
     ))));
@@ -640,7 +650,7 @@ async fn any_stream_opened(conn: quinn::Connection) -> bool {
 #[tokio::test]
 async fn old_version_joiner_is_refused_and_reported() {
     use hyphen_core::pairing::MAX_ATTEMPTS;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (a, _ca, _da) = spawn("a").await;
     let mut events = a.events();
     let code = a.open_pairing().await.unwrap();
@@ -673,27 +683,44 @@ async fn old_version_joiner_is_refused_and_reported() {
     // No attempt was consumed.
     assert_eq!(a.pairing_attempts_left().await, Some(MAX_ATTEMPTS));
     // A real joiner pairs with the same code while 20 old clients reconnect.
+    // They come from another machine (127.0.0.2), as real 0.1.x machines would:
+    // from the joiner's own address they would fill its per-address handshake
+    // quota (transport.rs) and get the joiner itself refused.
     let stop = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(AtomicUsize::new(0));
     let addr = a.local_addr();
+    let other_machine: SocketAddr = "127.0.0.2:0".parse().unwrap();
     let mut noise = tokio::task::JoinSet::new();
     for _ in 0..20 {
-        let stop = stop.clone();
+        let (stop, refused) = (stop.clone(), refused.clone());
         let old = Identity::generate("old");
         noise.spawn(async move {
             while !stop.load(Ordering::SeqCst) {
-                let (_ep, conn) = raw_client(addr, &old, &[ALPN_PAIR_V1]).await;
+                let (_ep, conn) = raw_client_from(other_machine, addr, &old, &[ALPN_PAIR_V1]).await;
                 if let Ok(conn) = conn {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                    let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                    if closed.is_ok_and(|e| close_code(e) == CLOSE_INCOMPATIBLE) {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
         });
     }
+    // The old clients are being turned away when the joiner starts.
+    eventually(Duration::from_secs(3), || async {
+        refused.load(Ordering::SeqCst) >= 20
+    })
+    .await;
     let (b, _cb, _db) = spawn("b").await;
     let joined = b.join(a.local_addr(), code.as_str()).await;
     stop.store(true, Ordering::SeqCst);
     while noise.join_next().await.is_some() {}
     joined.unwrap();
     assert!(a.members().await.iter().any(|m| m.info.id == b.device_id()));
+    // Still a single notice for the window, the reconnecting clients included.
+    while let Ok(ev) = events.try_recv() {
+        assert_ne!(ev, NodeEvent::OutdatedPairingAttempt, "a second notice");
+    }
 }
 
 #[tokio::test]
@@ -2838,6 +2865,43 @@ async fn stuck_serves_body() {
     drop((raw, ctl));
 }
 
+/// The user's pause cancels a serve whose file check is stuck on the disk: the
+/// stream ends at once for the member, but the serve slot stays taken until the
+/// blocking work really returns (then it is freed).
+#[tokio::test]
+async fn a_pause_cancels_a_stuck_serve_whose_slot_waits_for_its_disk_work() {
+    let ((a, ca, _da), (_raw, conn, identity), mut offers) = raw_member(3).await;
+    let c_id = identity.device_id();
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    let offer = tokio::time::timeout(Duration::from_secs(3), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap();
+    let _lift = LiftStall(a.clone());
+    a.stall_serve_io(true);
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    hyphen_proto::write_frame(&mut send, &fetch_env(&offer.id, Item::AllFiles(true)))
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    eventually(secs(3), || async { a.serve_io_stalled() == 1 }).await;
+    a.set_paused(true).await.unwrap();
+    // The serve is aborted: its stream is reset, nothing was sent.
+    let end = tokio::time::timeout(secs(3), recv.read_to_end(1024))
+        .await
+        .expect("the serve went on after the pause");
+    assert!(end.is_err(), "{end:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.serving(c_id).await, 1, "freed while its disk work runs");
+    a.stall_serve_io(false);
+    eventually(secs(3), || async {
+        a.serve_io_stalled() == 0 && a.serving(c_id).await == 0
+    })
+    .await;
+    a.set_paused(false).await.unwrap();
+}
+
 #[tokio::test]
 async fn older_peers_get_no_file_parts() {
     let ((_a, ca, _da), (_raw, _conn, _identity), mut offers) = raw_member(2).await;
@@ -3082,6 +3146,144 @@ async fn pausing_abandons_an_immediate_download() {
     ca.copy_text("after");
     eventually(Duration::from_secs(2), || async {
         cb.current_text().as_deref() == Some("after")
+    })
+    .await;
+}
+
+/// The user's pause on the source cuts a serve it already granted: the held
+/// serve is aborted, so its bytes never reach the paste.
+#[tokio::test]
+async fn a_user_pause_cuts_a_serve_already_granted() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let b_id = b.device_id();
+    a.hold_serves(true).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, secs(3), None).await;
+    let pasting = {
+        let cb = Arc::clone(&cb);
+        tokio::spawn(async move { paste(&cb, RenderKind::Files).await })
+    };
+    eventually(secs(3), || async { a.serving(b_id).await == 1 }).await;
+    a.set_paused(true).await.unwrap();
+    a.hold_serves(false).await;
+    let got = tokio::time::timeout(secs(3), pasting)
+        .await
+        .expect("the paste kept waiting")
+        .unwrap();
+    assert!(got.is_err(), "the paused source served its files: {got:?}");
+    eventually(secs(3), || async { a.serving(b_id).await == 0 }).await;
+    assert!(
+        connected_to(&a, b_id).await,
+        "the pause closed the connection"
+    );
+}
+
+/// The user's pause on the receiver withdraws a `differe` offer already placed:
+/// nothing of it is downloaded while paused, and its unpasted parts leave the
+/// clipboard (a later paste finds nothing to fetch).
+#[tokio::test]
+async fn a_user_pause_withdraws_a_placed_deferred_offer() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, secs(3), None).await;
+    b.set_paused(true).await.unwrap();
+    let got = paste(&cb, RenderKind::Files).await;
+    assert!(got.is_err(), "a paused machine downloaded: {got:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.serves_started().await, 0, "a paused machine fetched");
+    eventually(secs(2), || async { cb.on_demand_kind().is_none() }).await;
+    // Resuming does not bring the withdrawn offer back; new copies flow again.
+    b.set_paused(false).await.unwrap();
+    assert_eq!(cb.on_demand_kind(), None);
+    ca.copy_text("after");
+    eventually(secs(2), || async {
+        cb.current_text().as_deref() == Some("after")
+    })
+    .await;
+}
+
+/// The user's pause on the receiver fails a paste waiting on its download: the
+/// download is aborted, the paste answered `SourceGone` and the user told.
+#[tokio::test]
+async fn a_user_pause_fails_a_paste_waiting_on_its_download() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    a.hold_serves(true).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, secs(3), None).await;
+    let mut events = b.events();
+    let pasting = {
+        let cb = Arc::clone(&cb);
+        tokio::spawn(async move { paste(&cb, RenderKind::Files).await })
+    };
+    eventually(secs(3), || async { a.serves_started().await == 1 }).await;
+    b.set_paused(true).await.unwrap();
+    a.hold_serves(false).await;
+    let got = tokio::time::timeout(secs(3), pasting)
+        .await
+        .expect("the paste kept waiting")
+        .unwrap();
+    assert_eq!(got, Err(FetchFailure::SourceGone));
+    expect_event(&mut events, secs(2), |e| {
+        *e == NodeEvent::TransferFailed(FetchFailure::SourceGone)
+    })
+    .await;
+    assert_eq!(cb.remote_writes(), 1, "only the placement was written");
+}
+
+/// An offer already queued for a peer when the user pauses is never delivered;
+/// the connection stays up and resuming shares again.
+#[tokio::test]
+async fn a_user_pause_drops_an_offer_already_queued() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let a_id = a.device_id();
+    b.stall_writer(a_id, true).await;
+    let queued = b.queued_frames(a_id).await;
+    cb.copy_text("queued");
+    eventually(secs(3), || async { b.queued_frames(a_id).await > queued }).await;
+    b.set_paused(true).await.unwrap();
+    b.stall_writer(a_id, false).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(ca.current_text().as_deref(), Some("queued"));
+    assert!(
+        connected_to(&b, a_id).await,
+        "the pause closed the connection"
+    );
+    b.set_paused(false).await.unwrap();
+    cb.copy_text("resumed");
+    eventually(secs(2), || async {
+        ca.current_text().as_deref() == Some("resumed")
+    })
+    .await;
+}
+
+/// The user's pause stops sharing only: logs are still exchanged (a member
+/// added meanwhile is learnt), pairing still works, and the first copy made
+/// after resuming, past offers dropped while paused, is taken.
+#[tokio::test]
+async fn a_user_pause_keeps_the_group_running() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    b.set_paused(true).await.unwrap();
+    for i in 0..5 {
+        ca.copy_text(&format!("while paused {i}"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (c, _cc, _dc) = spawn("c").await;
+    pair(&a, &c).await;
+    eventually(secs(3), || async {
+        b.members().await.iter().any(|m| m.info.id == c.device_id())
+    })
+    .await;
+    b.open_pairing()
+        .await
+        .expect("pairing refused while paused");
+    assert_eq!(cb.remote_writes(), 0);
+    b.set_paused(false).await.unwrap();
+    cb.copy_text("mine");
+    eventually(secs(2), || async {
+        ca.current_text().as_deref() == Some("mine")
     })
     .await;
 }
@@ -3864,47 +4066,64 @@ async fn held_host() -> (
     (addr, code, checked_rx, go_tx, task)
 }
 
-/// C7: leaving (or resetting the identity) while a join waits for its host's
-/// answer cancels that join: the log received afterwards is neither saved nor
-/// adopted.
+/// Final review A1 (replaces C7's cancellation): while a join waits for its
+/// host's answer, nothing that would make its result unusable is allowed:
+/// opening pairing (creating a group, then adopting a machine the join would
+/// not keep: a phantom member on the host), a second join, leaving, resetting
+/// or rotating the identity are refused; the join then completes normally.
 #[tokio::test]
-async fn leave_or_reset_during_a_pending_join_cancels_it() {
-    for reset in [false, true] {
-        let (b, _cb, db) = spawn("b").await;
-        let (addr, code, checked, go, host) = held_host().await;
-        let join = tokio::spawn({
-            let b = b.clone();
-            async move { b.join(addr, &code).await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), checked)
-            .await
-            .expect("the host never checked the code")
-            .unwrap();
-        if reset {
-            b.reset_identity().await.unwrap();
-        } else {
-            b.leave_group().await.unwrap();
-        }
-        go.send(()).unwrap();
-        let r = tokio::time::timeout(Duration::from_secs(10), join)
-            .await
-            .expect("join never answered")
-            .unwrap();
+async fn group_changes_are_refused_while_a_join_is_in_progress() {
+    let (b, _cb, db) = spawn("b").await;
+    let (addr, code, checked, go, host) = held_host().await;
+    let join = tokio::spawn({
+        let (b, code) = (b.clone(), code.clone());
+        async move { b.join(addr, &code).await }
+    });
+    tokio::time::timeout(secs(5), checked)
+        .await
+        .expect("the host never checked the code")
+        .unwrap();
+    let refused = |r: Result<(), NodeError>, what: &str| {
         assert!(
-            r.as_ref().is_err_and(NodeError::is_join_cancelled),
-            "reset {reset}: join not cancelled: {r:?}"
+            r.as_ref().is_err_and(NodeError::is_join_in_progress),
+            "{what} not refused: {r:?}"
         );
-        assert!(
-            !Membership::is_stored(db.path()),
-            "reset {reset}: the received log was saved"
-        );
-        assert!(
-            b.members().await.iter().all(|m| m.is_self),
-            "reset {reset}: the received log was adopted"
-        );
-        let _ = host.await;
-        b.shutdown().await;
-    }
+    };
+    refused(b.open_pairing().await.map(drop), "open_pairing");
+    refused(b.join(addr, &code).await, "a second join");
+    refused(b.leave_group().await, "leave");
+    refused(b.reset_identity().await.map(drop), "reset_identity");
+    refused(b.rotate_identity().await.map(drop), "rotate_identity");
+    assert!(!Membership::is_stored(db.path()), "a group was created");
+    go.send(()).unwrap();
+    let r = tokio::time::timeout(secs(10), join)
+        .await
+        .expect("join never answered")
+        .unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    assert!(Membership::is_stored(db.path()));
+    let _ = host.await;
+    // The join is over: the group can be used.
+    b.open_pairing().await.unwrap();
+    b.shutdown().await;
+}
+
+/// Every end of a join clears its "in progress" state: a failed join (wrong
+/// code), then pairing works.
+#[tokio::test]
+async fn a_failed_join_no_longer_blocks_pairing() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    let code = a.open_pairing().await.unwrap();
+    let wrong = if code.as_str() == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    let r = b.join(a.local_addr(), wrong).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(!r.as_ref().is_err_and(NodeError::is_join_in_progress));
+    b.open_pairing().await.unwrap();
 }
 
 /// Opens a raw connection of `raw` to `node` and writes `first` on its control
@@ -4189,6 +4408,128 @@ fn image_offer(id: u8) -> Envelope {
             ..Default::default()
         })),
     }
+}
+
+/// The offer id of the only received folder in `dir`.
+fn received_offer_id(dir: &TempDir) -> Vec<u8> {
+    let mut names: Vec<String> = std::fs::read_dir(dir.path().join("recus"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let name = names.pop().unwrap();
+    // `<offer hex>-<local part>`: the offer id part only.
+    offer_of_dir_name(&name)
+        .unwrap_or_else(|| panic!("not an offer folder: {name}"))
+        .0
+        .to_vec()
+}
+
+/// P (a node) and A (`a_config`) in one group with Q, a member that comes back to
+/// A as a raw client (it can send any offer and never answers a fetch).
+async fn id_reuse_fixture(a_config: Config) -> (Spawned, Spawned, (RawPeer, TempDir)) {
+    let (p, cp, dp) = spawn("p").await;
+    let (a, ca, da) = spawn_with("a", a_config).await;
+    let (q, _cq, dq) = spawn("q").await;
+    pair(&p, &a).await;
+    pair(&p, &q).await;
+    let q_id = q.device_id();
+    eventually(secs(3), || async {
+        a.members().await.iter().any(|m| m.info.id == q_id)
+    })
+    .await;
+    q.shutdown().await;
+    eventually(secs(3), || async { !connected_to(&a, q_id).await }).await;
+    let raw_q = RawPeer::connect(&identity_of(dq.path(), "q"), &a, &[hello_now()]).await;
+    eventually(secs(3), || connected_to(&a, q_id)).await;
+    eventually(secs(3), || connected_to(&a, p.device_id())).await;
+    ((p, cp, dp), (a, ca, da), (raw_q, dq))
+}
+
+/// An offer of one file under the offer id `id` (another machine's), newer than
+/// anything offered so far.
+fn files_offer_reusing(id: Vec<u8>) -> Envelope {
+    Envelope {
+        body: Some(Body::Offer(Offer {
+            id,
+            clock: now_clock() + 1_000,
+            files: Some(hyphen_proto::v1::FileList {
+                entries: vec![hyphen_proto::v1::FileEntry {
+                    path: vec!["q.txt".into()],
+                    dir: false,
+                    size: 5,
+                    blake3: vec![1; 32],
+                }],
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+/// Final review C2: a render asks for the placement it was made for. Q reuses
+/// the id of P's offer placed on A (`differe`); while Q's write waits, the
+/// clipboard still holds P's placement: a paste of it is answered `SourceGone`,
+/// never with a download of Q's offer.
+#[tokio::test]
+async fn a_paste_of_a_replaced_placement_never_fetches_an_offer_reusing_its_id() {
+    let ((_p, cp, _dp), (_a, ca, _da), (mut raw_q, _dq)) = id_reuse_fixture(config("a")).await;
+    let src = tempfile::tempdir().unwrap();
+    cp.copy_files(tree(src.path()));
+    let id = deferred_write(&ca, secs(3), None).await;
+    ca.hold_writes(true);
+    let fetches = raw_q.fetches.load(Ordering::SeqCst);
+    raw_q.send(&files_offer_reusing(id.0.to_vec())).await;
+    eventually(secs(3), || async { ca.writes_waiting() == 1 }).await;
+    let got = tokio::time::timeout(secs(2), paste(&ca, RenderKind::Files))
+        .await
+        .expect("the paste waited on another offer's download");
+    assert_eq!(got, Err(FetchFailure::SourceGone));
+    assert_eq!(
+        raw_q.fetches.load(Ordering::SeqCst),
+        fetches,
+        "Q was fetched from"
+    );
+    ca.hold_writes(false);
+}
+
+/// Final review C2: a download's result is used only by the download it belongs
+/// to. Q, a member, reuses the id of P's offer with a higher clock: the result of
+/// P's download, already on its way when Q's offer replaced P's, is never taken
+/// for Q's offer (whose source never served anything), so nothing is written.
+#[tokio::test]
+async fn a_late_download_result_never_completes_an_offer_reusing_its_id() {
+    let ((p, cp, _dp), (a, ca, da), (mut raw_q, _dq)) = id_reuse_fixture(immediat("a")).await;
+    let a_id = a.device_id();
+
+    // P's files are downloaded at reception; the result is held on its way.
+    a.hold_download_reports(true).await;
+    let src = tempfile::tempdir().unwrap();
+    cp.copy_files(tree(src.path()));
+    eventually(secs(5), || async {
+        a.download_reports_waiting().await == 1
+    })
+    .await;
+    assert_eq!(p.serving(a_id).await, 0);
+    let id = received_offer_id(&da);
+
+    // Q offers other files under the same id, newer: A starts fetching them
+    // from Q, which never answers.
+    let fetches = raw_q.fetches.load(Ordering::SeqCst);
+    raw_q.send(&files_offer_reusing(id)).await;
+    eventually(secs(3), || async {
+        raw_q.fetches.load(Ordering::SeqCst) > fetches
+    })
+    .await;
+
+    // P's late result arrives: it is not Q's download.
+    a.hold_download_reports(false).await;
+    eventually(secs(3), || async {
+        a.download_reports_waiting().await == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(ca.remote_writes(), 0, "P's files were written as Q's offer");
+    assert_eq!(ca.on_demand_kind(), None);
 }
 
 /// A raw client connected to a node: it writes `first` on its control stream, then
@@ -7066,6 +7407,10 @@ async fn cancelled_offers_and_downloads_release_the_inbound_budget() {
     pair(&a, &b).await;
     eventually(secs(3), || connected_to(&a, b_id)).await;
     assert_eq!(b.inbound_budget_free().await, GLOBAL_INBOUND);
+    // B's body deadline far beyond the bound below: only the end of the
+    // connection can release the permit in time.
+    b.set_frame_body_deadline(Some(Duration::from_secs(120)))
+        .await;
     // A large offer whose writing stops after its first chunk: B's reader holds
     // its budget while waiting for the rest of the body.
     a.stall_mid_offer(b_id, true).await;
@@ -7075,13 +7420,16 @@ async fn cancelled_offers_and_downloads_release_the_inbound_budget() {
     })
     .await;
     // A switches B off: the write is cut off and the connection closed; B's
-    // permit goes with its reader, at once (well before its body deadline,
-    // about 6.4 s × scale, which would release it too).
+    // permit goes with its reader (well before its body deadline, 120 s ×
+    // scale here). Usually at once, but the close is a single datagram: if it
+    // is lost (a loaded loopback drops some), B learns of the close at its
+    // next keep-alive (5 s), hence the bound.
     a.set_peer_sharing(b_id, false).await.unwrap();
-    eventually(secs(1), || async {
+    eventually(secs(10), || async {
         b.inbound_budget_free().await == GLOBAL_INBOUND
     })
     .await;
+    b.set_frame_body_deadline(None).await;
     a.stall_mid_offer(b_id, false).await;
     a.set_peer_sharing(b_id, true).await.unwrap();
     eventually(secs(10), || async {
@@ -8117,11 +8465,34 @@ async fn a_join_whose_flush_fails_is_kept_unsaved() {
     assert!(b.group_status().await.storage_failed);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!connected_to(&a, b.device_id()).await);
-    b.retry_save_now().await;
-    eventually(secs(3), || async {
-        !b.group_status().await.storage_failed && b.rotation_info().await.group.is_some()
-    })
-    .await;
+    let joined = load_log(db.path(), b.device_id()).group_id();
+    // The join is over (not "in progress"), but no other group can be made or
+    // joined over the unsaved one: retried first, refused while it fails.
+    b.fail_next_saves(usize::MAX).await;
+    let err = b.open_pairing().await.unwrap_err();
+    assert_eq!(
+        err.group_stopped(),
+        Some(hyphen_core::node::GroupStopped::StorageFailed),
+        "{err:?}"
+    );
+    let (c, _cc, _dc) = spawn("c").await;
+    let code_c = c.open_pairing().await.unwrap();
+    let err = b.join(c.local_addr(), code_c.as_str()).await.unwrap_err();
+    assert_eq!(
+        err.group_stopped(),
+        Some(hyphen_core::node::GroupStopped::StorageFailed),
+        "{err:?}"
+    );
+    assert_eq!(load_log(db.path(), b.device_id()).group_id(), joined);
+    b.fail_next_saves(0).await;
+    // Saved by the next attempt, which then finds a group.
+    let err = b.join(c.local_addr(), code_c.as_str()).await.unwrap_err();
+    assert!(
+        matches!(err, NodeError::Membership(MembershipError::AlreadyInGroup)),
+        "{err:?}"
+    );
+    assert_eq!(b.rotation_info().await.group, joined);
+    assert!(!b.group_status().await.storage_failed);
     eventually(secs(5), || connected_to(&b, a_id)).await;
 }
 

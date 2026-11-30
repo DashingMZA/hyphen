@@ -7,147 +7,134 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+**Read this before updating.** Installed 0.1.x copies are offered this version automatically
+(unless updates are turned off); it installs only when you click **Installer la mise à jour
+0.2.0**, and the application shows only the version number, not these notes. Machines running
+0.1.x and 0.2.0 cannot talk to each other, and an old group is not carried over: update every
+machine, create a new group on one of them (**Ajouter une machine**), then add every other
+machine again (**Rejoindre un groupe** on each). Machine identities are kept. Before starting
+0.2.0, quit any 0.1.x `hyphen.exe` or portable copy that uses the same data folder: the two
+versions do not see that the other one is running. See "Upgrading from 0.1.x" in the README.
+
 ### Breaking
 
-- Hyphen 0.2.0 uses a new group format and cannot talk to 0.1.0 or 0.1.1, and 0.1.x installs
-  are offered this update automatically: update all machines of a group, then create a new
-  group and pair them again. Each machine sets its old group aside at its first start (machine
-  identities are kept) and says so; see "Upgrading from 0.1.x" in the README.
+- New group format and network protocol: 0.1.x and 0.2.0 machines cannot connect or pair, and do
+  not appear in each other's list of detected machines. When a pairing is tried between them (by
+  typing an address), the 0.2.0 machine says that the other one still runs 0.1.x.
+- At its first start, 0.2.0 sets the old group aside (`membership-0.1.pb.old`, never read again)
+  and says so with a notification and a banner; the list of machines with sharing switched off is
+  cleared. The old file is deleted once a new group exists.
 
 ### Security
 
-- Group entries are signed under a new context, name the entries they build on (their
-  parents) and are identified by a hash of their content; the protocol version (2), the
-  network protocol names (`hyphen/2`, `hyphen-pair/2`) and the discovery announcement change
-  with them, so a 0.1.x machine fails at the connection and its entries never verify. A 0.1.x
-  machine trying to pair is recognised and named on both sides.
-- Group membership follows causal rules: an entry counts only if its signer was a member in
-  the entries it built on, and only such entries are stored. A removal is permanent: a removed
-  machine, or a stolen key, can never add a machine or come back, whatever dates or parents it
-  forges (it can still remove machines by naming an old state of the group; to recover, leave
-  the group on every machine and create a new one). Machines a removed machine had added
-  before its removal stay. A group of 10 machines refuses new ones and never pushes a machine
-  out (simultaneous pairings on machines that cannot see each other can still exceed 10). A
-  group log flooded past 1,000 entries stops the group: nothing is shared any more and a new
-  group must be created.
-- The group file (`group.pb`) now also holds this machine's trust for « Exiger un appairage
-  direct » and is checked whole at start (length and hash of its content, every entry valid):
-  a damaged file is set aside unread instead of being partly used, and saving it replaces it
-  in one step, flushed to disk. With the option, an addition or removal made by a machine you
-  have not approved, and every change built on top of it, has no effect on this machine until
-  you approve that machine; a machine retiring itself is applied everywhere. A machine's
-  record of having joined (or any other entry that adds and removes nothing) never makes
-  later changes wait.
-- Every group change is saved before anything shows it (notifications, connections closed,
-  copies shared or refused, logs sent to other machines); if the group cannot be saved,
-  nothing is shared until a save succeeds. The trust of « Exiger un appairage direct » is kept
-  with the group: a machine joining pins the history it received and approves the machine it
-  actually paired with (its authenticated identity), approvals are never removed within a
-  group, and an unreadable `config.toml` leaves them as they are. A pending removal pauses
-  sharing with its target, also after a restart and after switching sharing back on, and
-  transfers already running with it stop. A full group log, a group of more than 16
-  machines, a waiting change and a damaged group file are each explained to the user.
-- The window shows these states while they hold: banners on every page (group not saved,
-  full log, more than 16 machines, damaged group file, this machine revoked or no longer
-  admitted, this machine removed elsewhere), and on
-  the **Machines** page the changes waiting for approval, each with an « Approuver » button per
-  machine it waits for (confirmed first, since an approval cannot be undone within the group),
-  and why sharing with a paused machine is suspended, right under its switch. Turning sharing
-  on with a machine that waiting changes depend on asks the same confirmation, as does turning
-  « Exiger un appairage direct » off while changes wait (they all apply at once). A direct
-  pairing option that could not be turned on has its banner too, and notifications for what
-  Hyphen finds at start (a damaged group file, that option, waiting changes…) now appear.
-- A hostile member signing hundreds of changes cannot flood you: in each 10-minute period at
-  most three waiting changes, three joins and three removals are notified one by one, then
-  one notification per kind counts the others, and the **Machines** page lists twenty waiting
-  changes while still offering to approve every machine any of them waits for. What stops
-  sharing or removes this machine is always notified, also when its event was lost in such
-  a burst; only « more than 16 machines », which can be ended and caused again at will, is
-  notified at most once in 10 minutes (its banner stays while it holds).
-- « Removed elsewhere » and a paused machine name who asked for the removal and, when
-  different, which machine to approve; an approval's confirmation shows the machine's short
-  identifier after its name; no message can quote an empty list of names any more.
-- « Nouvelle identité » ("New identity", and the command-line `reset-identity`) first retires
-  the old identity: in a group, the old key signs its own permanent removal, sends it to the
-  connected machines and waits up to 10 s for one of them to confirm that it applied and saved
-  it, also a machine with « Exiger un appairage direct » that never approved this one. A copy
-  of the old key is then refused by that group for good. The confirmation says beforehand
-  whether this is possible; when no machine is connected (or this machine is already removed
-  elsewhere), the old key stays accepted and Hyphen says which machine to remove from another
-  one, before and after (a message that stays until you close it). If that changes while the
-  question is open, Hyphen asks again rather than doing less than announced. A machine that is
-  no longer a member, or whose group log is full, is told so. While it waits, nothing is
-  shared and leaving the group, pairing or any other group change is refused. The old
-  group log is kept aside as `group.pb.retired-…` (only the latest one) with the old identity.
+- A removal is permanent. A removed machine, or a stolen key, can never add a machine or come
+  back, whatever dates it claims. It can still remove machines by referring to an older state of
+  the group; to recover, leave the group on every machine and create a new one.
+- Machines that a removed machine had added stay in the group if the machine that removed it
+  already knew about them (the **Machines** page flags them). Machines it added without the
+  remover knowing (while the two were cut off from each other) leave the group with it and can be
+  added again.
+- A group of 10 machines refuses new ones and never pushes a machine out. Pairings made at the
+  same moment on machines that cannot see each other can exceed 10; above 16 machines, nothing is
+  shared until machines are removed (removals keep working).
+- The group log holds 1,000 entries. When it is full, no machine can be added, removed or join
+  any more: create a new group. A log pushed past that (by a hostile machine, for example) stops
+  the group: nothing is shared any more.
+- « Exiger un appairage direct » (require direct pairing): an addition or a removal made by a
+  machine you have not approved, and every change built on top of it, has no effect on this
+  machine until you approve that machine (**Approuver**, or turning sharing on with it; both ask
+  first, since an approval cannot be undone while you stay in the group). A machine joining the
+  group is not such a change and never makes others wait. A machine that retires its own identity
+  is removed everywhere at once. A waiting removal pauses sharing with its target, and with any
+  machine it would remove indirectly, also after a restart or after sharing is switched back on.
+  Turning the option off applies every waiting change at once, removals included; the window asks
+  first.
+- Copies being sent to a machine, and downloads from it, stop as soon as sharing with it is no
+  longer allowed (switched off, paused or removed).
+- Group changes are saved to disk before they take effect. If an approval, a pairing or a new
+  group cannot be saved, it is not made and sharing goes on. If a change that must not be lost
+  cannot be saved (one received from another machine, a removal, turning the direct pairing option
+  on or off), nothing is shared until a save succeeds; Hyphen retries on its own.
+- The group file (`group.pb`, which now also holds your direct pairing approvals) is checked as a
+  whole at start: a damaged file is set aside, not used, and the window says how to recover.
+- **Nouvelle identité** and the command-line `reset-identity` first retire the old identity when
+  this machine is a member and another member is connected: the old key signs its own permanent
+  removal, and Hyphen waits up to 10 seconds for a member to confirm it. Each machine refuses the
+  old key once it has received the retirement; a copy of the key can then never add a machine or
+  come back but, like any removed key, it can still remove machines by referring to an older state
+  of the group. The confirmation says beforehand whether the retirement is possible, and asks
+  again if that changes. When no machine confirms, Hyphen says so and tells you what to check from
+  another machine. While it waits, nothing is shared and other group changes are refused. The old
+  group log is kept as `group.pb.retired-…`.
+- Data received from other machines is limited in memory, number and time: a machine that sends
+  faster than it is handled, or leaves a message unfinished, is disconnected, and small messages
+  never wait behind large ones. Incoming connections must prove their address before they count,
+  and are limited while they are being set up. Group logs from other machines are checked one at a
+  time in the background, so a large or hostile log never delays sharing.
+- Releases are signed outside the build: the job that builds has no signing key, and a separate
+  job signs only after manual approval, with a hash-pinned signing tool.
+- The installer reports firewall rules that allow Hyphen more broadly than needed (Public profile,
+  any address or any protocol), including Group Policy rules, without changing them, and still
+  offers to add its own rule, limited to the local network, when that one is missing. Automatic
+  updates show no warning window. The installation guide explains how to remove a broad rule, and
+  the risks of rich formats (HTML, RTF).
+- Only one Hyphen runs per Windows user and data folder (`hyphen` with `--data-dir` included);
+  another Windows account can no longer keep Hyphen from starting. A UDP port already in use has
+  its own message, naming the port and the `config.toml` in which to choose another one.
+- Copied files are read, and received files written, relative to open folders: on a local disk, a
+  folder renamed or replaced by a junction meanwhile can no longer redirect a read or a write.
+- Each received file carries its Mark-of-the-Web before any of its data is written, and no other
+  program can write the file while it is received. Received files are put on the clipboard only if
+  their folder holds exactly what was received, with sizes and marks unchanged and no junction.
+- The receive folder (`recus`) is private: only you, SYSTEM and Administrators can access it.
+  Permissions added by other tools are removed before each reception, and a `recus` folder owned
+  by another account is refused. FAT and exFAT volumes cannot be protected this way.
+- Update downloads are limited: 64 KiB for the update description and 200 MiB for the installer,
+  with time limits (30 seconds for the description, 30 minutes for the installer). Redirects from
+  `https` to `http` are refused and at most 10 are followed. Temporary files left by an
+  interrupted download are removed at a later start.
+- At most four copies are prepared at the same time (image conversion, examination of copied
+  files), so that a disk or network share that does not answer cannot pile up work.
+- The risks accepted in this version are listed in the README, section "Known risks".
 
-- Releases are signed outside the build: the build job has no secret and produces an unsigned
-  installer; a separate job, run only after approval (GitHub environment `release`), signs it
-  with a hash-pinned prebuilt signing tool and compiles nothing. Each release job gets only the
-  permissions it needs (`docs/releasing.md` §0).
-- The installer reports firewall rules that allow Hyphen more broadly than needed (Public
-  profile, any address or any protocol), including rules deployed by Group Policy (it reads
-  the active firewall policy), without changing them, and still offers to add its
-  own rule, limited to the local network, when that one is missing or cannot be checked.
-  Automatic updates show no warning window. The installation guide explains how to remove a
-  broad rule and describes the risk of rich formats (HTML, RTF).
-- "Hyphen is already running" is now decided per Windows user and data folder, by a lock file
-  (`instance.lock`) in that folder, instead of a machine-wide named object that another
-  account could create first to keep Hyphen from starting. The command-line `hyphen` takes the
-  lock with `--data-dir` too. A UDP port that is already taken, for example by another
-  Windows user's Hyphen, has its own message naming the port.
-- Upgrading from 0.1.1: before starting 0.1.2, quit any 0.1.1 `hyphen.exe` or portable copy
-  that uses the same data folder. The old and new instance locks do not see each other.
-- Copied files and folders are walked, hashed and served relative to opened folder handles
-  (`NtCreateFile` relative to the parent folder, one name at a time, never following a link):
-  on a local disk, a folder renamed or replaced by a junction after the copy can no longer
-  redirect what is read, and a folder listing stops at the entry cap while it is being
-  enumerated. On a network share the file and folder identity checks and the receiver's
-  BLAKE3 check still apply.
-- Received files and folders are created relative to opened folder handles: once the receive
-  folder is open, a folder of a download renamed or replaced by a junction while it is filled
-  can no longer redirect a write outside it, and before the files are put on the clipboard
-  every received folder and file must still be the one written (a folder or file replaced
-  meanwhile fails the download). Each received file is created first, then its
-  Mark-of-the-Web is written on that very file before any of its data, and no other program
-  can write it while it is received; a mark that cannot be written still fails the download,
-  and the file is removed at once.
-- Update downloads are bounded. The manifest (`latest.json`) is read up to 64 KiB and the
-  installer, downloaded to a temporary file, up to 200 MiB: a larger answer is refused from its
-  announced size, or as soon as the received bytes go past the cap, and nothing is installed.
-  Both requests refuse a redirect from `https` to `http` and follow at most 10 redirects. A
-  connection must open within 30 s and a server silent for 60 s is given up; the manifest has
-  30 s in all and the installer 30 minutes (its download had no time limit). Temporary files
-  left by an interrupted download are removed at a later start, once an hour old. The
-  signature is checked as before.
-- At most four clipboard preparations (image conversion, scan and hash of copied files) run at
-  once, including cancelled ones stuck on a disk or network share that does not answer: each
-  new copy could otherwise leave one more running without limit. Beyond that, only the latest
-  copy that needs preparing waits; text and other copies that need no preparation are shared at
-  once and replace the waiting one. A notification says that a copy waits if it still does after
-  2 s and would be shared (not while sharing is paused, nor for an excluded application, nor for
-  a copy text-only mode refuses). While a copy waits, received content that is transferred at
-  reception may reach the clipboard up to 60 s late, since the local copy is given priority.
-- Received data waiting to be handled is bounded: per connection (16 MiB, 64 messages), and
-  for all connections together, in two separate pools: messages up to 1 MiB (group logs,
-  ordinary copies: 16 MiB) and larger ones (32 MiB, at most one such message at a time per
-  machine). A message must arrive in full within 5 s plus 1 s per MiB (at most 30 s). A
-  machine that sends faster than it is handled, or leaves a message unfinished, is
-  disconnected; small messages never wait behind large ones, and one hostile machine cannot
-  hold up group changes or another machine's copies (two colluding machines can delay copies
-  over 1 MiB). Incoming connections must prove their address first, then are bounded while
-  they are being established (32 at once, 8 per address or IPv6 /64, 5 s each), as are
-  unknown machines presenting their group (2 per address) and the machines being sent a full
-  group log (4 at once). Group logs
-  received from other machines are now checked one at a time in the background, so a large or
-  hostile log never delays sharing; a log checked while the group changed is checked again.
-- The `recus` folder is made private to the user before each reception, and a received
-  folder is pasted only if it holds exactly what was downloaded, each file with its size and
-  Mark-of-the-Web unchanged and no junction in it (matters for a `--data-dir` others can write).
+### Added
+
+- Banners on every page of the window while the group cannot be saved, is full, has more than 16
+  machines or a damaged file, while this machine is revoked, no longer admitted or removed by the
+  other machines, and while the direct pairing option could not be turned on.
+- The **Machines** page lists the changes waiting for approval (twenty at most, with an
+  **Approuver** button for every machine any of them waits for), and says why sharing with a
+  paused machine is suspended and who asked for it. The confirmation of an approval shows the
+  machine's short identifier.
+- Waiting changes, machines joining and machines removed are notified at most three at a time of
+  each kind in 10 minutes, then as a count. A waiting removal is one of these changes. The states
+  that stop all sharing or put this machine out of the group are always notified; "more than 16
+  machines" at most once in 10 minutes.
+- A notification tells when a copy is still waiting after 2 seconds because a disk or network
+  share does not answer.
 
 ### Changed
 
-- The command-line `--port` applies to that run only: later saves no longer write it into
-  `config.toml`, and a different port in `config.toml` no longer asks for a restart.
+- While a copy waits to be prepared, text and other copies that need no preparation are shared at
+  once and replace it. Received files transferred on receipt may then reach the clipboard up to 60
+  seconds late.
+- While copied files are being examined, the folders that contain them, up to the drive root,
+  cannot be renamed or moved.
+- The command-line `--port` applies to that run only: it is no longer saved into `config.toml`,
+  and a different port in `config.toml` no longer asks for a restart.
+- Self-hosted updates: the address of the update description is used exactly as written;
+  `{{target}}`-style variables are no longer replaced.
+
+### Fixed
+
+- Resuming after an unreadable `config.toml` no longer rewrites the file you repaired.
+- Received files still on the clipboard keep their folder when a later reception cannot be placed
+  on the clipboard, also after a restart or after you copied them again (a copy mixing several
+  received folders is not covered).
+- The folder of a reception that could not be placed on the clipboard is removed with the next
+  one.
 
 ## [0.1.1] - 2026-11-29
 
@@ -203,6 +190,7 @@ First version.
 - Tray application with settings, notifications, autostart and signed automatic updates.
 - `hyphen` diagnostic command-line tool.
 
-[Unreleased]: https://github.com/jchable/hyphen/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/jchable/hyphen/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jchable/hyphen/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/jchable/hyphen/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jchable/hyphen/releases/tag/v0.1.0

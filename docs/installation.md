@@ -13,8 +13,10 @@ Run `Hyphen_<version>_x64-setup.exe` from the session of the user who will use i
 
 **Checking a downloaded installer (optional).** Each installer published on the
 [Releases page](https://github.com/jchable/hyphen/releases) carries a build provenance
-attestation: it proves the file was built by this repository's release workflow, from the
-tagged commit. With the [GitHub CLI](https://cli.github.com/):
+attestation: it shows that the file was published by this repository's release workflow, in a
+run for the tagged commit. It does not show that its content is harmless (see
+[`releasing.md`](releasing.md), "What the separate jobs protect, and what they do not"). With
+the [GitHub CLI](https://cli.github.com/):
 
 ```powershell
 gh attestation verify .\Hyphen_<version>_x64-setup.exe --repo jchable/hyphen
@@ -38,11 +40,11 @@ The installer is produced in `target\release\bundle\nsis\Hyphen_<version>_x64-se
 | What | Where |
 |---|---|
 | Program | `%LOCALAPPDATA%\Hyphen\hyphen-app.exe`, with the uninstaller next to it |
-| Data | `%LOCALAPPDATA%\HyphenData\`: machine identity (private key protected by DPAPI), group log, `config.toml`, received files (`recus\`), logs (`journaux\`), WebView2 profile (`webview\`) |
+| Data | `%LOCALAPPDATA%\HyphenData\`: machine identity (private key protected by DPAPI), group log (`group.pb`, with this machine's « Exiger un appairage direct » approvals), `config.toml`, `instance.lock`, received files (`recus\`), logs (`journaux\`), WebView2 profile (`webview\`) |
 
 The two folders are separate: **`Hyphen`** holds the program, **`HyphenData`** holds the data. Nothing is written to the roaming profile.
 
-Hyphen creates the `recus` folder private, and makes it private again before each reception: only the user, `SYSTEM` and the Administrators group can access it, whatever the rights of the data folder above it (which Hyphen never changes). Any other permission added on `recus` (by a backup or sync agent, or for a second account) is therefore removed before the next reception: an account that can write there could change received files, or slip in files without the Mark-of-the-Web, before they are pasted. Back up or sync the received files elsewhere, or run such an agent as `SYSTEM` or an administrator. A `recus` folder owned by another account is refused (nothing is received). On a FAT or exFAT volume, which keeps no access rights, this is impossible: files are still received, and the logs say so.
+Hyphen creates the `recus` folder private, and makes it private again before each reception: only the user, `SYSTEM` and the Administrators group can access it, whatever the rights of the data folder above it (which Hyphen never changes). Any other permission added on `recus` (by a backup or sync agent, or for a second account) is therefore removed before the next reception: an account that can write there could change received files, or slip in files without the Mark-of-the-Web, before they are pasted. Back up or sync the received files elsewhere, or run such an agent as `SYSTEM` or an administrator. A `recus` folder owned by another account is refused (nothing is received). On a FAT or exFAT volume, which keeps no access rights, this is impossible: files are still received, and the logs say so. The folder is private to your Windows account, not to Hyphen: a program running under your own account can still change received files before you paste them (accepted risk: such a program could equally change them once pasted).
 
 ## 3. Firewall rule (only once per PC)
 
@@ -111,6 +113,8 @@ The rule above does not apply to the Public profile: the machines do not find ea
 
 On subsequent launches, the machines reconnect on their own.
 
+Each Windows user of a PC runs their own Hyphen, with their own data folder. Two users signed in at the same time cannot share a UDP port: the second Hyphen to start shows a message naming the port in use and the `config.toml` in which to choose another one.
+
 ## 6. Updates and policy key
 
 The release version checks for updates 60 s after startup, then every 24 h. It downloads the installer, verifies its signature, then offers **Installer la mise à jour x.y.z** ("Install update x.y.z") in the icon menu. Updates can be disabled:
@@ -118,7 +122,7 @@ The release version checks for updates 60 s after startup, then every 24 h. It d
 - by the user, with the **Installer les mises à jour automatiquement** ("Install updates automatically") checkbox in the settings;
 - by IT, with the value `DisableUpdates` = 1 (DWORD) under `HKLM\Software\Policies\Hyphen`. The same value under `HKCU\Software\Policies\Hyphen`, also deployed by IT (a standard account cannot write under `Policies`), has the same effect for a single user.
 
-The commands, the exact effect and how versions are released are described in [`releasing.md`](releasing.md) (steps 5 and 4).
+The commands, the exact effect and how versions are released are described in [`releasing.md`](releasing.md) (steps 5 and 4), with one accepted risk: between the signature check and its start, the downloaded installer sits in your temporary folder, where a program already running under your account could replace it.
 
 ## 7. Automatic startup
 
@@ -139,7 +143,7 @@ Unchecking the box and saving removes the value.
 
 The uninstaller also removes the `Hyphen` automatic startup value from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (NSIS hook `crates/hyphen-app/windows/hooks.nsh`): Windows no longer tries to launch a deleted program. Check: `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` reports that the property does not exist. If an update goes through this same uninstaller, the relaunched application writes the value again at startup, as long as the **Lancer Hyphen à l'ouverture de session** checkbox is checked.
 
-The uninstaller's **supprimer les données de l'application** ("delete the application data") checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again.
+The uninstaller's **supprimer les données de l'application** ("delete the application data") checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again (except a 0.1.x group, which 0.2.0 no longer uses: see [Upgrading from 0.1.x](../README.md#upgrading-from-01x)).
 
 To erase everything:
 
