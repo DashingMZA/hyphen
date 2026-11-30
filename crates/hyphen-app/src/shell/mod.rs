@@ -693,4 +693,49 @@ mod tests {
         release.join().unwrap();
         assert!(claimed.is_ok(), "{claimed:?}");
     }
+
+    /// Multiplier for wall-clock bounds (`HYPHEN_TEST_TIME_SCALE`, at least 1).
+    fn time_scale() -> u32 {
+        std::env::var("HYPHEN_TEST_TIME_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// After a restart the new process waits 5 s for the old one to let go of
+    /// the lock: a lock still held gives up no sooner, and not much later.
+    #[test]
+    fn a_restart_waits_five_seconds_for_the_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let _old = InstanceLock::acquire(data.path()).unwrap().expect("first");
+        let start = std::time::Instant::now();
+        let claimed = lock_then_open_logs(data.path(), true, |_, _| {});
+        let waited = start.elapsed();
+        assert!(
+            matches!(claimed, Err(Refused::AlreadyRunning)),
+            "{claimed:?}"
+        );
+        assert!(waited >= Duration::from_secs(5), "{waited:?}");
+        assert!(
+            waited < Duration::from_secs(5) + Duration::from_secs(2) * time_scale(),
+            "{waited:?}"
+        );
+    }
+
+    /// The old process lets go 2 s after the restart started: later than an
+    /// ordinary start waits, well within the restart's wait.
+    #[test]
+    fn a_restart_gets_a_lock_released_late() {
+        let data = tempfile::tempdir().unwrap();
+        let old = InstanceLock::acquire(data.path()).unwrap().expect("first");
+        assert!(START_LOCK_WAIT < Duration::from_secs(2));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            drop(old);
+        });
+        let claimed = lock_then_open_logs(data.path(), true, |_, _| {});
+        release.join().unwrap();
+        assert!(claimed.is_ok(), "{claimed:?}");
+    }
 }
