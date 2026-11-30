@@ -287,23 +287,36 @@ impl Dir {
 }
 
 /// Which file on which volume (volume serial number and file id), as the
-/// file system reports it for an open handle.
+/// file system reports it for an open handle: a different file renamed into
+/// place is a different identity. The source side (`transfer::source`, which
+/// re-exports it) and the receive side both use it.
+///
+/// Best-effort off NTFS and ReFS: on FAT and exFAT the index can be reused
+/// by a new file and times are coarse (2 s for FAT), so a swap there can go
+/// unseen. Integrity then rests on the receiver's BLAKE3 check of every file.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Identity {
+pub struct FileIdentity {
     volume: u64,
     id: [u8; 16],
 }
 
-impl std::fmt::Debug for Identity {
+impl std::fmt::Debug for FileIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Identity(..)")
+        f.write_str("FileIdentity(..)")
     }
 }
 
-/// The identity of the open `file`: the 128-bit id of `FileIdInfo`, or, on a
-/// file system without that class (FAT, exFAT), the 64-bit index of
-/// `GetFileInformationByHandle` (best effort there: an index can be reused).
-pub(crate) fn identity(file: &File) -> io::Result<Identity> {
+/// The file system does not support the `FileIdInfo` class.
+fn class_unsupported(code: i32) -> bool {
+    code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32
+}
+
+/// The identity of the open `file`: volume serial number and 128-bit file id
+/// (`FileIdInfo`). A file system that does not support that class (FAT,
+/// exFAT: `ERROR_INVALID_PARAMETER` or `ERROR_NOT_SUPPORTED`) falls back to
+/// the 64-bit index of `GetFileInformationByHandle` (best effort there: an
+/// index can be reused); any other error is returned.
+pub(crate) fn identity(file: &File) -> io::Result<FileIdentity> {
     let handle = HANDLE(file.as_raw_handle());
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the handle is open; `info` is writable for the size passed.
@@ -317,15 +330,12 @@ pub(crate) fn identity(file: &File) -> io::Result<Identity> {
     };
     match r.map_err(win_error) {
         Ok(()) => {
-            return Ok(Identity {
+            return Ok(FileIdentity {
                 volume: info.VolumeSerialNumber,
                 id: info.FileId.Identifier,
             })
         }
-        Err(e)
-            if e.raw_os_error().is_some_and(|c| {
-                c == ERROR_INVALID_PARAMETER.0 as i32 || c == ERROR_NOT_SUPPORTED.0 as i32
-            }) => {}
+        Err(e) if e.raw_os_error().is_some_and(class_unsupported) => {}
         Err(e) => return Err(e),
     }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -334,7 +344,7 @@ pub(crate) fn identity(file: &File) -> io::Result<Identity> {
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     let mut id = [0u8; 16];
     id[..8].copy_from_slice(&index.to_le_bytes());
-    Ok(Identity {
+    Ok(FileIdentity {
         volume: u64::from(info.dwVolumeSerialNumber),
         id,
     })
@@ -603,6 +613,32 @@ mod tests {
         let dir = Dir::open_path(tmp.path()).unwrap();
         let e = dir.create_file(OsStr::new("ff")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn identity_fallback_is_narrow() {
+        use ::windows::core::{Error, HRESULT};
+        let not_found = win_error(Error::from(HRESULT::from_win32(2)));
+        assert_eq!(not_found.kind(), io::ErrorKind::NotFound);
+        assert_eq!(not_found.raw_os_error(), Some(2));
+        for code in [87, 50] {
+            let e = win_error(Error::from(HRESULT::from_win32(code)));
+            assert!(e.raw_os_error().is_some_and(class_unsupported));
+        }
+        // Access denied, sharing violation, not found: not a reason to fall back.
+        for code in [5, 32, 2] {
+            let e = win_error(Error::from(HRESULT::from_win32(code)));
+            assert!(!e.raw_os_error().is_some_and(class_unsupported));
+        }
+        // On NTFS the 128-bit id is used and differs between two files.
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let ia = identity(&File::open(&a).unwrap()).unwrap();
+        let ib = identity(&File::open(&b).unwrap()).unwrap();
+        assert_ne!(ia, ib);
+        assert_eq!(ia, identity(&File::open(&a).unwrap()).unwrap());
     }
 
     #[test]

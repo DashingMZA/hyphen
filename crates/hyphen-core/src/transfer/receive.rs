@@ -88,7 +88,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::handle::{self, Dir, Identity};
+use super::handle::{self, Dir, FileIdentity};
 use super::manifest::{EntryKind, FileManifest};
 use super::FetchFailure;
 use crate::clipboard::OfferId;
@@ -139,10 +139,10 @@ pub struct OfferDir {
     /// blocking pool (rebuilt from `offer` if that creation was cancelled).
     chain: Option<Chain>,
     /// Identity of the offer folder and of every manifest folder, as created.
-    offer_id: Option<Identity>,
-    folder_ids: HashMap<Vec<String>, Identity>,
+    offer_id: Option<FileIdentity>,
+    folder_ids: HashMap<Vec<String>, FileIdentity>,
     /// Identity of every file written, in `manifest.files()` order.
-    file_ids: Vec<Identity>,
+    file_ids: Vec<FileIdentity>,
     manifest: FileManifest,
     /// Index into `manifest.files()` of the next file to write.
     next: usize,
@@ -186,7 +186,7 @@ impl Chain {
     /// The folder `path` (below the offer folder): the open prefix is kept, the rest
     /// opened one component at a time relative to its parent, without following; the
     /// folder opened for `path[..=j]` must have the identity `ids[j]` (else an error).
-    fn to(&mut self, path: &[String], ids: &[Identity]) -> io::Result<Arc<Dir>> {
+    fn to(&mut self, path: &[String], ids: &[FileIdentity]) -> io::Result<Arc<Dir>> {
         let kept = self
             .dirs
             .iter()
@@ -210,7 +210,10 @@ impl Chain {
 }
 
 /// The identities recorded for each prefix `path[..=j]` of a folder path.
-fn folder_ids(ids: &HashMap<Vec<String>, Identity>, path: &[String]) -> io::Result<Vec<Identity>> {
+fn folder_ids(
+    ids: &HashMap<Vec<String>, FileIdentity>,
+    path: &[String],
+) -> io::Result<Vec<FileIdentity>> {
     (1..=path.len())
         .map(|k| {
             ids.get(&path[..k])
@@ -601,7 +604,11 @@ async fn write_data<R: AsyncRead + Unpin>(
 /// open nobody else can write it. A mark that cannot be written (no ADS support: FAT,
 /// exFAT) fails the download and removes the file. Returns the file and its identity.
 /// Blocking.
-fn create_marked(parent: &Dir, name: &OsStr, fail_mark: bool) -> io::Result<(fs::File, Identity)> {
+fn create_marked(
+    parent: &Dir,
+    name: &OsStr,
+    fail_mark: bool,
+) -> io::Result<(fs::File, FileIdentity)> {
     let file = parent.create_file(name)?;
     let marked = (|| {
         if fail_mark {
