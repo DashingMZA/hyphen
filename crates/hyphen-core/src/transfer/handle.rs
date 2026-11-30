@@ -35,6 +35,7 @@ use ::windows::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
     ERROR_NO_MORE_FILES, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
+use ::windows::Win32::Security::SECURITY_DESCRIPTOR;
 use ::windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
     FileFullDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandle,
@@ -161,6 +162,28 @@ impl Dir {
             FILE_OPEN_REPARSE_POINT.0
         };
         self.open_relative(name, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN, options)
+    }
+
+    /// [`Dir::create_dir`] with the security descriptor `security` given in
+    /// the create call itself: the folder never exists with another DACL. It
+    /// must stay valid for the call. A volume without access rights (FAT,
+    /// exFAT) ignores it.
+    pub(crate) fn create_dir_secured(
+        &self,
+        name: &OsStr,
+        security: *const SECURITY_DESCRIPTOR,
+    ) -> io::Result<Dir> {
+        check_component(name, false)?;
+        let file = open_below_with(
+            &self.file,
+            name,
+            dir_access(),
+            SHARE_ALL,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE.0,
+            security,
+        )?;
+        Ok(Dir { file })
     }
 
     /// Opens the folder `name` below this one, without following it, to read
@@ -466,6 +489,28 @@ fn open_below(
     disposition: NTCREATEFILE_CREATE_DISPOSITION,
     options: u32,
 ) -> io::Result<File> {
+    open_below_with(
+        root,
+        name,
+        access,
+        share,
+        disposition,
+        options,
+        std::ptr::null(),
+    )
+}
+
+/// [`open_below`] with the security descriptor `security` (null: the
+/// inherited one) for an entry it creates.
+fn open_below_with(
+    root: &File,
+    name: &OsStr,
+    access: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+    options: u32,
+    security: *const SECURITY_DESCRIPTOR,
+) -> io::Result<File> {
     let mut wide: Vec<u16> = name.encode_wide().collect();
     let len =
         u16::try_from(wide.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -479,6 +524,7 @@ fn open_below(
         RootDirectory: HANDLE(root.as_raw_handle()),
         ObjectName: &object_name,
         Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: security,
         ..Default::default()
     };
     let mut handle = HANDLE::default();

@@ -5,7 +5,9 @@
 //! plant a name in a received folder, nor turn one into a junction, nor change
 //! a received file or its mark, even when the data folder (a custom
 //! `--data-dir`) is writable by others. Only `recus` itself is changed, never
-//! the data folder nor anything above it.
+//! the data folder nor anything above it. A `recus` the receive side makes is
+//! created with that DACL ([`private_descriptor`]); [`protect`] re-applies it
+//! to an existing one, removing any permission added since.
 //!
 //! The folder must also be owned by one of those three principals: an owner
 //! can always rewrite the DACL, so a `recus` made by another account first is
@@ -106,6 +108,14 @@ pub(crate) fn protect(dir: &File) -> io::Result<Protection> {
     Ok(Protection::Applied)
 }
 
+/// The private security descriptor (DACL only; the owner is the creator), to
+/// create `recus` with it (`Dir::create_dir_secured`): it never exists with
+/// the DACL it would inherit, not even for a moment.
+pub(crate) fn private_descriptor() -> io::Result<Descriptor> {
+    let user = TokenUserSid::current()?;
+    Descriptor::from_sddl(&private_sddl(&user.string()?))
+}
+
 /// The DACL of `dir` (opened with `READ_CONTROL`) in SDDL (`D:...`).
 #[cfg(test)]
 pub(crate) fn dacl_sddl(dir: &File) -> io::Result<String> {
@@ -129,7 +139,7 @@ fn same_private_dacl(current: &str, wanted: &str) -> bool {
 }
 
 /// `D:<flags>(ace)(ace)...`: whether the flags hold `P` (protected), and the ACEs.
-fn parse_dacl(sddl: &str) -> Option<(bool, BTreeSet<&str>)> {
+pub(crate) fn parse_dacl(sddl: &str) -> Option<(bool, BTreeSet<&str>)> {
     let rest = sddl.strip_prefix("D:")?;
     let at = rest.find('(')?;
     let (flags, aces) = rest.split_at(at);
@@ -202,9 +212,14 @@ fn dacl_sddl_of(sd: *mut c_void) -> io::Result<String> {
 }
 
 /// A security descriptor built from SDDL.
-struct Descriptor(Local);
+pub(crate) struct Descriptor(Local);
 
 impl Descriptor {
+    /// For `OBJECT_ATTRIBUTES::SecurityDescriptor`; valid while `self` lives.
+    pub(crate) fn as_ptr(&self) -> *const ::windows::Win32::Security::SECURITY_DESCRIPTOR {
+        self.0 .0.cast()
+    }
+
     fn from_sddl(sddl: &str) -> io::Result<Descriptor> {
         let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut sd = PSECURITY_DESCRIPTOR::default();

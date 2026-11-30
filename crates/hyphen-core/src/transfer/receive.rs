@@ -41,13 +41,20 @@
 //! again: a rewrite of the same size before publication goes unseen by this
 //! check.
 //!
-//! Other accounts: `recus` is made private before every reception
-//! (`transfer::acl`: protected DACL, full control for this user, `SYSTEM` and
-//! `Administrators` only, inherited below; a `recus` owned by another account
-//! is refused), so even in a custom data folder that others can write to, no
-//! other account can plant, swap or change anything in a received folder,
-//! before or after publication. On a volume without access rights (FAT,
-//! exFAT) that protection is impossible: receiving goes on, logged. What stays
+//! Other accounts: `recus` is private (`transfer::acl`: protected DACL, full
+//! control for this user, `SYSTEM` and `Administrators` only, inherited
+//! below). A `recus` this module makes is created with that DACL in the create
+//! call itself, so it never exists with another one; an existing `recus` gets
+//! it again before every reception (any permission added since, by a backup
+//! or sync agent or another account, is removed), and one owned by another
+//! account is refused. So in a custom data folder that others can write to,
+//! no other account can open `recus` afresh, hence plant, swap or change
+//! anything in a received folder. What remains: a handle another account
+//! opened on a `recus` that existed with a wider DACL (before an upgrade, or
+//! before an added permission was removed) keeps the rights it was opened with
+//! until it is closed, as Windows checks access only at open. On a volume
+//! without access rights (FAT, exFAT) none of this is possible: receiving goes
+//! on, logged. What stays
 //! open is this same user's own processes: they can change a received folder
 //! after the final check, or a file's bytes (same size) before it; they are
 //! inside the trust boundary (they could equally change the files once pasted).
@@ -970,11 +977,15 @@ fn open_root(root: &Path) -> io::Result<Dir> {
     };
     let root = match parent.open_dir(name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match parent.create_dir(name) {
+            // Created private (see `make_private` for an existing one).
+            let private = acl::private_descriptor()?;
+            match parent.create_dir_secured(name, private.as_ptr()) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
+            #[cfg(test)]
+            tests::after_root_made(&parent, name);
             parent.open_dir(name)?
         }
         r => r?,
@@ -1520,6 +1531,31 @@ mod tests {
             assert_eq!(od.finish(), Err(FetchFailure::Io), "{what}");
             assert!(wait_gone(&base).await, "{what}");
         }
+    }
+
+    thread_local! {
+        /// The DACL of `recus` read right after `open_root` made it.
+        static MADE_DACL: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_root_made(parent: &Dir, name: &OsStr) {
+        let dacl = acl::dacl_sddl(&parent.open_dir_security(name).unwrap()).unwrap();
+        MADE_DACL.with(|d| *d.borrow_mut() = Some(dacl));
+    }
+
+    /// A `recus` made by `open_root` is private from its creation: no other
+    /// account can open it between its creation and the reception's re-apply.
+    #[test]
+    fn the_receive_root_is_created_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("HyphenData").join(RECEIVED_DIR);
+        drop(OfferDir::create(&root, O1, &sample()).unwrap());
+        let made = MADE_DACL.with(|d| d.borrow_mut().take()).expect("not made");
+        let (protected, aces) = acl::parse_dacl(&made).unwrap();
+        assert!(protected, "{made}");
+        assert_eq!(aces.len(), 3, "{made}");
+        assert!(aces.iter().all(|a| !a.contains("ID;")), "{made}");
     }
 
     /// `recus` is made private before anything is received into it, made or
