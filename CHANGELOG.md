@@ -46,7 +46,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transfers already running with it stop. A full group log, a group of more than 16
   machines, a waiting change and a damaged group file are each explained to the user.
 - The window shows these states while they hold: banners on every page (group not saved,
-  full log, more than 16 machines, damaged group file, this machine removed elsewhere), and on
+  full log, more than 16 machines, damaged group file, this machine revoked or no longer
+  admitted, this machine removed elsewhere), and on
   the **Machines** page the changes waiting for approval, each with an « Approuver » button per
   machine it waits for (confirmed first, since an approval cannot be undone within the group),
   and why sharing with a paused machine is suspended, right under its switch. Turning sharing
@@ -54,11 +55,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pairing option that could not be turned on has its banner too, and notifications for what
   Hyphen finds at start (a damaged group file, that option, waiting changes…) now appear.
 - A hostile member signing hundreds of changes cannot flood you: in each 10-minute period at
-  most three waiting changes are notified one by one, then one notification counts the
-  others, and the **Machines** page lists twenty while still offering to approve every
-  machine any of them waits for.
-- « Removed elsewhere » names who removed this machine and, when different, which machine to
-  approve; no message can quote an empty list of names any more.
+  most three waiting changes, three joins and three removals are notified one by one, then
+  one notification per kind counts the others, and the **Machines** page lists twenty waiting
+  changes while still offering to approve every machine any of them waits for. What stops
+  sharing or removes this machine is always notified, also when its event was lost in such
+  a burst; only « more than 16 machines », which can be ended and caused again at will, is
+  notified at most once in 10 minutes (its banner stays while it holds).
+- « Removed elsewhere » and a paused machine name who asked for the removal and, when
+  different, which machine to approve; an approval's confirmation shows the machine's short
+  identifier after its name; no message can quote an empty list of names any more.
 - « Nouvelle identité » ("New identity", and the command-line `reset-identity`) first retires
   the old identity: in a group, the old key signs its own permanent removal, sends it to the
   connected machines and waits up to 10 s for one of them to confirm that it applied and saved
@@ -119,6 +124,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   2 s and would be shared (not while sharing is paused, nor for an excluded application, nor for
   a copy text-only mode refuses). While a copy waits, received content that is transferred at
   reception may reach the clipboard up to 60 s late, since the local copy is given priority.
+- Received data waiting to be handled is bounded: per connection (16 MiB, 64 messages), and
+  for all connections together, in two separate pools: messages up to 1 MiB (group logs,
+  ordinary copies: 16 MiB) and larger ones (32 MiB, at most one such message at a time per
+  machine). A message must arrive in full within 2 s plus 1 s per MiB (at most 30 s). A
+  machine that sends faster than it is handled, or leaves a message unfinished, is
+  disconnected; small messages never wait behind large ones, and one hostile machine cannot
+  hold up group changes or another machine's copies (two colluding machines can delay copies
+  over 1 MiB). Incoming connections must prove their address first, then are bounded while
+  they are being established (32 at once, 8 per address or IPv6 /64, 5 s each), as are
+  unknown machines presenting their group (2 per address) and the machines being sent a full
+  group log (4 at once). Group logs
+  received from other machines are now checked one at a time in the background, so a large or
+  hostile log never delays sharing; a log checked while the group changed is checked again.
+- The `recus` folder is made private to the user before each reception, and a received
+  folder is pasted only if it holds exactly what was downloaded, each file with its size and
+  Mark-of-the-Web unchanged and no junction in it (matters for a `--data-dir` others can write).
 
 ### Changed
 

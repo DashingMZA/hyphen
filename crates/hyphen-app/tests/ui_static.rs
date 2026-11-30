@@ -355,6 +355,9 @@ fn the_shell_follows_the_events_since_start() {
     assert!(shell.contains("notify::subscribe(&core)"));
     assert!(shell.contains("notify::next_followed(&mut events, notifier.summary_due())"));
     assert!(shell.contains("notify::notify_summary("));
+    // After lost events, once the rest is read: the states they may have told.
+    assert!(shell.contains("states_to_check && events.is_empty()"));
+    assert!(shell.contains("notify::notify_untold_states("));
     assert!(!shell.contains(".events()"));
     let notify = read("src/shell/notify.rs");
     assert!(notify.contains("events_since_start()"));

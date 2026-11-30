@@ -113,6 +113,18 @@ pub async fn read_frame_payload_with<R: AsyncRead + Unpin>(
     r: &mut R,
     limit: impl FnOnce(usize) -> usize,
 ) -> Result<Vec<u8>, FrameError> {
+    let len = read_frame_len(r).await?;
+    if len > limit(len).min(MAX_FRAME_LEN) {
+        return Err(FrameError::TooLarge(len));
+    }
+    read_frame_body(r, len).await
+}
+
+/// Reads the `u32` big-endian length prefix of the next frame. A clean EOF before
+/// its first byte is `Closed`; a cut prefix is `Io(UnexpectedEof)`. The length is
+/// not checked here: the caller applies its limit (and may reserve a budget)
+/// before reading the body with [`read_frame_body`].
+pub async fn read_frame_len<R: AsyncRead + Unpin>(r: &mut R) -> Result<usize, FrameError> {
     let mut len_buf = [0u8; 4];
     let mut got = 0;
     while got < len_buf.len() {
@@ -127,8 +139,17 @@ pub async fn read_frame_payload_with<R: AsyncRead + Unpin>(
         }
         got += n;
     }
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > limit(len).min(MAX_FRAME_LEN) {
+    Ok(u32::from_be_bytes(len_buf) as usize)
+}
+
+/// Reads the `len`-byte body of a frame whose prefix [`read_frame_len`] returned.
+/// `len` above [`MAX_FRAME_LEN`] is `TooLarge`; a body cut short is
+/// `Io(UnexpectedEof)`.
+pub async fn read_frame_body<R: AsyncRead + Unpin>(
+    r: &mut R,
+    len: usize,
+) -> Result<Vec<u8>, FrameError> {
+    if len > MAX_FRAME_LEN {
         return Err(FrameError::TooLarge(len));
     }
     // `take` + `read_to_end` grows the buffer as data actually arrives, so a peer
@@ -299,6 +320,46 @@ mod tests {
         assert!(matches!(
             read_frame_payload_with(&mut b, |_| MAX_FRAME_LEN).await,
             Err(FrameError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn split_frame_read_matches_read_frame() {
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        write_frame(&mut a, &hello()).await.unwrap();
+        write_frame(&mut a, &hello()).await.unwrap();
+        // Split: length, then body, give the same envelope as `read_frame`.
+        let len = read_frame_len(&mut b).await.unwrap();
+        assert_eq!(len, hello().encoded_len());
+        let body = read_frame_body(&mut b, len).await.unwrap();
+        assert_eq!(Envelope::decode(body.as_slice()).unwrap(), hello());
+        assert_eq!(read_frame(&mut b).await.unwrap(), hello());
+        // EOF at the boundary is `Closed`.
+        drop(a);
+        assert!(matches!(
+            read_frame_len(&mut b).await,
+            Err(FrameError::Closed)
+        ));
+        // A cut length prefix is `UnexpectedEof`.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[0, 0]).await.unwrap();
+        drop(a);
+        assert!(matches!(
+            read_frame_len(&mut b).await,
+            Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        // A body cut short is `UnexpectedEof`; a body over the cap is refused.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[1, 2, 3]).await.unwrap();
+        drop(a);
+        assert!(matches!(
+            read_frame_body(&mut b, 10).await,
+            Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        let (_a, mut b) = tokio::io::duplex(64);
+        assert!(matches!(
+            read_frame_body(&mut b, MAX_FRAME_LEN + 1).await,
+            Err(FrameError::TooLarge(_))
         ));
     }
 

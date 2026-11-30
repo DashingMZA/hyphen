@@ -91,6 +91,19 @@ pub fn error_detail(error: &Error) -> String {
         ),
         // The plugin's own texts for these can quote the URL.
         Error::UrlParse(_) => "invalid url".to_string(),
+        // serde's text quotes the manifest (an unexpected value or field name):
+        // only the error class and the position.
+        Error::Serialization(e) => format!(
+            "invalid json ({}) at line {}, column {}",
+            match e.classify() {
+                serde_json::error::Category::Io => "io",
+                serde_json::error::Category::Syntax => "syntax",
+                serde_json::error::Category::Data => "data",
+                serde_json::error::Category::Eof => "eof",
+            },
+            e.line(),
+            e.column()
+        ),
         e => e.to_string(),
     }
 }

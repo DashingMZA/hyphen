@@ -322,6 +322,13 @@ impl AppCore {
 
     /// Approves a device a pending change waits for (`id_hex`, as `group_view`
     /// gives it), member or not.
+    ///
+    /// An approval is of the device, not of the changes shown: it covers every
+    /// change that device signed, those arriving later included, also one that
+    /// starts waiting between the window's question and this call. That is the
+    /// design, and what the question says; no check is made against what was
+    /// shown. The same holds when switching sharing on approves
+    /// ([`AppCore::set_sharing`]).
     pub async fn approve_signer(&self, id_hex: &str) -> Result<(), String> {
         let id = member_id(id_hex)?;
         self.shared
@@ -331,7 +338,9 @@ impl AppCore {
             .map_err(|e| describe_member_error(&e))
     }
 
-    /// `id_hex`: another member's hex id, as `member_views` gives it.
+    /// `id_hex`: another member's hex id, as `member_views` gives it. Switching
+    /// on also approves it (see [`AppCore::approve_signer`] for what that
+    /// covers); the window asks first when a pending change waits for it.
     pub async fn set_sharing(&self, id_hex: &str, enabled: bool) -> Result<(), String> {
         let id = member_id(id_hex)?;
         self.shared

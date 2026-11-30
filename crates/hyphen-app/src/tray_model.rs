@@ -127,6 +127,7 @@ mod tests {
             connected,
             is_self,
             paused: false,
+            unapproved: false,
         }
     }
 

@@ -2,7 +2,20 @@
 //! with device identities.
 //!
 //! `accept` performs no membership check: deciding whether a peer is allowed is the
-//! caller's job.
+//! caller's job. Incoming handshakes are bounded, after address validation: an
+//! Initial whose source address is not validated yet gets a stateless Retry and
+//! counts for nothing, so spoofed sources (or a host that never answers) take no
+//! quota. Validated handshakes: at most `MAX_HANDSHAKES` in progress,
+//! `MAX_HANDSHAKES_PER_IP` from one address (an IPv4 address, or an IPv6 /64;
+//! beyond, refused before any handshake work), each within `HANDSHAKE_TIMEOUT`
+//! (5 s, `budget.rs`). Pairing shares this endpoint and these bounds.
+//!
+//! What remains (accepted): a LAN host with several real, answering addresses
+//! (four IPv4 addresses or four /64s) can keep all 32 handshake slots busy by
+//! starting handshakes it never finishes, renewing them every 5 s; meanwhile new
+//! incoming connections, pairings included, are refused. Connections already
+//! established and this machine's own dials are not affected, so members keep
+//! sharing through whichever side dials.
 //!
 //! ALPNs (Hyphen 0.2.0): `hyphen/2` (sync) and `hyphen-pair/2` (pairing). Hyphen
 //! 0.1.x spoke `hyphen/1` and `hyphen-pair/1`: a 0.1.x machine therefore fails at the
@@ -26,6 +39,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 use tokio::sync::{mpsc, Mutex};
 
+use crate::budget::{HandshakeQuota, HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP};
 use crate::identity::{device_id_from_cert, DeviceId, Identity};
 use crate::tls;
 
@@ -155,6 +169,9 @@ pub struct Transport {
     endpoint: quinn::Endpoint,
     key: Arc<CertifiedKey>,
     incoming: Mutex<mpsc::Receiver<Incoming>>,
+    /// Incoming handshakes in progress (tests).
+    #[cfg(test)]
+    quota: Arc<HandshakeQuota>,
     /// ALPNs negotiated so far, both directions (tests).
     #[cfg(feature = "test-util")]
     negotiated: Negotiated,
@@ -205,9 +222,11 @@ impl Transport {
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE);
         #[cfg(feature = "test-util")]
         let negotiated = Negotiated::default();
+        let quota = HandshakeQuota::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
         tokio::spawn(accept_loop(
             endpoint.clone(),
             tx,
+            Arc::clone(&quota),
             #[cfg(feature = "test-util")]
             negotiated.clone(),
         ));
@@ -215,6 +234,8 @@ impl Transport {
             endpoint,
             key,
             incoming: Mutex::new(rx),
+            #[cfg(test)]
+            quota,
             #[cfg(feature = "test-util")]
             negotiated,
         })
@@ -307,16 +328,41 @@ impl Drop for Transport {
 async fn accept_loop(
     endpoint: quinn::Endpoint,
     tx: mpsc::Sender<Incoming>,
+    quota: Arc<HandshakeQuota>,
     #[cfg(feature = "test-util")] negotiated: Negotiated,
 ) {
+    // Handshakes in progress are bounded in total and per address; each is bounded
+    // in time. The guard lives until the handshake ends, failed ones included (a
+    // 0.1.x client fails it).
     while let Some(incoming) = endpoint.accept().await {
+        let remote = incoming.remote_address();
+        // The source address is validated first (a stateless Retry: the client
+        // must echo its token from that address). Nothing is counted for an
+        // Initial whose source never answers, spoofed or not.
+        if !incoming.remote_address_validated() {
+            if incoming.may_retry() {
+                if let Err(e) = incoming.retry() {
+                    e.into_incoming().ignore();
+                }
+            } else {
+                incoming.ignore();
+            }
+            continue;
+        }
+        let Some(guard) = quota.try_acquire(remote.ip()) else {
+            tracing::debug!(%remote, "too many handshakes in progress; connection refused");
+            incoming.refuse();
+            continue;
+        };
         let tx = tx.clone();
         #[cfg(feature = "test-util")]
         let negotiated = negotiated.clone();
         // Each handshake runs on its own task so a slow peer does not block others.
         tokio::spawn(async move {
-            let remote = incoming.remote_address();
-            match handshake(incoming).await {
+            let outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await;
+            drop(guard);
+            let outcome = outcome.unwrap_or(Err(TransportError::TimedOut));
+            match outcome {
                 Ok(inc) => {
                     #[cfg(feature = "test-util")]
                     record(&negotiated, inc.alpn);
@@ -626,6 +672,63 @@ mod tests {
         let (_conn, _) = ta.connect(addr, Alpn::Sync, None).await.unwrap();
         let inc = accept.await.unwrap().expect("accept still running");
         assert_eq!(inc.peer, ia.device_id());
+    }
+
+    /// Spoofed Initials (real client Initials replayed from sockets that never
+    /// answer) take no handshake quota: the server asks for address validation
+    /// first, and a legitimate dial from the same address still goes through
+    /// the retry.
+    #[tokio::test]
+    async fn unvalidated_initials_take_no_handshake_quota() {
+        let (ta, ia, tb, _ib) = pair().await;
+        let server = tb.local_addr();
+        // Capture client Initials sent to an address that never answers.
+        let capture = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+        let capture_addr = capture.local_addr().unwrap();
+        let ta = Arc::new(ta);
+        let mut dialers = Vec::new();
+        let mut spoofers = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        for _ in 0..(MAX_HANDSHAKES + 8) {
+            let t = Arc::clone(&ta);
+            dialers.push(tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    t.connect(capture_addr, Alpn::Sync, None),
+                )
+                .await;
+            }));
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), capture.recv_from(&mut buf))
+                .await
+                .expect("no Initial captured")
+                .unwrap();
+            // Replayed to the server from a fresh port that never answers.
+            let spoof = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+            spoof.send_to(&buf[..n], server).await.unwrap();
+            spoofers.push(spoof);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            tb.quota.held(server.ip()),
+            0,
+            "unvalidated Initials took handshake quota"
+        );
+        // A real dial from the same address succeeds (through the retry).
+        let accept = tokio::spawn(async move {
+            let inc = tb.accept().await;
+            (inc, tb)
+        });
+        let (_conn, _) =
+            tokio::time::timeout(Duration::from_secs(3), ta.connect(server, Alpn::Sync, None))
+                .await
+                .expect("the dial did not complete")
+                .expect("the dial was refused");
+        let (inc, _tb) = tokio::time::timeout(Duration::from_secs(3), accept)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inc.expect("accept ended").peer, ia.device_id());
+        drop(spoofers);
     }
 
     #[tokio::test]

@@ -32,7 +32,10 @@
 //!    given for (or one appeared), nothing is done (`RotationChanged`).
 //! 4. The saved copy is adopted ([`State::adopt_retirement`], not `adopt`: this
 //!    machine is no longer active, but its connections stay open for the
-//!    acknowledgement, and no `SelfRevoked` is reported) and the log is sent to
+//!    acknowledgement, and no `SelfRevoked` is reported; `membership_version` is
+//!    bumped, so a member log being merged off this task from the state before is
+//!    stale and merged again on the retired state, never adopted over it, and one
+//!    whose result arrives after the reset is dropped as another group's) and the log is sent to
 //!    every established connection; the pairing window closes. While the rotation
 //!    waits, nothing is shared with anybody (`sharing_stopped`), no connection is
 //!    accepted or dialed (this machine is not active), and every user action that
@@ -407,6 +410,9 @@ impl State {
             .filter(|id| *id != me)
             .collect();
         self.membership = retired;
+        // The merge base changed: a member log merged off this task from the state
+        // before is stale and merged again on this one (never adopted over it).
+        self.membership_version += 1;
         self.window = None;
         let sync = self.sync_envelope();
         for id in before {

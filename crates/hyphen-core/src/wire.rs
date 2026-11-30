@@ -1,12 +1,18 @@
 //! Wire pre-scan of received frames before they are decoded: a peer cannot make
 //! the decoder allocate far more than it sent (decode amplification: every 2-byte
 //! repeated element costs a decoded struct).
+//!
+//! The node's connections read through [`read_budgeted_frame`]: once a frame's
+//! length is known and within its limit, the frame's inbound budget is taken
+//! (`budget.rs`) before its body is read, and the body must then arrive within
+//! its deadline (`budget::frame_body_deadline`: 2 s plus 1 s per MiB, at most 30 s).
 
 use hyphen_proto::v1::Envelope;
 use hyphen_proto::FrameError;
 use prost::Message as _;
 use tokio::io::AsyncRead;
 
+use crate::budget::{scaled, ConnBudget, FramePermit, Wait, INBOUND_STALL};
 use crate::transfer::{MAX_DEPTH, MAX_ENTRIES};
 
 /// Most entries in a `MembershipSync` or a `PairResult`: the most a membership
@@ -138,18 +144,77 @@ pub(crate) fn frame_within_caps(payload: &[u8]) -> bool {
     })
 }
 
+/// Why a budgeted frame read failed.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Frame(FrameError),
+    /// The connection's own budget stayed full for the stall time, or the body
+    /// did not arrive within its deadline: closed with `CLOSE_SLOW`.
+    Slow,
+}
+
+impl From<FrameError> for ReadError {
+    fn from(e: FrameError) -> Self {
+        ReadError::Frame(e)
+    }
+}
+
+impl From<prost::DecodeError> for ReadError {
+    fn from(e: prost::DecodeError) -> Self {
+        ReadError::Frame(e.into())
+    }
+}
+
 /// Reads one frame whose size limit is `limit(announced length)`, then pre-scans
 /// it ([`frame_within_caps`]) before decoding: `Ok(None)` for a frame refused by
-/// the pre-scan (the stream stays in step).
+/// the pre-scan (the stream stays in step). No inbound budget (pairing streams).
 pub(crate) async fn read_checked_frame<R: AsyncRead + Unpin>(
     r: &mut R,
     limit: impl FnOnce(usize) -> usize,
 ) -> Result<Option<Envelope>, FrameError> {
-    let payload = hyphen_proto::read_frame_payload_with(r, limit).await?;
+    match read_budgeted_frame(r, limit, None).await {
+        Ok(frame) => Ok(frame.map(|(env, _)| env)),
+        Err(ReadError::Frame(e)) => Err(e),
+        // Only a budget produces it; never a panic on the network path.
+        Err(ReadError::Slow) => Err(FrameError::Io(std::io::ErrorKind::TimedOut.into())),
+    }
+}
+
+/// [`read_checked_frame`] with an optional inbound budget.
+///
+/// With a `budget`, the frame's permit is taken once its length is known and within
+/// the limit, and its body must then arrive within its deadline (`frame_body_deadline`);
+/// otherwise (or when the own budget stays full for `INBOUND_STALL`) the read fails
+/// with [`ReadError::Slow`] and the permit is dropped. The permit of a decoded
+/// frame is returned with it; that of a refused frame is dropped at once.
+pub(crate) async fn read_budgeted_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+    limit: impl FnOnce(usize) -> usize,
+    budget: Option<&ConnBudget>,
+) -> Result<Option<(Envelope, Option<FramePermit>)>, ReadError> {
+    let len = hyphen_proto::read_frame_len(r).await?;
+    if len > limit(len).min(hyphen_proto::MAX_FRAME_LEN) {
+        return Err(FrameError::TooLarge(len).into());
+    }
+    let (payload, permit) = match budget {
+        None => (hyphen_proto::read_frame_body(r, len).await?, None),
+        Some(budget) => {
+            let permit = match budget.acquire(len, scaled(INBOUND_STALL)).await {
+                Wait::Granted(p) => p,
+                Wait::Stalled => return Err(ReadError::Slow),
+                Wait::TooLarge => return Err(FrameError::TooLarge(len).into()),
+            };
+            let body = hyphen_proto::read_frame_body(r, len);
+            match tokio::time::timeout(budget.body_deadline(len), body).await {
+                Ok(body) => (body?, Some(permit)),
+                Err(_) => return Err(ReadError::Slow),
+            }
+        }
+    };
     if !frame_within_caps(&payload) {
         return Ok(None);
     }
-    Ok(Some(Envelope::decode(payload.as_slice())?))
+    Ok(Some((Envelope::decode(payload.as_slice())?, permit)))
 }
 
 #[cfg(test)]
@@ -439,5 +504,33 @@ mod tests {
         let max = |_| hyphen_proto::MAX_FRAME_LEN;
         assert!(matches!(read_checked_frame(&mut b, max).await, Ok(None)));
         assert_eq!(read_checked_frame(&mut b, max).await.unwrap(), Some(small));
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_body_releases_its_permit_at_the_deadline() {
+        use crate::budget::InboundBudget;
+        let global = InboundBudget::new(1 << 20, 1 << 20);
+        let conn = global.conn(1024, 4);
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        // A prefix of 100 bytes, then only 10 of them.
+        tokio::io::AsyncWriteExt::write_all(&mut a, &100u32.to_be_bytes())
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut a, &[0; 10])
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let max = |_| hyphen_proto::MAX_FRAME_LEN;
+        assert!(matches!(
+            read_budgeted_frame(&mut b, max, Some(&conn)).await,
+            Err(ReadError::Slow)
+        ));
+        assert!(started.elapsed() >= conn.body_deadline(100));
+        // Its permit is back: the whole connection budget can be taken again.
+        assert!(matches!(
+            conn.acquire(1024, std::time::Duration::from_millis(100))
+                .await,
+            Wait::Granted(_)
+        ));
     }
 }
