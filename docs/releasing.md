@@ -370,6 +370,11 @@ Pop-Location
 
 ## 5. Managed machines (Intune / GPO)
 
+Hyphen reads two policy values, both under `Software\Policies\Hyphen` and
+deployed the same way: `DisableUpdates` and `DisableLargeFiles`.
+
+### Turning updates off (`DisableUpdates`)
+
 To forbid automatic updates (IT then deploys the new installers
 itself):
 
@@ -399,6 +404,46 @@ reg add HKLM\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f
   (Intune / GPO).**
 - To lift the policy:
   `reg delete HKLM\Software\Policies\Hyphen /v DisableUpdates /f`.
+
+### Turning large files off (`DisableLargeFiles`)
+
+Large files are copies whose total size is over a machine's size limit
+(at most 50 MiB). They are pasted in File Explorer as virtual files,
+with no size limit, up to 10,000 items (see "Large files" in the
+[README](../README.md#large-files)). To turn this off:
+
+```cmd
+reg add HKLM\Software\Policies\Hyphen /v DisableLargeFiles /t REG_DWORD /d 1 /f
+```
+
+- Deploy it like `DisableUpdates` above: through Intune or a script
+  under `HKLM`, or, for one user, the same value under `HKCU`,
+  **deployed by IT**.
+- Only the DWORD value `1` counts, in either hive; any other value or
+  another type is ignored. A `1` in one hive is enough, whatever the
+  other holds.
+- It is read **once, at start**, by the application and by the
+  `hyphen` tool: a change applies at the next start.
+- Effect: large files are off, whatever `config.toml` says. This
+  machine does not send a file copy that is over its size limit, and
+  refuses a received one (over its limit, or sent as large files), each
+  time with a notification. A received copy that is too large or has
+  too many items may therefore show a notification where 0.2.0 stayed
+  silent. Copies within the limit and large images are not affected. In
+  the settings, the **Large files: above this size, offer them for
+  pasting in File Explorer** box is unticked and greyed out, with **Set
+  by your organization's policy.** The user's own choice stays stored
+  and applies again once the policy is lifted.
+- **Mark-of-the-Web.** Without this policy, large files are only partly
+  marked as coming from the Internet: File Explorer marks the files at
+  the root of a paste, **never the files inside a pasted folder**, and
+  Hyphen cannot mark them. SmartScreen and Office Protected View do not
+  apply to unmarked files. Files received within the size limit all
+  carry the mark. Where every received file must be marked, deploy
+  `DisableLargeFiles`, or have users untick the box. What counts is the
+  setting of the **receiving** machine.
+- To lift the policy:
+  `reg delete HKLM\Software\Policies\Hyphen /v DisableLargeFiles /f`.
 
 ## 6. Verifying rejection (before the first real release)
 

@@ -117,7 +117,7 @@ The application follows the Windows display language: English or French, with En
 
 Each Windows user of a PC runs their own Hyphen, with their own data folder. Two users signed in at the same time cannot share a UDP port: the second Hyphen to start shows a message naming the port in use and the `config.toml` in which to choose another one.
 
-## 6. Updates and policy key
+## 6. Updates and policy keys
 
 The release version checks for updates 60 s after startup, then every 24 h. It downloads the installer, verifies its signature, then offers **Install update x.y.z** in the icon menu. Updates can be disabled:
 
@@ -125,6 +125,8 @@ The release version checks for updates 60 s after startup, then every 24 h. It d
 - by IT, with the value `DisableUpdates` = 1 (DWORD) under `HKLM\Software\Policies\Hyphen`. The same value under `HKCU\Software\Policies\Hyphen`, also deployed by IT (a standard account cannot write under `Policies`), has the same effect for a single user.
 
 The commands, the exact effect and how versions are released are described in [`releasing.md`](releasing.md) (steps 5 and 4), with one accepted risk: between the signature check and its start, the downloaded installer sits in your temporary folder, where a program already running under your account could replace it.
+
+A second policy value, `DisableLargeFiles` = 1 (DWORD), goes under the same key, in `HKLM` or `HKCU`. It turns large files off (§11): the **Large files: above this size, offer them for pasting in File Explorer** box is unticked and greyed out, with **Set by your organization's policy.** Only the DWORD value `1` counts. The application and the `hyphen` tool read it once, at start: a change applies at the next start. See [`releasing.md`](releasing.md), step 5.
 
 ## 7. Automatic startup
 
@@ -160,3 +162,16 @@ To erase everything:
 ## 10. Rich formats (HTML, RTF)
 
 Hyphen passes HTML and RTF on as they were copied: it does not filter their content. They can contain links to external images or pages (loaded by the application that pastes, which reveals your address to the site concerned) and, for RTF, objects or fields that some word processors interpret. A compromised machine of the group could take advantage of this. If you often paste into applications that interpret these formats, or if you trust one member of the group less, turn on **Text only** in the settings: only plain text is then sent and accepted.
+
+## 11. Large files and the Mark-of-the-Web
+
+Each machine has a size limit for copied files: **Maximum size of files pasted anywhere, and of large images (MiB, 1 to 50)**, 50 by default. A copy of files over the limit can still be pasted, in a File Explorer window or on the Desktop only; other applications have not been tested. Nothing is transferred until you paste, there is no size limit, and a copy holds at most 10,000 items. The **Large files: above this size, offer them for pasting in File Explorer** box, ticked by default, turns this on or off. The [README](../README.md#large-files) describes how these pastes behave.
+
+**Not every pasted file is marked as coming from the Internet.** Windows adds the Mark-of-the-Web to downloaded files, so that SmartScreen and Office Protected View can warn you before they are opened.
+
+- Files received **within** the size limit all carry the mark.
+- For a copy **over** the limit, File Explorer marks **only the files at the root of the paste**. Files **inside a pasted folder are never marked**, and Hyphen cannot mark them: it does not know where you paste. Windows then treats them like files created on this PC.
+
+Treat the files of a large pasted folder with the same care as a download. To check a file: `Get-Content -LiteralPath <file> -Stream Zone.Identifier` shows `ZoneId=3` if it is marked, and reports an error if it is not.
+
+**For IT.** Where every received file must carry the mark, turn large files off on the receiving machines with the `DisableLargeFiles` policy (§6). Users can also untick the box themselves.

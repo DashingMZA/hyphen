@@ -22,7 +22,7 @@ Recommended order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8.
 | 3. Development application | after every change to the interface | development PC |
 | 4. Installer | for every release | development PC, then each PC |
 | 5. Installed application, one PC | for every release | one PC |
-| 6. Two installed PCs (§10 matrix) | for every release | two PCs (three for 6.6) |
+| 6. Two installed PCs (§10 matrix) | for every release | two PCs (a third for some rows of 6.3, 6.4 and 6.6; a development PC for 6.6.1) |
 | 7. Before the first release | once, then whenever the key or the host changes | release PC |
 | 8. Before a deployment on managed workstations | once | with the IT department |
 | 9. Optional | whenever you like | PC with the nightly toolchain |
@@ -50,7 +50,7 @@ cargo test -p hyphen-core --test clipboard_windows -- --ignored --test-threads=1
 
 | # | Expected result | OK / note |
 |---|---|---|
-| 2.1 | All tests pass (`test result: ok`, `0 failed`). They cover text (plan 1), HTML, RTF, PNG and DIB (plan 2), CF_HDROP, delayed rendering of files and large images, render failure, clearing an unrendered offer, expiry that keeps an image (plan 3) | |
+| 2.1 | All tests pass (`test result: ok`, `0 failed`). They cover text (plan 1), HTML, RTF, PNG and DIB (plan 2), CF_HDROP, delayed rendering of files and large images, render failure, clearing an unrendered offer, expiry that keeps an image (plan 3), and virtual files through the real clipboard (large files) | |
 
 ## 3. Development application (development PC)
 
@@ -143,7 +143,7 @@ Run the whole table **four times** and tick the matching column:
 - **V− D**: Win+V disabled, deferred mode;
 - **V− I**: Win+V disabled, immediate mode.
 
-The mode is changed on **B**'s **Settings** page (**Pasting files**). It only affects files and images larger than 2 MiB: text, formatting and small images behave the same way in both modes. In every cell, in addition to the stated result: the received content does not appear in B's Win+V history, and received text disappears from B's clipboard 60 s after it was received (images and files stay).
+The mode is changed on **B**'s **Settings** page (**Pasting files**). It only affects images larger than 2 MiB and files up to the size limit: text, formatting and small images behave the same way in both modes, and so do files over the limit, which are always transferred on paste (6.6). The matrix uses copies within the limit. In every cell, in addition to the stated result: the received content does not appear in B's Win+V history, and received text disappears from B's clipboard 60 s after it was received (images and files stay).
 
 **As source (copy on A, paste on B in the given application)**
 
@@ -157,7 +157,7 @@ The mode is changed on **B**'s **Settings** page (**Pasting files**). It only af
 | Excel | a few cells | Excel | Cells and values | | | | |
 | Excel | a few cells | Notepad | Tab-separated values | | | | |
 | Outlook | formatted text from a message | Word | Formatting preserved | | | | |
-| Outlook | attachment copied from a message | File Explorer | Nothing is pasted and nothing crashes: Outlook copies an attachment as a virtual file, not supported in v1 (planned for v1.1) | | | | |
+| Outlook | attachment copied from a message | File Explorer | Nothing is pasted and nothing crashes: Outlook copies an attachment as a virtual file, and Hyphen does not read virtual files from other applications | | | | |
 | Teams | text from a message | Notepad, then Word | Text (with its formatting in Word) | | | | |
 | Teams | image from a conversation (right-click > Copy image) | Paint | Image pasted | | | | |
 | Chrome | text from a page with links | Word | Text with links and formatting | | | | |
@@ -194,7 +194,7 @@ The mode is changed on **B**'s **Settings** page (**Pasting files**). It only af
 
 ### 6.2 Delayed rendering and files (plan 3)
 
-Run each row in deferred mode **and** in immediate mode, unless stated otherwise, with Win+V enabled then disabled.
+Run each row in deferred mode **and** in immediate mode, unless stated otherwise, with Win+V enabled then disabled. Unless a row says otherwise, both PCs have the default size limit (50 MiB), and the copied files are within it (a "50 MiB" file is at most 52,428,800 bytes). Copies over the limit are in 6.6.
 
 | # | Test | Expected result | OK / note |
 |---|---|---|---|
@@ -203,7 +203,7 @@ Run each row in deferred mode **and** in immediate mode, unless stated otherwise
 | 6.2.3 | Copy a file on A; then copy something else on A (or shut A down); paste on B | Toast "Cannot paste: …" on B within 10 s | |
 | 6.2.4 | Copy a 50 MiB file on A, paste it on B over a wired connection, then over Wi-Fi | File pasted; write down both paste times | |
 | 6.2.5 | Same 50 MiB transfer, compared with the `quic-echo` throughput (1.2) between the same PCs | Throughput at least 80% of that of `quic-echo` | |
-| 6.2.6 | Copy more than 50 MiB, or more than 10,000 items, on A | Copy refused with a toast on A; nothing reaches B | |
+| 6.2.6 | On A, copy more than 10,000 items. Then untick **Large files: above this size, offer them for pasting in File Explorer** on A, save, and copy more than 50 MiB. Tick the box again afterwards | Each copy is refused with the toast "Files not shared: more than 10,000 items, or over the maximum size while large files are off." on A; nothing reaches B | |
 | 6.2.7 | Copy a folder containing a symbolic link or a junction on A | Copy refused with a toast; nothing reaches B | |
 | 6.2.8 | **OneDrive**: copy on A a OneDrive file present on disk ("Always keep on this device"), then an "online-only" file (cloud icon) | The first one pastes on B. The second one is refused with a toast on A, **without being downloaded** (its icon stays a cloud) | |
 | 6.2.8a | **Redirected and cloud folders**: copy on A a whole OneDrive folder kept on the device ("Always keep on this device"); then a file from a redirected Desktop (folder redirection, or a Desktop reached through a junction) | Both paste on B, complete | |
@@ -216,7 +216,7 @@ Run each row in deferred mode **and** in immediate mode, unless stated otherwise
 | 6.2.15 | **160-unit path**: on an account with a long name (profile `C:\Users\<name of 20 characters or more>`), copy on A a folder whose longest relative path is 160 characters; paste it on B into a folder that is itself deep | Folder pasted in full from `recus` (no missing file, no path-too-long error) | |
 | 6.2.16 | A source file modified or deleted on A between the copy and the paste | The paste fails with a toast, with no partial file | |
 | 6.2.17 | Unresponsive network share: on A, copy files from a network share (or mapped drive) and paste them on B. Then make the share stop answering (unplug its server, or block it in its firewall), copy from it five times on A, then copy text on A | The first paste succeeds. With the share silent: after about 2 s the toast "Copy not shared yet: a disk or network share is not responding. …" on A, and the text still reaches B at once | |
-| 6.2.18 | **Pause during a paste**, deferred mode: copy a 500 MiB file on A, paste it on B; during the transfer, **Pause** on A (then repeat with the pause on B); then **Resume** | The transfer stops at once (the network activity of A drops), the paste fails with a toast on B, nothing partial is left; after resuming, the file is no longer offered on B (copy it again on A) and new copies arrive normally | |
+| 6.2.18 | **Pause during a paste**, deferred mode: copy a 50 MiB file on A, paste it on B over a link slow enough to act during the transfer (Wi-Fi) but fast enough to finish within 10 s; during the transfer, **Pause** on A (then repeat with the pause on B); then **Resume**. (For a large copy, see 6.6.14) | The transfer stops at once (the network activity of A drops), the paste fails with a toast on B, nothing partial is left; after resuming, the file is no longer offered on B (copy it again on A) and new copies arrive normally | |
 
 ### 6.3 Text, images, group (plans 1 and 2)
 
@@ -244,7 +244,7 @@ Run each row in deferred mode **and** in immediate mode, unless stated otherwise
 | 6.4.4 | **Connected machines** submenu | Each member is listed as "name — connected" or "name — not connected", up to date when B connects or disconnects | |
 | 6.4.5 | Second launch | Refused with the message "Hyphen is already running for your Windows account…" | |
 | 6.4.6 | Change the port on B's **Settings** page, save | The application restarts by itself; the machines reconnect | |
-| 6.4.7 | §6.7 notifications: paste failed (6.2.3); content too large (6.2.6); new machine in the group (C joins); machine revoked (revoke C from A, **Machines** page) | A toast each time, on the machine or machines concerned: "Cannot paste: …", "Files not shared: …", "C joined the group." (on every machine), "C was revoked from the group." | |
+| 6.4.7 | §6.7 notifications: paste failed (6.2.3); files not shared (6.2.6); new machine in the group (C joins); machine revoked (revoke C from A, **Machines** page) | A toast each time, on the machine or machines concerned: "Cannot paste: …", "Files not shared: …", "C joined the group." (on every machine), "C was revoked from the group." | |
 | 6.4.8 | Option **Notify me when content is received from another machine** ticked on B; copy on A | Toast "Content received from A." on B; option unticked: no toast | |
 | 6.4.9 | **Text only** ticked on B; copy on A formatted text, an image, a file | B receives plain text only; copying an image or a file on B shows "Content not shared: text-only mode is on." | |
 | 6.4.10 | B's **Machines** page: disable sharing with A; copy on A, then on B | Nothing goes between A and B in either direction; re-enabling it restores sharing | |
@@ -255,7 +255,7 @@ Run each row in deferred mode **and** in immediate mode, unless stated otherwise
 | 6.4.11e | B in a group, window open: `attrib +r %LOCALAPPDATA%\HyphenData\group.pb`, then toggle **Require direct pairing** and save; browse the pages; then `attrib -r` on the same file and touch nothing | The banner "Hyphen cannot save the state of the group on this disk…" shows above every page, also on a window closed and reopened; within about 15 s of `attrib -r` it disappears by itself, with the window left open, also if the window was minimised meanwhile (restore it) | |
 | 6.4.11f | Quit Hyphen on B, cut the last byte off `group.pb` (keep a copy), start Hyphen, open the window; then pair B again from A | A notification "The group file of this machine is damaged…" appears **once** at that start (also with `hyphen-app.exe --demarrage`, where no window opens), and the same banner shows on every page until B has joined, then disappears. (A saturated group, more than 16 machines, a flood of waiting changes and a direct pairing option that cannot be turned on need a hostile, simultaneous or very large setup: automated tests only) | |
 | 6.4.11g | As 6.4.11b (a change waits on B): on B's **Settings** page, untick **Require direct pairing**, save, and cancel the question; then save again and accept | A confirmation *Turn off "Require direct pairing"? All pending changes will apply here immediately, removals included.*; after cancelling, the option is ticked again and nothing changed (the change still waits); after accepting, the waiting change applies on B. With no waiting change, unticking it asks nothing | |
-| 6.4.12 | **Settings** page: maximum file size lowered to 1 MiB on B; copy a 5 MiB file on A | B refuses: "Received content refused: the maximum size you set is exceeded." | |
+| 6.4.12 | **Settings** page: **Maximum size of files pasted anywhere, and of large images** lowered to 1 MiB on B (A keeps 50); with B's large files box ticked, copy a 5 MiB file on A and paste it on B in File Explorer. Then untick **Large files: above this size, offer them for pasting in File Explorer** on B, save, and copy the file again on A. Restore B's settings | With the box ticked: no toast at copy time; the file pastes in File Explorer, complete. With the box unticked: B refuses with "Received content refused: over the maximum size you set, or sent as large files while large files are off here.", and its clipboard keeps its previous content | |
 | 6.4.13 | Pairing: on A **Add a machine…**, then **Show a code** (opening the page alone shows no code and creates no group: on a machine with no group, **Machines** offers no **Leave the group**, before and after opening it); on B **Join a group…**, A in the list of detected machines, then (after **Leave the group** on B) the same thing by entering A's IP address | A appears in B's list; both pairings succeed; "B joined the group." on A; an expired code (after 2 min) is refused | |
 | 6.4.14 | **New identity** on B (**Machines** page) while A is connected, confirm | The confirmation box reads "Create a new identity? Hyphen will first retire the old identity of this machine with 1 connected machine(s) of the group: …"; the button greys out while it runs (a few seconds at most); then *Old identity retired (confirmed by "A"). New identity created: Hyphen is restarting.*; a revoked toast for B on A; the application restarts by itself, outside any group (**Join a group** window); A no longer lists B; a new pairing works again. The old `identity.*.corrupt-…` files and one `group.pb.retired-…` remain in `%LOCALAPPDATA%\HyphenData` | |
 | 6.4.14b | As 6.4.14 with A shut down (B alone online), then **Cancel** once and **OK** the second time | The confirmation reads *No other machine of the group is connected: the old identity cannot be retired now and the other machines will keep accepting it. Afterwards, remove "B" from another machine (Machines page, "Revoke"). …*; **Cancel** changes nothing (B still in its group); **OK** answers at once, and a message box *New identity created, but the retirement of the old one was not confirmed: check from another machine of the group that "B" is no longer listed, otherwise remove it. Hyphen is restarting.* stays until closed; Hyphen restarts only then. Start A: B's old entry is still listed on A until revoked there | |
@@ -271,6 +271,85 @@ Run each row in deferred mode **and** in immediate mode, unless stated otherwise
 |---|---|---|---|
 | 6.5.1 | Go through [`deskflow.md`](deskflow.md) on two PCs: Deskflow installed from an official source (check the `winget` identifier and the publisher before recommending it), server and clients, TLS enabled, Deskflow's clipboard sharing disabled | Keyboard and mouse move from one PC to the other; the clipboard goes through Hyphen only (a copy arrives only once); the three-item list on the **About** page matches the guide | |
 | 6.5.2 | The Deskflow reminder: see 5.9 | See 5.9 | |
+
+### 6.6 Large files
+
+A **large copy** is a copy of files whose total size is over the size limit (**Maximum size of files pasted anywhere, and of large images**, 50 MiB by default). It is pasted in File Explorer as virtual files. CI uses neither the real Windows clipboard nor File Explorer: the checks below are the only ones that do.
+
+Unless a row says otherwise, A and B have the default limit, **Large files: above this size, offer them for pasting in File Explorer** is ticked on both, and B is in deferred mode. Paste into a File Explorer window. To see that a file is being read, watch the network activity in Task Manager, or run `hyphen --verbose` instead of the application on B: it logs `large file offer placed as virtual files` at reception and `virtual file stream started` for each file read.
+
+Test data on A: a 5 GB file of random bytes (a file of zeros would not show missing data), and a folder holding several files of a few hundred MB each, subfolders, an empty folder, an empty file and names with accents.
+
+```powershell
+New-Item -ItemType Directory -Force C:\temp | Out-Null
+$r = [Random]::new(); $b = [byte[]]::new(1MB)
+$f = [IO.File]::Create('C:\temp\big.bin')
+1..5120 | ForEach-Object { $r.NextBytes($b); $f.Write($b, 0, $b.Length) }
+$f.Close()
+```
+
+To compare a file, run `Get-FileHash <file>` on both PCs. To compare a folder, run this on both PCs and compare the two outputs:
+
+```powershell
+function Get-TreeHashes($root) {
+  $base = (Resolve-Path -LiteralPath $root).Path
+  Get-ChildItem -LiteralPath $base -Recurse -Force | Sort-Object FullName | ForEach-Object {
+    $rel = $_.FullName.Substring($base.Length)
+    if ($_.PSIsContainer) { "$rel\" } else { "$rel $((Get-FileHash -LiteralPath $_.FullName).Hash)" }
+  }
+}
+```
+
+**Real clipboard and non-regression.** The clipboard thread now initializes OLE: text, images and files within the limit must behave as before.
+
+| # | Test | Expected result | OK / note |
+|---|---|---|---|
+| 6.6.1 | **Real Windows clipboard** (development PC; overwrites its clipboard). CI never runs these tests (`#[ignore]`): `cargo test -p hyphen-core --test clipboard_windows -- --ignored --test-threads=1` | All pass, `0 failed`, among them: text (`local_copy_produces_a_snapshot`, `remote_write_is_tagged_and_excluded_from_history`), images (`local_html_rtf_and_png_are_read`, `local_dib_is_read_when_there_is_no_png`, `deferred_image_renders_png_and_dibv5`), delayed file paste (`deferred_files_render_on_first_read_only`, `clear_unrendered_and_closing_never_render`), text expiry (`expire_text_if_origin_respects_newer_content`, `expire_text_if_any_origin_clears_only_tagged_content`, `expiry_keeps_received_image`, `expiry_keeps_a_delayed_image_unrendered`, `expiry_keeps_a_rendered_image`) and virtual files (`virtual_offer_serves_descriptor_and_contents`, `virtual_offer_never_offers_hdrop`, `clear_unrendered_empties_a_virtual_offer`, `a_later_write_replaces_the_virtual_offer`, `virtual_files_with_content_are_refused_without_touching_the_clipboard`) | |
+| 6.6.2 | **Non-regression**, installed application, copies within the limit: the 6.1 matrix, then 6.2.1, 6.2.2, 6.2.12 and 6.3.1 to 6.3.3. Also copy on A an image over the size limit (lower the limit on A if needed) | Same results as before large files. The image over the limit is refused: "Image not shared: too large." | |
+
+**Pasting in File Explorer.**
+
+| # | Test | Expected result | OK / note |
+|---|---|---|---|
+| 6.6.3 | **No transfer without a paste**: copy the 5 GB file on A. On B, open Win+V, right-click in a folder and on the Desktop without pasting, then wait 60 s (also with Ditto or another clipboard manager, if installed) | No notification on A or B at copy time. Nothing is read (no `virtual file stream started`, no network traffic). The copy is not in the Win+V history | |
+| 6.6.4 | Paste the 5 GB file into a folder on B, then onto B's Desktop | Each time, File Explorer shows its older "Copying" window, with progress, and stays usable. Hashes match. The data crosses the network once per paste. Nothing is added to `%LOCALAPPDATA%\HyphenData\recus\`. The modification date is the time the copy was received | |
+| 6.6.5 | Copy the folder on A; paste it on B into a folder window, then onto the Desktop | The whole tree is recreated, the empty folder and the empty file included; both `Get-TreeHashes` outputs are identical | |
+| 6.6.6 | Two successive pastes of one copy into two different folders, the second after the first has ended; then two pastes running at the same time | All complete and identical | |
+| 6.6.7 | Paste into a folder that already holds a file of the same name: choose to replace it; paste again and choose to skip it | File Explorer's own dialog appears. Replace gives the complete new file; Skip keeps the old one. No Hyphen notification | |
+| 6.6.8 | **Cancel** halfway through the paste, then paste again | The partial file is removed; A's disk and network activity stop at once; no Hyphen notification on B. The second paste completes | |
+| 6.6.9 | **Source stopped** during the paste: quit Hyphen on A. Then, in another run, disconnect A from the network | File Explorer reports an error and removes the partial file. Toast on B: "Cannot paste: the source machine is no longer available or has copied something else." (after a network cut, within about 30 s, possibly "Cannot paste: the transfer timed out.") | |
+| 6.6.10 | Copy a large file on A, modify it, then paste on B | The paste fails, "Cannot paste: the files changed on the source machine."; no partial file is left | |
+| 6.6.11 | **File modified during the transfer**: while B pastes the 5 GB file, on A run `Add-Content -LiteralPath C:\temp\big.bin -Value x`. Then paste the folder and modify a file that is being sent | The paste fails no later than the end of that file, which is not left on B: "Cannot paste: the source machine is no longer available or has copied something else." In the folder, files already completed may remain | |
+
+**Copies and stops during a paste.** Use a folder large enough for the paste to last more than a minute. Make a fresh copy before each run.
+
+| # | Test | Expected result | OK / note |
+|---|---|---|---|
+| 6.6.12 | **Protected paste** (three PCs): copy the folder on A and paste it on B. While it runs, copy a text on A, then one on B, then one on C, a few seconds apart | **The paste completes**, and both `Get-TreeHashes` outputs are identical. The three texts are shared as usual | |
+| 6.6.13 | **Protection is for the pasting PC only, and ends** (three PCs): copy the folder on A and paste it on B. While it runs, copy on A something Hyphen does not share (a password from KeePass, or text from a program listed in **Excluded applications**), so that B and C keep the large copy on their clipboards. Then paste on C. After B's paste has ended, wait more than 30 s and paste again on B into another folder | C's paste fails, "Cannot paste: the source machine is no longer available or has copied something else."; B's first paste completes. B's second paste fails with the same toast, and leaves no partial file | |
+| 6.6.14 | **Pause** during a large paste: **Pause** on A; in another run, **Pause** on B. Each time, **Resume**, paste again, then copy again on A and paste | Each time the transfer stops at once, File Explorer removes the partial file, and B shows "Cannot paste: …". After resuming, the old copy cannot be pasted (after the pause on B, it is no longer on B's clipboard); the new copy pastes | |
+| 6.6.15 | **Other stops**, one run each, first on A then on B: switch off sharing with the other PC (**Machines** page); untick the large files box and save; tick **Text only** and save. Then, in a group of three, revoke B from C while B pastes from A. Restore the settings after each run | Each time the paste stops, with no partial file left, and B shows "Cannot paste: …". After large files or **Text only** is changed back, the old copy cannot be pasted; a new copy can | |
+| 6.6.16 | **Quit on B**: quit Hyphen on B during a large paste. Start it again, copy again on A, paste it completely on B, then quit Hyphen on B again | First: the paste fails and the partial file is removed. Both times, the large copy is no longer on B's clipboard after quitting, even after a complete paste | |
+
+**Marking, limits and settings.**
+
+| # | Test | Expected result | OK / note |
+|---|---|---|---|
+| 6.6.17 | **Mark-of-the-Web**: with one large copy of a file at the root and a folder holding files (select both on A), paste on B onto an NTFS drive. Check with `Get-Content -LiteralPath <file> -Stream Zone.Identifier`, and Properties > "Unblock". Then paste a copy within the limit made of the same kinds of items | Large copy: the file at the root is marked (`ZoneId=3`); **files inside the folder are not marked** (accepted limit). Copy within the limit: every file is marked | |
+| 6.6.18 | **Different limits**: (a) limit 1 MiB on B and 50 on A, copy on A a 5 MiB file and a folder of 5 MiB; (b) limit 1 MiB on A and 50 on B, same copies. Restore the limits | In both cases, no toast at copy time and both paste in File Explorer on B, complete | |
+| 6.6.19 | **Immediate mode** on B: copy the 5 GB file on A; wait; then paste on B | Nothing is transferred until the paste; the paste completes | |
+| 6.6.20 | **Box unticked**: (a) untick the large files box on A and copy more than 50 MiB; (b) tick it on A, untick it on B, copy again. In both states, also copy and paste a file within the limit. Tick the box again | (a) Toast on A "Files not shared: more than 10,000 items, or over the maximum size while large files are off."; nothing reaches B. (b) Toast on B "Received content refused: over the maximum size you set, or sent as large files while large files are off here."; B's clipboard is unchanged. Files within the limit work as usual | |
+| 6.6.21 | **Policy, HKLM**: with the box ticked, as administrator on B: `reg add HKLM\Software\Policies\Hyphen /v DisableLargeFiles /t REG_DWORD /d 1 /f`; restart Hyphen; open **Settings**; copy a large file on A, then one on B; change another setting and save. Then `reg delete HKLM\Software\Policies\Hyphen /v DisableLargeFiles /f` and restart | With the policy: the box is unticked and greyed out, with "Set by your organization's policy."; B refuses A's copy and does not share its own, with the toasts of 6.6.20. After deletion and restart: the box is available and ticked again (the save did not change the stored choice), and large copies work | |
+| 6.6.22 | **Policy, HKCU, and values not honoured** (console as in 5.7): add `DisableLargeFiles` as DWORD 1 under `HKCU\Software\Policies\Hyphen` while Hyphen runs; check, restart, check; delete it. Then add it as `REG_SZ` `1`, restart, delete it | While Hyphen runs: no change. After the restart: same effect as 6.6.21. `REG_SZ`: no effect | |
+| 6.6.23 | **Policy and `hyphen`**: with the HKLM value of 6.6.21, run `hyphen` (own `--data-dir` and `--port`) in a group, then copy more than 50 MiB. Delete the value afterwards | "Files not shared: more than 10,000 items, or over the configured size limit while large files are off." | |
+
+**Other peers and applications.**
+
+| # | Test | Expected result | OK / note |
+|---|---|---|---|
+| 6.6.24 | **A machine still on 0.2.0**: in the same group, C runs the released 0.2.0, without large files (check the build, not only the version number); A runs the new version. Copy a text on C, then a large file on A; later, a file within the limit on A | Large copy: C receives nothing, its clipboard is unchanged, and neither A's nor C's application shows a notification. B pastes it. The copy within the limit reaches C | |
+| 6.6.25 | **Other applications** (information only, not a pass criterion): with a large copy on B's clipboard, try to paste into Outlook, Teams, a browser's file upload field, VS Code and Word | Write down for each one what happens, and whether anything is read before you paste. A read without any paste is a defect | |
+| 6.6.26 | **Logs**: after these checks, search the logs of A and B for the names of the test files and folders | No file name and no path of a copied or pasted file | |
 
 ## 7. Before the first release (release PC)
 
@@ -293,7 +372,7 @@ Steps 0 (GitHub settings and workflow) to 6 of [`releasing.md`](releasing.md), i
 
 | # | Test | Expected result | OK / note |
 |---|---|---|---|
-| 8.1 | Present Hyphen to the IT and security department: copying data between machines can bypass a DLP or classification policy. Review together the **Text only** mode, the `DisableUpdates` policy, the firewall rule (Private and Domain, local subnet) and the data location | Written approval from IT, with the enforced settings (for example **Text only**); without approval, no deployment | |
+| 8.1 | Present Hyphen to the IT and security department: copying data between machines can bypass a DLP or classification policy. Review together the **Text only** mode, large files (copies of any size, pasted in File Explorer) and their **partial Mark-of-the-Web** (files inside a pasted folder are not marked; [`installation.md`](installation.md) §11), the `DisableUpdates` and `DisableLargeFiles` policies, the firewall rule (Private and Domain, local subnet) and the data location | Written approval from IT, with the enforced settings (for example **Text only** or `DisableLargeFiles`); without approval, no deployment | |
 
 ## 9. Optional: fuzzing (nightly)
 
