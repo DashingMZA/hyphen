@@ -56,7 +56,9 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   transfers already running, in both directions, and drops copies waiting to be sent.
 - Each reception gets a folder of its own. A machine that reuses the identifier of another
   machine's copy can no longer reach, publish or remove that copy's received files, and a late
-  download result can no longer be used for that other copy.
+  download result can no longer be used for that other copy. Sending copy after copy under one
+  identifier no longer keeps every earlier reception on disk: replaced folders are removed as
+  usual.
 - Group changes are saved to disk before they take effect. If an approval, a pairing or a new
   group cannot be saved, it is not made and sharing goes on. If a change that must not be lost
   cannot be saved (one received from another machine, a removal, turning the direct pairing option
