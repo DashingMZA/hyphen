@@ -47,7 +47,7 @@
 //! (bytes and a frame of its connection's budget; frames over 64 KiB also bytes of
 //! a node pool: the reserve pool up to 1 MiB, every log and presentation included,
 //! the large-frame pool beyond, at most one large frame per peer identity) once its
-//! length is known, and its body must then arrive within its deadline (2 s plus
+//! length is known, and its body must then arrive within its deadline (5 s plus
 //! 1 s per MiB, at most 30 s), else the connection is closed with `CLOSE_SLOW`
 //! and the permit dropped. The permit travels with the frame and is released once
 //! the frame is handled (frames parked while a presentation is verified keep it).
@@ -298,6 +298,8 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// Bound on writing one ordinary frame (an offer is up to 2 MiB, hence longer
 /// than `FLUSH_TIMEOUT`); a stalled write closes the connection with `CLOSE_SLOW`.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// A receiver never gives up on a frame body before its sender's write does.
+const _: () = assert!(WRITE_TIMEOUT.as_nanos() <= crate::budget::FRAME_BODY_BASE.as_nanos());
 /// Frames queued per connection; a peer whose queue fills is closed with `CLOSE_SLOW`.
 const OUT_CAPACITY: usize = 64;
 /// Lower bound of the overall host-side pairing deadline.
@@ -1325,7 +1327,7 @@ impl NodeHandle {
     }
 
     /// Test helper: every frame body deadline becomes `deadline` (scaled; `None`:
-    /// 2 s plus 1 s per MiB, at most 30 s).
+    /// 5 s plus 1 s per MiB, at most 30 s).
     #[cfg(feature = "test-util")]
     pub async fn set_frame_body_deadline(&self, deadline: Option<Duration>) {
         self.request(|reply| Cmd::SetBodyDeadline(deadline, reply))

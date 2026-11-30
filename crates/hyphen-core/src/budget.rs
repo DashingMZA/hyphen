@@ -21,7 +21,7 @@
 //!
 //! Waiting on the node's pools or on a slot is backpressure (no close), bounded in
 //! practice because every holder reads its body under its deadline
-//! ([`frame_body_deadline`]: 2 s plus 1 s per MiB, at most 30 s) and the central
+//! ([`frame_body_deadline`]: 5 s plus 1 s per MiB, at most 30 s) and the central
 //! task never blocks. The permit travels with the frame to the central task and is
 //! released (dropped) once the frame was handled (or parked frames dropped).
 //!
@@ -29,9 +29,12 @@
 //! connection it has (in use, standby, two awaiting `Hello`), so at most one large
 //! frame (16 MiB of the 32 MiB large pool) and four reserved ones (4 MiB of the
 //! 16 MiB reserve): an honest large offer still finds room. Two colluding members
-//! can fill the large pool for up to 18 s (two 16 MiB frames): an honest offer over
+//! can fill the large pool for up to 21 s (two 16 MiB frames): an honest offer over
 //! 1 MiB then waits, and its sender, whose write times out after 5 s once the QUIC
-//! stream window (about 1.25 MB) is full, gives up and reconnects (accepted).
+//! stream window (about 1.25 MB) is full, closes the connection (`CLOSE_SLOW`) and
+//! reconnects. That offer is lost: a reconnection sends the log and `Hello`, never
+//! an earlier offer, so the copy reaches this machine only if it is copied again
+//! (accepted).
 //!
 //! Every permit, slot and queued byte is held by a guard released on drop, so it
 //! is released on every path: handled, refused, timed out, cancelled, connection
@@ -81,15 +84,19 @@ const _: () = assert!(crate::membership::MAX_LOG_BYTES <= RESERVED_FRAME_BYTES);
 pub(crate) const INBOUND_STALL: Duration = Duration::from_secs(10);
 #[cfg(feature = "test-util")]
 pub(crate) const INBOUND_STALL: Duration = Duration::from_secs(2);
-/// Body deadline of a frame: this, plus 1 s per `FRAME_BODY_RATE` bytes...
-pub(crate) const FRAME_BODY_BASE: Duration = Duration::from_secs(2);
+/// Body deadline of a frame: this, plus 1 s per `FRAME_BODY_RATE` bytes... Equal
+/// to the sender's write timeout (`node::WRITE_TIMEOUT`, asserted there), so the
+/// receiver never gives up on a frame before its sender would. A member whose first
+/// frame is a log near 1 MiB connects on links down to about 1.4 Mbit/s (6 s; with
+/// 2 s, about 3 Mbit/s was needed).
+pub(crate) const FRAME_BODY_BASE: Duration = Duration::from_secs(5);
 /// ...(1 MiB/s, a slow LAN link)...
 pub(crate) const FRAME_BODY_RATE: usize = 1024 * 1024;
 /// ...and never more than this.
 pub(crate) const FRAME_BODY_MAX: Duration = Duration::from_secs(30);
 
 /// Longest time from the length prefix to the last body byte of one frame of `len`
-/// bytes once its permits are granted: `min(30 s, 2 s + len / (1 MiB/s))`. Past it
+/// bytes once its permits are granted: `min(30 s, 5 s + len / (1 MiB/s))`. Past it
 /// the connection is closed with `CLOSE_SLOW` and the permits are released. Also
 /// the bound on sending a saturated log of `len` bytes.
 pub(crate) fn frame_body_deadline(len: usize) -> Duration {
@@ -939,14 +946,15 @@ mod tests {
         assert_eq!(global.slot_entries(), 0);
     }
 
-    /// Review I1 (c).
+    /// Review I1 (c). The base is the sender's write timeout (`WRITE_TIMEOUT`,
+    /// 5 s): a frame its sender still writes is never cut short here.
     #[test]
     fn body_deadline_grows_with_length_up_to_30_s() {
-        assert_eq!(frame_body_deadline(0), Duration::from_secs(2));
-        assert_eq!(frame_body_deadline(1024 * 1024), Duration::from_secs(3));
+        assert_eq!(frame_body_deadline(0), Duration::from_secs(5));
+        assert_eq!(frame_body_deadline(1024 * 1024), Duration::from_secs(6));
         assert_eq!(
             frame_body_deadline(16 * 1024 * 1024),
-            Duration::from_secs(18)
+            Duration::from_secs(21)
         );
         assert_eq!(frame_body_deadline(usize::MAX / 2), Duration::from_secs(30));
     }

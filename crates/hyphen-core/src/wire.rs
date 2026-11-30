@@ -5,7 +5,7 @@
 //! The node's connections read through [`read_budgeted_frame`]: once a frame's
 //! length is known and within its limit, the frame's inbound budget is taken
 //! (`budget.rs`) before its body is read, and the body must then arrive within
-//! its deadline (`budget::frame_body_deadline`: 2 s plus 1 s per MiB, at most 30 s).
+//! its deadline (`budget::frame_body_deadline`: 5 s plus 1 s per MiB, at most 30 s).
 
 use hyphen_proto::v1::Envelope;
 use hyphen_proto::FrameError;

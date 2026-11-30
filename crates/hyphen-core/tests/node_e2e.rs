@@ -6059,7 +6059,7 @@ async fn unfinished_frame_bodies_release_the_budget() {
     pair(&a, &b).await;
     eventually(secs(3), || connected_to(&a, b.device_id())).await;
     let members = offline_members(&a, 2).await;
-    // Body deadlines of 2 s × scale (16 MiB would get 18 s): this test is about
+    // Body deadlines of 2 s × scale (16 MiB would get 21 s): this test is about
     // their release, not their length (see the production-ratio test below).
     a.set_frame_body_deadline(Some(Duration::from_secs(2)))
         .await;
@@ -6498,8 +6498,8 @@ async fn saturated_log_senders_are_bounded() {
             (close_code(err), connected.elapsed(), stream.await.unwrap())
         }));
     }
-    // The log's body deadline: 2 s plus its size at 1 MiB/s (under 1 MiB).
-    let bound = secs(3) + Duration::from_secs(5);
+    // The log's body deadline: 5 s plus its size at 1 MiB/s (under 1 MiB).
+    let bound = secs(6) + Duration::from_secs(5);
     let mut sent = 0;
     let mut at_once = 0;
     for w in watchers {
@@ -6869,7 +6869,7 @@ async fn cancelled_offers_and_downloads_release_the_inbound_budget() {
     .await;
     // A switches B off: the write is cut off and the connection closed; B's
     // permit goes with its reader, at once (well before its body deadline,
-    // 2 s × scale, which would release it too).
+    // about 6.4 s × scale, which would release it too).
     a.set_peer_sharing(b_id, false).await.unwrap();
     eventually(secs(1), || async {
         b.inbound_budget_free().await == GLOBAL_INBOUND
