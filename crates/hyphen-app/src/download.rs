@@ -40,9 +40,10 @@ pub struct Timeouts {
 }
 
 impl Timeouts {
-    /// The manifest, a small document. No partial limit is looser than the whole.
+    /// The manifest, a small document. Each partial limit is shorter than the
+    /// whole, so that it can act first.
     pub const MANIFEST: Self = Self {
-        connect: Duration::from_secs(30),
+        connect: Duration::from_secs(15),
         idle: Duration::from_secs(20),
         total: Duration::from_secs(30),
     };
