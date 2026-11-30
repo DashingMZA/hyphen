@@ -171,16 +171,18 @@
 //! partial frame ends the stream), received offers and clocks (while the user's
 //! pause alone stops sharing, a member's offers are dropped but their clock still
 //! orders our next copy: `observes_clock_of`), fetch requests (`Gone`), downloads
-//! (`start_download`), and the late results: `on_download_done`,
-//! `finish_immediate`, the deferred render (`on_render`) and `place_on_demand`.
+//! (`start_download`), opens of virtual files (`open_virtual`), and the late
+//! results: `on_download_done`, `finish_immediate`, the deferred render
+//! (`on_render`) and `place_on_demand`.
 //! The user's pause stops sharing only: logs, group changes and pairing go on.
 //! After every change of membership, trust, settings, pause or storage state
 //! (`refresh_blocked`), `cut_off_unshareable` applies it
 //! to what is running, whatever the reason a peer stopped being shareable: the
 //! engine is reconfigured (its `WithdrawRemote` aborts the live download of that
 //! peer's offer), every serve to it is aborted, its offer on the clipboard and the
-//! drained ones are dropped (downloads aborted, pastes answered `SourceGone`), its
-//! connections cut off offers. Fire-and-forget: nothing waits for those tasks on
+//! drained ones are dropped (downloads aborted, pastes answered `SourceGone`), the
+//! virtual files read from it are cut (`SourceGone`), its connections cut off
+//! offers. Fire-and-forget: nothing waits for those tasks on
 //! this task. Turning strict mode off keeps the members it kept off switched off
 //! (written to `disabled_peers`).
 //!
@@ -270,8 +272,31 @@
 //! policy (`NodeOptions::large_files_blocked`, fixed for the run) switches them
 //! off: `State::large_files`, which the scan limits and the engine's settings
 //! follow. What is then a large offer, on each side, is the engine's rule
-//! (`sync.rs`). A received large offer is not placed yet: it is reported not
-//! written, and nothing of it is fetched.
+//! (`sync.rs`).
+//!
+//! A received large offer is placed as virtual files (`place_virtual`), in both
+//! transfer modes: only its manifest goes to the clipboard, nothing is
+//! downloaded, and `virtual_placed` remembers it (its author counts among the
+//! offer sources, so that it is withdrawn like any offer of an author that stops
+//! being a member, connected or not). An application reads each file through
+//! [`NodeOpenFile`], which may outlive the clipboard content: Explorer can hold
+//! a replaced object and go on opening its files (design §5.3), so an open never
+//! depends on the offer now placed. It runs on the application's thread, never
+//! touches the runtime or a connection, and waits at most `REQUEST_TIMEOUT`
+//! (`SourceGone` at once while the node stops). The central task decides each
+//! open (`open_virtual`): only in the group it was placed in, while it
+//! `shares_with` the author, large files are on and text-only mode off, and a
+//! connection of the author is in use (else `SourceGone`); at most
+//! `MAX_LARGE_SERVES_PER_PEER` unfinished streams per source (else `Busy`, rather
+//! than a reset by the source). The stream (`transfer::stream`) runs among the
+//! node's tasks and is kept in `virtual_streams`; it is cut with `SourceGone` by
+//! `cut_off_unshareable` when its source stops being shareable (any reason
+//! above, the user's pause included), by `use_config` when large files go off or
+//! text-only mode on, and at shutdown. The first failed read of a stream raises
+//! `TransferFailed` (`ReportingStream`); dropping one is not a failure. Known
+//! limit: replacing a duplicate connection (a reconnection after a network
+//! blip) closes the old one, and a long paste reading over it fails (Explorer
+//! then deletes the partial file).
 //!
 //! Offer ids are chosen by peers, and a member may reuse the id of an offer it
 //! received (with a higher clock). So nothing a task reports about a received
@@ -323,8 +348,8 @@ use crate::budget::{
     LARGE_INBOUND_BYTES, MAX_SATURATED_SENDS, RESERVE_INBOUND_BYTES,
 };
 use crate::clipboard::{
-    Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, OfferId, OnDemand, Render,
-    RenderKind, Rendered,
+    Clipboard, ClipboardContent, ClipboardSnapshot, FileStream, ImageGate, OfferId, OnDemand,
+    OpenFile, Render, RenderKind, Rendered,
 };
 use crate::config::{Config, FileTransfer};
 use crate::discovery::{DiscoveredPeer, Discovery};
@@ -345,14 +370,17 @@ use crate::transfer::fetch::{
     ServeJob, ServeLimit, ServeSlot, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT,
     RESET_CODE,
 };
+use crate::transfer::manifest::FileManifest;
 use crate::transfer::receive::{
     folder_names, folder_names_of, offer_dir_names, purge_except_at, purge_older_than, FolderNames,
     PurgeEpoch, PURGE_AGE, RECEIVED_DIR,
 };
 use crate::transfer::source::ScanLimits;
+use crate::transfer::stream::{file_stream, open_file_stream, FileStreamReader, StreamAbort};
 use crate::transfer::{
-    FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, LARGE_IDLE_TIMEOUT, MAX_LARGE_SERVES,
-    MAX_LARGE_SERVES_PER_PEER, MAX_SERVES, MAX_SERVES_PER_PEER, PURGE_INTERVAL, RENDER_TIMEOUT,
+    FetchFailure, DOWNLOAD_DEADLINE, HASH_LEN, IMMEDIATE_DEADLINE, LARGE_IDLE_TIMEOUT,
+    MAX_LARGE_SERVES, MAX_LARGE_SERVES_PER_PEER, MAX_SERVES, MAX_SERVES_PER_PEER, PURGE_INTERVAL,
+    RENDER_TIMEOUT,
 };
 use crate::transport::{
     negotiated_alpn, Alpn, Incoming, Transport, TransportError, CLOSE_BUSY, CLOSE_DUPLICATE,
@@ -1343,6 +1371,8 @@ impl Node {
             serves_started: 0,
             remote: None,
             draining: Vec::new(),
+            virtual_placed: None,
+            virtual_streams: Vec::new(),
             stopping: Arc::new(AtomicBool::new(false)),
             delivering,
             downloads_done: 0,
@@ -2160,6 +2190,21 @@ enum Msg {
         peer: DeviceId,
         gen: u64,
     },
+    /// A pasting application opens file `index` (`size` bytes, checked against
+    /// `hash` if any) of the virtual files of `offer` by `from`, placed in the
+    /// group `group_gen` (from `NodeOpenFile`, on the application's thread).
+    OpenVirtual {
+        offer: OfferId,
+        from: DeviceId,
+        group_gen: u64,
+        index: usize,
+        size: u64,
+        hash: Option<[u8; HASH_LEN]>,
+        reply: std::sync::mpsc::Sender<Result<FileStreamReader, FetchFailure>>,
+    },
+    /// A read of a virtual file failed (sent once per stream by its
+    /// `ReportingStream`).
+    StreamFailed(FetchFailure),
 }
 
 /// A member's log `log`, received from `from` with reception number `seq`, merged
@@ -2333,6 +2378,91 @@ impl Render for NodeRender {
                 Err(RecvTimeoutError::Disconnected) => return Err(FetchFailure::SourceGone),
             }
         }
+    }
+}
+
+/// The node's [`OpenFile`] for the virtual files of one placement (`from`'s
+/// offer, `manifest`, placed in the group `group_gen`). Runs on the pasting
+/// application's threads, possibly long after the offer left the clipboard: it
+/// never calls into the runtime and never holds a connection. It asks the
+/// central task (`Msg::OpenVirtual`), which decides under its own rules and
+/// starts the stream among its tasks, and waits at most `REQUEST_TIMEOUT`,
+/// looking at `stopping` every `RENDER_POLL` as [`NodeRender`] does: once the
+/// node stops, an open is answered `SourceGone` at once.
+struct NodeOpenFile {
+    tx: mpsc::UnboundedSender<Msg>,
+    stopping: Arc<AtomicBool>,
+    from: DeviceId,
+    group_gen: u64,
+    manifest: FileManifest,
+}
+
+impl OpenFile for NodeOpenFile {
+    fn open(&self, offer: OfferId, index: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
+        use std::sync::mpsc::RecvTimeoutError;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(FetchFailure::SourceGone);
+        }
+        let Some((_, size, hash)) = self.manifest.files().nth(index) else {
+            return Err(FetchFailure::SourceGone);
+        };
+        let (reply, rx) = std::sync::mpsc::channel();
+        let open = Msg::OpenVirtual {
+            offer,
+            from: self.from,
+            group_gen: self.group_gen,
+            index,
+            size,
+            hash: hash.copied(),
+            reply,
+        };
+        if self.tx.send(open).is_err() {
+            return Err(FetchFailure::SourceGone); // the node is gone
+        }
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let reader = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // A reader sent later is dropped with `rx`: its stream stops.
+                return Err(FetchFailure::Timeout);
+            }
+            match rx.recv_timeout(left.min(RENDER_POLL)) {
+                Ok(result) => break result?,
+                Err(RecvTimeoutError::Timeout) if self.stopping.load(Ordering::SeqCst) => {
+                    return Err(FetchFailure::SourceGone);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(FetchFailure::SourceGone),
+            }
+        };
+        Ok(Box::new(ReportingStream {
+            inner: reader,
+            tx: self.tx.clone(),
+            reported: false,
+        }))
+    }
+}
+
+/// A virtual file's stream that tells the central task of its first failed read
+/// (`Msg::StreamFailed`, raising `NodeEvent::TransferFailed`). Dropping it before
+/// the end is not a failure.
+struct ReportingStream {
+    inner: FileStreamReader,
+    tx: mpsc::UnboundedSender<Msg>,
+    reported: bool,
+}
+
+impl FileStream for ReportingStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, FetchFailure> {
+        let result = self.inner.read(buf);
+        if let Err(failure) = result {
+            if !self.reported {
+                self.reported = true;
+                // The node may be gone: nobody to tell.
+                let _ = self.tx.send(Msg::StreamFailed(failure));
+            }
+        }
+        result
     }
 }
 
@@ -2817,7 +2947,19 @@ struct State {
     /// Remote offers no longer on the clipboard, kept only for the pastes still
     /// waiting on their running download (M3); each goes once they are answered.
     draining: Vec<RemoteOffer>,
-    /// Set when shutdown starts; shared with every [`NodeRender`].
+    /// The received large offer last placed as virtual files, with its author,
+    /// until another placement, a local broadcast, its withdrawal or a change of
+    /// group. Its author counts among `connected_sources` (it may be neither
+    /// connected nor `remote`'s), so that the offer leaves the clipboard when the
+    /// author stops being a member.
+    virtual_placed: Option<(OfferId, DeviceId)>,
+    /// The virtual-file streams this node opened, with their source, so that they
+    /// can be cut (`cut_off_unshareable`, `use_config`, `shutdown`). Finished ones
+    /// are dropped as new ones are opened (a validated stream may still hand out
+    /// blocks it already received).
+    virtual_streams: Vec<(DeviceId, StreamAbort)>,
+    /// Set when shutdown starts; shared with every [`NodeRender`] and
+    /// [`NodeOpenFile`].
     stopping: Arc<AtomicBool>,
     /// Local snapshots taken from the adapter and not yet handled here (see
     /// [`Delivery`]): an immediate write waits for them (M9).
@@ -3063,6 +3205,8 @@ impl State {
         self.stopping.store(true, Ordering::SeqCst);
         self.remote = None;
         self.draining.clear();
+        // Every virtual file being read fails (new opens see `stopping`).
+        self.cut_virtual_streams(|_, _| true);
         self.served = None;
         self.close_all(0);
         self.window = None;
@@ -3339,6 +3483,20 @@ impl State {
                     self.emit(NodeEvent::Skipped(SkipReason::Malformed(peer)));
                 }
             }
+            Msg::OpenVirtual {
+                offer,
+                from,
+                group_gen,
+                index,
+                size,
+                hash,
+                reply,
+            } => {
+                let opened = self.open_virtual((offer, from, group_gen), index, size, hash);
+                // An open that gave up meanwhile drops the reader: its stream stops.
+                let _ = reply.send(opened);
+            }
+            Msg::StreamFailed(failure) => self.transfer_failed(failure),
         }
     }
 
@@ -3929,6 +4087,11 @@ impl State {
         // Before the engine is reconfigured: scans started from here on follow.
         self.scan_limits
             .send_replace(scan_limits_of(&self.config, self.large_files()));
+        // Virtual files are read only while large files are on and text-only mode
+        // is off: the streams under way stop now (no new one opens meanwhile).
+        if !self.large_files() || self.config.text_only {
+            self.cut_virtual_streams(|_, _| true);
+        }
         self.refresh_blocked(true);
     }
 
@@ -4083,8 +4246,13 @@ impl State {
     fn apply(&mut self, effects: Vec<SyncEffect>, from: Option<DeviceId>) {
         for effect in effects {
             match effect {
-                SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
+                SyncEffect::Broadcast(offer) => {
+                    // Our own copy replaces the virtual files on the clipboard.
+                    self.virtual_placed = None;
+                    self.broadcast_offer(offer);
+                }
                 SyncEffect::Write { offer, content } => {
+                    self.virtual_placed = None;
                     // Inline content: no received folder, but the list this batch's
                     // purge holds (its report finds that purge).
                     let folders = std::mem::replace(&mut self.next_folders, folder_names());
@@ -4217,6 +4385,7 @@ impl State {
                 self.transfer_failed(FetchFailure::SourceGone);
             }
         }
+        self.virtual_placed.take_if(|(o, _)| *o == offer);
         // No longer announced as received.
         self.received.retain(|(_, o, _)| *o != offer);
         if self
@@ -4420,18 +4589,15 @@ impl State {
             });
             return;
         }
-        // A large offer is not placed yet: the paths below download its files in
-        // one checked stream, which needs hashes and the user cap. Reported not
-        // written, outcome known (`next_folders` left as above); never kept as
-        // `remote`, so nothing of it can be rendered or fetched.
+        // A large offer is placed as virtual files, in both modes: nothing is
+        // downloaded here, each file is streamed when an application reads it
+        // (`NodeOpenFile`, `open_virtual`). Never kept as `remote`.
         if parts.large {
-            tracing::debug!("large file offer received: not placed");
-            self.feed(SyncInput::WriteFailed {
-                offer,
-                outcome_unknown: false,
-            });
+            self.place_virtual(offer, from, content, parts);
             return;
         }
+        // Any other placement replaces the virtual files on the clipboard.
+        self.virtual_placed = None;
         let immediate = self.config.file_transfer == FileTransfer::Immediat;
         let (files, image) = (parts.files.is_some(), parts.image.is_some());
         let placement = self.take_token();
@@ -4636,6 +4802,126 @@ impl State {
                     let _ = reply.send(Err(failure));
                 }
             },
+        }
+    }
+
+    /// Places the large offer `offer` of `from` as virtual files (the caller
+    /// checked that it shares with `from`). The previous remote offer goes (its
+    /// pastes waiting are drained as usual); nothing is fetched until a file is
+    /// read. `content` is empty: a file offer carries nothing else.
+    fn place_virtual(
+        &mut self,
+        offer: OfferId,
+        from: DeviceId,
+        content: ClipboardContent,
+        parts: RemoteParts,
+    ) {
+        let Some(manifest) = parts.files else {
+            // Never emitted by the engine (`large` is about files).
+            tracing::warn!("large offer without files not placed");
+            self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            });
+            return;
+        };
+        tracing::debug!(
+            files = manifest.files().count(),
+            bytes = manifest.total_bytes(),
+            "large file offer placed as virtual files"
+        );
+        // The folders this batch's purge keeps (`feed`): none is made for it, but
+        // its write carries the list that purge holds (as `apply`'s `Write`).
+        let folders = std::mem::replace(&mut self.next_folders, folder_names());
+        self.set_remote(None);
+        self.virtual_placed = Some((offer, from));
+        let open = Arc::new(NodeOpenFile {
+            tx: self.msg_tx.clone(),
+            stopping: Arc::clone(&self.stopping),
+            from,
+            group_gen: self.group_gen,
+            manifest: manifest.clone(),
+        });
+        let on_demand = OnDemand::Virtual { manifest, open };
+        let sent = self.placing(offer, Some(from), folders, |write| {
+            ClipOp::WriteOnDemand(offer, write, content, on_demand)
+        });
+        if !sent {
+            self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            });
+        }
+    }
+
+    /// An application opens file `index` (`size` bytes, `hash`) of the virtual
+    /// files of `offer` by `from`, placed in the group `group_gen`. Whatever the
+    /// clipboard holds now (a replaced object an application still holds keeps
+    /// opening its files, design §5.3), the stream is started only while the node
+    /// runs in that same group, shares with `from` (`shares_with`, the one rule of
+    /// every path), has large files on and text-only mode off, and has a
+    /// connection of `from` in use; else `SourceGone`. At most
+    /// `MAX_LARGE_SERVES_PER_PEER` unfinished streams per source (the source's own
+    /// cap: it would reset the stream), else `Busy`. The stream runs among the
+    /// node's tasks and is kept in `virtual_streams`, so that every later stop of
+    /// sharing cuts it (`SourceGone`).
+    fn open_virtual(
+        &mut self,
+        (offer, from, group_gen): (OfferId, DeviceId, u64),
+        index: usize,
+        size: u64,
+        hash: Option<[u8; HASH_LEN]>,
+    ) -> Result<FileStreamReader, FetchFailure> {
+        let allowed = !self.stopping.load(Ordering::SeqCst)
+            && group_gen == self.group_gen
+            && self.shares_with(from)
+            && self.large_files()
+            && !self.config.text_only;
+        if !allowed {
+            tracing::debug!("virtual file open refused");
+            return Err(FetchFailure::SourceGone);
+        }
+        let Some(conn) = self.peers.get(&from).map(|c| c.conn.clone()) else {
+            tracing::debug!(peer = %from.short(), "virtual file open: source not connected");
+            self.transfer_failed(FetchFailure::SourceGone);
+            return Err(FetchFailure::SourceGone);
+        };
+        self.virtual_streams
+            .retain(|(_, abort)| !abort.is_finished());
+        let running = self
+            .virtual_streams
+            .iter()
+            .filter(|(peer, _)| *peer == from)
+            .count();
+        if running >= MAX_LARGE_SERVES_PER_PEER {
+            tracing::debug!(peer = %from.short(), running, "virtual file open: busy");
+            self.transfer_failed(FetchFailure::Busy);
+            return Err(FetchFailure::Busy);
+        }
+        let connect = async move { open_file_stream(&conn).await };
+        let (reader, abort, pump) = file_stream(connect, offer, index, size, hash);
+        self.tasks.spawn(pump);
+        self.virtual_streams.push((from, abort));
+        tracing::debug!(peer = %from.short(), size, "virtual file stream started");
+        Ok(reader)
+    }
+
+    /// Cuts (`SourceGone`) the virtual-file streams `cut` selects by source.
+    fn cut_virtual_streams(&mut self, cut: impl Fn(&Self, DeviceId) -> bool) {
+        let streams = std::mem::take(&mut self.virtual_streams);
+        let mut cuts = 0usize;
+        for (from, abort) in streams {
+            if cut(self, from) {
+                if !abort.is_finished() {
+                    cuts += 1;
+                }
+                abort.abort(FetchFailure::SourceGone);
+            } else {
+                self.virtual_streams.push((from, abort));
+            }
+        }
+        if cuts > 0 {
+            tracing::debug!(cuts, "virtual file streams cut");
         }
     }
 
@@ -5345,7 +5631,11 @@ impl State {
         self.overfull_reported = false;
         self.reported_pending.clear();
         self.strict_not_applied = None;
+        // Its author still counts as a source here, so that virtual files of the
+        // group left are withdrawn (and their streams cut) like any of its offers;
+        // then they are forgotten.
         self.refresh_blocked(false);
+        self.virtual_placed = None;
         tracing::info!("left the group");
         Ok(())
     }
@@ -6127,6 +6417,7 @@ impl State {
             .map(|c| c.peer)
             .chain(self.remote.as_ref().map(|r| r.from))
             .chain(self.draining.iter().map(|r| r.from))
+            .chain(self.virtual_placed.map(|(_, from)| from))
             .collect()
     }
 
@@ -6154,8 +6445,9 @@ impl State {
     /// member, blocked, or the group shares nothing), whatever the reason: its
     /// serves are aborted, its offer on the clipboard (`remote`) and the drained
     /// ones are dropped (their downloads aborted, their pastes answered
-    /// `SourceGone`), and its connections cut off any offer queued or being
-    /// written. Idempotent; fire-and-forget (nothing waits for those tasks).
+    /// `SourceGone`), the virtual files read from it are cut (`SourceGone`), and
+    /// its connections cut off any offer queued or being written. Idempotent;
+    /// fire-and-forget (nothing waits for those tasks).
     ///
     /// One exception, for the connection only: when a pending rotation is the only
     /// reason a peer is not shareable (`node/rotation.rs`), its writer is not told
@@ -6206,6 +6498,9 @@ impl State {
         if self.draining.len() != before {
             self.transfer_failed(FetchFailure::SourceGone);
         }
+        // Virtual files read from it, also of an object replaced on the clipboard
+        // that an application still holds: each read reports its own failure.
+        self.cut_virtual_streams(|state, from| !state.shares_with(from));
     }
 
     /// At the start of the run loop: the damaged-file notice, a saturated or
