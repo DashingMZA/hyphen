@@ -664,6 +664,44 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
     }
 
+    /// What a held handle (shared read, write and delete, as every open here
+    /// but a created file) allows others, on NTFS: the held folder or file can
+    /// be renamed or deleted, but no folder above it can be renamed while it
+    /// is open (`transfer::source` relies on this description).
+    #[test]
+    fn a_held_handle_blocks_renaming_its_ancestors_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        fs::create_dir_all(a.join("b").join("c")).unwrap();
+        fs::write(a.join("b").join("f"), "f").unwrap();
+        let root = Dir::open_path(tmp.path()).unwrap();
+
+        // A held folder: renamed itself, its parent and grandparent stay put.
+        let b = root
+            .open_dir(OsStr::new("a"))
+            .unwrap()
+            .open_dir(OsStr::new("b"))
+            .unwrap();
+        fs::rename(a.join("b"), a.join("b2")).unwrap();
+        assert!(fs::rename(&a, tmp.path().join("a2")).is_err());
+        drop(b);
+        fs::rename(a.join("b2"), a.join("b")).unwrap();
+        fs::rename(&a, tmp.path().join("a2")).unwrap();
+        fs::rename(tmp.path().join("a2"), &a).unwrap();
+
+        // A held file: renamed or deleted itself, its folders stay put.
+        let f = Dir::open_path(&a.join("b"))
+            .unwrap()
+            .open_file(OsStr::new("f"), false)
+            .unwrap();
+        fs::rename(a.join("b").join("f"), a.join("b").join("g")).unwrap();
+        assert!(fs::rename(a.join("b"), a.join("b2")).is_err());
+        assert!(fs::rename(&a, tmp.path().join("a2")).is_err());
+        fs::remove_file(a.join("b").join("g")).unwrap();
+        drop(f);
+        fs::rename(&a, tmp.path().join("a2")).unwrap();
+    }
+
     #[test]
     fn identity_fallback_is_narrow() {
         use ::windows::core::{Error, HRESULT};

@@ -15,13 +15,21 @@
 //! from relative opens, so there the guarantee rests on the identity checks
 //! (folders and files) and, in the end, on the receiver's BLAKE3 check.
 //!
-//! Open handles: during a scan, each folder holding files stays open until
-//! its last file is hashed (at most one handle per folder, `MAX_ENTRIES` in
-//! all, only for the time of the scan). Handles share delete, so the folder
-//! can still be renamed or deleted meanwhile, but depending on the file system
-//! and Windows version a deleted folder may linger as a pending deletion (its
-//! name not reusable) until the scan closes its handle. Nothing stays open
-//! between the scan and the serve, nor after a serve.
+//! Open handles: during a scan, the anchor of each copied item, the handle a
+//! copied file was inspected through, every folder on the walk's current path
+//! and each folder holding files stay open, the last until its last file is
+//! hashed (at most one handle per folder or copied item, `MAX_ENTRIES` in
+//! all, only for the time of the scan); the file being hashed is open too.
+//! Handles share read, write and delete, so a held folder or file can itself
+//! still be renamed or deleted meanwhile (depending on the file system and
+//! Windows version a deleted one may linger as a pending deletion, its name
+//! not reusable, until the scan closes its handle). But Windows refuses to
+//! rename any folder above an open handle: while a scan runs, the copied
+//! items' folders and every folder above them (up to the volume root) cannot
+//! be renamed or moved (`handle` test
+//! `a_held_handle_blocks_renaming_its_ancestors_only`). Nothing stays open
+//! between the scan and the serve, nor after a serve; a serve holds only the
+//! file it streams (the folders on its way are closed once it is open).
 #![cfg(windows)]
 
 #[cfg(test)]
