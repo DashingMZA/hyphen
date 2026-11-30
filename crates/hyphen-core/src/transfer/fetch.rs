@@ -282,7 +282,9 @@ pub async fn serve<W: AsyncWrite + Unpin>(
 }
 
 /// Runs `f` on the blocking pool with a clone of `slot` held until `f` returns,
-/// whether or not the caller still waits for it.
+/// whether or not the caller still waits for it. The clone goes out with the
+/// output, after it: an output nobody takes any more (the serve was cancelled) is
+/// dropped before the slot is released.
 async fn blocking<T, F>(slot: &ServeSlot, f: F) -> io::Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -291,12 +293,48 @@ where
     let slot = slot.clone();
     tokio::task::spawn_blocking(move || {
         slot.blocking_start();
-        let out = f();
-        drop(slot); // only now: the job really ended
-        out
+        // A tuple drops its fields in order: the output first, then the slot.
+        (f(), slot)
     })
     .await
+    .map(|(out, _slot)| out)
     .map_err(io::Error::other)
+}
+
+/// A source file being streamed, with a clone of the serve's slot. Closing a
+/// handle on a share that stopped answering can block too: when it is dropped
+/// (done, failed, or with a cancelled serve or an untaken job output), the file
+/// is closed on the blocking pool, the slot held until the close returns.
+struct SourceFile {
+    file: Option<io::Take<std::fs::File>>,
+    slot: ServeSlot,
+}
+
+impl io::Read for SourceFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.file.as_mut() {
+            Some(f) => f.read(buf),
+            None => Ok(0),
+        }
+    }
+}
+
+impl Drop for SourceFile {
+    fn drop(&mut self) {
+        let Some(file) = self.file.take() else {
+            return;
+        };
+        let slot = self.slot.clone();
+        let close = move || {
+            slot.blocking_start();
+            drop(file);
+            drop(slot); // after the close returned
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(close)),
+            Err(_) => close(),
+        }
+    }
 }
 
 async fn serve_files<W: AsyncWrite + Unpin>(
@@ -327,10 +365,19 @@ async fn serve_files<W: AsyncWrite + Unpin>(
     for i in range {
         let src = files.sources[i].clone();
         let size = src.size;
-        let file = blocking(slot, move || open_unchanged(&src))
-            .await??
-            .ok_or_else(|| io::Error::other("a source file changed"))?;
-        let mut reader = io::Read::take(file, size);
+        let held = slot.clone();
+        // Wrapped in the job itself: an opened file is always closed off the
+        // runtime threads, slot held, even if this serve is gone by then.
+        let mut reader = blocking(slot, move || {
+            open_unchanged(&src).map(|f| {
+                f.map(|f| SourceFile {
+                    file: Some(io::Read::take(f, size)),
+                    slot: held,
+                })
+            })
+        })
+        .await??
+        .ok_or_else(|| io::Error::other("a source file changed"))?;
         let mut left = size;
         while left > 0 {
             // A blocking read of at most CHUNK bytes; the reader and the buffer
@@ -1055,6 +1102,7 @@ mod tests {
             }
             let mut sink = StallOnWrite {
                 stall: at_write.then_some(gate),
+                data: None,
             };
             let job = ServeJob::AllFiles(files.clone());
             let serving = tokio::spawn(async move {
@@ -1082,9 +1130,52 @@ mod tests {
         }
     }
 
-    /// Swallows everything; turns `stall` on at the first write (the status).
+    /// M1: the last source file is closed on the blocking pool, and the slot stays
+    /// taken until that close returns, after the serve itself is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_slot_outlives_the_close_of_the_last_file() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        let stall = Arc::new(IoStall::default());
+        let released = Arc::new(AtomicBool::new(false));
+        let slot = ServeSlot::new(Released(released.clone())).with_stall(Arc::clone(&stall));
+        // The stall is turned on when the 3 bytes of "d/a" (read in one job) are
+        // written: the only job after it is the close.
+        let mut sink = StallOnWrite {
+            stall: Some(Arc::clone(&stall)),
+            data: Some(b"aaa".to_vec()),
+        };
+        serve(&mut sink, ServeJob::File(files, 0), &slot)
+            .await
+            .unwrap();
+        drop(slot);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stall.waiting() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the close did not run on the pool"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !released.load(SeqCst),
+            "released before the file was closed"
+        );
+        stall.set(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released.load(SeqCst) {
+            assert!(Instant::now() < deadline, "the slot was never released");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Swallows everything; turns `stall` on at the first write, or at the write of `data`.
     struct StallOnWrite {
         stall: Option<Arc<IoStall>>,
+        /// `None`: the first write; else the write of exactly these bytes.
+        data: Option<Vec<u8>>,
     }
 
     impl AsyncWrite for StallOnWrite {
@@ -1093,8 +1184,10 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            if let Some(stall) = self.stall.take() {
-                stall.set(true);
+            if self.data.as_deref().is_none_or(|d| d == buf) {
+                if let Some(stall) = self.stall.take() {
+                    stall.set(true);
+                }
             }
             Poll::Ready(Ok(buf.len()))
         }
