@@ -37,7 +37,8 @@ const _: () = assert!(HASH_LEN == blake3::OUT_LEN);
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The node gives up a little before the clipboard does, so its notification is the one shown.
 pub const DOWNLOAD_DEADLINE: Duration = Duration::from_millis(9_500);
-/// Bound on a download in `immediat` mode, and on every serve (F10).
+/// Bound on a download in `immediat` mode, and on every serve but a large
+/// file's (F10; see `LARGE_IDLE_TIMEOUT`).
 pub const IMMEDIATE_DEADLINE: Duration = Duration::from_secs(60);
 /// Large offers: longest a transfer may stand still, on both sides (they have no
 /// total deadline).
@@ -48,11 +49,19 @@ pub const LARGE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PULL_GRACE: Duration = Duration::from_secs(30);
 /// How often old received folders are swept.
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
-/// Most serves running at once on a source. A cancelled serve counts until its
-/// blocking file work has returned (see `fetch::ServeSlot`).
+/// Most serves under a total deadline (`fetch::ServeLimit::Total`: images, whole
+/// offers, files of hashed offers) running at once on a source. A cancelled
+/// serve counts until its blocking file work has returned (see
+/// `fetch::ServeSlot`). Large file serves are not counted here.
 pub const MAX_SERVES: usize = 4;
-/// Most serves running at once for one peer (counted the same way).
+/// Most of those serves running at once for one peer (counted the same way).
 pub const MAX_SERVES_PER_PEER: usize = 2;
+/// Most large file serves (`fetch::ServeLimit::Idle`, no total deadline) running
+/// at once on a source, counted the same way, apart from `MAX_SERVES`: a long
+/// paste never makes a v1 serve `Busy`.
+pub const MAX_LARGE_SERVES: usize = 4;
+/// Most large file serves running at once for one peer.
+pub const MAX_LARGE_SERVES_PER_PEER: usize = 2;
 
 /// On-demand image, validated (size 1..=MAX_TRANSFER_BYTES, dimensions_allowed, 32-byte hash).
 #[derive(Clone, Copy, PartialEq, Eq)]

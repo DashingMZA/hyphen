@@ -229,9 +229,15 @@
 //! Files and large images (on demand): after its control stream, a peer may open
 //! fetch streams on the same connection. Each is served only for our own current
 //! offer, to the live connection of an active member, for an item we captured
-//! (else `Gone`), within `MAX_SERVES` / `MAX_SERVES_PER_PEER` (else `Busy`); a
-//! serve runs under `IMMEDIATE_DEADLINE` and is aborted when its connection closes
-//! or its peer is revoked or blocked. Its slot (`ServeGuard`) is held by the serve
+//! (else `Gone`; the whole of a large offer, which has no hashes, is a
+//! `BadRequest`: it is pulled file by file). The central task also picks the
+//! serve's limit (`fetch::ServeLimit`): a file of a large offer runs under
+//! `LARGE_IDLE_TIMEOUT` between steps and no total deadline, and counts within
+//! `MAX_LARGE_SERVES` / `MAX_LARGE_SERVES_PER_PEER`; every other serve runs under
+//! `IMMEDIATE_DEADLINE` and counts within `MAX_SERVES` / `MAX_SERVES_PER_PEER`
+//! (past its caps: `Busy`). The two quotas are apart, so long pastes never make a
+//! v1 serve `Busy`. A serve is aborted when its connection closes or its peer is
+//! revoked or blocked. Its slot (`ServeGuard`) is held by the serve
 //! and by each blocking job it starts (`fetch::ServeSlot`), so it is freed only once
 //! the serve is over and its file checks or reads have really returned: a source
 //! file on a share that stopped answering keeps the slot of a cancelled serve, and
@@ -241,7 +247,8 @@
 //! render callback (`differe`), or at once (`immediat`).
 //!
 //! Blocking-pool work a peer can cause, and its bound: serves (above, at most
-//! `MAX_SERVES` jobs, `MAX_SERVES_PER_PEER` per peer, even when cancelled); merges
+//! `MAX_SERVES` + `MAX_LARGE_SERVES` jobs, `MAX_SERVES_PER_PEER` +
+//! `MAX_LARGE_SERVES_PER_PEER` per peer, even when cancelled); merges
 //! of logs and presentations (one job at a time, `MergeQueue`); downloads (the
 //! current remote offer and at most `MAX_DRAINING` drained ones, each with at most
 //! one blocking job at a time: folder creation, a file creation, the final check,
@@ -325,7 +332,8 @@ use crate::sync::{
 use crate::transfer::fetch::IoStall;
 use crate::transfer::fetch::{
     fetch_files, fetch_image, parse_request, read_request, refuse, serve_stream, FetchStatus,
-    ServeJob, ServeSlot, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
+    ServeJob, ServeLimit, ServeSlot, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT,
+    RESET_CODE,
 };
 use crate::transfer::receive::{
     folder_names, folder_names_of, offer_dir_names, purge_except_at, purge_older_than, FolderNames,
@@ -333,8 +341,8 @@ use crate::transfer::receive::{
 };
 use crate::transfer::source::ScanLimits;
 use crate::transfer::{
-    FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_SERVES, MAX_SERVES_PER_PEER,
-    PURGE_INTERVAL, RENDER_TIMEOUT,
+    FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, LARGE_IDLE_TIMEOUT, MAX_LARGE_SERVES,
+    MAX_LARGE_SERVES_PER_PEER, MAX_SERVES, MAX_SERVES_PER_PEER, PURGE_INTERVAL, RENDER_TIMEOUT,
 };
 use crate::transport::{
     negotiated_alpn, Alpn, Incoming, Transport, TransportError, CLOSE_BUSY, CLOSE_DUPLICATE,
@@ -423,8 +431,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const FINAL_CLEAR_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NAME_BYTES: usize = 64;
 /// Fetch streams of one connection handled at once (awaiting their request or
-/// being served); past it a new stream is reset at once.
-const MAX_FETCH_STREAMS_PER_CONN: usize = MAX_SERVES_PER_PEER + 2;
+/// being served, of either kind); past it a new stream is reset at once.
+const MAX_FETCH_STREAMS_PER_CONN: usize = MAX_SERVES_PER_PEER + MAX_LARGE_SERVES_PER_PEER + 2;
 /// Age past which the periodic sweep removes a received folder: one interval short
 /// of `PURGE_AGE`, so none outlives it (F14).
 const SWEEP_AGE: Duration = PURGE_AGE.saturating_sub(PURGE_INTERVAL);
@@ -1313,6 +1321,8 @@ impl Node {
             served: None,
             serving_total: 0,
             serving_by_peer: HashMap::new(),
+            large_serving_total: 0,
+            large_serving_by_peer: HashMap::new(),
             serves_started: 0,
             remote: None,
             draining: Vec::new(),
@@ -1528,7 +1538,8 @@ impl NodeHandle {
         self.inner.serve_close_stall.waiting()
     }
 
-    /// Test helper: serves of `peer` running now (`serving_by_peer`).
+    /// Test helper: serves of `peer` running now, of both quotas
+    /// (`serving_by_peer` and `large_serving_by_peer`).
     #[cfg(feature = "test-util")]
     pub async fn serving(&self, peer: DeviceId) -> usize {
         self.request(|reply| Cmd::Serving(peer, reply))
@@ -2095,16 +2106,19 @@ enum Msg {
     /// A rotation's `RETIRE_WAIT` is over (see `node/rotation.rs`).
     RetireTimeout,
     /// A fetch stream of connection `gen` sent its request: answered with what to
-    /// stream (and the guard holding its serve slot), or a refusal status.
+    /// stream, under which limit (and the guard holding its serve slot), or a
+    /// refusal status.
     FetchRequest {
         peer: DeviceId,
         gen: u64,
         request: FetchRequest,
-        reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
+        reply: oneshot::Sender<Result<Grant, FetchStatus>>,
     },
-    /// A serve of `peer` ended (sent by its `ServeGuard`).
+    /// A serve of `peer` ended (sent by its `ServeGuard`); `large`: it counted
+    /// against the large-serve quota.
     ServeDone {
         peer: DeviceId,
+        large: bool,
     },
     /// The clipboard asks for a delayed format (from `NodeRender`, clipboard thread)
     /// of the placement `placement` (its local token: an offer id is chosen by a
@@ -2215,6 +2229,8 @@ impl Drop for JoinGuard {
 struct ServeGuard {
     tx: mpsc::UnboundedSender<Msg>,
     peer: DeviceId,
+    /// The slot is one of the large-serve quota (`ServeLimit::Idle`).
+    large: bool,
     /// Test hook (`hold_serves`): the serve waits while it reads `true`.
     #[cfg(feature = "test-util")]
     hold: tokio::sync::watch::Receiver<bool>,
@@ -2228,8 +2244,30 @@ struct ServeGuard {
 
 impl Drop for ServeGuard {
     fn drop(&mut self) {
-        let _ = self.tx.send(Msg::ServeDone { peer: self.peer });
+        let _ = self.tx.send(Msg::ServeDone {
+            peer: self.peer,
+            large: self.large,
+        });
     }
+}
+
+/// What the central task grants a fetch request: the job, its limit, and the
+/// guard of its slot. `serve_fetch` takes the job and the limit out before it
+/// wraps the guard in the serve's `ServeSlot`.
+struct Grant {
+    job: ServeJob,
+    limit: ServeLimit,
+    guard: ServeGuard,
+}
+
+/// Serves running when a request comes: v1 ones (`Total`), in all and of the
+/// asking peer, and large ones (`Idle`), counted apart.
+#[derive(Clone, Copy, Debug, Default)]
+struct ServeLoad {
+    total: usize,
+    of_peer: usize,
+    large: usize,
+    large_of_peer: usize,
 }
 
 /// The node's [`Render`]: asks the central task for a delayed format and waits for
@@ -2747,9 +2785,12 @@ struct State {
     purge_on_write: Option<(OfferId, FolderNames, u64)>,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
     served: Option<Arc<Served>>,
-    /// Serves running, in all and per peer.
+    /// Serves running under a total deadline, in all and per peer.
     serving_total: usize,
     serving_by_peer: HashMap<DeviceId, usize>,
+    /// Large file serves running (idle-bounded), in all and per peer.
+    large_serving_total: usize,
+    large_serving_by_peer: HashMap<DeviceId, usize>,
     /// Serves granted since start (test helper).
     serves_started: usize,
     /// The received offer with on-demand parts last placed (see [`RemoteOffer`]).
@@ -3244,12 +3285,20 @@ impl State {
                 request,
                 reply,
             } => self.on_fetch_request(peer, gen, &request, reply),
-            Msg::ServeDone { peer } => {
-                self.serving_total = self.serving_total.saturating_sub(1);
-                if let Some(n) = self.serving_by_peer.get_mut(&peer) {
+            Msg::ServeDone { peer, large } => {
+                let (total, by_peer) = if large {
+                    (
+                        &mut self.large_serving_total,
+                        &mut self.large_serving_by_peer,
+                    )
+                } else {
+                    (&mut self.serving_total, &mut self.serving_by_peer)
+                };
+                *total = total.saturating_sub(1);
+                if let Some(n) = by_peer.get_mut(&peer) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
-                        self.serving_by_peer.remove(&peer);
+                        by_peer.remove(&peer);
                     }
                 }
             }
@@ -3466,7 +3515,9 @@ impl State {
             }
             #[cfg(feature = "test-util")]
             Cmd::Serving(peer, reply) => {
-                let _ = reply.send(self.serving_by_peer.get(&peer).copied().unwrap_or(0));
+                let count = |by: &HashMap<DeviceId, usize>| by.get(&peer).copied().unwrap_or(0);
+                let _ =
+                    reply.send(count(&self.serving_by_peer) + count(&self.large_serving_by_peer));
             }
             #[cfg(feature = "test-util")]
             Cmd::NegotiatedAlpns(reply) => {
@@ -4264,26 +4315,37 @@ impl State {
         peer: DeviceId,
         gen: u64,
         request: &FetchRequest,
-        reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
+        reply: oneshot::Sender<Result<Grant, FetchStatus>>,
     ) {
         // A blocked peer (sharing switched off, or paused), or any peer while the
         // group shares nothing, is refused like a stale offer (`Gone`); its serves
         // already running were aborted when it became blocked (`refresh_blocked`).
         let member = self.is_live(peer, gen) && self.shares_with(peer);
-        let decision = decide_fetch(
-            member,
-            self.served.as_deref(),
-            request,
-            self.serving_total,
-            self.serving_by_peer.get(&peer).copied().unwrap_or(0),
-        );
-        let answer = decision.map(|job| {
-            self.serving_total += 1;
-            *self.serving_by_peer.entry(peer).or_default() += 1;
+        let of = |by: &HashMap<DeviceId, usize>| by.get(&peer).copied().unwrap_or(0);
+        let load = ServeLoad {
+            total: self.serving_total,
+            of_peer: of(&self.serving_by_peer),
+            large: self.large_serving_total,
+            large_of_peer: of(&self.large_serving_by_peer),
+        };
+        let decision = decide_fetch(member, self.served.as_deref(), request, load);
+        let answer = decision.map(|(job, limit)| {
+            let large = matches!(limit, ServeLimit::Idle(_));
+            let (total, by_peer) = if large {
+                (
+                    &mut self.large_serving_total,
+                    &mut self.large_serving_by_peer,
+                )
+            } else {
+                (&mut self.serving_total, &mut self.serving_by_peer)
+            };
+            *total += 1;
+            *by_peer.entry(peer).or_default() += 1;
             self.serves_started += 1;
             let guard = ServeGuard {
                 tx: self.msg_tx.clone(),
                 peer,
+                large,
                 #[cfg(feature = "test-util")]
                 hold: self.serve_hold.subscribe(),
                 #[cfg(feature = "test-util")]
@@ -4291,7 +4353,7 @@ impl State {
                 #[cfg(feature = "test-util")]
                 close_stall: Arc::clone(&self.serve_close_stall),
             };
-            (job, guard)
+            Grant { job, limit, guard }
         });
         if let Err(status) = &answer {
             tracing::debug!(peer = %peer.short(), ?status, "fetch refused");
@@ -7278,14 +7340,20 @@ fn received_folder_of(root: &Path, path: &Path) -> Option<String> {
 /// What a fetch request gets, decided by the node alone: only from our own current
 /// offer (`served`), for an authenticated active member on its live connection
 /// (`member`), for an item we captured; else `Gone` (`BadRequest` for a malformed
-/// request or a file index out of range). Within the caps, else `Busy`.
+/// request, a file index out of range, or the whole of a manifest without
+/// hashes: no honest client asks it, and it would be a serve without bound).
+///
+/// With its limit: a file of a large offer is served under
+/// `Idle(LARGE_IDLE_TIMEOUT)` within `MAX_LARGE_SERVES` /
+/// `MAX_LARGE_SERVES_PER_PEER`; anything else under `Total(IMMEDIATE_DEADLINE)`
+/// within `MAX_SERVES` / `MAX_SERVES_PER_PEER`. Each kind is checked against its
+/// own caps only (`load`), else `Busy`.
 fn decide_fetch(
     member: bool,
     served: Option<&Served>,
     request: &FetchRequest,
-    total: usize,
-    of_peer: usize,
-) -> Result<ServeJob, FetchStatus> {
+    load: ServeLoad,
+) -> Result<(ServeJob, ServeLimit), FetchStatus> {
     if !member {
         return Err(FetchStatus::Gone);
     }
@@ -7293,21 +7361,42 @@ fn decide_fetch(
     let served = served
         .filter(|s| s.offer == offer)
         .ok_or(FetchStatus::Gone)?;
-    let job = match wanted {
-        Wanted::AllFiles => ServeJob::AllFiles(served.files.clone().ok_or(FetchStatus::Gone)?),
+    let total = ServeLimit::Total(IMMEDIATE_DEADLINE);
+    let (job, limit) = match wanted {
+        Wanted::AllFiles => {
+            let files = served.files.clone().ok_or(FetchStatus::Gone)?;
+            if files.manifest.is_large() {
+                return Err(FetchStatus::BadRequest);
+            }
+            (ServeJob::AllFiles(files), total)
+        }
         Wanted::File(i) => {
             let files = served.files.clone().ok_or(FetchStatus::Gone)?;
             if i >= files.sources.len() {
                 return Err(FetchStatus::BadRequest);
             }
-            ServeJob::File(files, i)
+            let limit = if files.manifest.is_large() {
+                ServeLimit::Idle(LARGE_IDLE_TIMEOUT)
+            } else {
+                total
+            };
+            (ServeJob::File(files, i), limit)
         }
-        Wanted::Image => ServeJob::Image(served.png.clone().ok_or(FetchStatus::Gone)?),
+        Wanted::Image => (
+            ServeJob::Image(served.png.clone().ok_or(FetchStatus::Gone)?),
+            total,
+        ),
     };
-    if total >= MAX_SERVES || of_peer >= MAX_SERVES_PER_PEER {
+    let busy = match limit {
+        ServeLimit::Idle(_) => {
+            load.large >= MAX_LARGE_SERVES || load.large_of_peer >= MAX_LARGE_SERVES_PER_PEER
+        }
+        ServeLimit::Total(_) => load.total >= MAX_SERVES || load.of_peer >= MAX_SERVES_PER_PEER,
+    };
+    if busy {
         return Err(FetchStatus::Busy);
     }
-    Ok(job)
+    Ok((job, limit))
 }
 
 /// Accepts the peer's fetch streams (after its control stream) for as long as the
@@ -7339,8 +7428,8 @@ async fn accept_fetches(
 }
 
 /// One fetch stream: reads its request (within `REQUEST_TIMEOUT`, else the stream is
-/// dropped), asks the central task, then serves (`serve_stream`: bounded by
-/// `IMMEDIATE_DEADLINE`, reset on error or abort) or refuses with a status.
+/// dropped), asks the central task, then serves (`serve_stream`: under the limit
+/// the grant carries, reset on error or abort) or refuses with a status.
 async fn serve_fetch(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -7372,7 +7461,7 @@ async fn serve_fetch(
         return;
     }
     match answer.await {
-        Ok(Ok((job, guard))) => {
+        Ok(Ok(Grant { job, limit, guard })) => {
             #[cfg(feature = "test-util")]
             let mut guard = guard;
             #[cfg(feature = "test-util")]
@@ -7382,12 +7471,12 @@ async fn serve_fetch(
                 (Arc::clone(&guard.io_stall), Arc::clone(&guard.close_stall));
             // The serve slot is held by this serve and by every blocking job it
             // starts: one stuck on a hung read keeps it after the serve is
-            // cancelled, so detached jobs never exceed `MAX_SERVES` /
-            // `MAX_SERVES_PER_PEER` (C3).
+            // cancelled (by an idle bound too), so detached jobs never exceed
+            // the caps of the slot's quota (C3).
             let slot = ServeSlot::new(guard);
             #[cfg(feature = "test-util")]
             let slot = slot.with_stall(stall).with_close_stall(close_stall);
-            if let Err(e) = serve_stream(send, job, IMMEDIATE_DEADLINE, slot).await {
+            if let Err(e) = serve_stream(send, job, limit, slot).await {
                 tracing::debug!(peer = %peer.short(), kind = ?e.kind(), "serve ended early");
             }
         }
@@ -9218,6 +9307,21 @@ mod tests {
     #[test]
     fn fetches_are_decided_from_our_own_offer_only() {
         use hyphen_proto::v1::fetch_request::Item;
+        /// `decide_fetch` with `total` / `of_peer` v1 serves running, its job only.
+        fn decide(
+            member: bool,
+            served: Option<&Served>,
+            request: &FetchRequest,
+            total: usize,
+            of_peer: usize,
+        ) -> Result<ServeJob, FetchStatus> {
+            let load = ServeLoad {
+                total,
+                of_peer,
+                ..ServeLoad::default()
+            };
+            decide_fetch(member, served, request, load).map(|(job, _)| job)
+        }
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("a"), b"aaa").unwrap();
         let files = Arc::new(
@@ -9237,25 +9341,25 @@ mod tests {
         let all = req(offer, Item::AllFiles(true));
         let status = |r: Result<ServeJob, FetchStatus>| r.err();
         assert!(matches!(
-            decide_fetch(true, Some(&served), &all, 0, 0),
+            decide(true, Some(&served), &all, 0, 0),
             Ok(ServeJob::AllFiles(_))
         ));
         assert!(matches!(
-            decide_fetch(true, Some(&served), &req(offer, Item::FileIndex(0)), 0, 0),
+            decide(true, Some(&served), &req(offer, Item::FileIndex(0)), 0, 0),
             Ok(ServeJob::File(_, 0))
         ));
         // Not an authenticated member on its live connection, nothing served, another
         // offer, an item we did not capture: Gone.
         assert_eq!(
-            status(decide_fetch(false, Some(&served), &all, 0, 0)),
+            status(decide(false, Some(&served), &all, 0, 0)),
             Some(FetchStatus::Gone)
         );
         assert_eq!(
-            status(decide_fetch(true, None, &all, 0, 0)),
+            status(decide(true, None, &all, 0, 0)),
             Some(FetchStatus::Gone)
         );
         assert_eq!(
-            status(decide_fetch(
+            status(decide(
                 true,
                 Some(&served),
                 &req(OfferId([8; 16]), Item::AllFiles(true)),
@@ -9265,7 +9369,7 @@ mod tests {
             Some(FetchStatus::Gone)
         );
         assert_eq!(
-            status(decide_fetch(
+            status(decide(
                 true,
                 Some(&served),
                 &req(offer, Item::Image(true)),
@@ -9276,7 +9380,7 @@ mod tests {
         );
         // A file index out of range, a malformed request: BadRequest.
         assert_eq!(
-            status(decide_fetch(
+            status(decide(
                 true,
                 Some(&served),
                 &req(offer, Item::FileIndex(1)),
@@ -9290,25 +9394,19 @@ mod tests {
             item: Some(Item::AllFiles(true)),
         };
         assert_eq!(
-            status(decide_fetch(true, Some(&served), &malformed, 0, 0)),
+            status(decide(true, Some(&served), &malformed, 0, 0)),
             Some(FetchStatus::BadRequest)
         );
         // The caps: Busy.
         assert_eq!(
-            status(decide_fetch(true, Some(&served), &all, MAX_SERVES, 0)),
+            status(decide(true, Some(&served), &all, MAX_SERVES, 0)),
             Some(FetchStatus::Busy)
         );
         assert_eq!(
-            status(decide_fetch(
-                true,
-                Some(&served),
-                &all,
-                1,
-                MAX_SERVES_PER_PEER
-            )),
+            status(decide(true, Some(&served), &all, 1, MAX_SERVES_PER_PEER)),
             Some(FetchStatus::Busy)
         );
-        assert!(decide_fetch(
+        assert!(decide(
             true,
             Some(&served),
             &all,
@@ -9324,13 +9422,112 @@ mod tests {
             image: None,
         };
         assert!(matches!(
-            decide_fetch(true, Some(&image), &req(offer, Item::Image(true)), 0, 0),
+            decide(true, Some(&image), &req(offer, Item::Image(true)), 0, 0),
             Ok(ServeJob::Image(_))
         ));
         assert_eq!(
-            status(decide_fetch(true, Some(&image), &all, 0, 0)),
+            status(decide(true, Some(&image), &all, 0, 0)),
             Some(FetchStatus::Gone)
         );
+    }
+
+    /// A served offer of one file `a` ("aaa"), large (listed without its hash)
+    /// or not.
+    fn one_file_offer(tmp: &Path, offer: OfferId, large: bool) -> Served {
+        std::fs::write(tmp.join("a"), b"aaa").unwrap();
+        let limits = if large {
+            ScanLimits {
+                hash_up_to: 0,
+                large_allowed: true,
+            }
+        } else {
+            ScanLimits::V1
+        };
+        let files = Arc::new(crate::transfer::source::scan(&[tmp.join("a")], limits).unwrap());
+        assert_eq!(files.manifest.is_large(), large);
+        Served {
+            offer,
+            files: Some(files),
+            png: None,
+            image: None,
+        }
+    }
+
+    /// Large file serves (idle-bounded) count against their own caps only, and
+    /// v1 serves (total deadline) against theirs: neither kind starves the other.
+    #[test]
+    fn large_serves_have_their_own_quota() {
+        use hyphen_proto::v1::fetch_request::Item;
+        let (tmp_large, tmp_v1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let offer = OfferId([7; 16]);
+        let large = one_file_offer(tmp_large.path(), offer, true);
+        let v1 = one_file_offer(tmp_v1.path(), offer, false);
+        let file = FetchRequest {
+            offer_id: offer.0.to_vec(),
+            item: Some(Item::FileIndex(0)),
+        };
+        let limit = |served: &Served, load: ServeLoad| {
+            decide_fetch(true, Some(served), &file, load).map(|(_, limit)| limit)
+        };
+        let idle = Ok(ServeLimit::Idle(LARGE_IDLE_TIMEOUT));
+        let total = Ok(ServeLimit::Total(IMMEDIATE_DEADLINE));
+        let none = ServeLoad::default();
+        assert_eq!(limit(&large, none), idle);
+        assert_eq!(limit(&v1, none), total);
+        // Every large slot taken (two of them by this peer): a v1 serve is
+        // still granted.
+        let large_full = ServeLoad {
+            large: MAX_LARGE_SERVES,
+            large_of_peer: MAX_LARGE_SERVES_PER_PEER,
+            ..none
+        };
+        assert_eq!(limit(&v1, large_full), total);
+        assert_eq!(limit(&large, large_full), Err(FetchStatus::Busy));
+        // Every v1 slot taken (two of them by this peer): a large serve is still
+        // granted.
+        let v1_full = ServeLoad {
+            total: MAX_SERVES,
+            of_peer: MAX_SERVES_PER_PEER,
+            ..none
+        };
+        assert_eq!(limit(&large, v1_full), idle);
+        assert_eq!(limit(&v1, v1_full), Err(FetchStatus::Busy));
+        // The third large serve of one peer: Busy; another peer's is granted.
+        let two_of_peer = ServeLoad {
+            large: MAX_LARGE_SERVES_PER_PEER,
+            large_of_peer: MAX_LARGE_SERVES_PER_PEER,
+            ..none
+        };
+        assert_eq!(limit(&large, two_of_peer), Err(FetchStatus::Busy));
+        let two_of_other = ServeLoad {
+            large: MAX_LARGE_SERVES - 1,
+            large_of_peer: MAX_LARGE_SERVES_PER_PEER - 1,
+            ..none
+        };
+        assert_eq!(limit(&large, two_of_other), idle);
+    }
+
+    /// The one-stream download of a whole offer is only for hashed manifests:
+    /// asked of a large one, it is a bad request (and would be an unbounded serve).
+    #[test]
+    fn all_files_of_an_unhashed_manifest_is_refused() {
+        use hyphen_proto::v1::fetch_request::Item;
+        let (tmp_large, tmp_v1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let offer = OfferId([7; 16]);
+        let all = FetchRequest {
+            offer_id: offer.0.to_vec(),
+            item: Some(Item::AllFiles(true)),
+        };
+        let large = one_file_offer(tmp_large.path(), offer, true);
+        assert_eq!(
+            decide_fetch(true, Some(&large), &all, ServeLoad::default()).err(),
+            Some(FetchStatus::BadRequest)
+        );
+        let v1 = one_file_offer(tmp_v1.path(), offer, false);
+        assert!(matches!(
+            decide_fetch(true, Some(&v1), &all, ServeLoad::default()),
+            Ok((ServeJob::AllFiles(_), ServeLimit::Total(IMMEDIATE_DEADLINE)))
+        ));
     }
 
     #[test]

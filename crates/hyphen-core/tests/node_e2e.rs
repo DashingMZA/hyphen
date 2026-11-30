@@ -2747,10 +2747,11 @@ async fn fetches_are_refused_unless_for_the_current_offer() {
     assert_eq!(a.serves_started().await, 1);
 
     // Streams that never send their request: only a few wait for it (one past them
-    // is reset at once), and each is dropped after REQUEST_TIMEOUT.
+    // is reset at once), and each is dropped after REQUEST_TIMEOUT. The cap,
+    // MAX_FETCH_STREAMS_PER_CONN: MAX_SERVES_PER_PEER + MAX_LARGE_SERVES_PER_PEER + 2.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut stalled = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         let (mut send, recv) = conn.open_bi().await.unwrap();
         send.write_all(&[0, 0]).await.unwrap(); // half a length prefix
         stalled.push((send, recv));

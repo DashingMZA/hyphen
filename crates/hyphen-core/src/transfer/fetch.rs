@@ -11,13 +11,23 @@
 //! trusts the peer for anything but the bytes it checks (sizes, BLAKE3, PNG
 //! header). Nothing here logs a name, a path or content.
 //!
-//! Blocking work of a serve (the pre-check, each open, each read of a source
-//! file) runs on the blocking pool, and every such job holds a clone of the
-//! serve's [`ServeSlot`] until it returns. A read on a disk or network share
-//! that stops answering cannot be interrupted: when the serve is cancelled
-//! (its connection closed, its deadline passed, its peer blocked), the job
-//! goes on detached, and the slot (the node's serve quota, `MAX_SERVES` and
-//! `MAX_SERVES_PER_PEER`) stays taken until it really ends. Repeated requests
+//! A serve runs under a [`ServeLimit`] the node picks: a total deadline
+//! (`Total`: images, whole offers, files of hashed offers), or, for a file of a
+//! large offer, streamed for as long as a paste takes, an idle bound on each
+//! step that can wait (`Idle`: open, read, write, close, ...) and no total one.
+//! Every file served is checked once more after its bytes went out: its open
+//! handle must still give the recorded size and time, else the stream is reset
+//! (never finished), so a file written while it was sent is not taken for whole.
+//!
+//! Blocking work of a serve (the pre-check, each open, each read, the re-check
+//! and the close of a source file) runs on the blocking pool, and every such
+//! job holds a clone of the serve's [`ServeSlot`] until it returns. A read on a
+//! disk or network share that stops answering cannot be interrupted: when the
+//! serve is cancelled (its connection closed, its deadline or idle bound
+//! passed, its peer blocked), the job goes on detached, and the slot (the
+//! node's serve quota: `MAX_SERVES` and `MAX_SERVES_PER_PEER`, or
+//! `MAX_LARGE_SERVES` and `MAX_LARGE_SERVES_PER_PEER` for an idle-bounded serve)
+//! stays taken until it really ends. Repeated requests
 //! of a peer therefore never pile up blocking jobs beyond those caps: past
 //! them the peer is answered `Busy`, and the blocking pool stays available for
 //! merges and preparations. File bytes are read with explicit blocking reads,
@@ -271,37 +281,71 @@ pub async fn refuse<W: AsyncWrite + Unpin>(send: &mut W, status: FetchStatus) ->
     send.shutdown().await
 }
 
+/// How long a serve may last, chosen by the node with the job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeLimit {
+    /// The whole serve within this time (images, whole offers, v1 files).
+    Total(Duration),
+    /// No total bound, but no step may wait longer than this (a large file,
+    /// streamed for as long as the paste takes: see [`serve`]).
+    Idle(Duration),
+}
+
 /// Pre-checks files (`Changed` header if one changed), writes `Ok`, streams the bytes in
 /// CHUNK pieces. A file shorter than recorded while streaming -> Err (caller resets the stream).
 ///
 /// Every file is opened again with `open_unchanged` just before it is streamed
 /// (a change since the pre-check -> Err) and at most its recorded size is read.
-/// A `File` index out of range -> `BadRequest`. The file checks and reads run on
-/// the blocking pool, each job holding a clone of `slot` until it returns (see
-/// the module doc). Not time-bounded: see [`serve_stream`].
+/// Once its bytes are sent, and before it is closed, its open handle must still
+/// give the recorded size and time, else Err: a file written while it was
+/// streamed never ends cleanly (for a large file, which has no hash, this is
+/// what tells the receiver). A `File` index out of range -> `BadRequest`. The
+/// file checks and reads run on the blocking pool, each job holding a clone of
+/// `slot` until it returns (see the module doc).
+///
+/// With `idle: Some(d)`, every step that can wait (the pre-check, each open,
+/// read, re-check and close, each write of a chunk or status, the shutdown)
+/// fails with `TimedOut` past `d`. That ends the serve, not a blocking job it
+/// started: the job keeps its clone of `slot` until it returns. With `None`, no
+/// bound: see [`serve_stream`].
 pub async fn serve<W: AsyncWrite + Unpin>(
     send: &mut W,
     job: ServeJob,
     slot: &ServeSlot,
+    idle: Option<Duration>,
 ) -> io::Result<()> {
     match job {
         ServeJob::Image(png) => {
-            write_status(send, FetchStatus::Ok).await?;
+            bounded(idle, write_status(send, FetchStatus::Ok)).await?;
             for piece in png.chunks(CHUNK) {
-                send.write_all(piece).await?;
+                bounded(idle, send.write_all(piece)).await?;
             }
-            send.shutdown().await
+            bounded(idle, send.shutdown()).await
         }
         ServeJob::AllFiles(files) => {
             let range = 0..files.sources.len();
-            serve_files(send, files, range, slot).await
+            serve_files(send, files, range, slot, idle).await
         }
         ServeJob::File(files, i) => {
             if i >= files.sources.len() {
-                return refuse(send, FetchStatus::BadRequest).await;
+                return bounded(idle, refuse(send, FetchStatus::BadRequest)).await;
             }
-            serve_files(send, files, i..i + 1, slot).await
+            serve_files(send, files, i..i + 1, slot, idle).await
         }
+    }
+}
+
+/// `step`, failing with `TimedOut` if it takes longer than `idle` (if any).
+/// Dropping a [`blocking`] step only stops waiting for it.
+async fn bounded<T>(
+    idle: Option<Duration>,
+    step: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match idle {
+        None => step.await,
+        Some(d) => tokio::time::timeout(d, step)
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
     }
 }
 
@@ -350,6 +394,16 @@ impl SourceFile {
         })
         .await
     }
+
+    /// Whether the open handle still gives `size` and `modified` (blocking: a
+    /// query on a share can hang).
+    fn unchanged(&self, size: u64, modified: std::time::SystemTime) -> io::Result<bool> {
+        let Some(file) = self.file.as_ref() else {
+            return Ok(false);
+        };
+        let meta = file.get_ref().metadata()?;
+        Ok(meta.len() == size && meta.modified()? == modified)
+    }
 }
 
 impl io::Read for SourceFile {
@@ -384,52 +438,62 @@ async fn serve_files<W: AsyncWrite + Unpin>(
     files: Arc<LocalFiles>,
     range: Range<usize>,
     slot: &ServeSlot,
+    idle: Option<Duration>,
 ) -> io::Result<()> {
     let unchanged = {
         let files = files.clone();
         let range = range.clone();
-        blocking(slot, move || {
-            if range == (0..files.sources.len()) {
-                all_unchanged(&files)
-            } else {
-                files.sources[range]
-                    .iter()
-                    .all(|s| matches!(open_unchanged(s), Ok(Some(_))))
-            }
-        })
+        bounded(
+            idle,
+            blocking(slot, move || {
+                if range == (0..files.sources.len()) {
+                    all_unchanged(&files)
+                } else {
+                    files.sources[range]
+                        .iter()
+                        .all(|s| matches!(open_unchanged(s), Ok(Some(_))))
+                }
+            }),
+        )
         .await?
     };
     if !unchanged {
-        return refuse(send, FetchStatus::Changed).await;
+        return bounded(idle, refuse(send, FetchStatus::Changed)).await;
     }
-    write_status(send, FetchStatus::Ok).await?;
+    bounded(idle, write_status(send, FetchStatus::Ok)).await?;
     let mut buf = vec![0u8; CHUNK];
     for i in range {
         let src = files.sources[i].clone();
-        let size = src.size;
+        let (size, modified) = (src.size, src.modified);
         let held = slot.clone();
         // Wrapped in the job itself: an opened file is always closed off the
         // runtime threads, slot held, even if this serve is gone by then.
-        let mut reader = blocking(slot, move || {
-            open_unchanged(&src).map(|f| {
-                f.map(|f| SourceFile {
-                    file: Some(io::Read::take(f, size)),
-                    slot: held,
+        let mut reader = bounded(
+            idle,
+            blocking(slot, move || {
+                open_unchanged(&src).map(|f| {
+                    f.map(|f| SourceFile {
+                        file: Some(io::Read::take(f, size)),
+                        slot: held,
+                    })
                 })
-            })
-        })
+            }),
+        )
         .await??
         .ok_or_else(|| io::Error::other("a source file changed"))?;
         let mut left = size;
         while left > 0 {
             // A blocking read of at most CHUNK bytes; the reader and the buffer
             // go to the job and come back with its result.
-            let (r, b, n) = blocking(slot, move || {
-                let mut b = buf;
-                let mut r = reader;
-                let n = io::Read::read(&mut r, &mut b);
-                (r, b, n)
-            })
+            let (r, b, n) = bounded(
+                idle,
+                blocking(slot, move || {
+                    let mut b = buf;
+                    let mut r = reader;
+                    let n = io::Read::read(&mut r, &mut b);
+                    (r, b, n)
+                }),
+            )
             .await?;
             (reader, buf) = (r, b);
             let n = n?;
@@ -439,14 +503,29 @@ async fn serve_files<W: AsyncWrite + Unpin>(
                     "a source file shrank",
                 ));
             }
-            send.write_all(&buf[..n]).await?;
+            bounded(idle, send.write_all(&buf[..n])).await?;
             left -= n as u64;
+        }
+        // Every byte sent: the file must not have changed meanwhile (else the
+        // stream is reset, never finished). Read from the open handle, before
+        // it is closed.
+        let (r, same) = bounded(
+            idle,
+            blocking(slot, move || {
+                let same = reader.unchanged(size, modified);
+                (reader, same)
+            }),
+        )
+        .await?;
+        reader = r;
+        if !same? {
+            return Err(io::Error::other("a source file changed while it was sent"));
         }
         // Closed, and awaited, before the next file is opened: a share whose
         // closes hang holds this serve here, one blocking job, never one per file.
-        reader.close(slot).await?;
+        bounded(idle, reader.close(slot)).await?;
     }
-    send.shutdown().await
+    bounded(idle, send.shutdown()).await
 }
 
 async fn write_status<W: AsyncWrite + Unpin>(send: &mut W, status: FetchStatus) -> io::Result<()> {
@@ -462,29 +541,35 @@ async fn write_status<W: AsyncWrite + Unpin>(send: &mut W, status: FetchStatus) 
 }
 
 /// Serves one accepted fetch stream for the node (F10): sets [`FETCH_PRIORITY`],
-/// runs [`serve`] within `deadline` (the node passes `IMMEDIATE_DEADLINE`) and
-/// resets the stream on an error or on expiry (`TimedOut`). Dropping or
-/// aborting the future resets it too, so an aborted serve never looks like a
-/// finished one. `slot` is released once this returns (or is dropped) and every
-/// blocking job it started has ended.
+/// runs [`serve`] under `limit` and resets the stream on an error or on expiry
+/// (`TimedOut`). `Total(d)`: the whole serve within `d` (the node passes
+/// `IMMEDIATE_DEADLINE`); `Idle(d)`: no total bound, each step within `d` (a
+/// large file: `LARGE_IDLE_TIMEOUT`). Dropping or aborting the future resets
+/// the stream too, so an aborted serve never looks like a finished one. `slot`
+/// is released once this returns (or is dropped) and every blocking job it
+/// started has ended.
 pub async fn serve_stream(
     send: quinn::SendStream,
     job: ServeJob,
-    deadline: Duration,
+    limit: ServeLimit,
     slot: ServeSlot,
 ) -> io::Result<()> {
     let mut guard = ResetOnDrop(Some(send));
     let send = guard.0.as_mut().expect("set above");
     let _ = send.set_priority(FETCH_PRIORITY);
-    match tokio::time::timeout(deadline, serve(send, job, &slot)).await {
-        Ok(Ok(())) => {
-            // Finished: dropping it lets the buffered bytes go out.
-            guard.0.take();
-            Ok(())
+    let served = match limit {
+        ServeLimit::Total(deadline) => {
+            tokio::time::timeout(deadline, serve(send, job, &slot, None))
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
         }
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        ServeLimit::Idle(idle) => serve(send, job, &slot, Some(idle)).await,
+    };
+    if served.is_ok() {
+        // Finished: dropping it lets the buffered bytes go out.
+        guard.0.take();
     }
+    served
 }
 
 /// Resets the stream when dropped, unless taken out (quinn finishes on drop).
@@ -890,7 +975,9 @@ mod tests {
             let req = read_request(&mut sr).await.unwrap();
             let (offer, wanted) = parse_request(&req).unwrap();
             assert_eq!(offer, OFFER);
-            serve(&mut ss, job, &ServeSlot::new(())).await.unwrap();
+            serve(&mut ss, job, &ServeSlot::new(()), None)
+                .await
+                .unwrap();
             wanted
         })
     }
@@ -1028,9 +1115,14 @@ mod tests {
             at: 1,
             calls: 0,
         };
-        let err = serve(&mut sink, ServeJob::AllFiles(files), &ServeSlot::new(()))
-            .await
-            .unwrap_err();
+        let err = serve(
+            &mut sink,
+            ServeJob::AllFiles(files),
+            &ServeSlot::new(()),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
 
         // A file larger than CHUNK shrinks while it is streamed: after its first
@@ -1043,9 +1135,14 @@ mod tests {
             at: 2,
             calls: 0,
         };
-        let err = serve(&mut sink, ServeJob::File(files, 1), &ServeSlot::new(()))
-            .await
-            .unwrap_err();
+        let err = serve(
+            &mut sink,
+            ServeJob::File(files, 1),
+            &ServeSlot::new(()),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
         assert_eq!(sink.calls, 2);
     }
@@ -1194,7 +1291,7 @@ mod tests {
             };
             let job = ServeJob::AllFiles(files.clone());
             let serving = tokio::spawn(async move {
-                let _ = serve(&mut sink, job, &slot).await;
+                let _ = serve(&mut sink, job, &slot, None).await;
             });
             let deadline = Instant::now() + Duration::from_secs(5);
             while stall.waiting() == 0 {
@@ -1245,7 +1342,7 @@ mod tests {
         };
         // Two files: the first close hangs, the second file is never opened.
         let serving = tokio::spawn(async move {
-            let _ = serve(&mut sink, ServeJob::AllFiles(files), &slot).await;
+            let _ = serve(&mut sink, ServeJob::AllFiles(files), &slot, None).await;
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while closes.waiting() == 0 {
@@ -1273,6 +1370,202 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
+
+    /// Multiplier for wall-clock bounds (`HYPHEN_TEST_TIME_SCALE`, at least 1).
+    fn time_scale() -> u32 {
+        std::env::var("HYPHEN_TEST_TIME_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// An idle-bounded serve whose reader stops reading fails with `TimedOut`
+    /// once a write has waited the idle time, not before.
+    #[tokio::test]
+    async fn idle_serve_fails_when_the_reader_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        // Smaller than one chunk, and never read (its other end kept alive).
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let idle = Duration::from_millis(300);
+        let started = Instant::now();
+        let err = serve(
+            &mut server,
+            ServeJob::File(files, 1),
+            &ServeSlot::new(()),
+            Some(idle),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(elapsed >= idle, "gave up early: {elapsed:?}");
+        drop(client);
+    }
+
+    /// An idle bound is no total deadline: a slow but steady reader gets the
+    /// whole file, though it takes longer than the idle time in all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_serve_has_no_total_deadline() {
+        let scale = time_scale();
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big");
+        let bytes = noise(2 * 1024 * 1024, 5);
+        fs::write(&big, &bytes).unwrap();
+        let files = Arc::new(scan(&[big], ScanLimits::V1).unwrap());
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        // One chunk is read in about 4 pauses, the file in about 32.
+        let pause = Duration::from_millis(25) * scale;
+        let idle = Duration::from_millis(500) * scale;
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                tokio::time::sleep(pause).await;
+                let n = client.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break got;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+        });
+        let started = Instant::now();
+        serve(
+            &mut server,
+            ServeJob::File(files, 0),
+            &ServeSlot::new(()),
+            Some(idle),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        drop(server);
+        let got = reader.await.unwrap();
+        assert!(elapsed > idle, "too fast to tell: {elapsed:?}");
+        let mut rest = &got[..];
+        assert_eq!(status_of(&mut rest).await, FetchStatus::Ok as u32);
+        assert!(rest == bytes, "not the file's bytes");
+    }
+
+    /// C3 under an idle bound: a serve whose disk stops answering ends with
+    /// `TimedOut`, but its slot stays taken until the stuck job returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_serve_stuck_on_its_disk_ends_but_keeps_its_slot() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served(tmp.path());
+        let stall = Arc::new(IoStall::default());
+        // Lifted on a failed assertion too: the runtime waits for blocking jobs.
+        struct Lift(Arc<IoStall>);
+        impl Drop for Lift {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _lift = Lift(Arc::clone(&stall));
+        let released = Arc::new(AtomicBool::new(false));
+        let slot = ServeSlot::new(Released(released.clone())).with_stall(Arc::clone(&stall));
+        // The status goes out, then the open of the file stalls.
+        let mut sink = StallOnWrite {
+            stall: Some(Arc::clone(&stall)),
+            data: None,
+        };
+        let idle = Duration::from_millis(200);
+        let started = Instant::now();
+        let err = serve(&mut sink, ServeJob::File(files, 1), &slot, Some(idle))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(started.elapsed() >= idle);
+        assert_eq!(stall.waiting(), 1);
+        drop(slot);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !released.load(SeqCst),
+            "the slot was released while its blocking job still ran"
+        );
+        stall.set(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released.load(SeqCst) {
+            assert!(Instant::now() < deadline, "the slot was never released");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Swallows everything; when the bytes `data` are written, changes `victim`
+    /// with `change`. Records whether it was shut down (a clean end).
+    struct ChangeOnWrite {
+        victim: PathBuf,
+        change: Option<fn(&Path)>,
+        data: Vec<u8>,
+        changed: bool,
+        shut: bool,
+    }
+
+    impl AsyncWrite for ChangeOnWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if buf == self.data.as_slice() {
+                if let Some(change) = self.change.take() {
+                    change(&self.victim);
+                    self.changed = true;
+                }
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shut = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A file whose size or time changed while it was streamed (here: right
+    /// after its last bytes went out) fails the serve: never a clean end.
+    #[tokio::test]
+    async fn a_file_changed_during_the_serve_is_not_finished() {
+        fn grow_same_time(path: &Path) {
+            let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let modified = f.metadata().unwrap().modified().unwrap();
+            f.set_len(4).unwrap();
+            f.set_modified(modified).unwrap();
+        }
+        fn touch(path: &Path) {
+            let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let modified = f.metadata().unwrap().modified().unwrap();
+            f.set_modified(modified + Duration::from_secs(10)).unwrap();
+        }
+        for change in [grow_same_time as fn(&Path), touch] {
+            for idle in [None, Some(Duration::from_secs(5))] {
+                let tmp = tempfile::tempdir().unwrap();
+                let files = served(tmp.path());
+                let mut sink = ChangeOnWrite {
+                    victim: tmp.path().join("d").join("a"),
+                    change: Some(change),
+                    data: b"aaa".to_vec(),
+                    changed: false,
+                    shut: false,
+                };
+                let got = serve(
+                    &mut sink,
+                    ServeJob::File(files, 0),
+                    &ServeSlot::new(()),
+                    idle,
+                )
+                .await;
+                assert!(sink.changed, "the bytes were never sent");
+                assert!(got.is_err(), "a changed file was served");
+                assert!(!sink.shut, "a changed file ended cleanly");
+            }
+        }
+    }
+
     /// Swallows everything; turns `stall` on at the first write, or at the write of `data`.
     struct StallOnWrite {
         stall: Option<Arc<IoStall>>,
@@ -1402,7 +1695,7 @@ mod tests {
             let serving = tokio::spawn(serve_stream(
                 fetch_send,
                 ServeJob::Image(Bytes::from(png)),
-                Duration::from_secs(60),
+                ServeLimit::Total(Duration::from_secs(60)),
                 ServeSlot::new(()),
             ));
             let started = go_rx.await.unwrap();
@@ -1452,7 +1745,7 @@ mod tests {
             let timed = serve_stream(
                 send,
                 ServeJob::Image(server_png.clone()),
-                Duration::from_millis(200),
+                ServeLimit::Total(Duration::from_millis(200)),
                 ServeSlot::new(()),
             )
             .await;
@@ -1465,7 +1758,7 @@ mod tests {
                 let _ = serve_stream(
                     send,
                     ServeJob::Image(server_png),
-                    Duration::from_secs(60),
+                    ServeLimit::Total(Duration::from_secs(60)),
                     ServeSlot::new(()),
                 )
                 .await;
