@@ -213,6 +213,12 @@
 //!     without `me`'s admission in its past un-admits `me` here as everywhere (not
 //!     revoked: being paired again from another member brings it back).
 //!
+//! Accepted risk: any machine ever added, revoked since or not, can sign any
+//! number of concurrent Checkpoints. They grant nothing, but those over a clean
+//! past become heads of `C`, so the next automatic entry may need a chain of
+//! checkpoints to name them. Without strict mode this is already so; the entry
+//! cap ([`MAX_ENTRIES`]) bounds it.
+//!
 //! ## Properties
 //!
 //! - (i) **Order independence.** Validity is a property of an entry and its past
