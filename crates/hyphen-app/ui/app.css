@@ -147,6 +147,8 @@ button:disabled { opacity: 0.6; cursor: default; }
   margin: 0 0 16px;
   background: var(--info-fond);
   white-space: pre-line;
+  /* Machine names are chosen by other machines: any length wraps. */
+  overflow-wrap: anywhere;
 }
 .banner.ok { background: var(--ok-fond); }
 .banner.erreur { background: var(--erreur-fond); color: var(--erreur); }
@@ -155,8 +157,29 @@ table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--bord); vertical-align: middle; }
 th { font-weight: 600; color: var(--texte-2); }
 td.nom { overflow-wrap: anywhere; }
-.court { color: var(--texte-2); font-size: 12px; margin-left: 6px; }
+/* A paused machine's long text must not squeeze the names. */
+#machines-table th:first-child { width: 34%; }
+/* inline-block: moved whole to the next line, broken only if it cannot fit. */
+.court { display: inline-block; color: var(--texte-2); font-size: 12px; margin-left: 6px; }
 .alerte { display: block; color: var(--erreur); font-size: 12px; }
+/* Bottom: the switch stays right above its explanation, however tall the row. */
+tr.avec-detail > td { border-bottom: none; vertical-align: bottom; }
+tr.detail > td { padding-top: 0; }
+.suspendu { color: var(--erreur); font-size: 12px; margin: 0; overflow-wrap: anywhere; }
+
+.attente { margin: 0 0 16px; }
+.attente h2 { margin-top: 0; }
+.attente ul { list-style: none; margin: 0; padding: 0; }
+#attente-liste > li {
+  border: 1px solid var(--bord);
+  border-radius: 4px;
+  padding: 8px 12px;
+  margin: 0 0 8px;
+}
+#attente-liste p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.approbations li { display: flex; align-items: center; gap: 12px; margin: 4px 0; }
+.approbations .nom { min-width: 0; overflow-wrap: anywhere; }
+.approbations button { flex: none; margin-left: auto; }
 
 details.avance { margin-top: 24px; }
 details.avance summary { cursor: pointer; font-weight: 600; }

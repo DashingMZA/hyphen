@@ -7,10 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyphen_app::app_core::{AppCore, AppOptions, Toggled};
-use hyphen_app::messages::{CONFIG_PAUSED, NEARBY_GONE};
-use hyphen_app::settings::{JoinTarget, SettingsForm};
+use hyphen_app::messages::{
+    approve_confirm_text, removed_elsewhere_text, CONFIG_PAUSED, GROUP_FILE_CORRUPT,
+    GROUP_NOT_SAVED, NEARBY_GONE, STORAGE_FAILED, UNKNOWN_MACHINE,
+};
+use hyphen_app::settings::{ApproveView, JoinTarget, MemberView, SettingsForm};
 use hyphen_core::clipboard::fake::FakeClipboard;
 use hyphen_core::config::Config;
+use hyphen_core::membership::{LoadOutcome, Membership};
 use hyphen_core::node::NodeError;
 use hyphen_core::store::PlainProtector;
 use hyphen_core::transport::TransportError;
@@ -436,4 +440,210 @@ async fn port_taken_by_another_socket_is_reported_as_in_use() {
         Err(e) => panic!("unexpected error: {e:?}"),
         Ok(_) => panic!("started on a taken port"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// The states of the group the window shows (Task 10b).
+
+/// `s` seconds, scaled by `HYPHEN_TEST_TIME_SCALE`.
+fn secs(s: u64) -> Duration {
+    let scale = std::env::var("HYPHEN_TEST_TIME_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1u32);
+    Duration::from_secs(s) * scale.max(1)
+}
+
+/// `name` with « Exiger un appairage direct » on.
+async fn start_strict(name: &str, dir: &Path) -> AppCore {
+    let config = Config {
+        device_name: name.to_string(),
+        require_direct_pairing: true,
+        ..Config::default()
+    };
+    config.save(dir).unwrap();
+    start_in(dir).await.0
+}
+
+fn hex_of(core: &AppCore) -> String {
+    core.node().device_id().to_hex()
+}
+
+fn short_of(core: &AppCore) -> String {
+    core.node().device_id().short()
+}
+
+async fn view_of(core: &AppCore, other: &str) -> Option<MemberView> {
+    core.member_views()
+        .await
+        .into_iter()
+        .find(|m| m.id == other)
+}
+
+async fn banner_texts(core: &AppCore) -> Vec<String> {
+    let view = core.group_view().await;
+    view.banners.into_iter().map(|b| b.text).collect()
+}
+
+fn three_dirs() -> [tempfile::TempDir; 3] {
+    std::array::from_fn(|_| tempfile::tempdir().unwrap())
+}
+
+/// pc-a hosts pc-b (strict), then pc-c: at pc-b, pc-c is introduced.
+async fn strict_b_and_introduced_c(dirs: &[tempfile::TempDir; 3]) -> [AppCore; 3] {
+    let a = start("pc-a", dirs[0].path()).await;
+    let b = start_strict("pc-b", dirs[1].path()).await;
+    let c = start("pc-c", dirs[2].path()).await;
+    pair(&a, &b).await;
+    eventually(secs(5), || sees_connected(&a, &b)).await;
+    pair(&a, &c).await;
+    [a, b, c]
+}
+
+/// A removal signed by an unapproved machine: listed with its text and one
+/// approval, its target shown paused; a failed or unknown approval is a French
+/// error; the approval applies the removal and the pause ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_removal_pauses_its_target_until_approved() {
+    let dirs = three_dirs();
+    let [a, b, c] = strict_b_and_introduced_c(&dirs).await;
+    c.node().add_manual_peer(b.node().local_addr()).await;
+    eventually(secs(5), || async {
+        sees_connected(&b, &c).await && sees_connected(&c, &b).await
+    })
+    .await;
+    let (a_id, c_id) = (hex_of(&a), hex_of(&c));
+    assert_eq!(b.group_view().await.pending, []);
+    let before = view_of(&b, &a_id).await.unwrap();
+    assert!(!before.paused);
+    assert_eq!(before.paused_text, None);
+
+    c.revoke(&a_id).await.unwrap();
+    eventually(secs(5), || async {
+        !b.group_view().await.pending.is_empty()
+    })
+    .await;
+    let view = b.group_view().await;
+    assert_eq!(view.banners, []);
+    assert_eq!(view.pending.len(), 1, "{view:?}");
+    assert_eq!(
+        view.pending[0].text,
+        "« pc-c » (non approuvée) a demandé le retrait de « pc-a ». Sans effet ici tant que vous \
+         n'avez pas activé le partage avec « pc-c » ; par précaution, le partage avec « pc-a » est \
+         suspendu tant que ce retrait est en attente."
+    );
+    assert_eq!(
+        view.pending[0].approve,
+        [ApproveView {
+            id: c_id.clone(),
+            name: "pc-c".to_string(),
+            short: short_of(&c),
+            confirm: approve_confirm_text("pc-c"),
+        }]
+    );
+    let paused_text = "Partage suspendu : « pc-c » a demandé le retrait de cette machine, et ce \
+                       retrait attend votre approbation. Le partage restera suspendu tant qu'il \
+                       est en attente.";
+    let paused = view_of(&b, &a_id).await.unwrap();
+    assert!(paused.paused && paused.sharing, "{paused:?}");
+    assert_eq!(paused.paused_text.as_deref(), Some(paused_text));
+    assert_eq!(view_of(&b, &c_id).await.unwrap().paused_text, None);
+    // The switch: kept on by the node, which says why nothing is shared.
+    assert_eq!(
+        b.set_sharing(&a_id, true).await,
+        Err(paused_text.to_string())
+    );
+    assert!(view_of(&b, &a_id).await.unwrap().sharing);
+
+    // Errors of an approval, in French; nothing changes.
+    for unknown in ["zz".to_string(), "ab".repeat(32)] {
+        assert_eq!(
+            b.approve_signer(&unknown).await,
+            Err(UNKNOWN_MACHINE.to_string())
+        );
+    }
+    b.node().fail_next_saves(1).await;
+    assert_eq!(
+        b.approve_signer(&c_id).await,
+        Err(GROUP_NOT_SAVED.to_string())
+    );
+    assert_eq!(b.group_view().await.pending.len(), 1);
+
+    b.approve_signer(&c_id).await.unwrap();
+    assert_eq!(b.group_view().await.pending, []);
+    assert!(view_of(&b, &a_id).await.is_none(), "pc-a still listed");
+
+    for core in [a, b, c] {
+        core.shutdown().await;
+    }
+}
+
+/// An approved machine removes this one on top of an entry of an unapproved one
+/// (the join pin of a machine it introduced): the banner names the machine to
+/// approve, so does the refused removal, and approving it ends the state.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_elsewhere_names_the_machine_to_approve_until_approved() {
+    let dirs = three_dirs();
+    let [a, b, c] = strict_b_and_introduced_c(&dirs).await;
+    let (a_id, c_node) = (a.node().device_id(), c.node().device_id());
+    // pc-a holds pc-c's join pin: its next removal builds on it.
+    eventually(secs(5), || {
+        let held = matches!(
+            Membership::load(dirs[0].path(), a_id),
+            Ok(LoadOutcome::Loaded(m)) if m.signed_any(&c_node)
+        );
+        async move { held }
+    })
+    .await;
+    a.revoke(&hex_of(&b)).await.unwrap();
+    eventually(secs(5), || async { !banner_texts(&b).await.is_empty() }).await;
+    let view = b.group_view().await;
+    let expected = removed_elsewhere_text(&["pc-c".to_string()]);
+    assert_eq!(banner_texts(&b).await, std::slice::from_ref(&expected));
+    assert_eq!(view.banners[0].kind, "retiree");
+    assert!(view
+        .pending
+        .iter()
+        .any(|p| p.approve.iter().any(|d| d.id == hex_of(&c))));
+    assert_eq!(b.revoke(&hex_of(&c)).await, Err(expected));
+
+    b.approve_signer(&hex_of(&c)).await.unwrap();
+    assert_eq!(banner_texts(&b).await, Vec::<String>::new());
+    assert_eq!(b.group_view().await.pending, []);
+
+    for core in [a, b, c] {
+        core.shutdown().await;
+    }
+}
+
+/// The storage failure banner holds exactly while the group cannot be saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_storage_failure_banner_ends_with_the_next_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = start("pc-a", dir.path()).await;
+    a.open_pairing().await.unwrap();
+    assert_eq!(banner_texts(&a).await, Vec::<String>::new());
+    a.node().fail_next_saves(1).await;
+    let mut form = form_of(&a.settings(false).await);
+    form.require_direct_pairing = true;
+    let result = a.save_settings(form).await;
+    assert!(result.message.unwrap().contains(STORAGE_FAILED));
+    assert_eq!(banner_texts(&a).await, [STORAGE_FAILED]);
+    a.node().retry_save_now().await;
+    assert_eq!(banner_texts(&a).await, Vec::<String>::new());
+    a.shutdown().await;
+}
+
+/// The damaged group file banner holds until a group is created or joined.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_damaged_group_file_banner_ends_with_a_new_group() {
+    let dir = tempfile::tempdir().unwrap();
+    // A first start creates the identity (a group file without one is refused).
+    start("pc-a", dir.path()).await.shutdown().await;
+    std::fs::write(dir.path().join("group.pb"), b"damaged").unwrap();
+    let (a, _ca) = start_in(dir.path()).await;
+    assert_eq!(banner_texts(&a).await, [GROUP_FILE_CORRUPT]);
+    a.open_pairing().await.unwrap();
+    assert_eq!(banner_texts(&a).await, Vec::<String>::new());
+    a.shutdown().await;
 }

@@ -21,6 +21,8 @@
 <div id="annonce-polie" class="visuellement-cache" role="status" aria-live="polite"></div>
 <div id="annonce-urgente" class="visuellement-cache" role="alert" aria-live="assertive"></div>
 <p id="sans-tauri" class="banner erreur" role="alert" hidden>Cette page ne fonctionne que dans la fenêtre de Hyphen.</p>
+<!-- The states of the group that hold now, in order (app.js; texts from Hyphen) -->
+<div id="bannieres-groupe"></div>
 <!-- A Hyphen 0.1.x group was set aside (text in app.js) -->
 <p id="ancien-groupe" class="banner" hidden></p>
 
@@ -98,6 +100,10 @@
 <section id="machines" aria-labelledby="titre-machines" hidden>
   <h1 id="titre-machines" tabindex="-1">Machines</h1>
   <p id="machines-banniere" class="banner" hidden></p>
+  <div id="attente" class="attente" hidden>
+    <h2 id="titre-attente">Changements en attente de votre approbation</h2>
+    <ul id="attente-liste" aria-labelledby="titre-attente"></ul>
+  </div>
   <table id="machines-table">
     <thead>
       <tr><th scope="col">Nom</th><th scope="col">État</th><th scope="col">Partage</th><th scope="col"><span class="visuellement-cache">Actions</span></th></tr>

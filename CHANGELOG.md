@@ -45,6 +45,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sharing with its target, also after a restart and after switching sharing back on, and
   transfers already running with it stop. A full group log, a group of more than 16
   machines, a waiting change and a damaged group file are each explained to the user.
+- The window shows these states while they hold: banners on every page (group not saved,
+  full log, more than 16 machines, damaged group file, this machine removed elsewhere), and on
+  the **Machines** page the changes waiting for approval, each with an « Approuver » button per
+  machine it waits for (confirmed first, since an approval cannot be undone within the group),
+  and why sharing with a paused machine is suspended, right under its switch.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

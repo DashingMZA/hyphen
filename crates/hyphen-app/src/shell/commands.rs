@@ -11,7 +11,8 @@ use zeroize::Zeroizing;
 use crate::app_core::AppCore;
 use crate::messages::{BAD_REQUEST, RESTARTING};
 use crate::settings::{
-    JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm, SettingsView,
+    GroupView, JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm,
+    SettingsView,
 };
 use crate::shell::tray;
 
@@ -22,6 +23,8 @@ pub const COMMANDS: &[&str] = &[
     "list_members",
     "set_sharing",
     "revoke",
+    "group_state",
+    "approve_signer",
     "open_pairing",
     "nearby",
     "join",
@@ -164,6 +167,25 @@ pub async fn revoke(
     Ok(())
 }
 
+/// The banners of the group's states and the changes that wait for approval.
+#[tauri::command]
+pub async fn group_state(core: State<'_, AppCore>) -> Result<GroupView, String> {
+    Ok(core.group_view().await)
+}
+
+#[tauri::command]
+pub async fn approve_signer(
+    app: AppHandle,
+    core: State<'_, AppCore>,
+    id: serde_json::Value,
+) -> Result<(), String> {
+    let id: String = parse(id)?;
+    core.approve_signer(&id).await?;
+    // An approval can apply a removal.
+    tray::refresh(&app, &core).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn open_pairing(app: AppHandle, core: State<'_, AppCore>) -> Result<PairingView, String> {
     let view = core.open_pairing().await?;
@@ -237,6 +259,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         list_members,
         set_sharing,
         revoke,
+        group_state,
+        approve_signer,
         open_pairing,
         nearby,
         join,

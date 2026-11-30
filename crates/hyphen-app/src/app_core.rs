@@ -1,6 +1,7 @@
 //! The node as the application drives it: start-up from the data folder, a status
-//! snapshot for the tray, pause toggling, the settings, machines and pairing views
-//! and actions of the window, and shutdown. Free of any UI library.
+//! snapshot for the tray, pause toggling, the settings, machines, pairing and group
+//! (state banners, pending changes) views and actions of the window, and shutdown.
+//! Free of any UI library.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -20,8 +21,9 @@ use crate::messages::{
     RESTART_FOR_PORT, UNKNOWN_HOST, UNKNOWN_MACHINE,
 };
 use crate::settings::{
-    apply_form, display_name, member_views, parse_address, settings_view, spaced_code, FieldError,
-    JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm, SettingsView,
+    apply_form, display_name, group_view, member_views, parse_address, removed_elsewhere_notice,
+    settings_view, spaced_code, FieldError, GroupView, JoinTarget, MemberView, NearbyView,
+    PairingView, SaveResult, SettingsForm, SettingsView,
 };
 
 #[derive(Clone)]
@@ -263,7 +265,25 @@ impl AppCore {
     pub async fn member_views(&self) -> Vec<MemberView> {
         let members = self.shared.node.members().await;
         let config = self.shared.node.config().await;
-        member_views(&members, &config)
+        let status = self.shared.node.group_status().await;
+        member_views(&members, &config, &status.paused)
+    }
+
+    /// The banners of the group's states and the changes that wait for approval.
+    pub async fn group_view(&self) -> GroupView {
+        let status = self.shared.node.group_status().await;
+        group_view(&status, &self.shared.node.device_id())
+    }
+
+    /// Approves a device a pending change waits for (`id_hex`, as `group_view`
+    /// gives it), member or not.
+    pub async fn approve_signer(&self, id_hex: &str) -> Result<(), String> {
+        let id = member_id(id_hex)?;
+        self.shared
+            .node
+            .approve_signer(id)
+            .await
+            .map_err(|e| describe_member_error(&e))
     }
 
     /// `id_hex`: another member's hex id, as `member_views` gives it.
@@ -278,11 +298,16 @@ impl AppCore {
 
     pub async fn revoke(&self, id_hex: &str) -> Result<(), String> {
         let id = member_id(id_hex)?;
-        self.shared
-            .node
-            .revoke(id)
-            .await
-            .map_err(|e| describe_member_error(&e))
+        let Err(e) = self.shared.node.revoke(id).await else {
+            return Ok(());
+        };
+        // The error names no machine when no suspended Revoke is stored: the text
+        // then names those the banner names.
+        if e.removed_elsewhere_by().is_some_and(|r| r.by.is_empty()) {
+            let status = self.shared.node.group_status().await;
+            return Err(removed_elsewhere_notice(&status));
+        }
+        Err(describe_member_error(&e))
     }
 
     /// Opens a fresh pairing window (creating the group if there is none).

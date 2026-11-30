@@ -272,9 +272,9 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
                 }
                 notify::notify(&app, &core, &mut notifier, &names, &event).await;
                 tray::refresh(&app, &core).await;
-                // The window shows « {nom} a rejoint le groupe. » even when the
-                // tray itself did not change.
-                if matches!(event, NodeEvent::MemberJoined { .. }) {
+                // The window shows « {nom} a rejoint le groupe. », the banners
+                // and the pending changes even when the tray itself did not change.
+                if notify::changes_window(&event) {
                     tray::notify_window(&app);
                 }
                 // The « Ajouter une machine » page shows it too.
@@ -286,6 +286,7 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
                 tracing::info!(missed, "node events missed (no notification for them)");
                 names.refresh(&core).await;
                 tray::refresh(&app, &core).await;
+                tray::notify_window(&app);
             }
             Err(RecvError::Closed) => break,
         }

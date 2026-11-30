@@ -224,6 +224,48 @@ fn the_window_reports_the_old_group_and_old_joiners() {
     assert!(read("ui/index.html").contains(r#"<p id="ancien-groupe" class="banner" hidden></p>"#));
 }
 
+/// The states of the group: asked from the node, again while the window is open
+/// (the node reports no event when some of them end), shown above the old-group
+/// banner on every page; their texts stay in Rust (`messages.rs`), and an
+/// approval is confirmed with that text before it is sent.
+#[test]
+fn the_window_shows_the_group_states() {
+    let js = read("ui/app.js");
+    assert!(js.contains(r#"invoke("group_state")"#));
+    assert!(js.contains("setInterval(pollGroup, GROUP_EVERY_MS)"));
+    let html = read("ui/index.html");
+    let banners = html
+        .find(r#"<div id="bannieres-groupe"></div>"#)
+        .expect("no container for the group banners");
+    assert!(banners < html.find(r#"id="ancien-groupe""#).unwrap());
+    assert!(banners < html.find("<section ").unwrap());
+    for id in ["attente", "attente-liste"] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    // A distinctive part of each text: not copied (or reworded around it) in the page.
+    for text in [
+        "ne peut pas enregistrer",
+        "Le journal du groupe est plein",
+        "plus de 16 machines",
+        "est endommagé",
+        "retrait attend votre approbation",
+        "Partage suspendu :",
+        "Cette approbation ne peut pas",
+        "demandé le retrait",
+    ] {
+        assert!(!js.contains(text), "app.js holds « {text} »");
+        assert!(!html.contains(text), "index.html holds « {text} »");
+    }
+    let confirm = js
+        .find("if (!window.confirm(device.confirm)) return;")
+        .expect("no confirmation before an approval");
+    assert_eq!(js.matches("api.approveSigner(").count(), 1);
+    assert!(confirm < js.find("api.approveSigner(").unwrap());
+    // The shell tells the window at once about the events that change these states.
+    let shell = read("src/shell/mod.rs");
+    assert!(shell.contains("notify::changes_window(&event)"));
+}
+
 #[test]
 fn scanners_catch_what_they_should() {
     assert_eq!(

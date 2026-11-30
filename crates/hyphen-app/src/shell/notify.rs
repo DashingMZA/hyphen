@@ -82,6 +82,33 @@ fn is_security(event: &NodeEvent) -> bool {
     )
 }
 
+/// Events after which an open settings window reads its state again at once: the
+/// tray, whose changes also tell it, shows few of them. A state can also end with
+/// no event (a save that succeeds again): the window asks again periodically.
+pub fn changes_window(event: &NodeEvent) -> bool {
+    match event {
+        NodeEvent::MemberJoined { .. }
+        | NodeEvent::MemberRevoked(_)
+        | NodeEvent::SelfRevoked
+        | NodeEvent::AdmissionLost { .. }
+        | NodeEvent::PendingChange(_)
+        | NodeEvent::GroupSaturated
+        | NodeEvent::GroupOverfull
+        | NodeEvent::StorageFailed
+        | NodeEvent::GroupFileCorrupt => true,
+        // Connections change the tray; the others change nothing the window shows.
+        NodeEvent::PeerConnected(_)
+        | NodeEvent::PeerDisconnected(_)
+        | NodeEvent::Received { .. }
+        | NodeEvent::Skipped(_)
+        | NodeEvent::IncompatiblePeer(_)
+        | NodeEvent::TransferFailed(_)
+        | NodeEvent::ReceptionFailed { .. }
+        | NodeEvent::OutdatedPairingAttempt
+        | NodeEvent::StrictNotApplied { .. } => false,
+    }
+}
+
 /// The event's kind for the logs (metadata only).
 fn kind(event: &NodeEvent) -> &'static str {
     match event {
@@ -241,6 +268,7 @@ pub async fn deskflow_reminder(app: AppHandle, core: AppCore) {
 mod tests {
     use super::*;
     use crate::messages::{TOAST_BURST, TOAST_WINDOW};
+    use hyphen_core::membership::{PendingChange, PendingKind};
     use hyphen_core::sync::SkipReason;
     use hyphen_core::transfer::FetchFailure;
     use std::time::Duration;
@@ -398,6 +426,43 @@ mod tests {
         let later = t0 + TOAST_WINDOW + Duration::from_secs(1);
         assert!(n.decide(&ev, false, &id(1), name, later).is_some());
         assert!(n.decide(&ev, false, &id(1), name, later).is_none());
+    }
+
+    /// The window is told at once about every event that changes a state it shows
+    /// (the tray alone changes for few of them).
+    #[test]
+    fn group_events_refresh_the_window() {
+        for ev in [
+            NodeEvent::MemberJoined {
+                member: id(4),
+                name: "Bureau".to_string(),
+                via: id(1),
+                sharing_enabled: true,
+            },
+            NodeEvent::MemberRevoked(id(2)),
+            NodeEvent::SelfRevoked,
+            NodeEvent::AdmissionLost { introducer: id(2) },
+            NodeEvent::PendingChange(PendingChange {
+                id: [7; 32],
+                signer: id(3),
+                kind: PendingKind::Revoke { subject: id(2) },
+                waits_for: [id(3)].into_iter().collect(),
+            }),
+            NodeEvent::GroupSaturated,
+            NodeEvent::GroupOverfull,
+            NodeEvent::StorageFailed,
+            NodeEvent::GroupFileCorrupt,
+        ] {
+            assert!(changes_window(&ev), "{ev:?}");
+        }
+        for ev in [
+            NodeEvent::Received { from: id(2) },
+            NodeEvent::Skipped(SkipReason::TooLarge),
+            NodeEvent::TransferFailed(FetchFailure::Timeout),
+            NodeEvent::IncompatiblePeer(id(2)),
+        ] {
+            assert!(!changes_window(&ev), "{ev:?}");
+        }
     }
 
     #[test]

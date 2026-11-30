@@ -15,6 +15,9 @@
     listMembers: () => invoke("list_members"),
     setSharing: (id, enabled) => invoke("set_sharing", { id, enabled }),
     revoke: (id) => invoke("revoke", { id }),
+    // { banners: [{ kind, error, text }], pending: [{ id, text, approve: [{ id, short, name, confirm }] }] }
+    groupState: () => invoke("group_state"),
+    approveSigner: (id) => invoke("approve_signer", { id }),
     openPairing: () => invoke("open_pairing"),
     nearby: () => invoke("nearby"),
     // target: { kind: "nearby", index, id } | { kind: "address", text }
@@ -35,6 +38,10 @@
 
   const SECTIONS = ["reglages", "machines", "ajouter", "rejoindre", "a-propos"];
   const NEARBY_EVERY_MS = 3000;
+  // Hyphen reports no event when some states of the group end (the group is saved
+  // again): they are read again while the window is open (closing it destroys it,
+  // and this timer with it).
+  const GROUP_EVERY_MS = 3000;
 
   const $ = (id) => document.getElementById(id);
 
@@ -75,6 +82,45 @@
     }
     for (const child of children || []) node.append(child);
     return node;
+  }
+
+  /**
+   * Something read from Hyphen again and again. `render(value)` runs only when the
+   * value changed since it was last shown (a control keeps the focus, a click is
+   * not lost), and never with an answer older than one already used (a poll and an
+   * event can be waiting together). `forget()` makes the next answer shown again:
+   * a control then holds what the user did, which Hyphen may not have done.
+   */
+  function live(read, render) {
+    let asked = 0;
+    let used = 0;
+    let shown = null;
+    return {
+      async refresh() {
+        const turn = ++asked;
+        const value = await read();
+        if (turn < used) return;
+        used = turn;
+        const signature = JSON.stringify(value);
+        if (signature === shown) return;
+        render(value);
+        shown = signature;
+      },
+      forget() { shown = null; },
+    };
+  }
+
+  /**
+   * Replaces the children of `box`. A focused control with a `data-key` gives the
+   * focus to the new control of the same key, else to `fallback`.
+   */
+  function replaceKeepingFocus(box, children, fallback) {
+    const focused = document.activeElement;
+    const key = focused && box.contains(focused) ? focused.dataset.key : undefined;
+    box.replaceChildren(...children);
+    if (key === undefined) return;
+    const again = Array.from(box.querySelectorAll("[data-key]")).find((n) => n.dataset.key === key);
+    (again || fallback).focus({ preventScroll: true });
   }
 
   // ---- Navigation ----
@@ -208,6 +254,8 @@
     button.disabled = true;
     try {
       const result = await api.saveSettings(readForm());
+      // The direct pairing option changes what waits and what can be saved.
+      refreshStates();
       const errors = result.errors || [];
       if (errors.length > 0) {
         // Every message also in the banner (one announcement; unknown fields still shown).
@@ -238,7 +286,8 @@
 
   // ---- Machines ----
 
-  function memberRow(m) {
+  /** One row, and for a paused machine a second one saying why. */
+  function memberRows(m) {
     const nameCell = el("td", { className: "nom" }, [
       el("span", { text: m.name }),
       el("span", { className: "court", text: m.short }),
@@ -249,32 +298,119 @@
     let state;
     if (m.isSelf) state = "cette machine";
     else state = m.connected ? "connectée" : "déconnectée";
+    if (m.paused) state += ", partage suspendu";
 
     const sharingCell = el("td");
     const actionCell = el("td");
+    let detail = null;
     if (!m.isSelf) {
       const box = el("input", { type: "checkbox", checked: !!m.sharing });
       box.setAttribute("aria-label", "Partager le presse-papiers avec " + m.name);
+      box.dataset.key = "partage:" + m.id;
       box.addEventListener("change", () => toggleSharing(m, box));
       sharingCell.append(box);
+      if (m.pausedText) {
+        // The switch can be on while nothing is shared: said right under it, on
+        // the width of the last three columns.
+        const why = el("p", { className: "suspendu", id: "suspendu-" + m.id, text: m.pausedText });
+        box.setAttribute("aria-describedby", why.id);
+        detail = el("tr", { className: "detail" }, [el("td"), el("td", { colSpan: 3 }, [why])]);
+      }
       const revoke = el("button", { type: "button", className: "danger", text: "Révoquer" });
       revoke.setAttribute("aria-label", "Révoquer " + m.name);
+      revoke.dataset.key = "revoquer:" + m.id;
       revoke.addEventListener("click", () => revokeMember(m));
       actionCell.append(revoke);
     }
-    return el("tr", null, [nameCell, el("td", { text: state }), sharingCell, actionCell]);
+    const row = el("tr", null, [nameCell, el("td", { text: state }), sharingCell, actionCell]);
+    if (detail === null) return [row];
+    row.className = "avec-detail";
+    return [row, detail];
   }
+
+  function renderMembers(members) {
+    const others = members.filter((m) => !m.isSelf);
+    replaceKeepingFocus($("machines-liste"), members.flatMap(memberRows), $("titre-machines"));
+    $("machines-table").hidden = others.length === 0;
+    $("machines-vide").hidden = others.length > 0;
+  }
+
+  const membersShown = live(api.listMembers, renderMembers);
 
   async function loadMembers() {
     try {
-      const members = await api.listMembers();
-      const others = members.filter((m) => !m.isSelf);
-      $("machines-liste").replaceChildren(...members.map(memberRow));
-      $("machines-table").hidden = others.length === 0;
-      $("machines-vide").hidden = others.length > 0;
+      await membersShown.refresh();
     } catch (e) {
       banner("machines-banniere", errorText(e), "erreur");
     }
+  }
+
+  // ---- The states of the group (every page) and the pending changes ----
+
+  async function approve(device, button) {
+    if (!window.confirm(device.confirm)) return;
+    button.disabled = true;
+    try {
+      await api.approveSigner(device.id);
+      banner("machines-banniere", device.name + " a été approuvée.", "ok");
+    } catch (e) {
+      banner("machines-banniere", errorText(e), "erreur");
+    }
+    // The answer may be far above the button in a long list.
+    $("machines-banniere").scrollIntoView({ block: "nearest" });
+    // Shown again even if nothing changed: the button is enabled again.
+    groupShown.forget();
+    refreshStates();
+    loadMembers();
+  }
+
+  function pendingItem(change) {
+    const approvals = change.approve.map((device) => {
+      const button = el("button", { type: "button", text: "Approuver" });
+      button.setAttribute("aria-label", "Approuver " + device.name + " " + device.short);
+      button.dataset.key = change.id + ":" + device.id;
+      button.addEventListener("click", () => approve(device, button));
+      // The short id tells apart machines that chose the same name.
+      const who = el("span", { className: "nom" }, [
+        el("span", { text: device.name }),
+        el("span", { className: "court", text: device.short }),
+      ]);
+      return el("li", null, [who, button]);
+    });
+    return el("li", null, [
+      el("p", { text: change.text }),
+      el("ul", { className: "approbations" }, approvals),
+    ]);
+  }
+
+  /** The banners are not announced again: the notifications of Hyphen say it. */
+  function renderGroup(group) {
+    $("bannieres-groupe").replaceChildren(...group.banners.map((b) =>
+      el("p", { className: b.error ? "banner erreur" : "banner", text: b.text })));
+    replaceKeepingFocus($("attente-liste"), group.pending.map(pendingItem), $("titre-machines"));
+    $("attente").hidden = group.pending.length === 0;
+  }
+
+  const groupShown = live(api.groupState, renderGroup);
+
+  async function refreshGroup() {
+    try {
+      await groupShown.refresh();
+    } catch (e) {
+      // Left as it is: asked again at the next poll.
+    }
+  }
+
+  function pollGroup() {
+    refreshGroup();
+    // A pause begins and ends with these states.
+    if (current === "machines") loadMembers();
+  }
+
+  /** What every page shows about the group. */
+  function refreshStates() {
+    refreshGroup();
+    refreshOldGroup();
   }
 
   async function toggleSharing(m, box) {
@@ -289,6 +425,11 @@
     } finally {
       box.disabled = false;
     }
+    // What Hyphen did, whatever it answered: the switch of a paused machine stays
+    // on, and switching sharing on approves the machine.
+    membersShown.forget();
+    loadMembers();
+    refreshGroup();
   }
 
   async function revokeMember(m) {
@@ -300,6 +441,7 @@
       banner("machines-banniere", errorText(e), "erreur");
     }
     loadMembers();
+    refreshGroup();
   }
 
   async function leaveGroup() {
@@ -311,6 +453,7 @@
       banner("machines-banniere", errorText(e), "erreur");
     }
     loadMembers();
+    refreshStates();
   }
 
   async function resetIdentity() {
@@ -326,6 +469,7 @@
   onShow.machines = () => {
     banner("machines-banniere", "");
     loadMembers();
+    refreshGroup();
   };
 
   // ---- Ajouter une machine ----
@@ -381,8 +525,9 @@
     knownMembers = known;
     try {
       const p = await api.openPairing();
-      // A group may have just been created: the old group is forgotten.
-      refreshOldGroup();
+      // A group may have just been created: the old group and a damaged file are
+      // forgotten.
+      refreshStates();
       if (stale()) return;
       $("ajouter-code").textContent = p.code;
       pairingDeadline = Date.now() + p.expiresInSecs * 1000;
@@ -506,7 +651,7 @@
     banner("rejoindre-banniere", "Connexion en cours…", "info");
     try {
       await api.join(target, code);
-      refreshOldGroup();
+      refreshStates();
       $("code").value = "";
       banner("rejoindre-banniere", "Cette machine a rejoint le groupe.", "ok");
     } catch (e) {
@@ -567,7 +712,7 @@
   }
 
   function onEtat() {
-    refreshOldGroup();
+    refreshStates();
     if (current === "machines") loadMembers();
     else if (current === "ajouter") checkNewMembers();
   }
@@ -602,7 +747,8 @@
     T.event.listen(EVENT_ETAT, onEtat).catch((e) => banner("machines-banniere", errorText(e), "erreur"));
     T.event.listen(EVENT_REGLAGES, onReglages).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
     T.event.listen(EVENT_ANCIENNE_VERSION, onAncienneVersion).catch((e) => banner("ajouter-banniere", errorText(e), "erreur"));
-    refreshOldGroup();
+    refreshStates();
+    setInterval(pollGroup, GROUP_EVERY_MS);
     fromHash();
   }
 

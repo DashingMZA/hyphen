@@ -172,6 +172,15 @@ pub fn paused_peer_text(named: bool, attente: &[String]) -> String {
     }
 }
 
+/// The confirmation the window asks before approving `nom` (already cleaned).
+pub fn approve_confirm_text(nom: &str) -> String {
+    format!(
+        "Approuver « {nom} » ? Les changements que cette machine a signés dans le groupe, \
+         retraits compris, s'appliqueront ici. Cette approbation ne peut pas être annulée tant \
+         que vous restez dans ce groupe."
+    )
+}
+
 /// The kinds of pending change texts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PendingText {
@@ -1017,6 +1026,17 @@ mod tests {
         assert_eq!(
             describe_error(&NodeError::Io(io::Error::other(GroupStopped::Overfull))),
             overfull
+        );
+    }
+
+    /// Task 10b: the confirmation of an approval, exact.
+    #[test]
+    fn the_approval_confirmation_is_exact() {
+        assert_eq!(
+            approve_confirm_text("Portable"),
+            "Approuver « Portable » ? Les changements que cette machine a signés dans le groupe, \
+             retraits compris, s'appliqueront ici. Cette approbation ne peut pas être annulée tant \
+             que vous restez dans ce groupe."
         );
     }
 
