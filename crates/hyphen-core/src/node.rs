@@ -567,6 +567,10 @@ pub struct GroupStatus {
     pub strict_not_applied: Option<MembershipError>,
     /// Changes waiting for approval, with the names of the machines involved.
     pub pending: Vec<PendingNotice>,
+    /// A change waits for approval in the state not saved yet (`storage_failed`),
+    /// whether or not it is in `pending` (which lists the adopted state's): it
+    /// applies at the first successful save if the option is turned off.
+    pub pending_unsaved: bool,
     /// Why each paused member is paused.
     pub paused: Vec<PeerPaused>,
 }
@@ -4034,6 +4038,9 @@ impl State {
             removed_elsewhere,
             strict_not_applied: self.strict_not_applied,
             pending,
+            pending_unsaved: self.unsaved.as_ref().is_some_and(|u| {
+                u.group_gen == self.group_gen && !u.candidate.pending().is_empty()
+            }),
             paused,
         }
     }

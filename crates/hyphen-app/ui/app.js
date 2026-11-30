@@ -175,6 +175,8 @@
   ];
   const CHECKBOXES = ["textExpiryEnabled", "autostart", "textOnly", "requireDirectPairing", "notifyReceived", "updatesEnabled"];
   let settingsLoaded = false;
+  // Counts the loads of the form: a save checks that the form it read is current.
+  let settingsGeneration = 0;
 
   function clearFieldErrors() {
     for (const f of FIELDS) {
@@ -244,6 +246,7 @@
     clearFieldErrors();
     try {
       fillSettings(await api.getSettings());
+      settingsGeneration += 1;
       settingsLoaded = true;
     } catch (e) {
       banner("reglages-banniere", errorText(e), "erreur");
@@ -267,11 +270,17 @@
     const button = $("reglages-enregistrer");
     button.disabled = true;
     try {
+      const generation = settingsGeneration;
       const form = readForm();
       if (!form.requireDirectPairing) {
         // Turning the option off applies every waiting change here. Read now:
         // changes may have arrived since the page was shown.
         const group = await api.groupState();
+        // config.toml read again meanwhile: the form shows it now; never saved over.
+        if (generation !== settingsGeneration || !settingsLoaded) {
+          banner("reglages-banniere", "Réglages relus depuis config.toml : vérifiez-les, puis enregistrez de nouveau.", "info");
+          return;
+        }
         if (group.strictOffConfirm && !window.confirm(group.strictOffConfirm)) {
           $("requireDirectPairing").checked = true;
           return;

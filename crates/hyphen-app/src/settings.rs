@@ -390,7 +390,8 @@ pub struct GroupView {
     pub pending: Vec<PendingView>,
     pub hidden: Option<HiddenPendingView>,
     /// The question to ask before « Exiger un appairage direct » is turned off,
-    /// present while a change waits (turning it off applies them all).
+    /// present while a change waits, also one only in the state not saved yet
+    /// (turning it off applies them all).
     pub strict_off_confirm: Option<String>,
 }
 
@@ -493,7 +494,8 @@ pub fn group_view(status: &GroupStatus, me: &DeviceId) -> GroupView {
             .map(|notice| pending_view(notice, me))
             .collect(),
         hidden: hidden_view(shown, hidden),
-        strict_off_confirm: (!status.pending.is_empty()).then(|| STRICT_OFF_CONFIRM.to_string()),
+        strict_off_confirm: (!status.pending.is_empty() || status.pending_unsaved)
+            .then(|| STRICT_OFF_CONFIRM.to_string()),
     }
 }
 
@@ -982,6 +984,16 @@ mod tests {
                 "Désactiver « Exiger un appairage direct » ? Tous les changements en attente \
                  s'appliqueront ici immédiatement, retraits compris."
             )
+        );
+        // Group not saved: a change waiting only in the unsaved state counts too.
+        let unsaved = GroupStatus {
+            storage_failed: true,
+            pending_unsaved: true,
+            ..GroupStatus::default()
+        };
+        assert_eq!(
+            group_view(&unsaved, &me).strict_off_confirm.as_deref(),
+            Some(STRICT_OFF_CONFIRM)
         );
     }
 

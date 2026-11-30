@@ -311,6 +311,18 @@ fn turning_strict_off_asks_when_changes_wait() {
     let sent = save.find("api.saveSettings(").unwrap();
     assert!(read_at < asked && asked < kept_on && kept_on < sent);
     assert!(!js.contains("s'appliqueront ici"), "text copied in app.js");
+    // `config.toml` read again during the wait: the form read before is stale and
+    // is not saved over it (the reload shows the new values; the user saves again).
+    let generation = save
+        .find("const generation = settingsGeneration;")
+        .expect("no generation taken with the form");
+    let stale = save
+        .find("if (generation !== settingsGeneration || !settingsLoaded)")
+        .expect("no check that the form is still current");
+    assert!(generation < read_at && read_at < stale && stale < asked);
+    let load = &js[js.find("async function loadSettings(").unwrap()..];
+    let load = &load[..load.find("async function saveSettings(").unwrap()];
+    assert!(load.contains("settingsGeneration += 1;"));
 }
 
 /// The shell follows the events from the start of the node, through the reader

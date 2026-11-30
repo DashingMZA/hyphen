@@ -86,9 +86,11 @@ pub(crate) const INBOUND_STALL: Duration = Duration::from_secs(10);
 pub(crate) const INBOUND_STALL: Duration = Duration::from_secs(2);
 /// Body deadline of a frame: this, plus 1 s per `FRAME_BODY_RATE` bytes... Equal
 /// to the sender's write timeout (`node::WRITE_TIMEOUT`, asserted there), so the
-/// receiver never gives up on a frame before its sender would. A member whose first
-/// frame is a log near 1 MiB connects on links down to about 1.4 Mbit/s (6 s; with
-/// 2 s, about 3 Mbit/s was needed).
+/// receiver never gives up on a frame before its sender would. A member the
+/// receiver knows, whose first frame is a log near 1 MiB, connects on links down to
+/// about 1.4 Mbit/s (6 s; with 2 s, about 3 Mbit/s was needed). A machine the
+/// receiver does not know yet presents that log under `node::PRESENTATION_TIMEOUT`
+/// (5 s for its whole first frame), so it needs about 1.7 Mbit/s.
 pub(crate) const FRAME_BODY_BASE: Duration = Duration::from_secs(5);
 /// ...(1 MiB/s, a slow LAN link)...
 pub(crate) const FRAME_BODY_RATE: usize = 1024 * 1024;

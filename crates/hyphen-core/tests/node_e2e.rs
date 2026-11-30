@@ -4876,6 +4876,29 @@ async fn pause_fixture() -> PauseFixture {
     }
 }
 
+/// A change that waits only in the unsaved state (`StorageFailed`) is not listed,
+/// but the status says one waits there: turning the option off would apply it at
+/// the first successful save.
+#[tokio::test]
+async fn a_change_waiting_in_the_unsaved_state_is_reported() {
+    let mut f = pause_fixture().await;
+    let mut events = f.x.events();
+    assert!(!f.x.group_status().await.pending_unsaved);
+    f.x.fail_next_saves(usize::MAX).await;
+    f.raw_z.send(&sync_env(f.r_log.clone())).await;
+    expect_event(&mut events, secs(3), |e| *e == NodeEvent::StorageFailed).await;
+    let status = f.x.group_status().await;
+    assert!(status.pending.is_empty(), "an unsaved change listed");
+    assert!(status.pending_unsaved, "the unsaved change not reported");
+    f.x.fail_next_saves(0).await;
+    f.x.retry_save_now().await;
+    eventually(secs(3), || async {
+        let s = f.x.group_status().await;
+        !s.storage_failed && !s.pending.is_empty() && !s.pending_unsaved
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_pause_stops_transfers_already_running() {
     // 1. H's current offer with files on X's clipboard: X's download is aborted.
