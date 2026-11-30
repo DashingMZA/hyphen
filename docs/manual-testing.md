@@ -202,6 +202,7 @@ Run each row in deferred mode **and** in immediate mode, unless stated otherwise
 | 6.2.15 | **160-unit path**: on an account with a long name (profile `C:\Users\<name of 20 characters or more>`), copy on A a folder whose longest relative path is 160 characters; paste it on B into a folder that is itself deep | Folder pasted in full from `recus` (no missing file, no path-too-long error) | |
 | 6.2.16 | A source file modified or deleted on A between the copy and the paste | The paste fails with a toast, with no partial file | |
 | 6.2.17 | Unresponsive network share: on A, copy files from a network share (or mapped drive) and paste them on B. Then make the share stop answering (unplug its server, or block it in its firewall), copy from it five times on A, then copy text on A | The first paste succeeds. With the share silent: after about 2 s the toast « Copie pas encore partagée : un disque ou un partage réseau ne répond pas… » ("Copy not shared yet: a disk or network share does not answer…") on A, and the text still reaches B at once | |
+| 6.2.18 | **Pause during a paste**, deferred mode: copy a 500 MiB file on A, paste it on B; during the transfer, **Mettre en pause** on A (then repeat with the pause on B); then **Reprendre** | The transfer stops at once (the network activity of A drops), the paste fails with a toast on B, nothing partial is left; after resuming, the file is no longer offered on B (copy it again on A) and new copies arrive normally | |
 
 ### 6.3 Text, images, group (plans 1 and 2)
 

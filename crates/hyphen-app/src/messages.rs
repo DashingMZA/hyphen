@@ -258,10 +258,12 @@ pub fn rotation_reachable_text(n: usize, nom: &str) -> String {
     format!(
         "Créer une nouvelle identité ? Hyphen retirera d'abord l'ancienne identité de cette \
          machine auprès de {n} machine(s) connectée(s) du groupe : si l'une d'elles le confirme \
-         (Hyphen attend jusqu'à 10 secondes), l'ancienne clé, même copiée, ne sera plus jamais \
-         acceptée dans ce groupe ; sinon, Hyphen vous dira de vérifier depuis une autre machine \
-         du groupe que « {nom} » n'y figure plus. Cette machine quittera le groupe ; il faudra \
-         l'y rajouter (Ajouter une machine). Hyphen redémarrera."
+         (Hyphen attend jusqu'à 10 secondes), chaque machine du groupe qui reçoit ce retrait \
+         n'acceptera plus l'ancienne clé comme membre ; une copie de cette clé pourrait toutefois \
+         encore retirer des machines : si elle a été volée, créez un nouveau groupe ; sinon, \
+         Hyphen vous dira de vérifier depuis une autre machine du groupe que « {nom} » n'y \
+         figure plus. Cette machine quittera le groupe ; il faudra l'y rajouter (Ajouter une \
+         machine). Hyphen redémarrera."
     )
 }
 
@@ -663,7 +665,9 @@ pub fn describe_error(error: &NodeError) -> String {
         e if e.is_config_still_unreadable() => CONFIG_STILL_PAUSED.to_string(),
         e if e.is_stopped() => "Hyphen est en cours d'arrêt.".to_string(),
         // Its text is the French message.
-        NodeError::Io(e) if error.is_join_cancelled() => e.to_string(),
+        NodeError::Io(e) if error.is_join_cancelled() || error.is_join_in_progress() => {
+            e.to_string()
+        }
         e if e.is_identity_reset() => "Nouvelle identité créée : Hyphen doit redémarrer \
              avant d'appairer cette machine."
             .to_string(),
@@ -1551,11 +1555,14 @@ mod tests {
             rotation_reachable_text(2, "Portable"),
             "Créer une nouvelle identité ? Hyphen retirera d'abord l'ancienne identité de cette \
              machine auprès de 2 machine(s) connectée(s) du groupe : si l'une d'elles le confirme \
-             (Hyphen attend jusqu'à 10 secondes), l'ancienne clé, même copiée, ne sera plus jamais \
-             acceptée dans ce groupe ; sinon, Hyphen vous dira de vérifier depuis une autre \
-             machine du groupe que « Portable » n'y figure plus. Cette machine quittera le groupe \
-             ; il faudra l'y rajouter (Ajouter une machine). Hyphen redémarrera."
+             (Hyphen attend jusqu'à 10 secondes), chaque machine du groupe qui reçoit ce retrait \
+             n'acceptera plus l'ancienne clé comme membre ; une copie de cette clé pourrait \
+             toutefois encore retirer des machines : si elle a été volée, créez un nouveau groupe \
+             ; sinon, Hyphen vous dira de vérifier depuis une autre machine du groupe que \
+             « Portable » n'y figure plus. Cette machine quittera le groupe ; il faudra l'y \
+             rajouter (Ajouter une machine). Hyphen redémarrera."
         );
+        assert!(!rotation_reachable_text(1, "x").contains("plus jamais"));
         assert_eq!(
             RETIREMENT_NOT_SAVED,
             "Hyphen n'a pas pu enregistrer le retrait de l'ancienne clé (disque plein ou accès \
@@ -1741,6 +1748,10 @@ mod tests {
         assert!(
             describe_error(&io_of(io::Error::other(hyphen_core::node::JoinCancelled)))
                 .starts_with("Appairage annulé")
+        );
+        assert_eq!(
+            describe_error(&io_of(io::Error::other(hyphen_core::node::JoinInProgress))),
+            "Une demande pour rejoindre un groupe est en cours : attendez sa fin."
         );
         // Raw texts never reach the window.
         let secret = "détail-interne";

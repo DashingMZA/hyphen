@@ -172,7 +172,11 @@ async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
         println!("{OLD_GROUP_NOTICE}");
     }
 
-    let printer = tokio::spawn(print_events(node.clone(), node.events()));
+    // The events of the start (a damaged group file, a saturated or overfull
+    // group, pending changes) were emitted before anyone could subscribe.
+    // The events of the start (a damaged group file, a saturated or overfull
+    // group, pending changes) were emitted before anyone could subscribe.
+    let printer = tokio::spawn(print_events(node.clone(), node.events_since_start()));
     let result = command_loop(&node, mdns, port_overridden).await;
 
     let code = match result {
@@ -471,6 +475,18 @@ impl Session {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// The printer follows the events since the start of the node: those emitted
+    /// before the command loop (a damaged group file, saturation, an overfull
+    /// group, pending changes) are shown too.
+    #[test]
+    fn events_of_the_start_are_printed() {
+        let source = include_str!("app.rs");
+        let call = ["print_events(node.clone(), node.", "events_since_start())"].concat();
+        assert!(source.contains(&call));
+        let lossy = ["print_events(node.clone(), node.", "events())"].concat();
+        assert!(!source.contains(&lossy));
+    }
 
     #[test]
     fn help_is_in_french() {
