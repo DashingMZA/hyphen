@@ -4972,12 +4972,13 @@ impl State {
 
     fn reset_identity(&mut self) -> Result<DeviceId, NodeError> {
         self.leave()?;
-        Identity::quarantine_stored(&self.data_dir)?;
-        // From here the stored identity is no longer the one in use, even if
-        // creating the new one fails (possibly after its key file was written:
-        // `store::replaced_unflushed`): pairing waits for a restart, which loads or
-        // creates the stored one (C4).
+        // From the first rename of the quarantine on, the stored identity may no
+        // longer be the one in use: the key can be set aside and the certificate
+        // not, or creating the new one can fail (possibly after its key file was
+        // written: `store::replaced_unflushed`). So pairing waits for a restart,
+        // which loads or creates the stored one, whatever happens next (C4).
         self.identity_reset = true;
+        Identity::quarantine_stored(&self.data_dir)?;
         let fresh = Identity::load_or_create(
             &self.data_dir,
             self.protector.as_ref(),

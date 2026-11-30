@@ -8556,3 +8556,26 @@ async fn a_retirement_whose_flush_fails_may_be_recorded() {
         Some(hyphen_core::node::RotationBlock::Retired)
     );
 }
+
+/// M3: an identity reset whose quarantine sets the key aside but fails on the
+/// certificate still marks the identity as reset: pairing waits for a restart.
+#[tokio::test]
+async fn a_half_quarantined_identity_refuses_pairing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, _ca, da) = spawn("a").await;
+    // Held without delete sharing: renaming the certificate fails.
+    const FILE_SHARE_READ: u32 = 1;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(da.path().join("identity.crt"))
+        .unwrap();
+    assert!(a.reset_identity().await.is_err());
+    assert!(
+        !da.path().join("identity.key").exists(),
+        "the key was not set aside"
+    );
+    let err = a.open_pairing().await.unwrap_err();
+    assert!(err.is_identity_reset(), "{err:?}");
+    drop(held);
+}
