@@ -74,8 +74,9 @@ pub fn strict_not_applied_text(cause: &str) -> String {
 pub fn admission_lost_text(introducteur: Option<&str>) -> String {
     let why = match introducteur {
         Some(introducteur) => format!(
-            " : « {introducteur} », la machine qui l'avait ajoutée, s'est retirée du groupe sans \
-             tenir compte de cet ajout (ajout fait pendant une coupure réseau, ou clé volée)"
+            " : « {introducteur} », la machine qui l'avait ajoutée, a été retirée du groupe sans \
+             que cet ajout soit pris en compte (ajout fait pendant une coupure réseau, ou clé \
+             volée)"
         ),
         None => String::new(),
     };
@@ -901,10 +902,14 @@ mod tests {
              machine. Le partage restera suspendu tant qu'il est en attente."
         );
         let lost = |introducer| describe_event(&NodeEvent::AdmissionLost { introducer }, name);
-        assert!(lost(Some(id(3))).starts_with(
+        assert_eq!(
+            lost(Some(id(3))),
             "Cette machine ne fait plus partie du groupe : « Portable », la machine qui l'avait \
-             ajoutée, s'est retirée"
-        ));
+             ajoutée, a été retirée du groupe sans que cet ajout soit pris en compte (ajout fait \
+             pendant une coupure réseau, ou clé volée). Hyphen ne partage plus rien avec ce \
+             groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la \
+             rajouter depuis une autre machine du groupe (Ajouter une machine)."
+        );
         assert_eq!(
             lost(None),
             "Cette machine ne fait plus partie du groupe. Hyphen ne partage plus rien avec ce \

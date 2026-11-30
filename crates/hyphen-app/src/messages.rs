@@ -137,14 +137,16 @@ fn same_names(a: &[String], b: &[String]) -> bool {
     set(a) == set(b)
 }
 
-/// This machine is no longer admitted: the machine that added it retired without
+/// This machine is no longer admitted: the machine that added it was removed (it
+/// retired, or another member that had not seen the addition removed it) without
 /// covering that addition. `introducteur`: its name, already cleaned; `None`
 /// when no machine can be named, and then nothing is said about who added it.
 pub fn admission_lost_text(introducteur: Option<&str>) -> String {
     let why = match introducteur {
         Some(introducteur) => format!(
-            " : « {introducteur} », la machine qui l'avait ajoutée, s'est retirée du groupe sans \
-             tenir compte de cet ajout (ajout fait pendant une coupure réseau, ou clé volée)"
+            " : « {introducteur} », la machine qui l'avait ajoutée, a été retirée du groupe sans \
+             que cet ajout soit pris en compte (ajout fait pendant une coupure réseau, ou clé \
+             volée)"
         ),
         None => String::new(),
     };
@@ -1075,8 +1077,8 @@ mod tests {
             }),
             some(
                 "Cette machine ne fait plus partie du groupe : « Portable », la machine qui \
-                 l'avait ajoutée, s'est retirée du groupe sans tenir compte de cet ajout (ajout \
-                 fait pendant une coupure réseau, ou clé volée). Hyphen ne partage plus rien avec \
+                 l'avait ajoutée, a été retirée du groupe sans que cet ajout soit pris en compte \
+                 (ajout fait pendant une coupure réseau, ou clé volée). Hyphen ne partage plus rien avec \
                  ce groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la \
                  rajouter depuis une autre machine du groupe (Ajouter une machine)."
             )

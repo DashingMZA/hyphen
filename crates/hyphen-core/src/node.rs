@@ -157,7 +157,8 @@
 //! `group.pb` is set aside at start: no group, `GroupFileCorrupt`,
 //! `NodeHandle::group_file_corrupt` until a group is created or joined. This
 //! machine no longer active: `SelfRevoked` if revoked, `AdmissionLost` if only
-//! un-admitted (its introducer retired without covering its admission); both
+//! un-admitted (its introducer removed, by itself or by another member, without
+//! covering its admission); both
 //! close every connection. `GroupStatus::excluded` says which for as long as the
 //! group is held, also after a restart (which raises no event).
 //!
@@ -373,7 +374,8 @@ pub enum NodeEvent {
     /// this machine is paired again or creates one.
     GroupFileCorrupt,
     /// This machine is no longer admitted (not revoked): `introducer`, the machine
-    /// that added it, retired without covering that addition (local trust rule 13).
+    /// that added it, was removed (it retired, or another member revoked it) without
+    /// covering that addition (local trust rule 13).
     /// `None` when no other machine can be named as having added it (never this
     /// one). Handled like `SelfRevoked`.
     AdmissionLost {
