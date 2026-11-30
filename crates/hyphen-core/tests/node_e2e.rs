@@ -8004,3 +8004,152 @@ async fn nothing_is_shared_while_a_rotation_waits() {
     );
     let _ = tokio::time::timeout(RETIRE_WAIT * time_scale() + secs(3), rotating).await;
 }
+
+// --- C4: a save whose flush after the rename fails ---
+
+/// The trust B stored in `dir`.
+fn approved_at(dir: &Path, me: DeviceId) -> std::collections::BTreeSet<DeviceId> {
+    load_log(dir, me).trust().approved.iter().copied().collect()
+}
+
+/// C4: an approval whose save replaced `group.pb` but failed its flush is not
+/// "nothing changed": it is kept unsaved (`StorageFailed`, nothing shared), and a
+/// retry adopts it.
+#[tokio::test]
+async fn an_approval_whose_flush_fails_is_kept_unsaved() {
+    let [(_a, _ca, _da), (b, _cb, db), (c, _cc, _dc)] = three_connected().await;
+    let (b_id, c_id) = (b.device_id(), c.device_id());
+    assert!(!approved_at(db.path(), b_id).contains(&c_id));
+    let mut events = b.events();
+    b.fail_next_flushes(1).await;
+    let err = b.approve_signer(c_id).await.unwrap_err();
+    assert!(!err.is_group_not_saved(), "{err:?}");
+    assert_eq!(
+        err.group_stopped(),
+        Some(hyphen_core::node::GroupStopped::StorageFailed)
+    );
+    assert!(approved_at(db.path(), b_id).contains(&c_id), "not on disk");
+    expect_event(&mut events, secs(3), |e| *e == NodeEvent::StorageFailed).await;
+    assert!(b.group_status().await.storage_failed);
+    b.retry_save_now().await;
+    eventually(secs(3), || async { !b.group_status().await.storage_failed }).await;
+    assert!(approved_at(db.path(), b_id).contains(&c_id));
+    // Adopted: approving again changes nothing (no save at all).
+    b.fail_next_saves(1).await;
+    b.approve_signer(c_id).await.unwrap();
+    b.fail_next_saves(0).await;
+}
+
+/// C4, host side of a pairing: the joiner gets no answer, the host keeps the
+/// addition unsaved (it may be on disk) and adopts it at the first save.
+#[tokio::test]
+async fn a_host_pairing_whose_flush_fails_is_kept_unsaved() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    let code = a.open_pairing().await.unwrap();
+    a.fail_next_flushes(1).await;
+    let r = b.join(a.local_addr(), code.as_str()).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(!Membership::is_stored(db.path()));
+    assert!(load_log(da.path(), a_id).is_active(&b_id), "not on disk");
+    assert_eq!(a.members().await.len(), 1, "adopted before a save");
+    assert!(a.group_status().await.storage_failed);
+    a.retry_save_now().await;
+    eventually(secs(3), || async {
+        !a.group_status().await.storage_failed && a.members().await.len() == 2
+    })
+    .await;
+}
+
+/// C4, joiner side: the join is reported as not saved (`StorageFailed`), the
+/// joiner holds the group unsaved (nothing sent), and a retry adopts it.
+#[tokio::test]
+async fn a_join_whose_flush_fails_is_kept_unsaved() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let a_id = a.device_id();
+    let code = a.open_pairing().await.unwrap();
+    b.fail_next_flushes(1).await;
+    let err = b.join(a.local_addr(), code.as_str()).await.unwrap_err();
+    assert_eq!(
+        err.group_stopped(),
+        Some(hyphen_core::node::GroupStopped::StorageFailed),
+        "{err:?}"
+    );
+    assert!(Membership::is_stored(db.path()), "not on disk");
+    assert!(
+        b.rotation_info().await.group.is_none(),
+        "adopted before a save"
+    );
+    assert!(b.group_status().await.storage_failed);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!connected_to(&a, b.device_id()).await);
+    b.retry_save_now().await;
+    eventually(secs(3), || async {
+        !b.group_status().await.storage_failed && b.rotation_info().await.group.is_some()
+    })
+    .await;
+    eventually(secs(5), || connected_to(&b, a_id)).await;
+}
+
+/// C4, the group's creation: kept unsaved; the next attempt saves that very group
+/// (it never creates a second one over it).
+#[tokio::test]
+async fn a_creation_whose_flush_fails_is_kept_unsaved() {
+    let (a, _ca, da) = spawn("a").await;
+    a.fail_next_flushes(1).await;
+    let err = a.open_pairing().await.unwrap_err();
+    assert_eq!(
+        err.group_stopped(),
+        Some(hyphen_core::node::GroupStopped::StorageFailed),
+        "{err:?}"
+    );
+    let created = load_log(da.path(), a.device_id()).group_id();
+    assert!(created.is_some(), "not on disk");
+    assert!(
+        a.rotation_info().await.group.is_none(),
+        "adopted before a save"
+    );
+    assert!(a.group_status().await.storage_failed);
+    a.open_pairing().await.unwrap();
+    assert!(!a.group_status().await.storage_failed);
+    assert_eq!(a.rotation_info().await.group, created);
+    assert_eq!(load_log(da.path(), a.device_id()).group_id(), created);
+}
+
+/// C4, identity rotation: a retirement whose flush failed may be on disk. Nothing
+/// is sent and no identity is created; the rotation ends saying the retirement
+/// may already be recorded, the retired state is kept unsaved (nothing shared),
+/// and a retry adopts it (this machine is then retired, as after a crash during
+/// the wait).
+#[tokio::test]
+async fn a_retirement_whose_flush_fails_may_be_recorded() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (a_id, b_old) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&b, a_id)).await;
+    let group = b.rotation_info().await.group;
+    b.fail_next_flushes(1).await;
+    let err = b
+        .rotate_identity_expecting(RotationExpect::Retirement, group)
+        .await
+        .unwrap_err();
+    assert!(err.is_retirement_maybe_saved(), "{err:?}");
+    assert!(!err.is_retirement_not_saved());
+    assert_eq!(identity_of(db.path(), "b").device_id(), b_old);
+    assert!(!retirements_by(&load_log(db.path(), b_old).entries(), b_old).is_empty());
+    assert!(b.group_status().await.storage_failed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        retirements_by(&load_log(da.path(), a_id).entries(), b_old).is_empty(),
+        "sent from an unsaved state"
+    );
+    b.retry_save_now().await;
+    eventually(secs(3), || async { !b.group_status().await.storage_failed }).await;
+    assert_eq!(
+        b.rotation_info().await.blocked,
+        Some(hyphen_core::node::RotationBlock::Retired)
+    );
+}

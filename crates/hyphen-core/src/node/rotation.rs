@@ -28,6 +28,18 @@
 //!    user retries); otherwise the identity is reset (`NotRetired`). The only
 //!    reset without a retirement after one was confirmed is the end of the wait
 //!    without acknowledgement (plan decision 10).
+//!    A save that replaced `group.pb` but failed its final flush
+//!    (`store::replaced_unflushed`, C4) is not "nothing changed": the retirement
+//!    may be what a restart reads. Then, whatever was confirmed, the rotation ends
+//!    with `RetirementMaybeSaved` (it may already be recorded; nothing is shared
+//!    until the disk accepts the save): nothing is sent, no identity is created,
+//!    and the retired copy becomes the unsaved state (`StorageFailed`, retried).
+//!    A later successful save adopts it: this machine is then retired (reported
+//!    `SelfRevoked`), its connections closed, the log not sent, exactly the
+//!    state a crash during the wait leaves (see "Interruptions"): a new rotation
+//!    then resets at once. Chosen over going on with the rotation (it would send
+//!    a state not known to be saved) and over resetting the identity (the old key
+//!    would be set aside while a retirement nobody received may stand on disk).
 //!    A confirmation holds for one group: if the group is not the one it was
 //!    given for (or one appeared), nothing is done (`RotationChanged`).
 //! 4. The saved copy is adopted ([`State::adopt_retirement`], not `adopt`: this
@@ -196,6 +208,27 @@ impl std::fmt::Display for RetirementNotSaved {
 }
 
 impl std::error::Error for RetirementNotSaved {}
+
+/// A retirement whose save replaced `group.pb` but failed its final flush: it may
+/// already be recorded (a restart may read it). Nothing was sent, no identity was
+/// created; the retired state is kept unsaved (`StorageFailed`: nothing shared
+/// until a save succeeds, then adopted). Carried as `NodeError::Io`; see
+/// [`NodeError::is_retirement_maybe_saved`]. Its text is the French message shown.
+#[derive(Debug)]
+pub struct RetirementMaybeSaved;
+
+impl std::fmt::Display for RetirementMaybeSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Hyphen n'a pas pu confirmer l'enregistrement du retrait de l'ancienne clé : il est \
+             peut-être déjà enregistré sur ce disque. Aucune nouvelle identité n'a été créée et \
+             plus rien n'est partagé tant que le disque n'accepte pas l'enregistrement ; Hyphen \
+             réessaie automatiquement.",
+        )
+    }
+}
+
+impl std::error::Error for RetirementMaybeSaved {}
 
 /// What was confirmed no longer holds (the retirement confirmed can no longer be
 /// made, or the group is not the one confirmed): nothing was done (the user is
@@ -391,6 +424,20 @@ impl State {
             }
         };
         if let Err(e) = self.save_group(&m) {
+            if crate::store::replaced_unflushed(&e) {
+                // C4: `group.pb` was replaced, its flush failed: the retirement may
+                // be what a restart reads. Not "nothing changed": the retired state
+                // is kept unsaved (`StorageFailed`: nothing is shared or sent from
+                // it, retried, adopted at the first save that succeeds), and the
+                // rotation ends here, whatever was confirmed: no identity is
+                // created, nothing is sent (see step 3).
+                tracing::warn!(kind = ?e.kind(), "retirement may be saved: nothing sent");
+                self.storage_failure(m, &e);
+                return Err(NodeError::Io(io::Error::new(
+                    e.kind(),
+                    RetirementMaybeSaved,
+                )));
+            }
             tracing::warn!(kind = ?e.kind(), "retirement not saved: nothing sent");
             // Confirmed as a retirement: nothing changes (the copy is dropped, the
             // group and the identity stay); the user retries. Otherwise the plan's

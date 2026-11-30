@@ -1162,8 +1162,9 @@ impl Membership {
     }
 
     /// Writes the entries and the trust to `group.pb` in one atomic replace (a
-    /// flushed temporary file renamed over the old one, write-through): a failure
-    /// leaves the old file.
+    /// flushed temporary file renamed over the old one, then flushed again): a
+    /// failure before the rename leaves the old file; one after it (the last flush,
+    /// `store::replaced_unflushed`) leaves the new one, durability unknown.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         let stored = StoredGroup {
             entries: self.entries(),

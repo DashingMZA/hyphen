@@ -359,6 +359,12 @@ pub const ROTATION_DONE_NEW_GROUP: &str = "Nouvelle identité créée : créez u
 /// A retirement confirmed that could not be saved: nothing changed.
 pub const RETIREMENT_NOT_SAVED: &str = "Hyphen n'a pas pu enregistrer le retrait de l'ancienne \
      clé (disque plein ou accès refusé) : rien n'a changé. Réessayez.";
+/// « Nouvelle identité »: the retirement's save replaced the group file but could not
+/// be confirmed (it may be recorded); nothing sent, no new identity.
+pub const RETIREMENT_MAYBE_SAVED: &str = "Hyphen n'a pas pu confirmer l'enregistrement du \
+     retrait de l'ancienne clé : il est peut-être déjà enregistré sur ce disque. Aucune nouvelle \
+     identité n'a été créée et plus rien n'est partagé tant que le disque n'accepte pas \
+     l'enregistrement ; Hyphen réessaie automatiquement.";
 /// A change refused while « Nouvelle identité » waits for another machine.
 pub const ROTATION_IN_PROGRESS: &str =
     "La création d'une nouvelle identité est en cours : réessayez dans quelques secondes.";
@@ -646,6 +652,7 @@ pub fn describe_error(error: &NodeError) -> String {
         e if e.is_group_not_saved() => GROUP_NOT_SAVED.to_string(),
         e if e.is_rotation_in_progress() => ROTATION_IN_PROGRESS.to_string(),
         e if e.is_retirement_not_saved() => RETIREMENT_NOT_SAVED.to_string(),
+        e if e.is_retirement_maybe_saved() => RETIREMENT_MAYBE_SAVED.to_string(),
         e if e.is_rotation_aborted() => ROTATION_ABORTED.to_string(),
         e if e.is_rotation_changed() => ROTATION_CHANGED.to_string(),
         e if e.retired_not_reset().is_some() => e
@@ -1563,6 +1570,13 @@ mod tests {
         );
         let not_saved = NodeError::Io(io::Error::other(hyphen_core::node::RetirementNotSaved));
         assert_eq!(describe_error(&not_saved), RETIREMENT_NOT_SAVED);
+        let maybe = NodeError::Io(io::Error::other(hyphen_core::node::RetirementMaybeSaved));
+        assert_eq!(describe_error(&maybe), RETIREMENT_MAYBE_SAVED);
+        // The node's own text is the same message.
+        assert_eq!(
+            hyphen_core::node::RetirementMaybeSaved.to_string(),
+            RETIREMENT_MAYBE_SAVED
+        );
         assert_eq!(
             ROTATION_NOT_A_MEMBER,
             "Cette machine n'est plus membre du groupe : il n'y a rien à retirer. Créer une \

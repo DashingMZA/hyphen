@@ -97,6 +97,11 @@ impl Identity {
     /// If the stored identity cannot be used (key unreadable by the protector, wrong
     /// length, malformed or mismatched certificate), both files are quarantined
     /// (renamed `*.corrupt-<unix ms>`) and a new identity is created.
+    ///
+    /// A failed creation may leave the new key (and certificate) on disk: a write
+    /// can fail after its file was replaced (`store::replaced_unflushed`). That
+    /// identity was never used or shown to a peer; the next load uses it if both
+    /// files are there and match, else replaces it as above.
     pub fn load_or_create(
         dir: &Path,
         protector: &dyn Protector,

@@ -80,9 +80,21 @@
 //! as anything a peer or the user observed. A member's log merged off this task
 //! is handed to `commit` (see "Cost on the central task").
 //!
-//! When a save fails (disk full, ACL): an approval, a host pairing, a join or the
-//! group's creation returns `NodeError::is_group_not_saved` and nothing changes
-//! (sharing goes on). A merged or presented state, a local revocation and
+//! When a save fails (disk full, ACL) before `group.pb` is replaced: an approval,
+//! a host pairing, a join or the group's creation returns
+//! `NodeError::is_group_not_saved` and nothing changes (sharing goes on). A save
+//! that replaced `group.pb` but failed its final flush (`store::replaced_unflushed`:
+//! the new state may be what a restart reads) is never "nothing changed" (C4): for
+//! those changes too the candidate becomes the unsaved state described next, and
+//! the error is `GroupStopped::StorageFailed` (`save_failed`). A group created or
+//! joined that way is adopted by the first save that succeeds (`commit`: the new
+//! group's bookkeeping, no event per member got with the log); until then creating
+//! a group retries it first, never making a second one over it. The joiner of a
+//! host pairing gets no answer either way (as after a crash after the save).
+//! `config.toml` replaced but not flushed is applied (`commit_config`: the file
+//! holds the new settings); the identity files are covered by `reset_identity`
+//! (once the old identity is set aside, the running one is no longer the stored
+//! one, whatever happens next). A merged or presented state, a local revocation and
 //! «Exiger un appairage direct» turned on or off (`commit_local`: changes that
 //! must not be lost) are kept as `unsaved` (never adopted; a revocation or
 //! option change returns `GroupStopped::StorageFailed`), later changes go into
@@ -98,7 +110,10 @@
 //!
 //! Identity rotation (`node/rotation.rs`, the design there): the retirement is
 //! signed on a copy and saved before it is adopted and sent; a failed save sends
-//! nothing and keeps nothing pending (unlike `commit_local`). While a rotation
+//! nothing and keeps nothing pending (unlike `commit_local`), except one that
+//! replaced `group.pb` before its flush failed: then the retirement may be
+//! recorded, so it is kept unsaved (`StorageFailed`) and the rotation ends with
+//! `RetirementMaybeSaved` (nothing sent, no identity created). While a rotation
 //! waits for a member's acknowledgement, nothing is shared and every change of the
 //! group, its trust or a pairing is refused (`RotationInProgress`); the first
 //! member log holding the retirement ends it (read in `on_membership` before any
@@ -273,8 +288,9 @@ use crate::wire::{read_budgeted_frame, ReadError};
 
 mod rotation;
 pub use rotation::{
-    RetiredNotReset, RetirementNotSaved, Rotation, RotationAborted, RotationBlock, RotationChanged,
-    RotationExpect, RotationInProgress, RotationInfo, RETIRED_LOG_PREFIX, RETIRE_WAIT,
+    RetiredNotReset, RetirementMaybeSaved, RetirementNotSaved, Rotation, RotationAborted,
+    RotationBlock, RotationChanged, RotationExpect, RotationInProgress, RotationInfo,
+    RETIRED_LOG_PREFIX, RETIRE_WAIT,
 };
 
 /// First wait between two dial attempts to the same target.
@@ -847,6 +863,13 @@ impl NodeError {
         self.io_is::<RetirementNotSaved>()
     }
 
+    /// A rotation whose retirement may already be recorded (its save's final flush
+    /// failed): nothing sent, no identity created, the retired state kept unsaved
+    /// (`StorageFailed`).
+    pub fn is_retirement_maybe_saved(&self) -> bool {
+        self.io_is::<RetirementMaybeSaved>()
+    }
+
     /// Refused while a rotation waits for its acknowledgement.
     pub fn is_rotation_in_progress(&self) -> bool {
         self.io_is::<RotationInProgress>()
@@ -1300,6 +1323,13 @@ impl NodeHandle {
     #[cfg(feature = "test-util")]
     pub async fn fail_next_saves(&self, n: usize) {
         self.request(|reply| Cmd::FailNextSaves(n, reply)).await;
+    }
+
+    /// Test helper: the next `n` saves of `group.pb` replace the file, then fail
+    /// their final flush (durability unknown: `store::DurabilityUnknown`).
+    #[cfg(feature = "test-util")]
+    pub async fn fail_next_flushes(&self, n: usize) {
+        self.request(|reply| Cmd::FailNextFlushes(n, reply)).await;
     }
 
     /// Test helper: the next membership merge stops the node at `point`, as a crash
@@ -1773,6 +1803,8 @@ enum Cmd {
     ApproveSigner(DeviceId, oneshot::Sender<Result<(), NodeError>>),
     #[cfg(feature = "test-util")]
     FailNextSaves(usize, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    FailNextFlushes(usize, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     CrashAt(Option<CrashPoint>, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
@@ -2504,6 +2536,8 @@ const SAVE_RETRY: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct TestHooks {
     fail_saves: usize,
+    /// `fail_next_flushes`: saves whose flush after the rename fails.
+    fail_flushes: usize,
     crash_at: Option<CrashPoint>,
     /// `block_peer`: no connection with these peers is kept.
     cut: HashSet<DeviceId>,
@@ -3057,6 +3091,11 @@ impl State {
                 let _ = reply.send(());
             }
             #[cfg(feature = "test-util")]
+            Cmd::FailNextFlushes(n, reply) => {
+                self.test_hooks.fail_flushes = n;
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
             Cmd::CrashAt(point, reply) => {
                 self.test_hooks.crash_at = point;
                 let _ = reply.send(());
@@ -3282,7 +3321,9 @@ impl State {
         if m.trust() == self.membership.trust() {
             return Ok(()); // at its cap (never in honest use)
         }
-        self.save_group(&m).map_err(|e| not_saved(&e))?;
+        if let Err(e) = self.save_group(&m) {
+            return Err(self.save_failed(m, &e));
+        }
         tracing::info!(peer = %id.short(), "device approved");
         self.adopt(m, Relay::Nobody, true);
         Ok(())
@@ -3343,9 +3384,22 @@ impl State {
     }
 
     /// Saves `new` (nothing changes if that fails), then applies it: the sync engine
-    /// is reconfigured and every effect it returns is carried out.
+    /// is reconfigured and every effect it returns is carried out. A save that
+    /// replaced `config.toml` but failed its final flush (`store::replaced_unflushed`,
+    /// C4) is applied too: the file holds `new`, which a restart reads, so keeping the
+    /// old settings in memory would be the untruthful outcome (only a power cut
+    /// before the disk commits it could bring the old file back: logged).
     fn commit_config(&mut self, new: Config) -> Result<(), NodeError> {
-        if let Err(e) = new.save(&self.data_dir) {
+        if let Err(e) = new
+            .save(&self.data_dir)
+            .or_else(|e| match crate::store::replaced_unflushed(&e) {
+                true => {
+                    tracing::warn!(kind = ?e.kind(), "config.toml replaced but not flushed: applied");
+                    Ok(())
+                }
+                false => Err(e),
+            })
+        {
             tracing::warn!(kind = ?e.kind(), "cannot save config.toml: settings not applied");
             // `save` refuses (InvalidData) only to keep a file that was invalid at load.
             if new.invalid_on_disk && e.kind() == io::ErrorKind::InvalidData {
@@ -4357,6 +4411,14 @@ impl State {
 
     fn open_pairing(&mut self) -> Result<PairingCode, NodeError> {
         self.check_can_pair()?;
+        // A group created (or joined) whose save may be on disk but was not
+        // confirmed (C4) is saved and adopted first: never a second group over it.
+        if self.membership.group_id().is_none() && self.unsaved.is_some() {
+            self.retry_unsaved();
+            if self.unsaved.is_some() {
+                return Err(group_stopped(GroupStopped::StorageFailed));
+            }
+        }
         if self.membership.group_id().is_none() {
             let name = sanitize_name(&self.device_name);
             let mut m = Membership::create_group(&self.identity, &name, now_ms());
@@ -4367,7 +4429,10 @@ impl State {
             if self.config.require_direct_pairing {
                 m.set_strict(true, &self.identity, now_ms())?;
             }
-            self.save_group(&m).map_err(|e| not_saved(&e))?;
+            if let Err(e) = self.save_group(&m) {
+                // Adopted by a retry (`commit`), like a late join.
+                return Err(self.save_failed(m, &e));
+            }
             self.membership = m;
             // Nothing queued or running belongs to this group.
             self.membership_version += 1;
@@ -4419,7 +4484,10 @@ impl State {
             .map_err(|e| self.membership_error(e, &m))?;
         // Paired with us directly.
         let _ = m.approve(peer);
-        self.save_group(&m).map_err(|e| not_saved(&e))?;
+        if let Err(e) = self.save_group(&m) {
+            // The joiner gets no answer either way.
+            return Err(self.save_failed(m, &e));
+        }
         tracing::info!(peer = %peer.short(), "member added by pairing");
         self.adopt(m, Relay::Nobody, true);
         Ok(self.membership.entries())
@@ -4515,7 +4583,17 @@ impl State {
             self.config.require_direct_pairing,
             now_ms(),
         )?;
-        self.save_group(&m).map_err(|e| not_saved(&e))?;
+        if let Err(e) = self.save_group(&m) {
+            let kept = crate::store::replaced_unflushed(&e);
+            let error = self.save_failed(m, &e);
+            if kept {
+                // Kept unsaved (C4): a retry adopts it (`commit`); the host's
+                // address is a dial target from now on, as after a join.
+                self.merges.clear();
+                self.add_manual_peer(addr);
+            }
+            return Err(error);
+        }
         // A join replaces nothing: no unsaved state of an earlier group survives,
         // nor any merge queued for it (`adopt` below bumps the version).
         self.unsaved = None;
@@ -4638,12 +4716,16 @@ impl State {
     fn reset_identity(&mut self) -> Result<DeviceId, NodeError> {
         self.leave()?;
         Identity::quarantine_stored(&self.data_dir)?;
+        // From here the stored identity is no longer the one in use, even if
+        // creating the new one fails (possibly after its key file was written:
+        // `store::replaced_unflushed`): pairing waits for a restart, which loads or
+        // creates the stored one (C4).
+        self.identity_reset = true;
         let fresh = Identity::load_or_create(
             &self.data_dir,
             self.protector.as_ref(),
             &self.config.device_name,
         )?;
-        self.identity_reset = true;
         tracing::info!(new = %fresh.device_id().short(), "identity reset; restart required");
         Ok(fresh.device_id())
     }
@@ -4872,7 +4954,15 @@ impl State {
                     return self.crash();
                 }
                 self.end_storage_failure();
-                self.adopt(candidate, relay, true);
+                // A group created or joined whose first save was not confirmed
+                // (C4) is adopted here: a new group's bookkeeping, and no event for
+                // the members that came with the log (as `finish_join`).
+                let new_group = candidate.group_id() != self.membership.group_id();
+                if new_group {
+                    self.merges.clear();
+                    self.group_created();
+                }
+                self.adopt(candidate, relay, !new_group);
             }
             Err(e) => self.storage_failure(candidate, &e),
         }
@@ -4885,7 +4975,28 @@ impl State {
             self.test_hooks.fail_saves -= 1;
             return Err(io::Error::other("test hook: save failed"));
         }
+        #[cfg(feature = "test-util")]
+        if self.test_hooks.fail_flushes > 0 {
+            self.test_hooks.fail_flushes -= 1;
+            return crate::store::with_failed_flush(|| m.save(&self.data_dir));
+        }
         m.save(&self.data_dir)
+    }
+
+    /// A failed save of a local change made on a copy (`approve`, a host pairing,
+    /// a join, the group's creation; see "saved before observable"). Before
+    /// `group.pb` was replaced: nothing changed (`GroupNotSaved`). After it (its
+    /// flush failed: `store::replaced_unflushed`), `candidate` may be what a restart
+    /// reads, so it is not "nothing changed": it becomes the unsaved state
+    /// (`StorageFailed`: nothing shared, retried, adopted at the first save that
+    /// succeeds) and the error is `GroupStopped::StorageFailed` (C4).
+    fn save_failed(&mut self, candidate: Membership, e: &io::Error) -> NodeError {
+        if crate::store::replaced_unflushed(e) {
+            self.storage_failure(candidate, e);
+            group_stopped(GroupStopped::StorageFailed)
+        } else {
+            not_saved(e)
+        }
     }
 
     /// Test hook `crash_at`: stops everything now, as a crash would.

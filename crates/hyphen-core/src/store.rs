@@ -148,10 +148,73 @@ const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// Writes `bytes` to a temporary file next to `path`, flushes it to disk, renames
 /// it over `path` in one step and flushes the renamed file again. After a crash
 /// `path` holds the old or the new content, complete; that the last save itself
-/// survives a crash relies on the flush after the rename. A failure leaves the old
-/// file (no temporary file is left). Creates the parent directory if needed.
+/// survives a crash relies on the flush after the rename. Creates the parent
+/// directory if needed.
+///
+/// Two kinds of failure: before the rename, `path` keeps the old content (no
+/// temporary file is left); after it (the final flush failed), `path` already
+/// holds the new content but whether it survives a crash is unknown: the error
+/// then carries [`DurabilityUnknown`] ([`replaced_unflushed`] tells), and a caller
+/// must not report that nothing changed.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_with(path, bytes, |_| std::thread::sleep(RENAME_RETRY_DELAY))
+}
+
+/// The error of a [`write_atomic`] that failed after the file was replaced: its
+/// flush failed, so the new content is in place but may not survive a crash (the
+/// old content may come back). Carried inside the `io::Error`, with the flush's
+/// error kind.
+#[derive(Debug)]
+pub struct DurabilityUnknown(io::Error);
+
+impl std::fmt::Display for DurabilityUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "file replaced, but its flush failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for DurabilityUnknown {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// `e` comes from a [`write_atomic`] that failed after replacing the file (see
+/// [`DurabilityUnknown`]): the new content may be what a restart reads.
+pub fn replaced_unflushed(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<DurabilityUnknown>())
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    /// Test hook ([`with_failed_flush`]): the flush after the rename fails.
+    static FAIL_FLUSH_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: runs `f` with every [`write_atomic`] on this thread failing its
+/// flush after the rename (the file is replaced, the error is
+/// [`DurabilityUnknown`]).
+#[cfg(any(test, feature = "test-util"))]
+pub fn with_failed_flush<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAIL_FLUSH_AFTER_RENAME.with(|c| c.set(false));
+        }
+    }
+    FAIL_FLUSH_AFTER_RENAME.with(|c| c.set(true));
+    let _reset = Reset;
+    f()
+}
+
+/// The flush after the rename (or the test hook's failure in its place).
+fn flush_replaced(f: &std::fs::File) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-util"))]
+    if FAIL_FLUSH_AFTER_RENAME.with(std::cell::Cell::get) {
+        return Err(io::Error::other("test hook: flush after rename failed"));
+    }
+    f.sync_all()
 }
 
 /// The rename failed because another handle on `path` (or the temp file) does not
@@ -213,11 +276,16 @@ fn write_atomic_with(
             }
         }
         // Neither rename is write-through: flushing the renamed file commits its
-        // metadata (the new name included) before returning.
-        f.sync_all()
+        // metadata (the new name included) before returning. From here on `path`
+        // holds the new content: a failure is not "nothing changed".
+        flush_replaced(&f).map_err(|e| io::Error::new(e.kind(), DurabilityUnknown(e)))
     })();
     if let Err(e) = &result {
-        tracing::warn!(kind = ?e.kind(), "atomic write failed");
+        tracing::warn!(
+            kind = ?e.kind(),
+            replaced = replaced_unflushed(e),
+            "atomic write failed"
+        );
         match std::fs::remove_file(&tmp) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -310,6 +378,25 @@ mod tests {
         write_atomic(&p, b"two").unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    /// C4: a failure before the rename keeps the old file and is not marked; a
+    /// failed flush after it leaves the new content in place and is marked.
+    #[test]
+    fn a_failed_flush_after_the_rename_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("group.pb");
+        write_atomic(&p, b"old").unwrap();
+        let e = with_failed_flush(|| write_atomic(&p, b"new")).unwrap_err();
+        assert!(replaced_unflushed(&e), "{e}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // The hook is over: saves succeed again.
+        write_atomic(&p, b"newer").unwrap();
+        // Before the rename (no file name): not marked.
+        let e = write_atomic(Path::new(""), b"x").unwrap_err();
+        assert!(!replaced_unflushed(&e));
+        assert!(!replaced_unflushed(&io::Error::other("other")));
     }
 
     #[test]

@@ -628,6 +628,7 @@ pub fn describe_error(error: &NodeError) -> String {
         // Its text is the French message.
         NodeError::Io(e) if error.is_rotation_in_progress() => e.to_string(),
         NodeError::Io(e) if error.is_retirement_not_saved() => e.to_string(),
+        NodeError::Io(e) if error.is_retirement_maybe_saved() => e.to_string(),
         e if e.is_rotation_aborted() => "Le groupe a changé pendant la création de la nouvelle identité : rien n'a été réinitialisé. Réessayez."
             .to_string(),
         e if e.is_rotation_changed() => {
