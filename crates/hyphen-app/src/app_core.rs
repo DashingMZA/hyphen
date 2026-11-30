@@ -1,6 +1,7 @@
 //! The node as the application drives it: start-up from the data folder, a status
 //! snapshot for the tray, pause toggling, the settings, machines, pairing and group
-//! (state banners, pending changes) views and actions of the window, and shutdown.
+//! (state banners, pending changes) views and actions of the window, the identity
+//! rotation (« Nouvelle identité »: the old identity retired first), and shutdown.
 //! Free of any UI library.
 
 use std::net::{IpAddr, SocketAddr};
@@ -10,15 +11,22 @@ use std::sync::Arc;
 use hyphen_core::clipboard::Clipboard;
 use hyphen_core::config::Config;
 use hyphen_core::identity::DeviceId;
-use hyphen_core::membership::{EntryId, Membership, MembershipError};
-use hyphen_core::node::{MemberStatus, Node, NodeError, NodeHandle, NodeOptions};
+use hyphen_core::membership::{EntryId, GroupId, Membership, MembershipError};
+use hyphen_core::node::{
+    MemberStatus, Node, NodeError, NodeHandle, NodeOptions, Rotation, RotationBlock,
+    RotationExpect, RotationInfo,
+};
 use hyphen_core::pairing::CODE_TTL;
 use hyphen_core::store::Protector;
 use tokio::sync::Mutex;
 
 use crate::messages::{
-    describe_error, BAD_ADDRESS, CONFIG_PAUSED, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME,
-    RESTART_FOR_PORT, UNKNOWN_HOST, UNKNOWN_MACHINE,
+    describe_error, rotation_not_retired_text, rotation_reachable_text,
+    rotation_removed_elsewhere_notice, rotation_removed_elsewhere_text, rotation_retired_text,
+    rotation_self_retired_text, rotation_unreachable_text, BAD_ADDRESS, BAD_REQUEST, CONFIG_PAUSED,
+    IDENTITY_CREATED, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME, RESTART_FOR_PORT,
+    ROTATION_DONE_NEW_GROUP, ROTATION_DONE_PAIR_AGAIN, ROTATION_LOG_FULL, ROTATION_NOT_A_MEMBER,
+    ROTATION_NOT_IN_GROUP, ROTATION_SATURATED, UNKNOWN_HOST, UNKNOWN_MACHINE,
 };
 use crate::settings::{
     apply_form, display_name, group_view, member_views, parse_address, settings_view, spaced_code,
@@ -69,6 +77,36 @@ struct Shared {
     toggling: Mutex<()>,
     /// `config.port` at start: a different saved port waits for a restart.
     start_port: u16,
+}
+
+/// A rotation done by [`AppCore::rotate_identity`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rotated {
+    /// What the window shows (French).
+    pub banner: String,
+    /// The user must read `banner` (what to check or do about the old key) before
+    /// the restart closes the window.
+    pub unconfirmed: bool,
+}
+
+/// What « Nouvelle identité » asks: the confirmation, and whether it announces a
+/// retirement (passed back with the user's answer).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotationQuestion {
+    pub confirm: String,
+    pub retire: bool,
+    /// The group (hex id) the question is about, `None` outside any group: the
+    /// answer holds for it only.
+    pub group: Option<String>,
+}
+
+/// Outcome of [`AppCore::rotate_identity`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RotationOutcome {
+    Done(Rotated),
+    /// Nothing was done: the retirement confirmed is no longer possible; ask this.
+    AskAgain(RotationQuestion),
 }
 
 /// Cheap to clone (one `Arc` inside).
@@ -396,7 +434,8 @@ impl AppCore {
             .map_err(|e| describe_error(&e))
     }
 
-    /// A new identity on disk; the shell then restarts the application.
+    /// A new identity on disk without retiring the old one; the shell then
+    /// restarts the application. The window uses [`AppCore::rotate_identity`].
     pub async fn reset_identity(&self) -> Result<(), String> {
         self.shared
             .node
@@ -404,6 +443,126 @@ impl AppCore {
             .await
             .map(|_| ())
             .map_err(|e| describe_error(&e))
+    }
+
+    /// What « Nouvelle identité » would do now.
+    pub async fn rotation_info(&self) -> RotationInfo {
+        self.shared.node.rotation_info().await
+    }
+
+    /// What « Nouvelle identité » asks now, worded from [`AppCore::rotation_info`].
+    pub async fn rotation_question(&self) -> RotationQuestion {
+        let info = self.rotation_info().await;
+        self.question_for(&info).await
+    }
+
+    async fn question_for(&self, info: &RotationInfo) -> RotationQuestion {
+        let confirm = if !info.in_group {
+            ROTATION_NOT_IN_GROUP.to_string()
+        } else {
+            match info.blocked {
+                Some(RotationBlock::Retired) => rotation_self_retired_text(&self.own_name().await),
+                Some(RotationBlock::Revoked | RotationBlock::NotAdmitted) => {
+                    ROTATION_NOT_A_MEMBER.to_string()
+                }
+                Some(RotationBlock::Saturated) => ROTATION_SATURATED.to_string(),
+                Some(RotationBlock::LogFull) => ROTATION_LOG_FULL.to_string(),
+                None if info.removed_elsewhere => {
+                    match self.shared.node.group_status().await.removed_elsewhere {
+                        Some(removed) => rotation_removed_elsewhere_notice(&removed),
+                        None => rotation_removed_elsewhere_text(&[], &[]),
+                    }
+                }
+                None => match info.reachable {
+                    0 => rotation_unreachable_text(&self.own_name().await),
+                    n => rotation_reachable_text(n, &self.own_name().await),
+                },
+            }
+        };
+        RotationQuestion {
+            confirm,
+            retire: info.will_retire(),
+            group: info.group.map(|g| group_hex(&g)),
+        }
+    }
+
+    /// A new identity whose old one is retired first when a member can acknowledge
+    /// it (`NodeHandle::rotate_identity_expecting`); the shell then restarts the
+    /// application. `retire`, `group`: what the user confirmed ([`RotationQuestion`]):
+    /// a retirement confirmed that is no longer possible, or another group, does
+    /// nothing and asks again. `Ok`: what to tell the user, or what to ask.
+    pub async fn rotate_identity(
+        &self,
+        retire: bool,
+        group: Option<&str>,
+    ) -> Result<RotationOutcome, String> {
+        let group = match group {
+            None => None,
+            Some(hex) => Some(parse_group_hex(hex).ok_or_else(|| BAD_REQUEST.to_string())?),
+        };
+        let info = self.rotation_info().await;
+        // Names as the group knew them, before the group is left.
+        let members = self.shared.node.members().await;
+        let own = self.own_name().await;
+        let expect = match retire {
+            true => RotationExpect::Retirement,
+            false => RotationExpect::NoRetirement,
+        };
+        let rotation = match self
+            .shared
+            .node
+            .rotate_identity_expecting(expect, group)
+            .await
+        {
+            Ok(rotation) => rotation,
+            Err(e) if e.is_rotation_changed() => {
+                let now = self.rotation_info().await;
+                return Ok(RotationOutcome::AskAgain(self.question_for(&now).await));
+            }
+            Err(e) => return Err(describe_error(&e)),
+        };
+        let done = |banner: String, unconfirmed: bool| {
+            RotationOutcome::Done(Rotated {
+                banner,
+                unconfirmed,
+            })
+        };
+        Ok(match rotation {
+            Rotation::Retired { acked_by, .. } => {
+                let name = members
+                    .iter()
+                    .find(|m| m.info.id == acked_by)
+                    .map_or(String::new(), |m| m.info.name.clone());
+                done(
+                    rotation_retired_text(&display_name(&name, &acked_by.short())),
+                    false,
+                )
+            }
+            Rotation::NotRetired { .. } if !info.in_group => {
+                done(IDENTITY_CREATED.to_string(), false)
+            }
+            Rotation::NotRetired { .. } => match info.blocked {
+                Some(RotationBlock::Revoked | RotationBlock::NotAdmitted) => {
+                    done(ROTATION_DONE_PAIR_AGAIN.to_string(), false)
+                }
+                Some(RotationBlock::Saturated) => done(ROTATION_DONE_NEW_GROUP.to_string(), false),
+                // The old key stays accepted by a group that can remove nobody.
+                Some(RotationBlock::LogFull) => done(ROTATION_DONE_NEW_GROUP.to_string(), true),
+                Some(RotationBlock::Retired) | None => done(rotation_not_retired_text(&own), true),
+            },
+        })
+    }
+
+    /// This machine's name as the group shows it (its own entry in the log), else
+    /// the configured one.
+    async fn own_name(&self) -> String {
+        let me = self.shared.node.device_id();
+        let members = self.shared.node.members().await;
+        let raw = match members.iter().find(|m| m.info.id == me) {
+            Some(m) => m.info.name.clone(),
+            None => self.shared.node.config().await.device_name,
+        };
+        display_name(&raw, &me.short())
     }
 
     /// Stops the node and waits for it (bounded). Other clones then see a stopped
@@ -433,4 +592,36 @@ fn preferred(addrs: &[SocketAddr]) -> Option<SocketAddr> {
         .find(|a| a.is_ipv4())
         .or_else(|| addrs.first())
         .copied()
+}
+
+/// A group id as the window carries it (lower-case hex).
+fn group_hex(id: &GroupId) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// [`group_hex`] read back; `None` if malformed.
+fn parse_group_hex(hex: &str) -> Option<GroupId> {
+    let hex = hex.trim();
+    let mut id = GroupId::default();
+    if hex.len() != 2 * id.len() || !hex.is_ascii() {
+        return None;
+    }
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_ids_round_trip_and_malformed_ones_are_refused() {
+        let id: GroupId = std::array::from_fn(|i| (i * 17) as u8);
+        assert_eq!(parse_group_hex(&group_hex(&id)), Some(id));
+        for bad in ["", "zz", &group_hex(&id)[1..], "é".repeat(16).as_str()] {
+            assert_eq!(parse_group_hex(bad), None, "{bad}");
+        }
+    }
 }

@@ -125,6 +125,9 @@
 //!    is active (checked there: the precondition of `add`, `revoke` and `retire`).
 //!    Hence an active member can always sign a chain, whatever the number and
 //!    spread of the proofs of its admission path; the only limit is `LogFull`.
+//!    `retire` (identity rotation, node.rs) signs a self-revocation and has no
+//!    `LastPeer` rule: a group of two may lose its retiring member. Once stored it
+//!    is final (rule 4): no later or concurrent entry makes its subject active.
 //!
 //! ## Local trust: « Exiger un appairage direct »
 //!
@@ -3807,6 +3810,27 @@ mod tests {
         let entries = copy.entries();
         copy.merge(checkpoint_chain(&o, &gid[..], 53, &m.heads()));
         assert_eq!(copy.entries(), entries);
+        // Task 13: X₁₆ retires through a chain; every link is stored, X₁₆ revoked.
+        let mut copy = m.clone();
+        let before: BTreeSet<EntryId> = copy.entries().iter().map(entry_id).collect();
+        let retire = copy.retire(x16, 54).unwrap();
+        let new: Vec<SignedEntry> = copy
+            .entries()
+            .into_iter()
+            .filter(|e| !before.contains(&entry_id(e)))
+            .collect();
+        assert!(
+            new.len() >= 3,
+            "a chain of two links or more, then the retirement"
+        );
+        assert!(new.contains(&retire));
+        assert!(copy.revoked().contains(&x16.device_id()));
+        assert!(!copy.is_active(&x16.device_id()));
+        assert_eq!(
+            Membership::from_entries(copy.entries()).entries(),
+            copy.entries(),
+            "every link is valid by its own past"
+        );
     }
 
     #[test]
@@ -4777,6 +4801,80 @@ mod tests {
         refuses(m);
     }
 
+    // --- Task 13: retirement (identity rotation) ---
+
+    /// Task 9's fixture of `a_machine_removed_elsewhere_cannot_change_the_group`:
+    /// a removed-elsewhere machine signs no retirement.
+    #[test]
+    fn retire_when_removed_elsewhere_is_refused() {
+        let (h, x, z, gid, mut all) = joined_x();
+        all.push(v2_revoke(&z, &gid, 5, &x, &[&all[3]]));
+        let mut m = strict_log(&x, &[&h], all);
+        assert!(m.removed_elsewhere());
+        let entries = m.entries();
+        assert_eq!(m.retire(&x, 10), Err(MembershipError::RemovedElsewhere));
+        assert_eq!(m.entries(), entries);
+        assert!(m.is_active(&x.device_id()));
+    }
+
+    #[test]
+    fn retire_by_a_non_member_is_refused() {
+        let (h, b, o, _) = ids();
+        let (mut m, _, _) = founded(&h);
+        m.add(&h, b.device_id(), "pc-b", 2).unwrap();
+        let entries = m.entries();
+        assert_eq!(m.retire(&o, 3), Err(MembershipError::NotMember));
+        assert_eq!(m.entries(), entries);
+        // A retired machine is no member any more: it cannot retire again.
+        m.retire(&b, 4).unwrap();
+        let entries = m.entries();
+        assert_eq!(m.retire(&b, 5), Err(MembershipError::NotMember));
+        assert_eq!(m.entries(), entries);
+        // Without a group: nothing to retire from.
+        assert_eq!(
+            Membership::empty().retire(&h, 6),
+            Err(MembershipError::NoGroup)
+        );
+    }
+
+    #[test]
+    fn retire_near_the_cap_signs_nothing() {
+        let (h, b, _, _) = ids();
+        let (_, gid, g) = founded(&h);
+        let add_b = v2_add(&h, &gid, 2, &b, &[&g]);
+        // One head: the retirement alone would be the 1 001st entry.
+        let mut all = vec![g, add_b];
+        for ms in 3.. {
+            if all.len() == MAX_ENTRIES {
+                break;
+            }
+            let last = all.last().unwrap().clone();
+            all.push(v2_checkpoint(&h, &gid, ms, &[&last]));
+        }
+        let mut m = Membership::from_entries(all);
+        assert_eq!(m.entries().len(), MAX_ENTRIES);
+        assert_eq!(m.heads().len(), 1);
+        let entries = m.entries();
+        assert_eq!(m.retire(&b, 5_000), Err(MembershipError::LogFull));
+        assert_eq!(m.entries(), entries);
+        assert!(m.is_active(&b.device_id()));
+        // Many heads: the chain would not fit either.
+        let (h, b, c) = (
+            Identity::generate("h"),
+            Identity::generate("b"),
+            Identity::generate("c"),
+        );
+        let (_, gid, g) = founded(&h);
+        let add_b = v2_add(&h, &gid, 2, &b, &[&g]);
+        let add_c = v2_add(&h, &gid, 3, &c, &[&add_b]);
+        let mut all = vec![g, add_b, add_c.clone()];
+        all.extend((0..997).map(|i| v2_checkpoint(&h, &gid, 10 + i, &[&add_c])));
+        let mut m = Membership::from_entries(all);
+        let entries = m.entries();
+        assert_eq!(m.retire(&b, 5_000), Err(MembershipError::LogFull));
+        assert_eq!(m.entries(), entries);
+    }
+
     /// Task 10: `save`/`load` keep the stored trust (`strict`, `approved`); a
     /// `group.pb` written without trust fields loads non-strict, with no approval.
     #[test]
@@ -5695,6 +5793,8 @@ mod tests {
             logs: Vec<Vec<SignedEntry>>,
             signed: Vec<SignedEntry>,
             coverage: Coverage,
+            /// The retirement `run_retiring` signed (its subject and entry), if any.
+            retirement: Option<(DeviceId, SignedEntry)>,
         }
 
         /// Scripts for [`CROWDED`]: mostly Adds, most of them of keys that did
@@ -5732,10 +5832,19 @@ mod tests {
         }
 
         fn run(script: &[Op]) -> Run {
-            run_cast(script, SMALL)
+            run_cast(script, SMALL, None)
         }
 
-        fn run_cast(script: &[Op], cast: Cast) -> Run {
+        /// [`run`], where before step `at` a member active on `replica` (the
+        /// `pick`-th) signs its retirement there with [`Membership::retire`] (Task
+        /// 13); the rest of the script then runs as usual (later and concurrent
+        /// entries, forks, syncs).
+        fn run_retiring(script: &[Op], retire: Option<(usize, usize, usize)>) -> Run {
+            run_cast(script, SMALL, retire)
+        }
+
+        /// [`run`] with `cast`, and the retirement of [`run_retiring`].
+        fn run_cast(script: &[Op], cast: Cast, retire: Option<(usize, usize, usize)>) -> Run {
             let keys: Vec<Identity> = (0..cast.keys)
                 .map(|i| Identity::generate(&format!("k{i}")))
                 .collect();
@@ -5790,8 +5899,17 @@ mod tests {
                     .collect();
                 active.get(pick % active.len().max(1)).copied().unwrap_or(0)
             };
-            for op in script {
+            let mut retirement = None;
+            for (step, op) in script.iter().enumerate() {
                 ms += 1;
+                if let Some((_, replica, pick)) = retire.filter(|(at, ..)| *at == step) {
+                    let k = pick_signer(&replicas[replica], pick % cast.keys);
+                    if let Ok(entry) = replicas[replica].retire(&keys[k], ms) {
+                        signed.push(entry.clone());
+                        retirement = Some((keys[k].device_id(), entry));
+                    }
+                    ms += 1;
+                }
                 let (replica, signer, entry, backdated) = match *op {
                     Op::Fork { from, to } => {
                         // The overwritten log is still delivered (it was a replica's).
@@ -5874,6 +5992,7 @@ mod tests {
                     .collect(),
                 signed,
                 coverage,
+                retirement,
             }
         }
 
@@ -6586,6 +6705,80 @@ mod tests {
             assert!(total.refused * 5 >= total.signed, "fewer than 20% refused");
         }
 
+        /// Task 13: a retirement has no last-peer rule (a group of two may retire),
+        /// and once a set holds it, its subject is revoked and never active again,
+        /// whatever later or concurrent entries come (the scripts with a retirement
+        /// signed part-way, delivered in any order).
+        #[test]
+        fn retire_ignores_last_peer_and_is_final() {
+            let (h, b) = (Identity::generate("h"), Identity::generate("b"));
+            let mut two = Membership::create_group(&h, "h", 1);
+            two.add(&h, b.device_id(), "b", 2).unwrap();
+            assert_eq!(two.active_members().len(), 2);
+            let base = two.entries();
+            let retire = two.retire(&b, 3).unwrap();
+            assert!(two.entries().contains(&retire));
+            assert!(two.revoked().contains(&b.device_id()));
+            assert_eq!(two.active_members().len(), 1);
+            // The founder too: the other one stays.
+            let mut two = Membership::from_entries(base);
+            two.retire(&h, 4).unwrap();
+            assert!(two.revoked().contains(&h.device_id()));
+            assert!(two.is_active(&b.device_id()));
+
+            let mut runner = proptest::test_runner::TestRunner::new(config());
+            let strategy = (
+                script(),
+                any::<u64>(),
+                any::<usize>(),
+                0..3usize,
+                any::<usize>(),
+            );
+            let retired = std::cell::Cell::new(0);
+            runner
+                .run(&strategy, |(script, seed, at, replica, pick)| {
+                    let at = at % script.len();
+                    let run = run_retiring(&script, Some((at, replica, pick)));
+                    let Some((subject, retire)) = run.retirement.clone() else {
+                        return Ok(());
+                    };
+                    retired.set(retired.get() + 1);
+                    let held = |m: &Membership| m.entries().contains(&retire);
+                    let all: Vec<SignedEntry> = union(&run)
+                        .into_iter()
+                        .chain(run.signed.iter().cloned())
+                        .collect();
+                    let whole = Membership::from_entries(all);
+                    prop_assert!(held(&whole));
+                    prop_assert!(whole.revoked().contains(&subject));
+                    prop_assert!(!whole.is_active(&subject));
+                    for log in &run.logs {
+                        let m = Membership::from_entries(log.clone());
+                        if held(&m) {
+                            prop_assert!(m.revoked().contains(&subject));
+                            prop_assert!(!m.is_active(&subject));
+                        }
+                    }
+                    let mut m = Membership::empty();
+                    let mut seen = false;
+                    for batch in deliveries(&run, seed) {
+                        m.merge(batch);
+                        seen |= held(&m);
+                        if seen {
+                            prop_assert!(held(&m));
+                            prop_assert!(m.revoked().contains(&subject));
+                            prop_assert!(!m.is_active(&subject));
+                        }
+                    }
+                    prop_assert!(seen);
+                    Ok(())
+                })
+                .unwrap();
+            // The property was exercised, not skipped.
+            let retired = retired.get();
+            assert!(retired >= 16, "only {retired} scripts retired a member");
+        }
+
         /// The scripts give the local-trust properties something to check: under
         /// strict mode (approved: the founder), suspended entries, suspended
         /// self-revocations, pending changes, a local view different from the
@@ -6660,7 +6853,7 @@ mod tests {
                 // third active member, so the script runs again over a group of
                 // four, where `me`, when admitted, first accepted every replica's
                 // log (as a join does): those admissions count under strict mode.
-                let founded = run_cast(&script, founded_cast(3));
+                let founded = run_cast(&script, founded_cast(3), None);
                 let joined = &founded.keys[1 + i % (HONEST - 1)];
                 let mut accepted =
                     Membership::from_entries(union(&founded)).with_trust(LocalTrust {
@@ -6731,7 +6924,7 @@ mod tests {
             let mut with = [0usize; 6];
             for _ in 0..cases {
                 let script = strategy.new_tree(&mut runner).unwrap().current();
-                let run = run_cast(&script, CROWDED);
+                let run = run_cast(&script, CROWDED, None);
                 let all: Vec<SignedEntry> = union(&run)
                     .into_iter()
                     .chain(run.signed.iter().cloned())
@@ -6863,7 +7056,7 @@ mod tests {
             /// The rules around full groups, which the other scripts never reach.
             #[test]
             fn full_groups_match_the_reference(script in crowded_script(), seed in any::<u64>()) {
-                let run = run_cast(&script, CROWDED);
+                let run = run_cast(&script, CROWDED, None);
                 let all: Vec<SignedEntry> =
                     union(&run).into_iter().chain(run.signed.iter().cloned()).collect();
                 let expected = reference(&run, &all);
@@ -6888,7 +7081,7 @@ mod tests {
                 ops in prop::collection::vec((0..4u8, 0..HONEST), 0..6),
                 founding in 0..4usize,
             ) {
-                let run = run_cast(&script, founded_cast(founding));
+                let run = run_cast(&script, founded_cast(founding), None);
                 let me_key = &run.keys[me];
                 let mut all = union(&run);
                 let mut ms = 100_000;
@@ -6995,8 +7188,11 @@ mod tests {
                 approved in prop::collection::btree_set(0..KEYS, 0..3),
                 picks in prop::collection::vec((any::<usize>(), any::<usize>()), 1..4),
                 founding in 0..4usize,
+                retire in prop::option::of((any::<usize>(), 0..3usize, any::<usize>())),
             ) {
-                let run = run_cast(&script, founded_cast(founding));
+                // Sometimes with a retirement (Task 13), suspended or not.
+                let retire = retire.map(|(at, replica, pick)| (at % script.len(), replica, pick));
+                let run = run_cast(&script, founded_cast(founding), retire);
                 let me_key = &run.keys[me];
                 let trust = LocalTrust {
                     me: Some(me_key.device_id()),
@@ -7063,7 +7259,7 @@ mod tests {
                 steps in prop::collection::vec(step(), 1..40),
                 founding in 0..4usize,
             ) {
-                let run = run_cast(&script, founded_cast(founding));
+                let run = run_cast(&script, founded_cast(founding), None);
                 let me_key = &run.keys[me];
                 let mut batches = deliveries(&run, seed).into_iter();
                 // Approving the founder (as a joiner whose host is the founder does)

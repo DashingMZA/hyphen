@@ -8,7 +8,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
-use crate::app_core::AppCore;
+use crate::app_core::{AppCore, RotationOutcome, RotationQuestion};
 use crate::messages::{BAD_REQUEST, RESTARTING};
 use crate::settings::{
     GroupView, JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm,
@@ -29,6 +29,7 @@ pub const COMMANDS: &[&str] = &[
     "nearby",
     "join",
     "leave_group",
+    "identity_rotation_info",
     "reset_identity",
     "old_group_closed",
     "app_info",
@@ -220,13 +221,77 @@ pub async fn leave_group(app: AppHandle, core: State<'_, AppCore>) -> Result<(),
     Ok(())
 }
 
+/// The confirmation « Nouvelle identité » asks now (whether the old identity can
+/// be retired, and how).
 #[tauri::command]
-pub async fn reset_identity(app: AppHandle, core: State<'_, AppCore>) -> Result<(), String> {
+pub async fn identity_rotation_info(core: State<'_, AppCore>) -> Result<RotationQuestion, String> {
+    Ok(core.rotation_question().await)
+}
+
+/// What [`reset_identity`] answers: the banner of a rotation done, or the new
+/// question when the retirement confirmed is no longer possible (nothing done).
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RotationAnswer {
+    pub banner: Option<String>,
+    pub again: Option<RotationQuestion>,
+}
+
+/// « Nouvelle identité »: the old identity is retired first when a member can
+/// acknowledge it (up to `RETIRE_WAIT`), then the application restarts. `retire`,
+/// `group`: what the user confirmed (`RotationQuestion::retire` and `::group`).
+#[tauri::command]
+pub async fn reset_identity(
+    app: AppHandle,
+    core: State<'_, AppCore>,
+    retire: serde_json::Value,
+    group: serde_json::Value,
+) -> Result<RotationAnswer, String> {
     refuse_if_restarting(&app)?;
-    core.reset_identity().await?;
-    tracing::info!("identity reset from the window: restarting");
-    restart_soon(&app, &core);
-    Ok(())
+    let retire: bool = parse(retire)?;
+    let group: Option<String> = parse(group)?;
+    let rotated = match core.rotate_identity(retire, group.as_deref()).await? {
+        RotationOutcome::AskAgain(question) => {
+            tracing::info!("rotation not done: asking again");
+            return Ok(RotationAnswer {
+                banner: None,
+                again: Some(question),
+            });
+        }
+        RotationOutcome::Done(rotated) => rotated,
+    };
+    tracing::info!(
+        unconfirmed = rotated.unconfirmed,
+        "identity rotated from the window: restarting"
+    );
+    if rotated.unconfirmed {
+        // What to check from another machine must not vanish with the window.
+        restart_after_notice(&app, &core, rotated.banner.clone());
+    } else {
+        restart_soon(&app, &core);
+    }
+    Ok(RotationAnswer {
+        banner: Some(rotated.banner),
+        again: None,
+    })
+}
+
+/// Like [`restart_soon`], once the user has closed a message box showing `text`.
+fn restart_after_notice(app: &AppHandle, core: &AppCore, text: String) {
+    if let Some(guard) = app.try_state::<RestartGuard>() {
+        if !guard.claim() {
+            return;
+        }
+    }
+    let (app, core) = (app.clone(), core.clone());
+    tauri::async_runtime::spawn(async move {
+        let shown =
+            tauri::async_runtime::spawn_blocking(move || crate::shell::message_box(&text, false));
+        if shown.await.is_err() {
+            tracing::warn!("rotation notice not shown");
+        }
+        crate::shell::restart(&app, &core).await;
+    });
 }
 
 /// A Hyphen 0.1.x group was set aside and no group exists yet: the window shows its
@@ -265,6 +330,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         nearby,
         join,
         leave_group,
+        identity_rotation_info,
         reset_identity,
         old_group_closed,
         app_info,

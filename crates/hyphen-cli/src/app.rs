@@ -14,7 +14,10 @@ use hyphen_core::config::Config;
 use hyphen_core::discovery::DiscoveredPeer;
 use hyphen_core::identity::DeviceId;
 use hyphen_core::instance::{InstanceLock, START_LOCK_WAIT};
-use hyphen_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
+use hyphen_core::membership::GroupId;
+use hyphen_core::node::{
+    Node, NodeError, NodeEvent, NodeHandle, NodeOptions, Rotation, RotationBlock, RotationExpect,
+};
 use hyphen_core::store::{default_data_dir, DpapiProtector};
 use hyphen_core::transport::TransportError;
 use tokio::sync::broadcast;
@@ -25,9 +28,10 @@ use crate::command::{
     is_confirmation, parse_command, resolve_join_target, resolve_revoke, Command,
 };
 use crate::display::{
-    connect_message, describe_error, describe_event_for, format_code, format_peers, is_silent,
-    join_hint, nearby_empty_message, port_in_use, restart_for_config, safe_name, stdin_error,
-    ALREADY_RUNNING, CONFIG_RELOADED, HELP, INVALID_CONFIG, OLD_GROUP_NOTICE, RESET_WARNING,
+    connect_message, describe_error, describe_event_for, display_name, format_code, format_peers,
+    is_silent, join_hint, nearby_empty_message, port_in_use, reset_warning, restart_for_config,
+    rotation_result, safe_name, stdin_error, AfterRotation, ALREADY_RUNNING, CONFIG_RELOADED, HELP,
+    INVALID_CONFIG, OLD_GROUP_NOTICE, RETIRING,
 };
 use crate::input::ZeroizingLines;
 
@@ -219,7 +223,7 @@ async fn command_loop(node: &NodeHandle, mdns: bool, port_overridden: bool) -> s
     let mut session = Session {
         node: node.clone(),
         nearby: Vec::new(),
-        confirm_reset: false,
+        confirm_reset: None,
         mdns,
         port_overridden,
     };
@@ -232,7 +236,7 @@ async fn command_loop(node: &NodeHandle, mdns: bool, port_overridden: bool) -> s
             return Ok(());
         };
         // An empty answer to a confirmation cancels it.
-        if line.trim().is_empty() && !session.confirm_reset {
+        if line.trim().is_empty() && session.confirm_reset.is_none() {
             continue;
         }
         let keep_going = tokio::select! {
@@ -274,8 +278,9 @@ struct Session {
     node: NodeHandle,
     /// The list shown by the most recent `nearby`; `join <n>` indexes into it.
     nearby: Vec<DiscoveredPeer>,
-    /// `reset-identity` was typed: the next line is its confirmation.
-    confirm_reset: bool,
+    /// `reset-identity` was typed: the next line is its confirmation, of what the
+    /// warning announced (a retirement or not).
+    confirm_reset: Option<(RotationExpect, Option<GroupId>)>,
     /// mDNS discovery runs (no `--no-mdns`).
     mdns: bool,
     /// `--port` chose the port (see `bind_for`).
@@ -283,21 +288,79 @@ struct Session {
 }
 
 impl Session {
+    /// Prints what `reset-identity` would do now and waits for its confirmation
+    /// (of that outcome: see `NodeHandle::rotate_identity_expecting`).
+    async fn ask_reset(&mut self) {
+        let info = self.node.rotation_info().await;
+        println!("{}", reset_warning(&info, &self.own_name().await));
+        let expect = match info.will_retire() {
+            true => RotationExpect::Retirement,
+            false => RotationExpect::NoRetirement,
+        };
+        // The answer holds for this group only.
+        self.confirm_reset = Some((expect, info.group));
+    }
+
+    /// This machine's name as the group shows it, else the configured one, else
+    /// its short id (never empty).
+    async fn own_name(&self) -> String {
+        let me = self.node.device_id();
+        let raw = match self
+            .node
+            .members()
+            .await
+            .into_iter()
+            .find(|m| m.info.id == me)
+        {
+            Some(m) => m.info.name,
+            None => self.node.config().await.device_name,
+        };
+        display_name(&raw, &me.short())
+    }
+
     /// Runs one line. Returns `false` to leave the program.
     async fn handle_line(&mut self, line: &str) -> bool {
-        if std::mem::take(&mut self.confirm_reset) {
+        if let Some((expect, group)) = self.confirm_reset.take() {
             if !is_confirmation(line) {
                 println!("Réinitialisation annulée.");
                 return true;
             }
-            return match self.node.reset_identity().await {
-                Ok(id) => {
-                    println!(
-                        "Nouvelle identité créée ({}). Relancez hyphen, puis appairez cette machine \
-                         avec `add` ou `join`.",
-                        id.short()
-                    );
+            // The old identity is retired first when a connected member can confirm
+            // it (up to RETIRE_WAIT); names as the group knew them, before leaving it.
+            let info = self.node.rotation_info().await;
+            let members = self.node.members().await;
+            let name_of = |id: DeviceId| {
+                let raw = members
+                    .iter()
+                    .find(|m| m.info.id == id)
+                    .map(|m| m.info.name.clone())
+                    .unwrap_or_default();
+                display_name(&raw, &id.short())
+            };
+            let own = self.own_name().await;
+            let after = match info.blocked {
+                _ if !info.in_group => AfterRotation::Plain,
+                Some(RotationBlock::Revoked | RotationBlock::NotAdmitted) => AfterRotation::Plain,
+                Some(RotationBlock::Saturated | RotationBlock::LogFull) => AfterRotation::NewGroup,
+                // The old key may still be accepted somewhere: the user must check.
+                Some(RotationBlock::Retired) | None => AfterRotation::Check,
+            };
+            if info.will_retire() {
+                println!("{RETIRING}");
+            }
+            return match self.node.rotate_identity_expecting(expect, group).await {
+                Ok(rotation) => {
+                    let machine = match &rotation {
+                        Rotation::Retired { acked_by, .. } => name_of(*acked_by),
+                        Rotation::NotRetired { .. } => String::new(),
+                    };
+                    println!("{}", rotation_result(&rotation, after, &machine, &own));
                     false
+                }
+                Err(e) if e.is_rotation_changed() => {
+                    // Nothing was done: what was confirmed is no longer possible.
+                    self.ask_reset().await;
+                    true
                 }
                 Err(e) => {
                     println!("{}", describe_error(&e));
@@ -379,8 +442,7 @@ impl Session {
                 Err(e) => println!("{}", describe_error(&e)),
             },
             Command::ResetIdentity => {
-                println!("{RESET_WARNING}");
-                self.confirm_reset = true;
+                self.ask_reset().await;
             }
             Command::Pause => match self.node.set_paused(true).await {
                 Ok(_) => println!("Synchronisation en pause."),

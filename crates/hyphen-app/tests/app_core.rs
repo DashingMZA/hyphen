@@ -6,11 +6,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hyphen_app::app_core::{AppCore, AppOptions, Toggled};
+use hyphen_app::app_core::{
+    AppCore, AppOptions, Rotated, RotationOutcome, RotationQuestion, Toggled,
+};
 use hyphen_app::messages::{
-    approve_confirm_text, strict_not_applied_text, CONFIG_PAUSED, GROUP_FILE_CORRUPT,
-    GROUP_NOT_SAVED, GROUP_OVERFULL, LOG_FULL, NEARBY_GONE, SELF_REVOKED, STORAGE_FAILED,
-    UNKNOWN_MACHINE,
+    approve_confirm_text, rotation_not_retired_text, rotation_reachable_text,
+    rotation_retired_text, rotation_unreachable_text, strict_not_applied_text, CONFIG_PAUSED,
+    GROUP_FILE_CORRUPT, GROUP_NOT_SAVED, GROUP_OVERFULL, IDENTITY_CREATED, LOG_FULL, NEARBY_GONE,
+    ROTATION_DONE_PAIR_AGAIN, ROTATION_NOT_A_MEMBER, ROTATION_NOT_IN_GROUP, SELF_REVOKED,
+    STORAGE_FAILED, UNKNOWN_MACHINE,
 };
 use hyphen_app::settings::{ApproveView, JoinTarget, MemberView, SettingsForm};
 use hyphen_app::shell::notify::{self, Followed, Notifier};
@@ -18,7 +22,7 @@ use hyphen_core::clipboard::fake::FakeClipboard;
 use hyphen_core::config::Config;
 use hyphen_core::identity::{DeviceId, Identity};
 use hyphen_core::membership::{LoadOutcome, Membership, MAX_ENTRIES};
-use hyphen_core::node::{NodeError, NodeEvent};
+use hyphen_core::node::{NodeError, NodeEvent, RotationBlock, RETIRE_WAIT};
 use hyphen_core::store::PlainProtector;
 use hyphen_core::transport::TransportError;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -944,4 +948,170 @@ async fn the_damaged_group_file_banner_ends_with_a_new_group() {
     a.open_pairing().await.unwrap();
     assert_eq!(banner_texts(&a).await, Vec::<String>::new());
     a.shutdown().await;
+}
+
+// --- Task 13: « Nouvelle identité » retires the old identity first ---
+
+/// The unwrapped outcome of a rotation done.
+fn done(outcome: RotationOutcome) -> Rotated {
+    match outcome {
+        RotationOutcome::Done(rotated) => rotated,
+        other => panic!("not done: {other:?}"),
+    }
+}
+
+/// The confirmation counts the connected members; the rotation's banner names the
+/// machine that confirmed the retirement.
+#[tokio::test(flavor = "multi_thread")]
+async fn rotation_info_counts_reachable_members() {
+    let (da, db, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let a = start("pc-a", da.path()).await;
+    let b = start("pc-b", db.path()).await;
+    let c = start("pc-c", dc.path()).await;
+    // Outside any group.
+    let alone = b.rotation_info().await;
+    assert!(!alone.in_group && alone.reachable == 0 && !alone.removed_elsewhere);
+    assert_eq!(
+        b.rotation_question().await,
+        RotationQuestion {
+            confirm: ROTATION_NOT_IN_GROUP.to_string(),
+            retire: false,
+            group: None,
+        }
+    );
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    b.node().add_manual_peer(c.node().local_addr()).await;
+    eventually(secs(5), || async {
+        sees_connected(&b, &a).await && sees_connected(&b, &c).await
+    })
+    .await;
+    let info = b.rotation_info().await;
+    assert!(info.in_group && !info.removed_elsewhere);
+    assert_eq!(info.reachable, 2);
+    let question = b.rotation_question().await;
+    assert_eq!(question.confirm, rotation_reachable_text(2, "pc-b"));
+    assert!(question.retire && question.group.is_some());
+    let rotated = done(
+        tokio::time::timeout(
+            secs(RETIRE_WAIT.as_secs() + 2),
+            b.rotate_identity(true, question.group.as_deref()),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+    assert!(!rotated.unconfirmed);
+    assert!(
+        [rotation_retired_text("pc-a"), rotation_retired_text("pc-c")].contains(&rotated.banner),
+        "{}",
+        rotated.banner
+    );
+    // A machine of the group with nobody connected: the old identity stays
+    // accepted, and the user is told how to remove it.
+    c.shutdown().await;
+    eventually(secs(5), || async { a.rotation_info().await.reachable == 0 }).await;
+    let question = a.rotation_question().await;
+    assert_eq!(question.confirm, rotation_unreachable_text("pc-a"));
+    assert!(!question.retire);
+    let rotated = done(
+        a.rotate_identity(false, question.group.as_deref())
+            .await
+            .unwrap(),
+    );
+    assert!(rotated.unconfirmed);
+    assert_eq!(rotated.banner, rotation_not_retired_text("pc-a"));
+    // A fresh machine: no group, nothing to retire.
+    let dd = tempfile::tempdir().unwrap();
+    let d = start("pc-d", dd.path()).await;
+    let question = d.rotation_question().await;
+    assert_eq!(question.group, None);
+    let rotated = done(d.rotate_identity(false, None).await.unwrap());
+    assert!(!rotated.unconfirmed);
+    assert_eq!(rotated.banner, IDENTITY_CREATED);
+    for core in [a, b, d] {
+        core.shutdown().await;
+    }
+}
+
+/// M2, M3: a retirement confirmed that is no longer possible does nothing and asks
+/// again, with a truthful text; a machine removed from its group is told there is
+/// nothing to retire.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_asks_again_when_its_retirement_is_no_longer_possible() {
+    let (da, db, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let a = start("pc-a", da.path()).await;
+    let b = start("pc-b", db.path()).await;
+    let c = start("pc-c", dc.path()).await;
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    eventually(secs(5), || async {
+        sees_connected(&b, &a).await && sees_connected(&c, &a).await
+    })
+    .await;
+    let confirmed = b.rotation_question().await;
+    assert!(confirmed.retire);
+    a.revoke(&c.node().device_id().to_hex()).await.unwrap();
+    eventually(secs(5), || async {
+        c.rotation_info().await.blocked == Some(RotationBlock::Revoked)
+    })
+    .await;
+    // A goes before the user confirms.
+    a.shutdown().await;
+    eventually(secs(5), || async { b.rotation_info().await.reachable == 0 }).await;
+    let RotationOutcome::AskAgain(question) = b
+        .rotate_identity(true, confirmed.group.as_deref())
+        .await
+        .unwrap()
+    else {
+        panic!("rotated without the retirement confirmed");
+    };
+    assert_eq!(
+        question,
+        RotationQuestion {
+            confirm: rotation_unreachable_text("pc-b"),
+            retire: false,
+            group: confirmed.group.clone(),
+        }
+    );
+    assert!(b.rotation_info().await.in_group, "nothing was done");
+    // C, revoked by A, has nothing to retire.
+    let question = c.rotation_question().await;
+    assert_eq!(question.confirm, ROTATION_NOT_A_MEMBER);
+    assert!(!question.retire);
+    let rotated = done(
+        c.rotate_identity(false, question.group.as_deref())
+            .await
+            .unwrap(),
+    );
+    // Answered for another group (here: none, as confirmed before a pairing): asked
+    // again, nothing done.
+    let de = tempfile::tempdir().unwrap();
+    let e = start("pc-e", de.path()).await;
+    let before = e.rotation_question().await;
+    pair(&b, &e).await;
+    let again = e
+        .rotate_identity(false, before.group.as_deref())
+        .await
+        .unwrap();
+    assert!(matches!(again, RotationOutcome::AskAgain(_)), "{again:?}");
+    assert!(e.rotation_info().await.in_group);
+    // A malformed group from the window: refused.
+    assert_eq!(
+        e.rotate_identity(false, Some("zz")).await.unwrap_err(),
+        hyphen_app::messages::BAD_REQUEST
+    );
+    assert_eq!(rotated.banner, ROTATION_DONE_PAIR_AGAIN);
+    assert!(!rotated.unconfirmed);
+    for core in [b, c, e] {
+        core.shutdown().await;
+    }
 }
