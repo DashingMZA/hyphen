@@ -5661,3 +5661,42 @@ async fn a_strict_change_that_cannot_be_saved_stops_sharing_until_saved() {
     assert!(!stored(f.dx.path()));
     assert!(!x.group_status().await.storage_failed);
 }
+
+/// Task 10b: `removed_elsewhere` is the state itself. It holds with
+/// `removed_elsewhere_by` empty when the removal of this machine is signed by an
+/// approved machine and built on an unapproved one's entry (the join pin of a
+/// machine that machine introduced): no suspended Revoke is stored then.
+#[tokio::test]
+async fn removed_elsewhere_is_reported_without_a_suspended_revoker() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, _db) = spawn_with("b", strict("b")).await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let (b_id, c_id) = (b.device_id(), c.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    assert!(!b.group_status().await.removed_elsewhere);
+    pair(&a, &c).await;
+    // A holds C's join pin: its next removal builds on it.
+    eventually(secs(5), || {
+        let held = !checkpoints_by(&load_log(da.path(), a.device_id()).entries(), c_id).is_empty();
+        async move { held }
+    })
+    .await;
+    a.revoke(b_id).await.unwrap();
+    eventually(secs(5), || async {
+        b.group_status().await.removed_elsewhere
+    })
+    .await;
+    let status = b.group_status().await;
+    assert!(
+        status.removed_elsewhere_by.is_empty(),
+        "{:?}",
+        status.removed_elsewhere_by
+    );
+    let mine: Vec<_> = status.pending.iter().filter(|p| p.about_me).collect();
+    assert_eq!(mine.len(), 1, "{:?}", status.pending);
+    assert_eq!(mine[0].change.waits_for, [c_id].into_iter().collect());
+    // Approving what the change waits for applies the removal: the state ends.
+    b.approve_signer(c_id).await.unwrap();
+    assert!(!b.group_status().await.removed_elsewhere);
+}

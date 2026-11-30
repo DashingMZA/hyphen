@@ -449,8 +449,11 @@ pub struct GroupStatus {
     pub storage_failed: bool,
     /// See [`NodeHandle::group_file_corrupt`].
     pub file_corrupt: bool,
-    /// Non-empty while this machine is removed elsewhere (local trust rule 12):
-    /// the signers of the suspended Revokes, to approve.
+    /// This machine is removed elsewhere (local trust rule 12).
+    pub removed_elsewhere: bool,
+    /// While `removed_elsewhere`: the signers of the suspended Revokes, to
+    /// approve. May be empty: the removal can be signed by an approved machine
+    /// and wait only for the entry it builds on (see `pending`).
     pub removed_elsewhere_by: Vec<NamedDevice>,
     /// Changes waiting for approval, with the names of the machines involved.
     pub pending: Vec<PendingNotice>,
@@ -3471,6 +3474,7 @@ impl State {
             overfull: m.is_overfull(),
             storage_failed: self.unsaved.is_some(),
             file_corrupt: self.group_file_corrupt,
+            removed_elsewhere: m.removed_elsewhere(),
             removed_elsewhere_by,
             pending,
             paused,
