@@ -364,7 +364,7 @@ pub fn removed_summary_text(n: usize) -> String {
 }
 
 /// This machine was revoked from the group (notification and banner).
-pub const SELF_REVOKED: &str = "Cette machine a été révoquée du groupe. Réglages > Machines > \
+pub const SELF_REVOKED: &str = "Cette machine a été révoquée du groupe. Machines > Avancé > \
      Nouvelle identité pour la rajouter.";
 
 /// The text of `change` (`me`: this machine; `name`: a device's name as shown,
@@ -917,7 +917,7 @@ mod tests {
         assert_eq!(
             body(NodeEvent::SelfRevoked),
             some(
-                "Cette machine a été révoquée du groupe. Réglages > Machines > Nouvelle \
+                "Cette machine a été révoquée du groupe. Machines > Avancé > Nouvelle \
                  identité pour la rajouter."
             )
         );
