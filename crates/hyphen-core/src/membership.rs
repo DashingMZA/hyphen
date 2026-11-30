@@ -136,10 +136,20 @@
 //! 1. *Accepted history* `AH` = ⋃ `{x} ∪ past(x)` over the stored entries `x`
 //!    signed by `me`. Nothing else extends it, not even an Add whose subject is
 //!    `me`.
-//! 2. *Suspended* `S` (strict only) = the non-Genesis entries signed by neither
-//!    `me` nor an approved device and not in `AH`. No kind of entry is exempt.
+//! 2. *Suspended* `S` (strict only) = the Adds and Revokes signed by neither `me`
+//!    nor an approved device and not in `AH` (self-revocations included). A
+//!    Checkpoint grants and removes nothing, so it is never a suspension root (user
+//!    decision of 2026-11-30): an introduced machine's join pin holds nothing back.
+//!    Only Adds and Revokes can be in `S`; a foreign Checkpoint does not extend `AH`.
 //! 3. *Clean set* `C` = the entries `e` with `({e} ∪ past(e)) ∩ S = ∅`: past-closed;
-//!    `C = W` without strict mode. What is built on a suspended entry waits.
+//!    `C = W` without strict mode. What is built on a suspended entry waits, a
+//!    Checkpoint included (one over a suspended self-revocation too, although that
+//!    retirement already counts through `SR(W)`). Compared with suspending foreign
+//!    Checkpoints, `S` only lost Checkpoints, so `C` and `J` can only be larger: the
+//!    only extra effect is that Adds and Revokes of approved signers (or of `me`)
+//!    built on a foreign Checkpoint over clean entries count at once. A foreign
+//!    Checkpoint itself changes no view (it admits and revokes nothing); a
+//!    Checkpoint of a never-admitted key is invalid and never stored.
 //! 4. *Local view* = `active(C ∪ SR(W))`, `SR(W)` being every stored
 //!    self-revocation, in `C` or not: a self-revocation applies in full on every
 //!    machine (it revokes its subject and judges its subject's Adds, exactly as in
@@ -1834,11 +1844,14 @@ impl Membership {
                 set_bit(&mut accepted, i);
             }
         }
-        // S (strict only): signed by neither `me` nor an approved device, not in AH.
+        // S (strict only): the Adds and Revokes signed by neither `me` nor an
+        // approved device, not in AH. A Checkpoint grants and removes nothing, so it
+        // is never a root (user decision of 2026-11-30); one over a suspended entry
+        // is still outside C below, since C examines the whole past.
         let mut suspended: Bits = [0; WORDS];
         if self.trust.strict {
             for (i, node) in dag.nodes.iter().enumerate() {
-                if node.kind != NodeKind::Genesis
+                if matches!(node.kind, NodeKind::Add | NodeKind::Revoke)
                     && Some(node.signer) != me
                     && !approved.contains(&node.signer)
                     && !has_bit(&accepted, i)
@@ -4144,6 +4157,110 @@ mod tests {
         (h, x, z, gid, vec![g, a_x, p, a_z])
     }
 
+    /// User decision of 2026-11-30, its limits: a Checkpoint over a suspended entry
+    /// (a suspended self-revocation included, which already counts through SR(W))
+    /// stays suspended with its descendants; a foreign Checkpoint over clean entries
+    /// is clean and holds nothing back.
+    #[test]
+    fn a_checkpoint_over_a_suspended_entry_stays_suspended() {
+        let (h, x, z, gid, base) = joined_x();
+        let (d, e) = (Identity::generate("d"), Identity::generate("e"));
+        let z_out = v2_revoke(&z, &gid, 5, &z, &[&base[3]]);
+        let k = v2_checkpoint(&h, &gid, 6, &[&z_out]);
+        let add_d = v2_add(&h, &gid, 7, &d, &[&k]);
+        let k_z = v2_checkpoint(&z, &gid, 8, &[&base[3]]);
+        let add_e = v2_add(&h, &gid, 9, &e, &[&k_z]);
+        let mut all = base.clone();
+        all.extend([
+            z_out.clone(),
+            k.clone(),
+            add_d.clone(),
+            k_z.clone(),
+            add_e.clone(),
+        ]);
+        let m = strict_log(&x, &[&h], all);
+        assert_eq!(m.suspended_ids(), id_set(&[&z_out]));
+        let mut clean: Vec<&SignedEntry> = base.iter().collect();
+        clean.extend([&k_z, &add_e]);
+        assert_eq!(m.counted_ids(), id_set(&clean));
+        assert!(
+            m.revoked().contains(&z.device_id()),
+            "the retirement counts"
+        );
+        assert!(!m.is_active(&d.device_id()));
+        assert!(m.is_active(&e.device_id()));
+        assert_eq!(
+            m.pending(),
+            vec![change(
+                &add_d,
+                PendingKind::Add {
+                    subject: d.device_id()
+                },
+                &[&z]
+            )]
+        );
+        // Only an Add or Revoke signer is ever to be approved.
+        assert!(m.pending().iter().all(|c| c.waits_for == ids_set(&[&z])));
+    }
+
+    /// User decision of 2026-11-30: a Checkpoint grants and removes nothing, so it
+    /// is never a suspension root. B is strict and approves A; A introduces C, whose
+    /// join pin is a Checkpoint; A's later Add of V and removal of D apply at B
+    /// without approving C.
+    #[test]
+    fn an_introduced_machines_join_pin_does_not_hold_back_approved_changes() {
+        let (a, b, c, d) = ids();
+        let v = Identity::generate("v");
+        let (_, gid, g) = founded(&a);
+        let a_b = v2_add(&a, &gid, 2, &b, &[&g]);
+        let p_b = v2_checkpoint(&b, &gid, 3, &[&a_b]);
+        let a_d = v2_add(&a, &gid, 4, &d, &[&p_b]);
+        let a_c = v2_add(&a, &gid, 5, &c, &[&a_d]);
+        let p_c = v2_checkpoint(&c, &gid, 6, &[&a_c]);
+        let a_v = v2_add(&a, &gid, 7, &v, &[&p_c]);
+        let r_d = v2_revoke(&a, &gid, 8, &d, &[&a_v]);
+        let all = vec![g, a_b, p_b, a_d, a_c, p_c, a_v, r_d.clone()];
+        let m = strict_log(&b, &[&a], all.clone());
+        assert!(
+            m.suspended_ids().is_empty(),
+            "the join pin is not suspended"
+        );
+        assert_eq!(
+            m.counted_ids(),
+            m.entries().iter().map(entry_id).collect::<BTreeSet<_>>()
+        );
+        assert!(m.is_active(&v.device_id()));
+        assert!(!m.is_active(&d.device_id()));
+        assert!(m.revoked().contains(&d.device_id()));
+        assert!(m.is_active(&c.device_id()));
+        assert!(m.pending().is_empty() && m.paused().is_empty());
+        assert_eq!(active_set(&m), active_set(&global(&m)));
+        // C's own Add is still a suspension root, with its descendants (a
+        // Checkpoint of C over it, and A's Add built on that Checkpoint).
+        let (q, w) = (Identity::generate("q"), Identity::generate("w"));
+        let a_q = v2_add(&c, &gid, 9, &q, &[&r_d]);
+        let cp = v2_checkpoint(&c, &gid, 10, &[&a_q]);
+        let a_w = v2_add(&a, &gid, 11, &w, &[&cp]);
+        let mut more = all;
+        more.extend([a_q.clone(), cp.clone(), a_w.clone()]);
+        let m = strict_log(&b, &[&a], more);
+        assert_eq!(m.suspended_ids(), id_set(&[&a_q]));
+        assert!(!m.counted_ids().contains(&entry_id(&cp)));
+        assert!(!m.counted_ids().contains(&entry_id(&a_w)));
+        assert!(!m.is_active(&q.device_id()) && !m.is_active(&w.device_id()));
+        assert!(m.is_active(&v.device_id()) && !m.is_active(&d.device_id()));
+        let add = |x: &Identity| PendingKind::Add {
+            subject: x.device_id(),
+        };
+        assert_eq!(
+            m.pending(),
+            sorted(vec![
+                change(&a_q, add(&q), &[&c]),
+                change(&a_w, add(&w), &[&c])
+            ])
+        );
+    }
+
     #[test]
     fn introduced_member_cannot_revoke_under_strict_mode() {
         let (h, x, z, gid, base) = joined_x();
@@ -4536,7 +4653,10 @@ mod tests {
         let a_x = v2_add(&h, &gid, 2, &x, &[&g]);
         let p = v2_checkpoint(&x, &gid, 3, &[&a_x]);
         let a_u = v2_add(&h, &gid, 4, &u, &[&p]);
-        let cu = v2_checkpoint(&u, &gid, 5, &[&a_u]);
+        // The suspended ancestor is an Add of U (unapproved): since the decision of
+        // 2026-11-30 a Checkpoint of U (Codex's original `u=U:CP[aU]`) is no root.
+        let k = Identity::generate("k");
+        let cu = v2_add(&u, &gid, 5, &k, &[&a_u]);
         let s = v2_revoke(&h, &gid, 6, &h, &[&cu]);
         let a_q = v2_add(&h, &gid, 7, &q, &[&a_u]);
         let all = vec![
@@ -4556,7 +4676,19 @@ mod tests {
         assert_eq!(m.judging_ids(), id_set(&[&s]));
         assert_eq!(m.revoked(), ids_set(&[&h]));
         assert_eq!(active_set(&m), ids_set(&[&x, &u]));
-        assert_eq!(active_set(&global(&m)), ids_set(&[&x, &u]));
+        // Globally U's Add of K is sound (U has no Revoke): K waits here.
+        assert_eq!(active_set(&global(&m)), ids_set(&[&x, &u, &k]));
+        assert!(m.paused().is_empty());
+        assert_eq!(
+            m.pending(),
+            vec![change(
+                &cu,
+                PendingKind::Add {
+                    subject: k.device_id()
+                },
+                &[&u]
+            )]
+        );
         assert!(!m.is_active(&q.device_id()));
         assert_eq!(m.heads(), vec![entry_id(&a_q)]);
         let chain = m.checkpoint(&x, 10).unwrap();
@@ -4568,6 +4700,25 @@ mod tests {
         let g_view = global(&m);
         assert!(g_view.entries().contains(&add_d));
         assert!(g_view.is_active(&d.device_id()) && m.is_active(&d.device_id()));
+        // Codex's original entries: U's Checkpoint is clean now, the retirement is in
+        // C and applies in full as before (Q still not admitted).
+        let cp_u = v2_checkpoint(&u, &gid, 5, &[&a_u]);
+        let s = v2_revoke(&h, &gid, 6, &h, &[&cp_u]);
+        let m = strict_log(
+            &x,
+            &[&h],
+            vec![g, a_x, p, a_u, cp_u, s.clone(), a_q.clone()],
+        );
+        assert!(m.suspended_ids().is_empty());
+        assert!(m.counted_ids().contains(&entry_id(&s)));
+        assert_eq!(m.revoked(), ids_set(&[&h]));
+        assert_eq!(active_set(&m), ids_set(&[&x, &u]));
+        assert_eq!(active_set(&global(&m)), ids_set(&[&x, &u]));
+        assert_eq!(m.heads(), sorted_ids(&[&s, &a_q]));
+    }
+
+    fn sorted_ids(es: &[&SignedEntry]) -> Vec<EntryId> {
+        id_set(es).into_iter().collect()
     }
 
     #[test]
@@ -5970,7 +6121,13 @@ mod tests {
                 if trust.strict {
                     for id in stored {
                         let (signer, _, kind) = self.entries[id].clone();
-                        if kind != RefKind::Genesis
+                        // Suspension roots: Adds and Revokes only (decision of
+                        // 2026-11-30); the clean set below still looks at whole pasts.
+                        let root = match kind {
+                            RefKind::Add(_) | RefKind::Revoke(_) => true,
+                            RefKind::Genesis | RefKind::Checkpoint => false,
+                        };
+                        if root
                             && Some(signer) != trust.me
                             && !trust.approved.contains(&signer)
                             && !accepted.contains(id)
@@ -6822,6 +6979,73 @@ mod tests {
                     }
                     prop_assert_eq!(&local_of(&m), &reference_local(&run, &m));
                     pauses_resolve(&m, me_key)?;
+                }
+            }
+
+            /// User decision of 2026-11-30: a Checkpoint is never a suspension root,
+            /// so a Checkpoint of a foreign key (revoked, un-admitted or never approved
+            /// alike) over clean entries is clean and, by itself, changes no view:
+            /// adding one, or removing a stored one that nothing names, leaves the
+            /// members, revocations, pending changes, pauses and "removed elsewhere"
+            /// as they were.
+            #[test]
+            fn foreign_checkpoints_with_clean_pasts_change_no_view(
+                script in script(),
+                me in 0..HONEST,
+                approved in prop::collection::btree_set(0..KEYS, 0..3),
+                picks in prop::collection::vec((any::<usize>(), any::<usize>()), 1..4),
+                founding in 0..4usize,
+            ) {
+                let run = run_cast(&script, founded_cast(founding));
+                let me_key = &run.keys[me];
+                let trust = LocalTrust {
+                    me: Some(me_key.device_id()),
+                    strict: true,
+                    approved: approved.iter().map(|&k| run.keys[k].device_id()).collect(),
+                };
+                let view = |m: &Membership| {
+                    (m.active_members(), m.revoked(), m.pending(), m.paused(), m.removed_elsewhere())
+                };
+                let m = Membership::from_entries(union(&run)).with_trust(trust.clone());
+                let base = view(&m);
+                let gid = m.group_id().unwrap();
+                let log = m.entries();
+                let clean: Vec<EntryId> = m.counted_ids().into_iter().collect();
+                let foreign: Vec<&Identity> = run
+                    .keys
+                    .iter()
+                    .filter(|k| k.device_id() != me_key.device_id() && !trust.approved.contains(&k.device_id()))
+                    .collect();
+                let mut with = m.clone();
+                let mut ms = 300_000;
+                for (e_pick, k_pick) in picks {
+                    if foreign.is_empty() {
+                        break;
+                    }
+                    let parent = clean[e_pick % clean.len()];
+                    let parent = log.iter().find(|x| entry_id(x) == parent).unwrap();
+                    ms += 1;
+                    let cp = v2_checkpoint(foreign[k_pick % foreign.len()], &gid, ms, &[parent]);
+                    with.merge(vec![cp.clone()]);
+                    if with.entries().contains(&cp) {
+                        prop_assert!(with.counted_ids().contains(&entry_id(&cp)), "a clean Checkpoint is suspended");
+                    }
+                    prop_assert_eq!(&view(&with), &base);
+                    prop_assert_eq!(&local_of(&with), &reference_local(&run, &with));
+                }
+                // Removing a stored foreign Checkpoint that nothing names.
+                let stored = with.entries();
+                let named: BTreeSet<EntryId> = stored.iter().flat_map(parents_of).collect();
+                for e in &stored {
+                    let foreign_leaf = matches!(decoded(e).kind, Some(Kind::Checkpoint(_)))
+                        && !named.contains(&entry_id(e))
+                        && foreign.iter().any(|k| e.signer == k.device_id().0.to_vec());
+                    if !foreign_leaf {
+                        continue;
+                    }
+                    let rest: Vec<SignedEntry> = stored.iter().filter(|x| *x != e).cloned().collect();
+                    let without = Membership::from_entries(rest).with_trust(trust.clone());
+                    prop_assert_eq!(&view(&without), &view(&with));
                 }
             }
 

@@ -33,9 +33,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The group file (`group.pb`) now also holds this machine's trust for « Exiger un appairage
   direct » and is checked whole at start (length and hash of its content, every entry valid):
   a damaged file is set aside unread instead of being partly used, and saving it replaces it
-  in one step, flushed to disk. With the option, a change made by a machine you have not
-  approved, and every change built on top of it, has no effect on this machine until you
-  approve that machine; a machine retiring itself is applied everywhere.
+  in one step, flushed to disk. With the option, an addition or removal made by a machine you
+  have not approved, and every change built on top of it, has no effect on this machine until
+  you approve that machine; a machine retiring itself is applied everywhere. A machine's
+  record of having joined (or any other entry that adds and removes nothing) never makes
+  later changes wait.
 - Every group change is saved before anything shows it (notifications, connections closed,
   copies shared or refused, logs sent to other machines); if the group cannot be saved,
   nothing is shared until a save succeeds. The trust of « Exiger un appairage direct » is kept

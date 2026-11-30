@@ -589,18 +589,23 @@ async fn a_pending_removal_pauses_its_target_until_approved() {
 }
 
 /// An approved machine removes this one on top of an entry of an unapproved one
-/// (the join pin of a machine it introduced): the banner names the machine to
-/// approve, so does the refused removal, and approving it ends the state.
+/// (an addition made by a machine it introduced; since the decision of 2026-11-30
+/// that machine's join pin alone holds nothing back): the banner names the
+/// machine to approve, so does the refused removal, and approving it ends the
+/// state.
 #[tokio::test(flavor = "multi_thread")]
 async fn removed_elsewhere_names_the_machine_to_approve_until_approved() {
     let dirs = three_dirs();
     let [a, b, c] = strict_b_and_introduced_c(&dirs).await;
-    let (a_id, c_node) = (a.node().device_id(), c.node().device_id());
-    // pc-a holds pc-c's join pin: its next removal builds on it.
+    let d_dir = tempfile::tempdir().unwrap();
+    let d = start("pc-d", d_dir.path()).await;
+    pair(&c, &d).await;
+    let (a_id, d_node) = (a.node().device_id(), d.node().device_id());
+    // pc-a holds pc-c's addition of pc-d: its next removal builds on it.
     eventually(secs(5), || {
         let held = matches!(
             Membership::load(dirs[0].path(), a_id),
-            Ok(LoadOutcome::Loaded(m)) if m.signed_any(&c_node)
+            Ok(LoadOutcome::Loaded(m)) if m.is_active(&d_node)
         );
         async move { held }
     })
@@ -631,24 +636,29 @@ async fn removed_elsewhere_names_the_machine_to_approve_until_approved() {
     b.leave_group().await.unwrap();
     assert_eq!(banner_texts(&b).await, Vec::<String>::new());
 
-    for core in [a, b, c] {
+    for core in [a, b, c, d] {
         core.shutdown().await;
     }
 }
 
 /// A member paused by a removal an approved machine signed on top of that
-/// member's own entry: the text says who asked and whom to approve.
+/// member's own entry (its addition of another machine; its join pin alone holds
+/// nothing back since the decision of 2026-11-30): the text says who asked and
+/// whom to approve.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_member_says_who_asked_and_whom_to_approve() {
     let dirs = three_dirs();
     let [a, b, c] = strict_b_and_introduced_c(&dirs).await;
-    let (a_id, c_node) = (a.node().device_id(), c.node().device_id());
+    let d_dir = tempfile::tempdir().unwrap();
+    let d = start("pc-d", d_dir.path()).await;
+    pair(&c, &d).await;
+    let (a_id, d_node) = (a.node().device_id(), d.node().device_id());
     let c_id = hex_of(&c);
-    // pc-a holds pc-c's join pin, and pc-b lists pc-c.
+    // pc-a holds pc-c's addition of pc-d, and pc-b lists pc-c.
     eventually(secs(5), || {
         let held = matches!(
             Membership::load(dirs[0].path(), a_id),
-            Ok(LoadOutcome::Loaded(m)) if m.signed_any(&c_node)
+            Ok(LoadOutcome::Loaded(m)) if m.is_active(&d_node)
         );
         let b = b.clone();
         let c_id = c_id.clone();
@@ -668,7 +678,7 @@ async fn a_paused_member_says_who_asked_and_whom_to_approve() {
              est en attente."
         )
     );
-    for core in [a, b, c] {
+    for core in [a, b, c, d] {
         core.shutdown().await;
     }
 }

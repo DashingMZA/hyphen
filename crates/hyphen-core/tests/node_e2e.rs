@@ -4179,6 +4179,17 @@ fn is_checkpoint(e: &SignedEntry) -> bool {
     )
 }
 
+/// Adds of `log` signed by `who`.
+fn adds_by(log: &[SignedEntry], who: DeviceId) -> Vec<SignedEntry> {
+    log.iter()
+        .filter(|e| {
+            signer_of(e) == who
+                && matches!(decoded(e).kind, Some(hyphen_proto::v1::entry::Kind::Add(_)))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Checkpoints of `log` signed by `who`.
 fn checkpoints_by(log: &[SignedEntry], who: DeviceId) -> Vec<SignedEntry> {
     log.iter()
@@ -5707,22 +5718,26 @@ fn ids_of(named: &[(DeviceId, String)]) -> Vec<DeviceId> {
 
 /// Task 10b: « removed elsewhere » names who removed this machine (the signers of
 /// the pending removals of it) and whom to approve (what those removals wait
-/// for). Here A, approved, removes B on top of the join pin of C, which A
-/// introduced and B has not approved: no suspended Revoke is stored, the author
-/// is A and the machine to approve is C.
+/// for). Here A, approved, removes B on top of C's addition of D (C was
+/// introduced by A and B has not approved it): no suspended Revoke of B by C is
+/// stored, the author is A and the machine to approve is C. (Before the decision
+/// of 2026-11-30 C's join pin alone held A's removal back; a Checkpoint is no
+/// suspension root any more, so C's Add of D is the root here.)
 #[tokio::test]
 async fn removed_elsewhere_names_the_authors_and_whom_to_approve() {
     let (a, _ca, da) = spawn("a").await;
     let (b, _cb, _db) = spawn_with("b", strict("b")).await;
     let (c, _cc, _dc) = spawn("c").await;
+    let (d, _cd, _dd) = spawn("d").await;
     let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
     pair(&a, &b).await;
     eventually(secs(3), || connected_to(&a, b_id)).await;
     assert_eq!(b.group_status().await.removed_elsewhere, None);
     pair(&a, &c).await;
-    // A holds C's join pin: its next removal builds on it.
+    pair(&c, &d).await;
+    // A holds C's Add of D: its next removal builds on it.
     eventually(secs(5), || {
-        let held = !checkpoints_by(&load_log(da.path(), a_id).entries(), c_id).is_empty();
+        let held = !adds_by(&load_log(da.path(), a_id).entries(), c_id).is_empty();
         async move { held }
     })
     .await;
@@ -5758,20 +5773,30 @@ async fn a_refusal_from_the_unsaved_state_names_the_machines() {
     let (a, _ca, da) = spawn("a").await;
     let (b, _cb, db) = spawn_with("b", strict("b")).await;
     let (c, _cc, _dc) = spawn("c").await;
+    let (d, _cd, _dd) = spawn("d").await;
     let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
     pair(&a, &b).await;
     eventually(secs(3), || connected_to(&a, b_id)).await;
     pair(&a, &c).await;
+    // C's Add of D is the suspension root at B (a join pin no longer is: decision
+    // of 2026-11-30).
+    pair(&c, &d).await;
     eventually(secs(5), || {
-        let held = !checkpoints_by(&load_log(da.path(), a_id).entries(), c_id).is_empty();
+        let held = !adds_by(&load_log(da.path(), a_id).entries(), c_id).is_empty();
         async move { held }
     })
     .await;
-    // B knows C, and has saved C's join pin, before saves start failing (merges
-    // run off the central task: C's admission and its pin can be adopted apart).
+    // B knows C, and has saved C's Add of D and D's join pin, before saves start
+    // failing (merges run off the central task: C's admission, its Add and D's pin
+    // can be adopted apart; any of them adopted later would be the change whose
+    // save fails first).
+    let d_id = d.device_id();
     eventually(secs(5), || async {
+        let log = load_log(db.path(), b_id).entries();
         b.members().await.iter().any(|m| m.info.id == c_id)
-            && !checkpoints_by(&load_log(db.path(), b_id).entries(), c_id).is_empty()
+            && !adds_by(&log, c_id).is_empty()
+            && !checkpoints_by(&log, d_id).is_empty()
+            && !checkpoints_by(&load_log(da.path(), a_id).entries(), d_id).is_empty()
     })
     .await;
     b.fail_next_saves(usize::MAX).await;
@@ -5780,7 +5805,9 @@ async fn a_refusal_from_the_unsaved_state_names_the_machines() {
     expect_event(&mut events, secs(5), |e| *e == NodeEvent::StorageFailed).await;
     assert_eq!(b.group_status().await.removed_elsewhere, None);
     let err = b.revoke(c_id).await.unwrap_err();
-    let named = err.removed_elsewhere_by().expect("removed elsewhere");
+    let named = err
+        .removed_elsewhere_by()
+        .unwrap_or_else(|| panic!("removed elsewhere: {err:?}"));
     assert_eq!(ids_of(&named.authors), [a_id], "{err:?}");
     assert_eq!(ids_of(&named.waits_for), [c_id], "{err:?}");
 }
