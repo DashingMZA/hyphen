@@ -6958,6 +6958,10 @@ async fn cancelled_offers_and_downloads_release_the_inbound_budget() {
     pair(&a, &b).await;
     eventually(secs(3), || connected_to(&a, b_id)).await;
     assert_eq!(b.inbound_budget_free().await, GLOBAL_INBOUND);
+    // B's body deadline far beyond the bound below: only the end of the
+    // connection can release the permit in time.
+    b.set_frame_body_deadline(Some(Duration::from_secs(120)))
+        .await;
     // A large offer whose writing stops after its first chunk: B's reader holds
     // its budget while waiting for the rest of the body.
     a.stall_mid_offer(b_id, true).await;
@@ -6967,13 +6971,16 @@ async fn cancelled_offers_and_downloads_release_the_inbound_budget() {
     })
     .await;
     // A switches B off: the write is cut off and the connection closed; B's
-    // permit goes with its reader, at once (well before its body deadline,
-    // about 6.4 s × scale, which would release it too).
+    // permit goes with its reader (well before its body deadline, 120 s ×
+    // scale here). Usually at once, but the close is a single datagram: if it
+    // is lost (a loaded loopback drops some), B learns of the close at its
+    // next keep-alive (5 s), hence the bound.
     a.set_peer_sharing(b_id, false).await.unwrap();
-    eventually(secs(1), || async {
+    eventually(secs(10), || async {
         b.inbound_budget_free().await == GLOBAL_INBOUND
     })
     .await;
+    b.set_frame_body_deadline(None).await;
     a.stall_mid_offer(b_id, false).await;
     a.set_peer_sharing(b_id, true).await.unwrap();
     eventually(secs(10), || async {
