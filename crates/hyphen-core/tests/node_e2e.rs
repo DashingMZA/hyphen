@@ -6014,8 +6014,13 @@ async fn unfinished_frame_bodies_release_the_budget() {
     pair(&a, &b).await;
     eventually(secs(3), || connected_to(&a, b.device_id())).await;
     let members = offline_members(&a, 2).await;
-    // C and D: members that announce a 16 MiB frame, send 1 KiB of it, and stay
-    // connected (QUIC keep-alive): together they hold the whole global budget.
+    // Body deadlines of 2 s × scale (16 MiB would get 18 s): this test is about
+    // their release, not their length (see the production-ratio test below).
+    a.set_frame_body_deadline(Some(Duration::from_secs(2)))
+        .await;
+    // C and D: two colluding members that announce a 16 MiB frame, send 1 KiB of
+    // it, and stay connected (QUIC keep-alive): together they hold the whole
+    // large-frame pool.
     let mut raws = Vec::new();
     for (identity, _) in &members {
         let mut raw = RawPeer::connect(identity, &a, &[hello_now()]).await;
@@ -6029,14 +6034,21 @@ async fn unfinished_frame_bodies_release_the_budget() {
     }
     let started = Instant::now();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    // A small frame never waits for the global budget.
+    // A small frame never waits for the large-frame pool...
     cb.copy_text("small");
     eventually(secs(2), || async {
         ca.current_text().as_deref() == Some("small")
     })
     .await;
+    // ...nor a reserved one (up to 1 MiB: logs, presentations, ordinary offers).
+    let medium = "m".repeat(900 * 1024);
+    cb.copy_text(&medium);
+    eventually(secs(2), || async {
+        ca.current_text().map(|t| t.len()) == Some(medium.len())
+    })
+    .await;
     // A large one waits until the unfinished bodies time out.
-    let big = "x".repeat(1024 * 1024);
+    let big = "x".repeat(1024 * 1024 + 64 * 1024);
     cb.copy_text(&big);
     eventually(secs(2 + 5), || async {
         ca.current_text().map(|t| t.len()) == Some(big.len())
@@ -6441,7 +6453,8 @@ async fn saturated_log_senders_are_bounded() {
             (close_code(err), connected.elapsed(), stream.await.unwrap())
         }));
     }
-    let bound = secs(2) + Duration::from_secs(5);
+    // The log's body deadline: 2 s plus its size at 1 MiB/s (under 1 MiB).
+    let bound = secs(3) + Duration::from_secs(5);
     let mut sent = 0;
     let mut at_once = 0;
     for w in watchers {
@@ -6787,8 +6800,8 @@ async fn turning_strict_off_keeps_unapproved_members_switched_off() {
 
 // --- Inbound budgets under the gates of the Codex review (merge of Task 11) ---
 
-/// The global inbound budget (`budget::GLOBAL_INBOUND_BYTES`).
-const GLOBAL_INBOUND: usize = 32 * 1024 * 1024;
+/// The inbound pools (`budget::LARGE_INBOUND_BYTES` + `RESERVE_INBOUND_BYTES`).
+const GLOBAL_INBOUND: usize = (32 + 16) * 1024 * 1024;
 
 /// An offer whose writing is cut off by the sender (its receiver became blocked
 /// there) and a download cancelled because its source became blocked leave no
@@ -6840,6 +6853,76 @@ async fn cancelled_offers_and_downloads_release_the_inbound_budget() {
             && q.logs.is_empty()
             && q.live_presentations == 0
             && q.log_bytes == 0
+    })
+    .await;
+}
+
+/// Review I1, at production ratios (no test hook shortens the body deadline): one
+/// hostile member holds everything it can (three connections — the one in use and
+/// two awaiting `Hello` — each with an unfinished 16 MiB frame); an honest offer
+/// larger than the QUIC stream window (about 1.25 MB) still arrives before its
+/// sender's write timeout (5 s), and a presentation of a medium-sized log (an
+/// unknown member's first frame) is still accepted within its 5 s.
+#[tokio::test]
+async fn a_large_offer_arrives_while_one_member_holds_all_it_can() {
+    let (a, ca, da) = spawn("a").await;
+    let (b, cb, _db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b.device_id())).await;
+    let members = offline_members(&a, 1).await;
+    let m = &members[0].0;
+    let mut hostile = Vec::new();
+    for first in [vec![hello_now()], Vec::new(), Vec::new()] {
+        let mut raw = RawPeer::connect(m, &a, &first).await;
+        raw.send
+            .write_all(&(hyphen_proto::MAX_FRAME_LEN as u32).to_be_bytes())
+            .await
+            .unwrap();
+        raw.send.write_all(&[0u8; 1024]).await.unwrap();
+        hostile.push(raw);
+    }
+    eventually(secs(3), || connected_to(&a, m.device_id())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // An honest 2 MB copy.
+    let big = "y".repeat(2_000_000);
+    cb.copy_text(&big);
+    eventually(secs(10), || async {
+        ca.current_text().map(|t| t.len()) == Some(big.len())
+    })
+    .await;
+    assert!(connected_to(&a, b.device_id()).await, "the sender gave up");
+    // An unknown member presenting a medium-sized log is accepted.
+    let d = Identity::generate("d");
+    let (_raw, _conn, _send) = present_then(&a, da.path(), &d, vec![hello_now()], 900).await;
+    eventually(secs(10), || connected_to(&a, d.device_id())).await;
+    drop(hostile);
+}
+
+/// Review M1: a failed leave keeps this machine in its group, so a member's log
+/// being merged meanwhile is merged again, not dropped as "group left".
+#[tokio::test]
+async fn a_log_merged_during_a_failed_leave_is_kept() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = saved_fixture().await;
+    let v_id = f.v_id;
+    let mut raw_h = f.raw_h;
+    let mut events = f.x.events();
+    merges_idle(&f.x).await;
+    f.x.hold_merges(true).await;
+    let before = jobs_run(&f.x).await;
+    raw_h.send(&sync_env(f.r_log.clone())).await;
+    job_started(&f.x, before).await;
+    // group.pb held open without delete sharing: the leave cannot delete it.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .open(f.dx.path().join("group.pb"))
+        .unwrap();
+    assert!(f.x.leave_group().await.is_err());
+    drop(lock);
+    f.x.hold_merges(false).await;
+    expect_event(&mut events, secs(5), |e| {
+        *e == NodeEvent::MemberRevoked(v_id)
     })
     .await;
 }

@@ -112,13 +112,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   2 s and would be shared (not while sharing is paused, nor for an excluded application, nor for
   a copy text-only mode refuses). While a copy waits, received content that is transferred at
   reception may reach the clipboard up to 60 s late, since the local copy is given priority.
-- Received data waiting to be handled is bounded: per connection (16 MiB, 64 messages) and,
-  for large messages, for all connections together (32 MiB); a message must arrive in full
-  within 30 s of its start. A machine that sends faster than it is handled, or leaves a
-  message unfinished, is disconnected; small messages (texts, small copies, group changes)
-  never wait behind large ones. Incoming connections are bounded while they are being
-  established (32 at once, 8 per address, 10 s each), as are unknown machines presenting their
-  group (2 per address) and the machines being sent a full group log (4 at once). Group logs
+- Received data waiting to be handled is bounded: per connection (16 MiB, 64 messages), and
+  for all connections together, in two separate pools: messages up to 1 MiB (group logs,
+  ordinary copies: 16 MiB) and larger ones (32 MiB, at most one such message at a time per
+  machine). A message must arrive in full within 2 s plus 1 s per MiB (at most 30 s). A
+  machine that sends faster than it is handled, or leaves a message unfinished, is
+  disconnected; small messages never wait behind large ones, and one hostile machine cannot
+  hold up group changes or another machine's copies (two colluding machines can delay copies
+  over 1 MiB). Incoming connections must prove their address first, then are bounded while
+  they are being established (32 at once, 8 per address or IPv6 /64, 5 s each), as are
+  unknown machines presenting their group (2 per address) and the machines being sent a full
+  group log (4 at once). Group logs
   received from other machines are now checked one at a time in the background, so a large or
   hostile log never delays sharing; a log checked while the group changed is checked again.
 - The `recus` folder is made private to the user before each reception, and a received

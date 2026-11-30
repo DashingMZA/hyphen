@@ -3,24 +3,39 @@
 //! membership merges run off the central task.
 //!
 //! Frames. Each connection's reader reads a frame's length prefix, applies its
-//! frame limit, then takes a [`FramePermit`] for that frame from its connection's
-//! [`ConnBudget`] (`CONN_INBOUND_BYTES` bytes and `CONN_INBOUND_FRAMES` frames
-//! not yet handled by the central task) and, only for frames larger than
-//! `SMALL_FRAME_BYTES`, from the node's [`InboundBudget`] (`GLOBAL_INBOUND_BYTES`,
-//! shared by every connection). The permit travels with the frame to the central
-//! task and is released (dropped) once the frame was handled (or parked frames
-//! dropped). Waiting on the connection's own budget is bounded (`INBOUND_STALL`:
-//! the peer sends faster than its earlier frames are handled, it is closed with
-//! `CLOSE_SLOW`); waiting on the global budget is backpressure (no close), bounded
-//! in practice because every holder reads its body under `FRAME_BODY_DEADLINE`
-//! and the central task never blocks. Small frames (`Hello`, texts, small offers
-//! and logs) never wait on the global budget, so large frames, honest or not,
-//! cannot starve them (Codex #7).
+//! frame limit, then takes a [`FramePermit`] for that frame:
+//! - always from its connection's [`ConnBudget`] (`CONN_INBOUND_BYTES` bytes and
+//!   `CONN_INBOUND_FRAMES` frames not yet handled by the central task); waiting on
+//!   it is bounded (`INBOUND_STALL`: the peer sends faster than its earlier frames
+//!   are handled, it is closed with `CLOSE_SLOW`);
+//! - frames up to `SMALL_FRAME_BYTES` (`Hello`, texts, small offers and logs) take
+//!   nothing else;
+//! - frames up to `RESERVED_FRAME_BYTES` (1 MiB: every membership log, every
+//!   presentation, ordinary offers) also take bytes of the node's reserve pool
+//!   (`RESERVE_INBOUND_BYTES`), never of the large-frame pool, so large frames,
+//!   honest or not, cannot starve them;
+//! - larger frames first take their peer identity's large-frame slot (one large
+//!   frame in flight per identity across all its connections; connections not
+//!   admitted yet share one slot together), waiting for it while holding nothing of
+//!   the node's pools, then bytes of the large-frame pool (`LARGE_INBOUND_BYTES`).
+//!
+//! Waiting on the node's pools or on a slot is backpressure (no close), bounded in
+//! practice because every holder reads its body under its deadline
+//! ([`frame_body_deadline`]: 2 s plus 1 s per MiB, at most 30 s) and the central
+//! task never blocks. The permit travels with the frame to the central task and is
+//! released (dropped) once the frame was handled (or parked frames dropped).
+//!
+//! What one hostile member can hold (review I1): one unfinished frame per
+//! connection it has (in use, standby, two awaiting `Hello`), so at most one large
+//! frame (16 MiB of the 32 MiB large pool) and four reserved ones (4 MiB of the
+//! 16 MiB reserve): an honest large offer still finds room. Two colluding members
+//! can fill the large pool for up to 18 s (two 16 MiB frames): an honest offer over
+//! 1 MiB then waits, and its sender, whose write times out after 5 s once the QUIC
+//! stream window (about 1.25 MB) is full, gives up and reconnects (accepted).
 //!
 //! Every permit, slot and queued byte is held by a guard released on drop, so it
-//! is released on every path: handled, refused, timed out, cancelled (the reader
-//! future is dropped when its connection closes), connection dropped, leave,
-//! shutdown (the tasks holding them are aborted).
+//! is released on every path: handled, refused, timed out, cancelled, connection
+//! dropped, leave, shutdown (the tasks holding them are aborted).
 //!
 //! Merges. At most `MAX_MERGE_JOBS` (one) membership merge (a member's log or a
 //! presentation) runs at a time, on the blocking pool ([`MergeQueue`]). Member
@@ -31,6 +46,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,8 +55,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::identity::DeviceId;
 
-/// Bytes of large frames received and not yet handled, all connections together.
-pub(crate) const GLOBAL_INBOUND_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes of large frames (over `RESERVED_FRAME_BYTES`) received and not yet
+/// handled, all connections together.
+pub(crate) const LARGE_INBOUND_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes of reserved frames (over `SMALL_FRAME_BYTES`, up to
+/// `RESERVED_FRAME_BYTES`) received and not yet handled, all connections together.
+pub(crate) const RESERVE_INBOUND_BYTES: usize = 16 * 1024 * 1024;
 /// Bytes of frames received and not yet handled, per connection.
 pub(crate) const CONN_INBOUND_BYTES: usize = hyphen_proto::MAX_FRAME_LEN;
 /// Frames received and not yet handled, per connection. Larger than what an
@@ -48,25 +68,38 @@ pub(crate) const CONN_INBOUND_BYTES: usize = hyphen_proto::MAX_FRAME_LEN;
 /// log and its `Hello` (2 frames), or, presenting, its log plus at most
 /// `MAX_EARLY_FRAMES` (8) frames parked while the log is verified (9 frames).
 pub(crate) const CONN_INBOUND_FRAMES: usize = 64;
-/// Frames up to this size take only the per-connection budget, never the global one:
-/// Hello, texts, small offers and logs cannot be starved by large frames (Codex #7).
+/// Frames up to this size take only the per-connection budget: `Hello`, texts,
+/// small offers and logs never wait for any other connection (Codex #7).
 pub(crate) const SMALL_FRAME_BYTES: usize = 64 * 1024;
+/// Frames up to this size draw from the reserve pool, never from the large-frame
+/// pool: every membership log and presentation fits (review I1).
+pub(crate) const RESERVED_FRAME_BYTES: usize = 1024 * 1024;
+const _: () = assert!(crate::membership::MAX_LOG_BYTES <= RESERVED_FRAME_BYTES);
 /// How long a connection may wait on its own budget (its earlier frames not
 /// handled) before it is closed with `CLOSE_SLOW`; 2 s under `test-util`.
 #[cfg(not(feature = "test-util"))]
 pub(crate) const INBOUND_STALL: Duration = Duration::from_secs(10);
 #[cfg(feature = "test-util")]
 pub(crate) const INBOUND_STALL: Duration = Duration::from_secs(2);
-/// Longest time from the length prefix to the last body byte of one frame once its
-/// permits are granted; past it the connection is closed with `CLOSE_SLOW` and the
-/// permits are released (dropped). 30 s; 2 s under `test-util`.
-#[cfg(not(feature = "test-util"))]
-pub(crate) const FRAME_BODY_DEADLINE: Duration = Duration::from_secs(30);
-#[cfg(feature = "test-util")]
-pub(crate) const FRAME_BODY_DEADLINE: Duration = Duration::from_secs(2);
+/// Body deadline of a frame: this, plus 1 s per `FRAME_BODY_RATE` bytes...
+pub(crate) const FRAME_BODY_BASE: Duration = Duration::from_secs(2);
+/// ...(1 MiB/s, a slow LAN link)...
+pub(crate) const FRAME_BODY_RATE: usize = 1024 * 1024;
+/// ...and never more than this.
+pub(crate) const FRAME_BODY_MAX: Duration = Duration::from_secs(30);
+
+/// Longest time from the length prefix to the last body byte of one frame of `len`
+/// bytes once its permits are granted: `min(30 s, 2 s + len / (1 MiB/s))`. Past it
+/// the connection is closed with `CLOSE_SLOW` and the permits are released. Also
+/// the bound on sending a saturated log of `len` bytes.
+pub(crate) fn frame_body_deadline(len: usize) -> Duration {
+    let transfer = Duration::from_secs_f64(len as f64 / FRAME_BODY_RATE as f64);
+    (FRAME_BODY_BASE + transfer).min(FRAME_BODY_MAX)
+}
 
 /// `bound` as used at run time: under `test-util` it is multiplied by
-/// `HYPHEN_TEST_TIME_SCALE` (every wall-clock bound of the tests is), else as is.
+/// `HYPHEN_TEST_TIME_SCALE` (every wall-clock bound of the tests is; a larger
+/// scale only lengthens the deadlines), else as is.
 pub(crate) fn scaled(bound: Duration) -> Duration {
     #[cfg(feature = "test-util")]
     {
@@ -83,10 +116,11 @@ pub(crate) fn scaled(bound: Duration) -> Duration {
 
 /// Most incoming handshakes in progress at once.
 pub(crate) const MAX_HANDSHAKES: usize = 32;
-/// Most incoming handshakes in progress at once from one address.
+/// Most incoming handshakes in progress at once from one address (an IPv4 address
+/// or an IPv6 /64), counted only once the address is validated (transport.rs).
 pub(crate) const MAX_HANDSHAKES_PER_IP: usize = 8;
 /// Bound on one incoming handshake.
-pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One membership merge (member log or presentation) runs at a time on the blocking
 /// pool: no two merges ever race on the same version, and a merge evaluates at most
@@ -98,16 +132,24 @@ pub(crate) const MAX_QUEUED_PRESENTATIONS: usize = 8;
 pub(crate) const MAX_QUEUED_PRESENTATION_BYTES: usize = 8 * 1024 * 1024;
 /// Bytes of the member logs in the queue (waiting or running), all peers.
 pub(crate) const MAX_QUEUED_LOG_BYTES: usize = 16 * 1024 * 1024;
-/// Connections being sent the saturated log at once (each bounded by
-/// `FRAME_BODY_DEADLINE`); beyond, a new connection is closed with
+/// Connections being sent the saturated log at once (each bounded by the body
+/// deadline of that log); beyond, a new connection is closed with
 /// `CLOSE_SATURATED` at once, without the log (the peer retries later).
 pub(crate) const MAX_SATURATED_SENDS: usize = 4;
 
 // --- Frames ---
 
-/// The node's budget of large inbound frames (shared by every connection).
+/// The node's pools of inbound frames (shared by every connection) and the
+/// large-frame slots of the peer identities.
 pub(crate) struct InboundBudget {
-    global: Arc<Semaphore>,
+    large: Arc<Semaphore>,
+    reserve: Arc<Semaphore>,
+    /// One large frame in flight per key: a peer identity, or `None` for every
+    /// connection not admitted yet. An entry lives while someone holds or waits.
+    slots: Mutex<HashMap<Option<DeviceId>, Arc<Semaphore>>>,
+    /// Test hook: replaces [`frame_body_deadline`].
+    #[cfg(feature = "test-util")]
+    deadline: Mutex<Option<Duration>>,
 }
 
 /// One connection's inbound budget.
@@ -115,14 +157,38 @@ pub(crate) struct ConnBudget {
     bytes: Arc<Semaphore>,
     bytes_cap: usize,
     frames: Arc<Semaphore>,
-    global: Arc<InboundBudget>,
+    pools: Arc<InboundBudget>,
+    /// The peer, and whether it is admitted now (its large-frame slot is its own
+    /// only once admitted).
+    peer: Option<(DeviceId, Arc<AtomicBool>)>,
+}
+
+/// The large-frame slot of one key, held (or waited for); released when dropped,
+/// and the slot entry removed once nobody holds or waits for it.
+struct LargeSlot {
+    pools: Arc<InboundBudget>,
+    key: Option<DeviceId>,
+    sem: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for LargeSlot {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        let mut slots = lock(&self.pools.slots);
+        // The map's reference and ours: nobody else holds or waits.
+        if Arc::strong_count(&self.sem) == 2 {
+            slots.remove(&self.key);
+        }
+    }
 }
 
 /// The budget held by one received frame; released when dropped.
 pub(crate) struct FramePermit {
     _bytes: OwnedSemaphorePermit,
     _frame: OwnedSemaphorePermit,
-    _global: Option<OwnedSemaphorePermit>,
+    _pool: Option<OwnedSemaphorePermit>,
+    _slot: Option<LargeSlot>,
 }
 
 impl std::fmt::Debug for FramePermit {
@@ -145,32 +211,94 @@ fn permits(n: usize) -> u32 {
 }
 
 impl InboundBudget {
-    pub(crate) fn new(global: usize) -> Arc<Self> {
+    pub(crate) fn new(large: usize, reserve: usize) -> Arc<Self> {
         Arc::new(Self {
-            global: Arc::new(Semaphore::new(global)),
+            large: Arc::new(Semaphore::new(large)),
+            reserve: Arc::new(Semaphore::new(reserve)),
+            slots: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-util")]
+            deadline: Mutex::new(None),
         })
     }
 
+    /// A connection budget whose large frames share the "not admitted" slot.
     pub(crate) fn conn(self: &Arc<Self>, bytes: usize, frames: usize) -> ConnBudget {
         ConnBudget {
             bytes: Arc::new(Semaphore::new(bytes)),
             bytes_cap: bytes,
             frames: Arc::new(Semaphore::new(frames)),
-            global: Arc::clone(self),
+            pools: Arc::clone(self),
+            peer: None,
         }
     }
 
-    /// Bytes of the global budget free now (tests).
+    /// A connection budget of `peer`: its large frames use `peer`'s slot once
+    /// `admitted` is set, the shared "not admitted" slot before.
+    pub(crate) fn conn_of(
+        self: &Arc<Self>,
+        bytes: usize,
+        frames: usize,
+        peer: DeviceId,
+        admitted: Arc<AtomicBool>,
+    ) -> ConnBudget {
+        ConnBudget {
+            peer: Some((peer, admitted)),
+            ..self.conn(bytes, frames)
+        }
+    }
+
+    /// Bytes of the large-frame pool free now (tests).
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn available(&self) -> usize {
-        self.global.available_permits()
+        self.large.available_permits()
+    }
+
+    /// Bytes of the reserve pool free now (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn reserve_available(&self) -> usize {
+        self.reserve.available_permits()
+    }
+
+    /// Slot entries alive (tests: none once nobody holds or waits).
+    #[cfg(test)]
+    fn slot_entries(&self) -> usize {
+        lock(&self.slots).len()
+    }
+
+    /// Test hook: every body deadline is `deadline` (`None`: the formula).
+    #[cfg(feature = "test-util")]
+    pub(crate) fn set_body_deadline(&self, deadline: Option<Duration>) {
+        *lock(&self.deadline) = deadline;
+    }
+
+    fn slot(self: &Arc<Self>, key: Option<DeviceId>) -> LargeSlot {
+        let sem = Arc::clone(
+            lock(&self.slots)
+                .entry(key)
+                .or_insert_with(|| Arc::new(Semaphore::new(1))),
+        );
+        LargeSlot {
+            pools: Arc::clone(self),
+            key,
+            sem,
+            permit: None,
+        }
     }
 }
 
 impl ConnBudget {
+    /// The body deadline of a frame of `len` bytes (scaled in tests).
+    pub(crate) fn body_deadline(&self, len: usize) -> Duration {
+        #[cfg(feature = "test-util")]
+        if let Some(d) = *lock(&self.pools.deadline) {
+            return scaled(d);
+        }
+        scaled(frame_body_deadline(len))
+    }
+
     /// Takes the budget of a frame of `len` bytes: the connection's own budget first
-    /// (waiting at most `stall`), then, only when `len > SMALL_FRAME_BYTES`, the
-    /// global one (waiting as long as it takes: backpressure, never a close).
+    /// (waiting at most `stall`), then the node's pool for its size (see the module
+    /// header; waiting as long as it takes: backpressure, never a close).
     pub(crate) async fn acquire(&self, len: usize, stall: Duration) -> Wait {
         if len > self.bytes_cap {
             return Wait::TooLarge;
@@ -186,21 +314,41 @@ impl ConnBudget {
         let Ok(Some((frame, bytes))) = tokio::time::timeout(stall, own).await else {
             return Wait::Stalled;
         };
-        let global = if len > SMALL_FRAME_BYTES {
-            match Arc::clone(&self.global.global)
+        let (pool, slot) = if len <= SMALL_FRAME_BYTES {
+            (None, None)
+        } else if len <= RESERVED_FRAME_BYTES {
+            let Ok(p) = Arc::clone(&self.pools.reserve)
                 .acquire_many_owned(permits(len))
                 .await
-            {
-                Ok(p) => Some(p),
-                Err(_) => return Wait::Stalled, // never closed
-            }
+            else {
+                return Wait::Stalled; // never closed
+            };
+            (Some(p), None)
         } else {
-            None
+            // The identity's slot first, holding nothing of the node's pools.
+            let key = self
+                .peer
+                .as_ref()
+                .filter(|(_, admitted)| admitted.load(Ordering::SeqCst))
+                .map(|(peer, _)| *peer);
+            let mut slot = self.pools.slot(key);
+            let Ok(p) = Arc::clone(&slot.sem).acquire_owned().await else {
+                return Wait::Stalled; // never closed
+            };
+            slot.permit = Some(p);
+            let Ok(p) = Arc::clone(&self.pools.large)
+                .acquire_many_owned(permits(len))
+                .await
+            else {
+                return Wait::Stalled; // never closed
+            };
+            (Some(p), Some(slot))
         };
         Wait::Granted(FramePermit {
             _bytes: bytes,
             _frame: frame,
-            _global: global,
+            _pool: pool,
+            _slot: slot,
         })
     }
 }
@@ -226,9 +374,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// IPv4-mapped IPv6 addresses count as their IPv4 address.
+/// The unit an address counts in: an IPv4 address (IPv4-mapped IPv6 addresses
+/// count as their IPv4 address), or an IPv6 /64 (a host picks any address of its
+/// /64 freely, SLAAC privacy addresses included).
 fn canonical(ip: IpAddr) -> IpAddr {
-    ip.to_canonical()
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(octets.into())
+        }
+        v4 => v4,
+    }
 }
 
 impl HandshakeQuota {
@@ -615,9 +772,28 @@ mod tests {
         }
     }
 
+    fn pools() -> Arc<InboundBudget> {
+        InboundBudget::new(LARGE_INBOUND_BYTES, RESERVE_INBOUND_BYTES)
+    }
+
+    /// A connection of `peer`, admitted (its large frames use its own slot).
+    fn admitted(pools: &Arc<InboundBudget>, peer: u8) -> ConnBudget {
+        pools.conn_of(
+            CONN_INBOUND_BYTES,
+            64,
+            DeviceId([peer; 32]),
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    /// `fut` is still pending after `d`.
+    async fn waits<F: std::future::Future + Unpin>(fut: &mut F, d: Duration) -> bool {
+        tokio::time::timeout(d, fut).await.is_err()
+    }
+
     #[tokio::test]
     async fn connection_bytes_block_until_released() {
-        let global = InboundBudget::new(GLOBAL_INBOUND_BYTES);
+        let global = pools();
         let conn = global.conn(16, 64);
         let first = granted(conn.acquire(10, STALL).await);
         assert!(matches!(conn.acquire(10, STALL).await, Wait::Stalled));
@@ -634,7 +810,7 @@ mod tests {
 
     #[tokio::test]
     async fn frames_are_counted_per_connection() {
-        let global = InboundBudget::new(GLOBAL_INBOUND_BYTES);
+        let global = pools();
         let a = global.conn(1024, 2);
         let b = global.conn(1024, 2);
         let a1 = granted(a.acquire(1, STALL).await);
@@ -648,19 +824,17 @@ mod tests {
 
     #[tokio::test]
     async fn global_bytes_are_shared_between_connections() {
-        let big = SMALL_FRAME_BYTES + 1;
-        let global = InboundBudget::new(big);
-        let a = global.conn(CONN_INBOUND_BYTES, 64);
-        let b = global.conn(CONN_INBOUND_BYTES, 64);
+        let big = RESERVED_FRAME_BYTES + 1;
+        let global = InboundBudget::new(big, RESERVE_INBOUND_BYTES);
+        let a = admitted(&global, 1);
+        let b = admitted(&global, 2);
         let held = granted(a.acquire(big, STALL).await);
         assert_eq!(global.available(), 0);
-        // B's large frame waits (no stall: the global budget is backpressure)...
+        // B's large frame waits (no stall: the large pool is backpressure)...
         let mut waiting = Box::pin(b.acquire(big, STALL));
         assert!(
-            tokio::time::timeout(STALL * 3, waiting.as_mut())
-                .await
-                .is_err(),
-            "B's large frame did not wait for the global budget"
+            waits(&mut waiting, STALL * 3).await,
+            "B's large frame did not wait for the large pool"
         );
         // ...and proceeds when A releases.
         drop(held);
@@ -671,22 +845,110 @@ mod tests {
         );
         drop(permit);
         assert_eq!(global.available(), big);
+        assert_eq!(global.slot_entries(), 0);
     }
 
     #[tokio::test]
     async fn small_frames_bypass_the_global_budget() {
-        let global = InboundBudget::new(SMALL_FRAME_BYTES + 1);
-        let a = global.conn(CONN_INBOUND_BYTES, 64);
-        let b = global.conn(CONN_INBOUND_BYTES, 64);
-        let _held = granted(a.acquire(SMALL_FRAME_BYTES + 1, STALL).await);
+        // The large pool fully held: small and reserved frames never wait for it.
+        let global = InboundBudget::new(RESERVED_FRAME_BYTES + 1, RESERVE_INBOUND_BYTES);
+        let a = admitted(&global, 1);
+        let b = admitted(&global, 2);
+        let _held = granted(a.acquire(RESERVED_FRAME_BYTES + 1, STALL).await);
         assert_eq!(global.available(), 0);
+        for len in [
+            SMALL_FRAME_BYTES,
+            SMALL_FRAME_BYTES + 1,
+            RESERVED_FRAME_BYTES,
+        ] {
+            let frame = tokio::time::timeout(Duration::from_millis(100), b.acquire(len, STALL))
+                .await
+                .expect("a small or reserved frame waited for the large pool");
+            granted(frame);
+        }
+        // A small frame does not wait for a full reserve pool either.
+        let tiny = InboundBudget::new(LARGE_INBOUND_BYTES, SMALL_FRAME_BYTES + 1);
+        let c = admitted(&tiny, 3);
+        let d = admitted(&tiny, 4);
+        let _r = granted(c.acquire(SMALL_FRAME_BYTES + 1, STALL).await);
+        assert_eq!(tiny.reserve_available(), 0);
         let small = tokio::time::timeout(
             Duration::from_millis(100),
-            b.acquire(SMALL_FRAME_BYTES, STALL),
+            d.acquire(SMALL_FRAME_BYTES, STALL),
         )
         .await
-        .expect("a small frame waited for the global budget");
+        .expect("a small frame waited for the reserve pool");
         granted(small);
+    }
+
+    /// Review I1 (b): one large frame in flight per identity, across all its
+    /// connections; the wait for the slot holds nothing of the pools; connections
+    /// not admitted yet share one slot.
+    #[tokio::test]
+    async fn one_large_frame_per_identity() {
+        let big = RESERVED_FRAME_BYTES + 1;
+        let global = pools();
+        let (m1, m2) = (admitted(&global, 1), admitted(&global, 1));
+        let other = admitted(&global, 2);
+        let first = granted(m1.acquire(big, STALL).await);
+        assert_eq!(global.available(), LARGE_INBOUND_BYTES - big);
+        // The same identity's second connection waits for the slot, holding no pool.
+        let mut second = Box::pin(m2.acquire(big, STALL));
+        assert!(
+            waits(&mut second, STALL * 3).await,
+            "a second large frame in flight"
+        );
+        assert_eq!(global.available(), LARGE_INBOUND_BYTES - big);
+        // Another identity is not held up.
+        let third = tokio::time::timeout(Duration::from_millis(100), other.acquire(big, STALL))
+            .await
+            .expect("another identity waited");
+        drop(granted(third));
+        // Small frames of the same identity are not either.
+        drop(granted(m2.acquire(SMALL_FRAME_BYTES, STALL).await));
+        drop(first);
+        drop(granted(
+            tokio::time::timeout(Duration::from_secs(5), second)
+                .await
+                .expect("never granted"),
+        ));
+        assert_eq!(global.available(), LARGE_INBOUND_BYTES);
+        assert_eq!(global.slot_entries(), 0, "a slot entry outlived its users");
+        // Not admitted: every such connection shares one slot.
+        let flag = Arc::new(AtomicBool::new(false));
+        let u1 = global.conn_of(CONN_INBOUND_BYTES, 64, DeviceId([5; 32]), Arc::clone(&flag));
+        let u2 = global.conn(CONN_INBOUND_BYTES, 64);
+        let held = granted(u1.acquire(big, STALL).await);
+        let mut shared = Box::pin(u2.acquire(big, STALL));
+        assert!(
+            waits(&mut shared, STALL * 3).await,
+            "unadmitted connections each had a slot"
+        );
+        drop(held);
+        drop(granted(
+            tokio::time::timeout(Duration::from_secs(5), shared)
+                .await
+                .expect("never granted"),
+        ));
+        // A cancelled wait leaves no slot entry behind.
+        let held = granted(m1.acquire(big, STALL).await);
+        let mut cancelled = Box::pin(m2.acquire(big, STALL));
+        assert!(waits(&mut cancelled, STALL).await);
+        drop(cancelled);
+        drop(held);
+        assert_eq!(global.slot_entries(), 0);
+    }
+
+    /// Review I1 (c).
+    #[test]
+    fn body_deadline_grows_with_length_up_to_30_s() {
+        assert_eq!(frame_body_deadline(0), Duration::from_secs(2));
+        assert_eq!(frame_body_deadline(1024 * 1024), Duration::from_secs(3));
+        assert_eq!(
+            frame_body_deadline(16 * 1024 * 1024),
+            Duration::from_secs(18)
+        );
+        assert_eq!(frame_body_deadline(usize::MAX / 2), Duration::from_secs(30));
     }
 
     #[test]
@@ -708,6 +970,15 @@ mod tests {
         assert_eq!(q.held(a), 1);
         let _b2 = q.try_acquire(b).unwrap();
         assert!(q.try_acquire(a).is_none());
+        // IPv6 sources count per /64.
+        let q = HandshakeQuota::new(10, 2);
+        let x1: IpAddr = "fd00:1:2:3::1".parse().unwrap();
+        let x2: IpAddr = "fd00:1:2:3:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let other: IpAddr = "fd00:1:2:4::1".parse().unwrap();
+        let _x1 = q.try_acquire(x1).unwrap();
+        let _x2 = q.try_acquire(x2).unwrap();
+        assert!(q.try_acquire(x1).is_none(), "same /64");
+        assert!(q.try_acquire(other).is_some(), "another /64");
     }
 
     impl Weighed for Vec<u8> {

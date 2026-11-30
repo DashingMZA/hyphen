@@ -30,7 +30,7 @@
 //! match (and the group is the same): another group's result is dropped (a
 //! presentation's presenter closed); a result made stale by a change of the base
 //! (a local operation, a trust change, an adopted merge or presentation, a failed
-//! save) is redone off this task — a member's log queued again with its own
+//! save, a failed leave: same group, new `group_gen`) is redone off this task — a member's log queued again with its own
 //! reception number (kept only if no newer log of that peer waits or runs: Codex
 //! N7), a presentation at most `MAX_PRESENTATION_RERUNS` times (then `CLOSE_SLOW`).
 //! Progress: with one job at a time a result is stale only because of a change
@@ -44,9 +44,11 @@
 //! user commands (pairing, revoke, approvals) can report a failed save.
 //!
 //! Inbound budgets (`budget.rs`): every frame a connection reads takes a permit
-//! (bytes and a frame of its connection's budget; large frames also bytes of the
-//! node's global budget) once its length is known, and its body must then arrive
-//! within `FRAME_BODY_DEADLINE`, else the connection is closed with `CLOSE_SLOW`
+//! (bytes and a frame of its connection's budget; frames over 64 KiB also bytes of
+//! a node pool: the reserve pool up to 1 MiB, every log and presentation included,
+//! the large-frame pool beyond, at most one large frame per peer identity) once its
+//! length is known, and its body must then arrive within its deadline (2 s plus
+//! 1 s per MiB, at most 30 s), else the connection is closed with `CLOSE_SLOW`
 //! and the permit dropped. The permit travels with the frame and is released once
 //! the frame is handled (frames parked while a presentation is verified keep it).
 //! A connection whose own budget stays full for `INBOUND_STALL` (its earlier
@@ -54,9 +56,12 @@
 //! prefix stays unbounded once `Hello` was seen: idle members are normal.
 //! Incoming connections of unknown peers are bounded per address
 //! (`MAX_PRESENTING_PER_ADDR`, the slot held by the connection, then by its
-//! presentation's work item until it is destroyed), handshakes by the transport,
-//! and sends of a saturated log by `MAX_SATURATED_SENDS` (each within
-//! `FRAME_BODY_DEADLINE`).
+//! presentation's work item until it is destroyed) and in all (`MAX_PRESENTING`):
+//! unknown machines from two addresses can keep the four presentation slots full,
+//! so a member introduced while we were offline may have to retry its presentation
+//! (members we know never take these slots). Handshakes are bounded by the
+//! transport, and sends of a saturated log by `MAX_SATURATED_SENDS` (each within
+//! the body deadline of that log).
 //!
 //! ## Group membership: saved before observable (Codex review 4, B)
 //!
@@ -196,9 +201,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::budget::{
-    scaled, Busy, ConnBudget, FramePermit, HandshakeGuard, HandshakeQuota, InboundBudget, MergeJob,
-    MergeQueue, PresentationItem, CONN_INBOUND_BYTES, CONN_INBOUND_FRAMES, FRAME_BODY_DEADLINE,
-    GLOBAL_INBOUND_BYTES, MAX_SATURATED_SENDS,
+    frame_body_deadline, scaled, Busy, ConnBudget, FramePermit, HandshakeGuard, HandshakeQuota,
+    InboundBudget, MergeJob, MergeQueue, PresentationItem, CONN_INBOUND_BYTES, CONN_INBOUND_FRAMES,
+    LARGE_INBOUND_BYTES, MAX_SATURATED_SENDS, RESERVE_INBOUND_BYTES,
 };
 use crate::clipboard::{
     Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, OfferId, OnDemand, Render,
@@ -1102,7 +1107,7 @@ impl Node {
             delivering,
             downloads_done: 0,
             loop_turns: 0,
-            inbound: InboundBudget::new(GLOBAL_INBOUND_BYTES),
+            inbound: InboundBudget::new(LARGE_INBOUND_BYTES, RESERVE_INBOUND_BYTES),
             presenting_slots: HandshakeQuota::new(usize::MAX, MAX_PRESENTING_PER_ADDR),
             max_presenting: MAX_PRESENTING,
             merges: MergeQueue::new(),
@@ -1309,10 +1314,18 @@ impl NodeHandle {
             .await;
     }
 
-    /// Test helper: bytes of the global inbound budget free now.
+    /// Test helper: bytes of the node's inbound pools (large-frame and reserve) free now.
     #[cfg(feature = "test-util")]
     pub async fn inbound_budget_free(&self) -> usize {
         self.request(Cmd::InboundFree).await.unwrap_or_default()
+    }
+
+    /// Test helper: every frame body deadline becomes `deadline` (scaled; `None`:
+    /// 2 s plus 1 s per MiB, at most 30 s).
+    #[cfg(feature = "test-util")]
+    pub async fn set_frame_body_deadline(&self, deadline: Option<Duration>) {
+        self.request(|reply| Cmd::SetBodyDeadline(deadline, reply))
+            .await;
     }
 
     /// Test helper: signs a checkpoint on this machine's heads (a local change of
@@ -1570,6 +1583,8 @@ enum Cmd {
     Checkpoint(oneshot::Sender<Result<(), NodeError>>),
     #[cfg(feature = "test-util")]
     InboundFree(oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    SetBodyDeadline(Option<Duration>, oneshot::Sender<()>),
     Join {
         addr: SocketAddr,
         code: PairingCode,
@@ -2815,7 +2830,12 @@ impl State {
             }
             #[cfg(feature = "test-util")]
             Cmd::InboundFree(reply) => {
-                let _ = reply.send(self.inbound.available());
+                let _ = reply.send(self.inbound.available() + self.inbound.reserve_available());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::SetBodyDeadline(deadline, reply) => {
+                self.inbound.set_body_deadline(deadline);
+                let _ = reply.send(());
             }
             #[cfg(feature = "test-util")]
             Cmd::Checkpoint(reply) => {
@@ -4560,13 +4580,14 @@ impl State {
         } = m;
         match result {
             None => tracing::warn!(peer = %from.short(), "membership merge failed"),
-            Some((candidate, _))
-                if group_gen != self.group_gen
-                    || candidate.group_id() != self.membership.group_id() =>
-            {
+            Some((candidate, _)) if candidate.group_id() != self.membership.group_id() => {
                 tracing::debug!(peer = %from.short(), "merge of a group left dropped");
             }
-            Some((candidate, _)) if version != self.membership_version => {
+            // Same group: a failed leave bumped `group_gen` but kept this machine in
+            // it (review M1); like any other change of the base, merged again.
+            Some((candidate, _))
+                if version != self.membership_version || group_gen != self.group_gen =>
+            {
                 tracing::debug!(peer = %from.short(), "log changed during a merge: redone");
                 drop(candidate);
                 if !self.merge_base().0.is_saturated() {
@@ -4737,10 +4758,16 @@ impl State {
         checked: Option<Membership>,
     ) {
         let mut next = self.merges.done();
+        // Same group (a failed leave bumps `group_gen` but keeps it: review M1)
+        // but a changed base: redone. Another group: refused.
+        let same_group = checked
+            .as_ref()
+            .is_some_and(|c| c.group_id().is_some() && c.group_id() == self.membership.group_id());
         let stale = checked.as_ref().is_some_and(|c| {
-            version != self.membership_version || c.trust() != self.membership.trust()
+            version != self.membership_version
+                || group_gen != self.group_gen
+                || c.trust() != self.membership.trust()
         });
-        let same_group = group_gen == self.group_gen;
         if same_group && stale && self.unsaved.is_none() && self.verifying.contains_key(&gen) {
             if item.reruns < MAX_PRESENTATION_RERUNS {
                 item.reruns += 1;
@@ -4986,7 +5013,7 @@ impl State {
             return;
         }
         // At most MAX_SATURATED_SENDS at once (after the handshake quotas), each
-        // bounded by FRAME_BODY_DEADLINE; beyond, closed at once without the log
+        // bounded by the body deadline of the log; beyond, closed at once without the log
         // (the peer retries later).
         let Ok(permit) = Arc::clone(&self.saturated_sends).try_acquire_owned() else {
             tracing::debug!(peer = %peer.short(), "saturated log not sent: too many sends");
@@ -4994,10 +5021,11 @@ impl State {
             return;
         };
         let sync = self.sync_envelope();
+        let deadline = scaled(frame_body_deadline(prost::Message::encoded_len(&sync)));
         self.tasks.spawn(async move {
             let _permit = permit; // released however this task ends
             let mut send = None;
-            let _ = tokio::time::timeout(scaled(FRAME_BODY_DEADLINE), async {
+            let _ = tokio::time::timeout(deadline, async {
                 write_on(&conn, &mut send, &sync).await?;
                 if let Some(stream) = send.as_mut() {
                     let _ = stream.finish();
@@ -5344,7 +5372,12 @@ impl State {
                 rx: stall_rx,
             },
         };
-        let budget = self.inbound.conn(CONN_INBOUND_BYTES, CONN_INBOUND_FRAMES);
+        let budget = self.inbound.conn_of(
+            CONN_INBOUND_BYTES,
+            CONN_INBOUND_FRAMES,
+            peer,
+            Arc::clone(&admitted),
+        );
         self.tasks.spawn(run_conn(
             (conn.clone(), peer, gen),
             (!authorized, Arc::clone(&admitted)),
@@ -6392,7 +6425,7 @@ async fn read_loop(
     let tx = reader.0;
     // Not raced against `conn.closed()`: frames the peer flushed before closing
     // (a revocation's log) are still read. A read waiting on the global budget
-    // notices a close only once granted, which the holders' `FRAME_BODY_DEADLINE`
+    // notices a close only once granted, which the holders' body deadlines
     // bounds.
     let code = read_frames(conn, peer, gen, presentation, reader, serves).await;
     conn.close(code.into(), b"");
@@ -6474,7 +6507,7 @@ type ReadFrame = Result<Option<(Envelope, Option<FramePermit>)>, ReadError>;
 
 /// The control stream after its first frame (`frame`): forwards each frame (with
 /// its permit) until the stream ends; returns the close code. Every body is read
-/// under `FRAME_BODY_DEADLINE` once its budget is granted (`CLOSE_SLOW` past it);
+/// under its body deadline once its budget is granted (`CLOSE_SLOW` past it);
 /// the wait for the next length prefix stays unbounded once `Hello` was seen
 /// (idle members are normal).
 async fn control_frames(
