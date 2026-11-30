@@ -4194,6 +4194,127 @@ fn image_offer(id: u8) -> Envelope {
     }
 }
 
+/// The offer id of the only received folder in `dir`.
+fn received_offer_id(dir: &TempDir) -> Vec<u8> {
+    let mut names: Vec<String> = std::fs::read_dir(dir.path().join("recus"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let name = names.pop().unwrap();
+    (0..name.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&name[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// P (a node) and A (`a_config`) in one group with Q, a member that comes back to
+/// A as a raw client (it can send any offer and never answers a fetch).
+async fn id_reuse_fixture(a_config: Config) -> (Spawned, Spawned, (RawPeer, TempDir)) {
+    let (p, cp, dp) = spawn("p").await;
+    let (a, ca, da) = spawn_with("a", a_config).await;
+    let (q, _cq, dq) = spawn("q").await;
+    pair(&p, &a).await;
+    pair(&p, &q).await;
+    let q_id = q.device_id();
+    eventually(secs(3), || async {
+        a.members().await.iter().any(|m| m.info.id == q_id)
+    })
+    .await;
+    q.shutdown().await;
+    eventually(secs(3), || async { !connected_to(&a, q_id).await }).await;
+    let raw_q = RawPeer::connect(&identity_of(dq.path(), "q"), &a, &[hello_now()]).await;
+    eventually(secs(3), || connected_to(&a, q_id)).await;
+    eventually(secs(3), || connected_to(&a, p.device_id())).await;
+    ((p, cp, dp), (a, ca, da), (raw_q, dq))
+}
+
+/// An offer of one file under the offer id `id` (another machine's), newer than
+/// anything offered so far.
+fn files_offer_reusing(id: Vec<u8>) -> Envelope {
+    Envelope {
+        body: Some(Body::Offer(Offer {
+            id,
+            clock: now_clock() + 1_000,
+            files: Some(hyphen_proto::v1::FileList {
+                entries: vec![hyphen_proto::v1::FileEntry {
+                    path: vec!["q.txt".into()],
+                    dir: false,
+                    size: 5,
+                    blake3: vec![1; 32],
+                }],
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+/// Final review C2: a render asks for the placement it was made for. Q reuses
+/// the id of P's offer placed on A (`differe`); while Q's write waits, the
+/// clipboard still holds P's placement: a paste of it is answered `SourceGone`,
+/// never with a download of Q's offer.
+#[tokio::test]
+async fn a_paste_of_a_replaced_placement_never_fetches_an_offer_reusing_its_id() {
+    let ((_p, cp, _dp), (_a, ca, _da), (mut raw_q, _dq)) = id_reuse_fixture(config("a")).await;
+    let src = tempfile::tempdir().unwrap();
+    cp.copy_files(tree(src.path()));
+    let id = deferred_write(&ca, secs(3), None).await;
+    ca.hold_writes(true);
+    let fetches = raw_q.fetches.load(Ordering::SeqCst);
+    raw_q.send(&files_offer_reusing(id.0.to_vec())).await;
+    eventually(secs(3), || async { ca.writes_waiting() == 1 }).await;
+    let got = tokio::time::timeout(secs(2), paste(&ca, RenderKind::Files))
+        .await
+        .expect("the paste waited on another offer's download");
+    assert_eq!(got, Err(FetchFailure::SourceGone));
+    assert_eq!(
+        raw_q.fetches.load(Ordering::SeqCst),
+        fetches,
+        "Q was fetched from"
+    );
+    ca.hold_writes(false);
+}
+
+/// Final review C2: a download's result is used only by the download it belongs
+/// to. Q, a member, reuses the id of P's offer with a higher clock: the result of
+/// P's download, already on its way when Q's offer replaced P's, is never taken
+/// for Q's offer (whose source never served anything), so nothing is written.
+#[tokio::test]
+async fn a_late_download_result_never_completes_an_offer_reusing_its_id() {
+    let ((p, cp, _dp), (a, ca, da), (mut raw_q, _dq)) = id_reuse_fixture(immediat("a")).await;
+    let a_id = a.device_id();
+
+    // P's files are downloaded at reception; the result is held on its way.
+    a.hold_download_reports(true).await;
+    let src = tempfile::tempdir().unwrap();
+    cp.copy_files(tree(src.path()));
+    eventually(secs(5), || async {
+        a.download_reports_waiting().await == 1
+    })
+    .await;
+    assert_eq!(p.serving(a_id).await, 0);
+    let id = received_offer_id(&da);
+
+    // Q offers other files under the same id, newer: A starts fetching them
+    // from Q, which never answers.
+    let fetches = raw_q.fetches.load(Ordering::SeqCst);
+    raw_q.send(&files_offer_reusing(id)).await;
+    eventually(secs(3), || async {
+        raw_q.fetches.load(Ordering::SeqCst) > fetches
+    })
+    .await;
+
+    // P's late result arrives: it is not Q's download.
+    a.hold_download_reports(false).await;
+    eventually(secs(3), || async {
+        a.download_reports_waiting().await == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(ca.remote_writes(), 0, "P's files were written as Q's offer");
+    assert_eq!(ca.on_demand_kind(), None);
+}
+
 /// A raw client connected to a node: it writes `first` on its control stream, then
 /// forwards every frame the node sends and counts the other streams the node
 /// opens (fetches).

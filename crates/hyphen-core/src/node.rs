@@ -199,6 +199,21 @@
 //! or its peer is revoked or blocked. Received on-demand parts are downloaded into one receive
 //! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
 //! render callback (`differe`), or at once (`immediat`).
+//!
+//! Offer ids are chosen by peers, and a member may reuse the id of an offer it
+//! received (with a higher clock). So nothing a task reports about a received
+//! offer is matched by its id alone: each placement and each download gets a
+//! unique local token (`take_token`); a render names its placement, and a
+//! download's result (`DownloadDone`: token, source, `group_gen`) is used only by
+//! the download waiting under that token, whose source and group generation must
+//! still match; a late result of an aborted download is dropped. The other
+//! reports keyed by an offer id only time our own handling of the offer now on
+//! the clipboard (`WriteDone` / `WriteFailed` with the worker's sequence number,
+//! a text expiry, which removes text only if the clipboard's origin tag is that
+//! id): an offer reusing an id can at worst shift those for its own content,
+//! never bring another member's content to the clipboard. Serve reports are keyed
+//! by the authenticated peer, and fetch requests are matched against our own
+//! offer only.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -1106,6 +1121,10 @@ impl Node {
             #[cfg(feature = "test-util")]
             download_hold: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-util")]
+            download_report_hold: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-util")]
+            download_reports_waiting: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "test-util")]
             test_hooks: TestHooks::default(),
             disabled: config.disabled_peer_ids(),
             blocked: config.disabled_peer_ids(),
@@ -1166,6 +1185,7 @@ impl Node {
             stopping: Arc::new(AtomicBool::new(false)),
             delivering,
             downloads_done: 0,
+            next_token: 0,
             loop_turns: 0,
             inbound: InboundBudget::new(LARGE_INBOUND_BYTES, RESERVE_INBOUND_BYTES),
             presenting_slots: HandshakeQuota::new(usize::MAX, MAX_PRESENTING_PER_ADDR),
@@ -1608,6 +1628,23 @@ impl NodeHandle {
         self.request(|reply| Cmd::HoldDownloads(held, reply)).await;
     }
 
+    /// Test helper: while `held`, the result of a download that ended is handed
+    /// to a relay that waits before reporting it, out of reach of the download's
+    /// abort: a late result, as if already queued when its offer was replaced.
+    #[cfg(feature = "test-util")]
+    pub async fn hold_download_reports(&self, held: bool) {
+        self.request(|reply| Cmd::HoldDownloadReports(held, reply))
+            .await;
+    }
+
+    /// Test helper: download results waiting in a relay (`hold_download_reports`).
+    #[cfg(feature = "test-util")]
+    pub async fn download_reports_waiting(&self) -> usize {
+        self.request(Cmd::DownloadReportsWaiting)
+            .await
+            .unwrap_or_default()
+    }
+
     /// Test helper: replaces `STANDBY_TIMEOUT` for the standby connections (an
     /// existing one too: its deadline counts from when it became a standby).
     #[cfg(feature = "test-util")]
@@ -1759,6 +1796,10 @@ enum Cmd {
     #[cfg(feature = "test-util")]
     HoldDownloads(bool, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
+    HoldDownloadReports(bool, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    DownloadReportsWaiting(oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
     SetStandbyTimeout(Duration, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     DownloadsDone(oneshot::Sender<usize>),
@@ -1863,15 +1904,21 @@ enum Msg {
     ServeDone {
         peer: DeviceId,
     },
-    /// The clipboard asks for a delayed format (from `NodeRender`, clipboard thread).
+    /// The clipboard asks for a delayed format (from `NodeRender`, clipboard thread)
+    /// of the placement `placement` (its local token: an offer id is chosen by a
+    /// peer, and another member may reuse it).
     Render {
+        placement: u64,
         offer: OfferId,
         kind: RenderKind,
         reply: std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>,
     },
-    /// A download of the remote offer `offer` ended.
+    /// A download ended: `token`, its unique local token, with the source and the
+    /// `group_gen` it was started for (see `State::on_download_done`).
     DownloadDone {
-        offer: OfferId,
+        token: u64,
+        from: DeviceId,
+        group_gen: u64,
         kind: RenderKind,
         result: Result<Rendered, FetchFailure>,
     },
@@ -1960,6 +2007,8 @@ impl Drop for ServeGuard {
 struct NodeRender {
     tx: mpsc::UnboundedSender<Msg>,
     stopping: Arc<AtomicBool>,
+    /// The local token of the placement it renders (`RemoteOffer::placement`).
+    placement: u64,
 }
 
 /// How often a waiting render looks at the shutdown flag.
@@ -1972,7 +2021,13 @@ impl Render for NodeRender {
             return Err(FetchFailure::SourceGone);
         }
         let (reply, rx) = std::sync::mpsc::channel();
-        if self.tx.send(Msg::Render { offer, kind, reply }).is_err() {
+        let render = Msg::Render {
+            placement: self.placement,
+            offer,
+            kind,
+            reply,
+        };
+        if self.tx.send(render).is_err() {
             return Err(FetchFailure::SourceGone); // the node is gone
         }
         let deadline = Instant::now() + RENDER_TIMEOUT;
@@ -2000,6 +2055,8 @@ enum Slot {
         /// Renders waiting for this download (pastes made meanwhile).
         waiters: Vec<std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>>,
         abort: AbortHandle,
+        /// This download's unique local token, carried by its `DownloadDone`.
+        token: u64,
     },
     /// Downloaded: a second paste gets it again, with no new transfer.
     Done(Rendered),
@@ -2017,9 +2074,21 @@ struct RemoteOffer {
     image: Slot,
     /// `immediat`: when the ready write started waiting for local copies (M9).
     held_since: Option<Instant>,
+    /// Unique local token of this placement: a render asks for it (`offer` is
+    /// chosen by a peer, and another member may reuse it).
+    placement: u64,
 }
 
 impl RemoteOffer {
+    /// The running download of `kind` is the one `token` names.
+    fn runs(&self, kind: RenderKind, token: u64) -> bool {
+        let slot = match kind {
+            RenderKind::Files => &self.files,
+            RenderKind::Image => &self.image,
+        };
+        matches!(slot, Slot::Running { token: t, .. } if *t == token)
+    }
+
     /// Renders waiting on a running download (pastes in progress).
     fn waiting(&self) -> usize {
         [&self.files, &self.image]
@@ -2072,7 +2141,7 @@ impl Drop for RemoteOffer {
     /// Replaced or dropped: its running downloads stop and their waiters get `SourceGone`.
     fn drop(&mut self) {
         for slot in [&mut self.files, &mut self.image] {
-            if let Slot::Running { waiters, abort } = std::mem::replace(slot, Slot::Idle) {
+            if let Slot::Running { waiters, abort, .. } = std::mem::replace(slot, Slot::Idle) {
                 abort.abort();
                 for w in waiters {
                     let _ = w.send(Err(FetchFailure::SourceGone));
@@ -2256,6 +2325,13 @@ struct State {
     /// Test hook: while `true`, a finished download waits before reporting.
     #[cfg(feature = "test-util")]
     download_hold: tokio::sync::watch::Sender<bool>,
+    /// Test hook: while `true`, a download's result is reported by a detached
+    /// relay (`hold_download_reports`).
+    #[cfg(feature = "test-util")]
+    download_report_hold: tokio::sync::watch::Sender<bool>,
+    /// Test hook: download results waiting in such a relay.
+    #[cfg(feature = "test-util")]
+    download_reports_waiting: Arc<AtomicUsize>,
     /// Test hooks of the membership saves (`fail_next_saves`, `crash_at`).
     #[cfg(feature = "test-util")]
     test_hooks: TestHooks,
@@ -2392,6 +2468,9 @@ struct State {
     delivering: Arc<AtomicUsize>,
     /// Download results received (test helper).
     downloads_done: usize,
+    /// The next local token of a placement or a download (`RemoteOffer::placement`,
+    /// `Slot::Running::token`): unique for the node's run.
+    next_token: u64,
     /// Wakes of the central loop (test helper: an idle node must not spin).
     loop_turns: u64,
     /// Inbound frame budget shared by every connection (`budget.rs`).
@@ -2842,12 +2921,19 @@ impl State {
                     }
                 }
             }
-            Msg::Render { offer, kind, reply } => self.on_render(offer, kind, reply),
-            Msg::DownloadDone {
+            Msg::Render {
+                placement,
                 offer,
                 kind,
+                reply,
+            } => self.on_render(placement, offer, kind, reply),
+            Msg::DownloadDone {
+                token,
+                from,
+                group_gen,
+                kind,
                 result,
-            } => self.on_download_done(offer, kind, result),
+            } => self.on_download_done((token, from, group_gen), kind, result),
             Msg::OversizedOffer { peer, gen } => {
                 if self.is_live(peer, gen) && self.shares_with(peer) {
                     self.emit(NodeEvent::Skipped(SkipReason::Malformed(peer)));
@@ -3113,6 +3199,15 @@ impl State {
             Cmd::HoldDownloads(held, reply) => {
                 self.download_hold.send_replace(held);
                 let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::HoldDownloadReports(held, reply) => {
+                self.download_report_hold.send_replace(held);
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::DownloadReportsWaiting(reply) => {
+                let _ = reply.send(self.download_reports_waiting.load(Ordering::SeqCst));
             }
             // Handled by `run`.
             Cmd::Shutdown(reply) => {
@@ -3787,6 +3882,7 @@ impl State {
         }
         let immediate = self.config.file_transfer == FileTransfer::Immediat;
         let (files, image) = (parts.files.is_some(), parts.image.is_some());
+        let placement = self.take_token();
         // The previous remote offer's downloads stop here (see `RemoteOffer::drop`).
         self.set_remote(Some(RemoteOffer {
             offer,
@@ -3797,11 +3893,13 @@ impl State {
             files: Slot::Idle,
             image: Slot::Idle,
             held_since: None,
+            placement,
         }));
         if !immediate {
             let render = Arc::new(NodeRender {
                 tx: self.msg_tx.clone(),
                 stopping: Arc::clone(&self.stopping),
+                placement,
             });
             let op = ClipOp::WriteOnDemand(
                 offer,
@@ -3854,12 +3952,21 @@ impl State {
             .get(&remote.from)
             .map(|c| c.conn.clone())
             .ok_or(FetchFailure::SourceGone)?;
-        let (offer, manifest, image) =
-            (remote.offer, remote.parts.files.clone(), remote.parts.image);
+        let (offer, from, manifest, image) = (
+            remote.offer,
+            remote.from,
+            remote.parts.files.clone(),
+            remote.parts.image,
+        );
         let root = self.recus.clone();
         let tx = self.msg_tx.clone();
+        let (token, group_gen) = (self.take_token(), self.group_gen);
         #[cfg(feature = "test-util")]
         let mut hold = self.download_hold.subscribe();
+        #[cfg(feature = "test-util")]
+        let mut report_hold = self.download_report_hold.subscribe();
+        #[cfg(feature = "test-util")]
+        let waiting = Arc::clone(&self.download_reports_waiting);
         let abort = self.tasks.spawn(async move {
             let download = async {
                 match kind {
@@ -3883,19 +3990,39 @@ impl State {
                 .unwrap_or(Err(FetchFailure::Timeout));
             #[cfg(feature = "test-util")]
             let _ = hold.wait_for(|held| !*held).await;
-            let _ = tx.send(Msg::DownloadDone {
-                offer,
+            let done = Msg::DownloadDone {
+                token,
+                from,
+                group_gen,
                 kind,
                 result,
-            });
+            };
+            #[cfg(feature = "test-util")]
+            if *report_hold.borrow() {
+                waiting.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = report_hold.wait_for(|held| !*held).await;
+                    let _ = tx.send(done);
+                    waiting.fetch_sub(1, Ordering::SeqCst);
+                });
+                return;
+            }
+            let _ = tx.send(done);
         });
         if let Some(remote) = self.remote.as_mut() {
             *remote.slot(kind) = Slot::Running {
                 waiters: Vec::new(),
                 abort,
+                token,
             };
         }
         Ok(())
+    }
+
+    /// A new local token (placements and downloads; never reused in a run).
+    fn take_token(&mut self) -> u64 {
+        self.next_token += 1;
+        self.next_token
     }
 
     fn transfer_failed(&self, failure: FetchFailure) {
@@ -3912,18 +4039,18 @@ impl State {
         });
     }
 
-    /// A paste asks for `kind` of `offer` (differe).
+    /// A paste asks for `kind` of `offer` (differe), placed as `placement`: only
+    /// that placement answers it, not a later offer reusing the same id.
     fn on_render(
         &mut self,
+        placement: u64,
         offer: OfferId,
         kind: RenderKind,
         reply: std::sync::mpsc::Sender<Result<Rendered, FetchFailure>>,
     ) {
-        let Some(remote) = self
-            .remote
-            .as_mut()
-            .filter(|r| r.offer == offer && !r.immediate && r.offers(kind))
-        else {
+        let Some(remote) = self.remote.as_mut().filter(|r| {
+            r.placement == placement && r.offer == offer && !r.immediate && r.offers(kind)
+        }) else {
             let _ = reply.send(Err(FetchFailure::SourceGone));
             return;
         };
@@ -3958,30 +4085,46 @@ impl State {
         }
     }
 
+    /// A download ended. `(token, from, group_gen)`: its unique local token, the
+    /// source and the group generation it was started for. The result is used
+    /// only by the download waiting under that token (the offer it belongs to:
+    /// the remote offer or a drained one), and only if that offer's source and
+    /// the group generation still match; anything else is a late result of a
+    /// download aborted meanwhile (its offer replaced, possibly by an offer of
+    /// another member reusing the same id) and is dropped.
     fn on_download_done(
         &mut self,
-        offer: OfferId,
+        (token, from, group_gen): (u64, DeviceId, u64),
         kind: RenderKind,
         result: Result<Rendered, FetchFailure>,
     ) {
         self.downloads_done += 1;
+        let drained = self.draining.iter().position(|r| r.runs(kind, token));
+        let source = match drained {
+            Some(i) => Some(self.draining[i].from),
+            None => self
+                .remote
+                .as_ref()
+                .filter(|r| r.runs(kind, token))
+                .map(|r| r.from),
+        };
+        let Some(source) = source else {
+            tracing::debug!("late result of an aborted download dropped");
+            return;
+        };
         // A late result of a source no longer shareable never reaches the
         // clipboard (its offer is normally dropped already: `cut_off_unshareable`).
-        let source = self
-            .remote
-            .iter()
-            .chain(&self.draining)
-            .find(|r| r.offer == offer)
-            .map(|r| r.from);
-        let result = match source {
-            Some(from) if !self.shares_with(from) => {
-                tracing::debug!("download of a source no longer shared with dropped");
-                Err(FetchFailure::SourceGone)
-            }
-            _ => result,
+        let result = if source != from || group_gen != self.group_gen {
+            tracing::debug!("download result of another source or group dropped");
+            Err(FetchFailure::SourceGone)
+        } else if !self.shares_with(from) {
+            tracing::debug!("download of a source no longer shared with dropped");
+            Err(FetchFailure::SourceGone)
+        } else {
+            result
         };
         // A replaced offer kept for the pastes waiting on it: answered, then let go.
-        if let Some(i) = self.draining.iter().position(|r| r.offer == offer) {
+        if let Some(i) = drained {
             let drained = &mut self.draining[i];
             let answered = drained.settle(kind, &result);
             if drained.waiting() == 0 {
@@ -3992,8 +4135,8 @@ impl State {
             }
             return;
         }
-        let Some(remote) = self.remote.as_mut().filter(|r| r.offer == offer) else {
-            return; // replaced meanwhile (its downloads were aborted)
+        let Some(remote) = self.remote.as_mut() else {
+            return; // checked above: it runs this download
         };
         if !remote.settle(kind, &result) {
             return;
@@ -8545,9 +8688,11 @@ mod tests {
             files: Slot::Running {
                 waiters: vec![tx],
                 abort,
+                token: u64::from(id),
             },
             image: Slot::Idle,
             held_since: None,
+            placement: u64::from(id),
         };
         (offer, rx)
     }
