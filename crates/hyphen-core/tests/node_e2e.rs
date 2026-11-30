@@ -2951,6 +2951,144 @@ async fn pausing_abandons_an_immediate_download() {
     .await;
 }
 
+/// The user's pause on the source cuts a serve it already granted: the held
+/// serve is aborted, so its bytes never reach the paste.
+#[tokio::test]
+async fn a_user_pause_cuts_a_serve_already_granted() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let b_id = b.device_id();
+    a.hold_serves(true).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, secs(3), None).await;
+    let pasting = {
+        let cb = Arc::clone(&cb);
+        tokio::spawn(async move { paste(&cb, RenderKind::Files).await })
+    };
+    eventually(secs(3), || async { a.serving(b_id).await == 1 }).await;
+    a.set_paused(true).await.unwrap();
+    a.hold_serves(false).await;
+    let got = tokio::time::timeout(secs(3), pasting)
+        .await
+        .expect("the paste kept waiting")
+        .unwrap();
+    assert!(got.is_err(), "the paused source served its files: {got:?}");
+    eventually(secs(3), || async { a.serving(b_id).await == 0 }).await;
+    assert!(
+        connected_to(&a, b_id).await,
+        "the pause closed the connection"
+    );
+}
+
+/// The user's pause on the receiver withdraws a `differe` offer already placed:
+/// nothing of it is downloaded while paused, and its unpasted parts leave the
+/// clipboard (a later paste finds nothing to fetch).
+#[tokio::test]
+async fn a_user_pause_withdraws_a_placed_deferred_offer() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, secs(3), None).await;
+    b.set_paused(true).await.unwrap();
+    let got = paste(&cb, RenderKind::Files).await;
+    assert!(got.is_err(), "a paused machine downloaded: {got:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.serves_started().await, 0, "a paused machine fetched");
+    eventually(secs(2), || async { cb.on_demand_kind().is_none() }).await;
+    // Resuming does not bring the withdrawn offer back; new copies flow again.
+    b.set_paused(false).await.unwrap();
+    assert_eq!(cb.on_demand_kind(), None);
+    ca.copy_text("after");
+    eventually(secs(2), || async {
+        cb.current_text().as_deref() == Some("after")
+    })
+    .await;
+}
+
+/// The user's pause on the receiver fails a paste waiting on its download: the
+/// download is aborted, the paste answered `SourceGone` and the user told.
+#[tokio::test]
+async fn a_user_pause_fails_a_paste_waiting_on_its_download() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    a.hold_serves(true).await;
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(tree(src.path()));
+    deferred_write(&cb, secs(3), None).await;
+    let mut events = b.events();
+    let pasting = {
+        let cb = Arc::clone(&cb);
+        tokio::spawn(async move { paste(&cb, RenderKind::Files).await })
+    };
+    eventually(secs(3), || async { a.serves_started().await == 1 }).await;
+    b.set_paused(true).await.unwrap();
+    a.hold_serves(false).await;
+    let got = tokio::time::timeout(secs(3), pasting)
+        .await
+        .expect("the paste kept waiting")
+        .unwrap();
+    assert_eq!(got, Err(FetchFailure::SourceGone));
+    expect_event(&mut events, secs(2), |e| {
+        *e == NodeEvent::TransferFailed(FetchFailure::SourceGone)
+    })
+    .await;
+    assert_eq!(cb.remote_writes(), 1, "only the placement was written");
+}
+
+/// An offer already queued for a peer when the user pauses is never delivered;
+/// the connection stays up and resuming shares again.
+#[tokio::test]
+async fn a_user_pause_drops_an_offer_already_queued() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    let a_id = a.device_id();
+    b.stall_writer(a_id, true).await;
+    let queued = b.queued_frames(a_id).await;
+    cb.copy_text("queued");
+    eventually(secs(3), || async { b.queued_frames(a_id).await > queued }).await;
+    b.set_paused(true).await.unwrap();
+    b.stall_writer(a_id, false).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(ca.current_text().as_deref(), Some("queued"));
+    assert!(
+        connected_to(&b, a_id).await,
+        "the pause closed the connection"
+    );
+    b.set_paused(false).await.unwrap();
+    cb.copy_text("resumed");
+    eventually(secs(2), || async {
+        ca.current_text().as_deref() == Some("resumed")
+    })
+    .await;
+}
+
+/// The user's pause stops sharing only: logs are still exchanged (a member
+/// added meanwhile is learnt), pairing still works, and the first copy made
+/// after resuming, past offers dropped while paused, is taken.
+#[tokio::test]
+async fn a_user_pause_keeps_the_group_running() {
+    let ((a, ca, _da), (b, cb, _db)) = paired(config("b")).await;
+    b.set_paused(true).await.unwrap();
+    for i in 0..5 {
+        ca.copy_text(&format!("while paused {i}"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (c, _cc, _dc) = spawn("c").await;
+    pair(&a, &c).await;
+    eventually(secs(3), || async {
+        b.members().await.iter().any(|m| m.info.id == c.device_id())
+    })
+    .await;
+    b.open_pairing()
+        .await
+        .expect("pairing refused while paused");
+    assert_eq!(cb.remote_writes(), 0);
+    b.set_paused(false).await.unwrap();
+    cb.copy_text("mine");
+    eventually(secs(2), || async {
+        ca.current_text().as_deref() == Some("mine")
+    })
+    .await;
+}
+
 // --- Live settings, per-peer sharing, direct pairing, received notice ---
 
 /// Waits `d` and tells whether an event matching `pred` arrived meanwhile.

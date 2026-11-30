@@ -126,16 +126,21 @@
 //! approved while the trust stored in `group.pb` is strict (whatever
 //! `config.toml` says: its `disabled_peers` may lag behind) ∪ the current
 //! sources and connected peers that are no longer members, plus every peer while
-//! sharing is stopped (`StorageFailed`, an overfull group, a saturated log). It
-//! is the sync engine's `disabled_peers`. One predicate, `shares_with(peer)`
-//! (an active member, not blocked, the group sharing), decides every path:
-//! `broadcast_offer`, the writer (an `Offer` queued for a peer that became
-//! blocked is dropped; one being written, in 64 KiB chunks, is cut off and the
-//! connection closed, since a partial frame ends the stream), received offers
-//! and clocks, fetch requests (`Gone`), downloads (`start_download`), and the
-//! late results: `on_download_done`, `finish_immediate`, the deferred render
-//! (`on_render`) and `place_on_demand`. After every change of membership, trust,
-//! settings or storage state (`refresh_blocked`), `cut_off_unshareable` applies it
+//! sharing is stopped (`sharing_stopped`: the user's pause, also at a start with
+//! an unreadable `config.toml`; `StorageFailed`, an overfull group, a saturated
+//! log, a rotation waiting for its acknowledgement). It is the sync engine's
+//! `disabled_peers`. One predicate, `shares_with(peer)` (an active member, not
+//! blocked, the group sharing), decides every path: `broadcast_offer`, the
+//! writer (an `Offer` queued for a peer that became blocked is dropped; one being
+//! written, in 64 KiB chunks, is cut off and the connection closed, since a
+//! partial frame ends the stream), received offers and clocks (while the user's
+//! pause alone stops sharing, a member's offers are dropped but their clock still
+//! orders our next copy: `observes_clock_of`), fetch requests (`Gone`), downloads
+//! (`start_download`), and the late results: `on_download_done`,
+//! `finish_immediate`, the deferred render (`on_render`) and `place_on_demand`.
+//! The user's pause stops sharing only: logs, group changes and pairing go on.
+//! After every change of membership, trust, settings, pause or storage state
+//! (`refresh_blocked`), `cut_off_unshareable` applies it
 //! to what is running, whatever the reason a peer stopped being shareable: the
 //! engine is reconfigured (its `WithdrawRemote` aborts the live download of that
 //! peer's offer), every serve to it is aborted, its offer on the clipboard and the
@@ -1104,6 +1109,7 @@ impl Node {
             test_hooks: TestHooks::default(),
             disabled: config.disabled_peer_ids(),
             blocked: config.disabled_peer_ids(),
+            blocked_besides_stop: config.disabled_peer_ids(),
             config,
             paused,
             unsaved: None,
@@ -2258,10 +2264,14 @@ struct State {
     /// `disabled ∪ membership.paused()`, plus every peer while the group shares
     /// nothing (`sharing_stopped`): nothing is offered to, accepted from, fetched
     /// from or served to them; it is the sync engine's `disabled_peers`. Recomputed
-    /// (`refresh_blocked`) after every membership change, trust or settings change,
-    /// and at start.
+    /// (`refresh_blocked`) after every membership change, trust, settings or pause
+    /// change, and at start.
     blocked: HashSet<DeviceId>,
-    /// Set through `set_paused`.
+    /// The peers blocked for themselves (`blocked_peers_besides_stop`), as of the
+    /// last `refresh_blocked` (see `observes_clock_of`).
+    blocked_besides_stop: HashSet<DeviceId>,
+    /// Set through `set_paused` (or at start with an unreadable `config.toml`):
+    /// part of `sharing_stopped`.
     paused: bool,
     /// A membership state computed but not saved (`StorageFailed`): never adopted
     /// until a save succeeds; later merges go into it, never into `membership`.
@@ -3060,11 +3070,13 @@ impl State {
                 }
                 self.paused = paused;
                 self.feed(SyncInput::SetPaused(paused));
-                // Pausing stops sharing: an immediate download in progress is
-                // abandoned (nothing is written while paused), silently.
-                if paused && self.remote.as_ref().is_some_and(|r| r.immediate) {
-                    self.remote = None;
-                }
+                // The pause is part of `sharing_stopped`: pausing cuts what runs in
+                // both directions, as the other stops do (serves already granted,
+                // the received offer and its downloads, a paste waiting on one
+                // answered `SourceGone`, offers queued or being written); an
+                // immediate download is abandoned silently (nobody waits on it).
+                // Logs, group changes and pairing go on.
+                self.refresh_blocked(false);
                 let _ = reply.send(Ok(reloaded));
             }
             #[cfg(feature = "test-util")]
@@ -5255,10 +5267,17 @@ impl State {
         }
     }
 
-    /// Nothing is shared with anybody: the log is saturated, the group overfull,
-    /// a membership state is not saved (`StorageFailed`), or this machine retires
-    /// (a rotation waits for its acknowledgement).
+    /// Nothing is shared with anybody: the user paused sharing (`set_paused`, also
+    /// a start with an unreadable `config.toml`), or the group shares nothing
+    /// ([`State::group_stopped`]).
     fn sharing_stopped(&self) -> bool {
+        self.paused || self.group_stopped()
+    }
+
+    /// The group shares nothing, the user's pause aside: the log is saturated, the
+    /// group overfull, a membership state is not saved (`StorageFailed`), or this
+    /// machine retires (a rotation waits for its acknowledgement).
+    fn group_stopped(&self) -> bool {
         self.unsaved.is_some()
             || self.membership.is_overfull()
             || self.membership.is_saturated()
@@ -5271,6 +5290,18 @@ impl State {
         self.membership.is_active(&peer) && !self.blocked.contains(&peer) && !self.sharing_stopped()
     }
 
+    /// The logical clock of `peer`'s `Hello` and offers is taken: it is shared
+    /// with, or only the user's pause stops that (such an offer is dropped, but its
+    /// clock, bounded like a `Hello`'s, still orders our next copy, so the first
+    /// copy made after resuming is not older than what the group saw meanwhile).
+    fn observes_clock_of(&self, peer: DeviceId) -> bool {
+        self.shares_with(peer)
+            || (self.paused
+                && !self.group_stopped()
+                && self.membership.is_active(&peer)
+                && !self.blocked_besides_stop.contains(&peer))
+    }
+
     /// Recomputes `blocked` (`disabled ∪ paused`, every peer while sharing is
     /// stopped). For each peer that became blocked, in this order (Codex review 4,
     /// D): the sync engine is reconfigured (its `WithdrawRemote` for a live offer of
@@ -5281,6 +5312,7 @@ impl State {
     /// if nothing changed (new settings).
     fn refresh_blocked(&mut self, force: bool) {
         let mut blocked = self.blocked_peers_besides_stop();
+        self.blocked_besides_stop.clone_from(&blocked);
         let stopped = self.sharing_stopped();
         if stopped {
             blocked.extend(self.membership.active_members().into_iter().map(|m| m.id));
@@ -5337,12 +5369,15 @@ impl State {
     ///
     /// One exception, for the connection only: when a pending rotation is the only
     /// reason a peer is not shareable (`node/rotation.rs`), its writer is not told
-    /// to cut, so that an offer already being written (decided before the
-    /// rotation) does not close the connection the acknowledgement must come
-    /// back on. Nothing new is offered meanwhile (the engine blocks every peer).
+    /// to cut, so that offers queued or being written (decided before the
+    /// rotation) are finished rather than closing the connection the
+    /// acknowledgement must come back on. Nothing new is offered meanwhile (the
+    /// engine blocks every peer). The user's pause is another reason: with it, the
+    /// writer is told to cut.
     fn cut_off_unshareable(&mut self) {
         let rotation_only = self.retiring.is_some()
-            && !(self.unsaved.is_some()
+            && !(self.paused
+                || self.unsaved.is_some()
                 || self.membership.is_overfull()
                 || self.membership.is_saturated());
         let besides = rotation_only.then(|| self.blocked_peers_besides_stop());
@@ -5684,8 +5719,9 @@ impl State {
                 Some(Body::Hello(hello)) if versions_compatible(PROTO_MAJOR, hello.proto_major) => {
                     info.proto_minor = hello.proto_minor;
                     // Nothing is taken from a blocked peer (sharing switched off,
-                    // or paused), its clock included.
-                    if self.shares_with(peer) {
+                    // or paused by a pending revocation), its clock included; the
+                    // user's pause alone still takes the clock.
+                    if self.observes_clock_of(peer) {
                         self.feed(SyncInput::ObserveClock(hello.clock));
                     }
                     self.establish(info);
@@ -5715,6 +5751,11 @@ impl State {
             // Also frames parked or queued before the peer became blocked.
             Some(Body::Offer(offer)) if self.shares_with(peer) => {
                 self.feed(SyncInput::Remote { from: peer, offer });
+            }
+            // While the user's pause alone stops sharing, the offer is dropped but
+            // its clock taken (`observes_clock_of`).
+            Some(Body::Offer(offer)) if self.observes_clock_of(peer) => {
+                self.feed(SyncInput::ObserveClock(offer.clock));
             }
             Some(Body::Offer(_)) => {
                 tracing::debug!(peer = %peer.short(), "offer from a non-member or blocked peer dropped");
