@@ -1300,7 +1300,7 @@ async fn redial_after_failed_attempts_needs_no_tick() {
     drop(sock);
     // Restarted with no manual peer and no mDNS: b never dials a itself.
     let (b, _cb) = start_at("b", db.path(), b_addr, config("b")).await;
-    eventually(Duration::from_secs(4), || connected_to(&a, b.device_id())).await;
+    eventually(secs(4), || connected_to(&a, b.device_id())).await;
 }
 
 #[tokio::test]
