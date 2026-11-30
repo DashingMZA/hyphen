@@ -140,11 +140,39 @@ fn data_dir_from(local_app_data: Option<OsString>) -> io::Result<PathBuf> {
 /// Makes every temporary file name of this process unique.
 static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Attempts of the rename in [`write_atomic`] while another handle blocks it.
+const RENAME_ATTEMPTS: u32 = 5;
+/// Pause between two of those attempts.
+const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Writes `bytes` to a temporary file next to `path`, flushes it to disk, renames
-/// it over `path` in one step and flushes again (so the rename is on disk when this
-/// returns). A failure before the rename leaves the old file. Creates the parent
-/// directory if needed.
+/// it over `path` in one step and flushes the renamed file again. After a crash
+/// `path` holds the old or the new content, complete; that the last save itself
+/// survives a crash relies on the flush after the rename. A failure leaves the old
+/// file (no temporary file is left). Creates the parent directory if needed.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_with(path, bytes, |_| std::thread::sleep(RENAME_RETRY_DELAY))
+}
+
+/// The rename failed because another handle on `path` (or the temp file) does not
+/// share delete access: worth a short retry.
+fn blocked_by_another_handle(e: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && matches!(
+            e.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+}
+
+/// [`write_atomic`], calling `before_retry(attempt)` before each new rename
+/// attempt (tests replace the pause).
+fn write_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    mut before_retry: impl FnMut(u32),
+) -> io::Result<()> {
     use std::io::Write;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -165,14 +193,27 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         // One rename over the existing file, never "delete, then rename" (a crash
-        // in between would leave no file). On Windows `rename` replaces with POSIX
-        // semantics, so a reader holding the old file open does not make it fail
-        // (`MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` does: measured, most
-        // saves then fail while another process reads the file). The temp file
-        // stays open (shared for delete) across the rename.
-        std::fs::rename(&tmp, path)?;
-        // Write-through: flushing the renamed file commits its metadata, the new
-        // name included, before returning.
+        // in between would leave no file). On Windows `std::fs::rename` calls
+        // `MoveFileExW(REPLACE_EXISTING)` (not write-through) and, only when that
+        // fails with ERROR_ACCESS_DENIED (the old file is open, even shared for
+        // delete), retries with `SetFileInformationByHandle(FileRenameInfoEx)` and
+        // POSIX semantics, which replaces a file that other handles still read.
+        // Both fail while a handle without delete sharing is open on either file:
+        // then a few short retries. The temp file stays open (it is shared for
+        // delete) across the rename.
+        let mut attempt = 1;
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => break,
+                Err(e) if attempt < RENAME_ATTEMPTS && blocked_by_another_handle(&e) => {
+                    before_retry(attempt);
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Neither rename is write-through: flushing the renamed file commits its
+        // metadata (the new name included) before returning.
         f.sync_all()
     })();
     if let Err(e) = &result {
@@ -189,13 +230,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Renames `path` to `<name>.corrupt-<unix ms>` (with a `-<n>` suffix if that name
 /// is taken). Never overwrites an earlier quarantined file.
 pub fn quarantine(path: &Path) -> io::Result<PathBuf> {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    quarantine_at(path, unix_ms)
+}
+
+/// [`quarantine`] with the time of the name given.
+fn quarantine_at(path: &Path, unix_ms: u128) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
         .to_os_string();
-    let unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
     for n in 0u32.. {
         let mut candidate = name.clone();
         candidate.push(format!(".corrupt-{unix_ms}"));
@@ -203,14 +249,45 @@ pub fn quarantine(path: &Path) -> io::Result<PathBuf> {
             candidate.push(format!("-{n}"));
         }
         let target = path.with_file_name(candidate);
-        // `symlink_metadata` also sees dangling links; `rename` would replace them.
-        if target.symlink_metadata().is_ok() {
-            continue;
+        // A rename that never replaces: a name taken (even by a dangling link, or
+        // by a file created since any check) is skipped, never overwritten.
+        match rename_without_replace(path, &target) {
+            Ok(()) => return Ok(target),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
-        std::fs::rename(path, &target)?;
-        return Ok(target);
     }
     unreachable!("u32 range of quarantine names exhausted")
+}
+
+/// Renames `from` to `to`, failing with `AlreadyExists` if `to` exists.
+#[cfg(windows)]
+fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both arguments are NUL-terminated UTF-16 strings that outlive the
+    // call. Without MOVEFILE_REPLACE_EXISTING an existing target is never replaced.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+}
+
+/// Renames `from` to `to`, failing with `AlreadyExists` if `to` exists (not
+/// atomic against a concurrent creator outside Windows).
+#[cfg(not(windows))]
+fn rename_without_replace(from: &Path, to: &Path) -> io::Result<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
 }
 
 #[cfg(test)]
@@ -311,6 +388,83 @@ mod tests {
         assert!(saved >= 150, "{saved} saves, {failed} failed");
         // No temp file left behind.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// `p` opened for reading without delete sharing: renaming over it fails.
+    #[cfg(windows)]
+    fn held_without_delete_sharing(p: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(p)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_retries_while_a_reader_briefly_holds_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("group.pb");
+        write_atomic(&p, b"old").unwrap();
+        let mut reader = Some(held_without_delete_sharing(&p));
+        let mut retries = 0;
+        // The reader lets go at the first retry.
+        write_atomic_with(&p, b"new", |_| {
+            retries += 1;
+            reader = None;
+        })
+        .unwrap();
+        assert_eq!(retries, 1);
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_that_never_lets_go_fails_the_save_and_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("group.pb");
+        write_atomic(&p, b"old").unwrap();
+        let reader = held_without_delete_sharing(&p);
+        let mut retries = 0;
+        assert!(write_atomic_with(&p, b"new", |_| retries += 1).is_err());
+        assert_eq!(retries, RENAME_ATTEMPTS - 1);
+        drop(reader);
+        assert_eq!(std::fs::read(&p).unwrap(), b"old");
+        // No temp file left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_rename_without_replace_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let e = rename_without_replace(&a, &b).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&a).unwrap(), b"a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        std::fs::remove_file(&b).unwrap();
+        rename_without_replace(&a, &b).unwrap();
+        assert_eq!(std::fs::read(&b).unwrap(), b"a");
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn quarantine_never_overwrites_an_earlier_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("group.pb");
+        let earlier = dir.path().join("group.pb.corrupt-1234");
+        std::fs::write(&earlier, b"earlier").unwrap();
+        std::fs::write(&p, b"now").unwrap();
+        let q = quarantine_at(&p, 1234).unwrap();
+        assert_eq!(q, dir.path().join("group.pb.corrupt-1234-1"));
+        assert_eq!(std::fs::read(&earlier).unwrap(), b"earlier");
+        assert_eq!(std::fs::read(&q).unwrap(), b"now");
+        assert!(!p.exists());
     }
 
     #[test]
