@@ -321,16 +321,46 @@ fn offered_tags() -> Vec<String> {
     offered().iter().map(|l| l.tag.clone()).collect()
 }
 
-/// Every message of the catalog that takes no variable, in `loader`'s language.
-pub fn all_texts(loader: &FluentLanguageLoader) -> BTreeMap<String, String> {
-    catalog_messages(REFERENCE)
-        .into_iter()
-        .filter(|(_, variables)| variables.is_empty())
-        .map(|(key, _)| {
-            let text = loader.get(&key);
-            (key, text)
-        })
-        .collect()
+/// Every run of literal text written in the catalog `tag` (terms and selector
+/// variants included), with the name of the entry that holds it.
+pub fn literal_texts(tag: &str) -> Vec<(String, String)> {
+    let Some(source) = catalog_source(tag) else {
+        return Vec::new();
+    };
+    let resource = match fluent_syntax::parser::parse(source.as_str()) {
+        Ok(resource) => resource,
+        Err((resource, _)) => resource,
+    };
+    let mut found = Vec::new();
+    for entry in &resource.body {
+        let (name, pattern) = match entry {
+            ast::Entry::Message(message) => (message.id.name, message.value.as_ref()),
+            ast::Entry::Term(term) => (term.id.name, Some(&term.value)),
+            _ => continue,
+        };
+        if let Some(pattern) = pattern {
+            pattern_literals(pattern, name, &mut found);
+        }
+    }
+    found
+}
+
+fn pattern_literals(pattern: &ast::Pattern<&str>, name: &str, found: &mut Vec<(String, String)>) {
+    for element in &pattern.elements {
+        match element {
+            ast::PatternElement::TextElement { value } => {
+                found.push((name.to_string(), value.trim().to_string()));
+            }
+            ast::PatternElement::Placeable {
+                expression: ast::Expression::Select { variants, .. },
+            } => {
+                for variant in variants {
+                    pattern_literals(&variant.value, name, found);
+                }
+            }
+            ast::PatternElement::Placeable { .. } => {}
+        }
+    }
 }
 
 /// Every message of the settings window, in `loader`'s language. A message with

@@ -304,6 +304,9 @@ impl AppCore {
             },
             Err(e) => {
                 tracing::warn!("settings not saved");
+                // config.toml is written before the part that failed: a new
+                // language may be saved.
+                self.follow_language(&current.language).await;
                 let message = if e.is_config_unreadable() {
                     describe_error(&e)
                 } else {

@@ -849,6 +849,8 @@
   async function onReglages() {
     // Until reloaded, a save is refused (the form holds the old values).
     settingsLoaded = false;
+    // The repaired file may name another language: its texts first.
+    await onLangue();
     await loadSettings();
     if (settingsLoaded) banner("reglages-banniere", t("ui-settings-reloaded"), "info");
   }
@@ -880,16 +882,21 @@
   }
 
   let shownLanguage = null;
+  const BANNERS = SECTIONS.map((s) => s + "-banniere");
 
   /**
    * Reads the texts again; when the language changed, redraws what was written
    * with the old ones.
    */
   async function reloadTexts() {
-    const before = shownLanguage;
     await loadTexts();
+    // Compared once the texts are here: of two reads under way at once, only one
+    // redraws, and neither clears what was written after it.
+    const before = shownLanguage;
     shownLanguage = document.documentElement.lang;
     if (before === null || before === shownLanguage) return;
+    // A result written in the old language is not kept.
+    for (const id of BANNERS) banner(id, "");
     membersShown.forget();
     groupShown.forget();
     oldGroupShown.forget();

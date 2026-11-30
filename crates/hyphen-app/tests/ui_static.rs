@@ -355,11 +355,13 @@ fn the_window_holds_no_copy_of_a_catalog_text() {
     let page = format!("{}\n{}", read("ui/index.html"), read("ui/app.js"));
     // The one text shown when Hyphen cannot be asked for any.
     let page = page.replace("This page only works in the Hyphen window.", "");
+    let mut checked = 0;
     for language in hyphen_app::i18n::offered() {
-        let loader = hyphen_app::i18n::load(&language.tag);
-        for (key, text) in hyphen_app::i18n::all_texts(&loader) {
+        // The literal parts of every message, those with variables included.
+        for (key, text) in hyphen_app::i18n::literal_texts(&language.tag) {
             // Short words (« Machines ») also appear as identifiers or comments.
             if text.chars().count() >= 24 {
+                checked += 1;
                 assert!(
                     !page.contains(&text),
                     "{}: the window copies {key}",
@@ -367,6 +369,19 @@ fn the_window_holds_no_copy_of_a_catalog_text() {
                 );
             }
         }
+    }
+    assert!(checked > 200, "{checked}");
+    // The check sees inside a message with variables.
+    assert!(hyphen_app::i18n::literal_texts("fr")
+        .iter()
+        .any(|(key, text)| key == "rotation-reachable" && text.contains("Hyphen retirera")));
+    // Nor through an attribute: those come from `data-i18n-…` only.
+    let html = read("ui/index.html");
+    for attribute in ["aria-label", "placeholder", "title", "alt"] {
+        assert!(
+            attribute_values(&html, attribute).is_empty(),
+            "index.html writes a {attribute}"
+        );
     }
 }
 
@@ -452,6 +467,18 @@ fn every_placeholder_of_a_window_text_is_filled() {
             );
         }
     }
+}
+
+/// A reload of the settings reads the texts first, so that what it then says is in
+/// the new language; a change of language drops the banners written before it.
+#[test]
+fn banners_do_not_outlive_their_language() {
+    let js = read("ui/app.js");
+    let reload = &js[js.find("async function onReglages(").unwrap()..];
+    let reload = &reload[..reload.find("const oldGroupShown").unwrap()];
+    let texts = reload.find("await onLangue();").expect("texts not read");
+    assert!(texts < reload.find("await loadSettings();").unwrap());
+    assert!(js.contains(r#"for (const id of BANNERS) banner(id, "");"#));
 }
 
 /// A language chosen elsewhere (a repaired config.toml) reaches the open window.

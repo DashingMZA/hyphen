@@ -606,7 +606,7 @@ pub fn describe_error(error: &NodeError) -> String {
                     .to_string()
             }
             PairError::Protocol => "Pairing failed: unexpected response.".to_string(),
-            PairError::Io => "Pairing failed: connection impossible or interrupted.".to_string(),
+            PairError::Io => "Pairing failed: the connection could not be made or was interrupted.".to_string(),
             PairError::Internal => {
                 "Pairing failed: internal error on the host machine (the code was correct). Check \
                  its logs, then, on the other machine, type `add` to get a new code."
