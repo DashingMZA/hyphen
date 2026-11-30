@@ -27,6 +27,8 @@ use crate::transfer::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
 pub mod fake;
 pub mod html;
 pub mod image;
+#[cfg(windows)]
+mod virtual_files;
 pub mod windows;
 
 /// Identifier of an offer (16 random bytes).

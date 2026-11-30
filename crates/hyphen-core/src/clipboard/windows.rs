@@ -8,8 +8,20 @@
 //!
 //! Clipboard text is never logged; temporary UTF-16 buffers are wiped after use.
 //!
-//! Virtual files (`OnDemand::Virtual`) are not supported yet: such a write fails
-//! with `Unsupported` and leaves the clipboard untouched.
+//! The thread is initialized for OLE (`OleInitialize`, a single-threaded apartment;
+//! a failure fails `start`, `OleUninitialize` runs when it stops). Everything above
+//! uses the Win32 clipboard API as before. Virtual files (`OnDemand::Virtual`) are the
+//! one exception: their data object (`virtual_files.rs`) is built on this thread
+//! from the Rust parts of the request and put with `OleSetClipboard`, which opens and
+//! empties the clipboard itself (no `OpenClipboard` here) and calls our window
+//! procedure back, so no lock is held across it, as for `EmptyClipboard`. The thread
+//! keeps the object it put; `clear_unrendered*` and the end of the thread remove it
+//! with `OleSetClipboard(NULL)` only while `OleIsCurrentClipboard` says it is still
+//! there, and never call `OleFlushClipboard` (that would render, that is download,
+//! every file). A later write, ours or another application's, replaces it on the
+//! clipboard (OLE releases its reference); an application that already holds the
+//! object may keep reading it. Formats served by OLE to Win32 clients run `GetData`
+//! on this thread: they are immutable data, and a file stream is never read here.
 
 use std::time::Duration;
 
@@ -449,6 +461,8 @@ mod imp {
         CloseHandle, GlobalFree, SetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WIN32_ERROR,
         WPARAM,
     };
+    use ::windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, S_OK};
+    use ::windows::Win32::System::Com::IDataObject;
     use ::windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
         GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -458,7 +472,9 @@ mod imp {
     use ::windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
-    use ::windows::Win32::System::Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+    use ::windows::Win32::System::Ole::{
+        OleInitialize, OleSetClipboard, OleUninitialize, CF_DIBV5, CF_HDROP, CF_UNICODETEXT,
+    };
     use ::windows::Win32::System::Threading::{
         GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -484,10 +500,12 @@ mod imp {
     use crate::clipboard::html::{
         parse_cf_html, parse_rtf_block, MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES,
     };
+    use crate::clipboard::virtual_files::{self, VirtualFormats};
     use crate::clipboard::{
         Clipboard, ClipboardContent, ClipboardSnapshot, FileDrop, Html, ImageGate, Markers,
-        OfferId, OnDemand, RawImage, Render, RenderKind, Rendered,
+        OfferId, OnDemand, OpenFile, RawImage, Render, RenderKind, Rendered,
     };
+    use crate::transfer::manifest::FileManifest;
     use crate::transfer::FetchFailure;
 
     /// Posted to the window when a request is waiting in the channel.
@@ -507,6 +525,14 @@ mod imp {
             offer: OfferId,
             payloads: WipedPayloads,
             delayed: Option<DelayedSpec>,
+            reply: mpsc::Sender<io::Result<u32>>,
+        },
+        /// Virtual files: the data object is built on the clipboard thread (it is not
+        /// `Send`) from these parts.
+        WriteVirtual {
+            offer: OfferId,
+            manifest: FileManifest,
+            open: Arc<dyn OpenFile>,
             reply: mpsc::Sender<io::Result<u32>>,
         },
         /// `offer: None` clears whatever offer the origin format names.
@@ -586,15 +612,19 @@ mod imp {
         })
     }
 
-    /// What `write_remote_on_demand` hands to the clipboard thread: the inline payloads,
-    /// plus `Preferred DropEffect` and CF_HDROP for immediate files (the drop effect
-    /// alone for delayed files: CF_HDROP is declared), and the delayed kinds. A delayed
-    /// image replaces any inline one. Nothing at all: `InvalidData`. Virtual files:
-    /// `Unsupported`.
-    fn on_demand_parts(
-        content: &ClipboardContent,
-        on_demand: OnDemand,
-    ) -> io::Result<(WipedPayloads, Option<DelayedSpec>)> {
+    /// What `write_remote_on_demand` hands to the clipboard thread.
+    enum Parts {
+        /// Win32 writes: inline payloads and delayed formats.
+        Win32(WipedPayloads, Option<DelayedSpec>),
+        /// An OLE data object of virtual files.
+        Virtual(FileManifest, Arc<dyn OpenFile>),
+    }
+
+    /// The inline payloads, plus `Preferred DropEffect` and CF_HDROP for immediate
+    /// files (the drop effect alone for delayed files: CF_HDROP is declared), and the
+    /// delayed kinds. A delayed image replaces any inline one. Nothing at all:
+    /// `InvalidData`. Virtual files carry nothing else: with any content, `InvalidData`.
+    fn on_demand_parts(content: &ClipboardContent, on_demand: OnDemand) -> io::Result<Parts> {
         let mut payloads = WipedPayloads(payloads(content));
         let drop_effect = || (Slot::DropEffect, DROPEFFECT_COPY.to_le_bytes().to_vec());
         let delayed = match on_demand {
@@ -630,11 +660,14 @@ mod imp {
                     render,
                 })
             }
-            OnDemand::Virtual { .. } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "virtual files are not supported yet",
-                ));
+            OnDemand::Virtual { manifest, open } => {
+                if !content.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "virtual files carry no other content",
+                    ));
+                }
+                return Ok(Parts::Virtual(manifest, open));
             }
         };
         if payloads.0.is_empty() && delayed.is_none() {
@@ -643,7 +676,7 @@ mod imp {
                 "nothing to write to the clipboard",
             ));
         }
-        Ok((payloads, delayed))
+        Ok(Parts::Win32(payloads, delayed))
     }
 
     /// The kind a delayed format renders from.
@@ -726,6 +759,12 @@ mod imp {
         /// Never locked across a Win32 call (it may re-enter the window procedure,
         /// e.g. `EmptyClipboard` sends `WM_DESTROYCLIPBOARD`) nor across `render`.
         deferred: Mutex<Option<Deferred>>,
+        virtual_formats: VirtualFormats,
+        /// The virtual-file object we last put with `OleSetClipboard`, and its offer;
+        /// possibly replaced on the clipboard since (checked with
+        /// `OleIsCurrentClipboard`). A `Cell` (taken, then set back): nothing is
+        /// borrowed across an OLE call, which may re-enter the window procedure.
+        virtual_current: Cell<Option<(OfferId, IDataObject)>>,
     }
 
     impl ThreadState {
@@ -921,25 +960,35 @@ mod imp {
         /// `Files` or the delayed formats for `Deferred` (declared with no data; Windows
         /// asks for them with `WM_RENDERFORMAT` on the first paste), and
         /// `Preferred DropEffect = DROPEFFECT_COPY` whenever CF_HDROP is written or
-        /// declared. Nothing to write at all (`InvalidData`) leaves the clipboard untouched,
-        /// as does `Virtual`, not supported yet (`Unsupported`).
+        /// declared. `Virtual` is put as an OLE data object of virtual files (see the
+        /// module header), never with CF_HDROP; it must come with no content. Nothing to
+        /// write at all, or virtual files with content (`InvalidData`), leaves the
+        /// clipboard untouched.
         fn write_remote_on_demand(
             &self,
             offer: OfferId,
             content: &ClipboardContent,
             on_demand: OnDemand,
         ) -> io::Result<u32> {
-            let (payloads, delayed) = on_demand_parts(content, on_demand)?;
-            self.call(|reply| Request::Write {
-                offer,
-                payloads,
-                delayed,
-                reply,
-            })
+            match on_demand_parts(content, on_demand)? {
+                Parts::Win32(payloads, delayed) => self.call(|reply| Request::Write {
+                    offer,
+                    payloads,
+                    delayed,
+                    reply,
+                }),
+                Parts::Virtual(manifest, open) => self.call(|reply| Request::WriteVirtual {
+                    offer,
+                    manifest,
+                    open,
+                    reply,
+                }),
+            }
         }
 
         /// Empties the clipboard if it holds our offer with a declared delayed format
-        /// not rendered yet (and we still own it); never renders.
+        /// not rendered yet (and we still own it), or our virtual files (removed with
+        /// `OleSetClipboard(NULL)`); never renders, opens no file.
         fn clear_unrendered(&self) -> io::Result<bool> {
             self.call(|reply| Request::ClearUnrendered { offer: None, reply })
         }
@@ -971,6 +1020,13 @@ mod imp {
         gate: Arc<ImageGate>,
         hook_window: HookWindow,
     ) {
+        // SAFETY: first call on this new thread, balanced by `OleGuard` on every path.
+        if let Err(e) = unsafe { OleInitialize(None) } {
+            let _ = init.send(Err(e.into()));
+            return;
+        }
+        let _ole = OleGuard;
+        virtual_files::mark_clipboard_thread();
         let hwnd = match create_window() {
             Ok(hwnd) => hwnd,
             Err(e) => {
@@ -978,7 +1034,9 @@ mod imp {
                 return;
             }
         };
-        let formats = match Formats::register() {
+        let registered =
+            Formats::register().and_then(|f| VirtualFormats::register().map(|v| (f, v)));
+        let (formats, virtual_formats) = match registered {
             Ok(f) => f,
             Err(e) => {
                 // SAFETY: window created on this thread.
@@ -999,6 +1057,8 @@ mod imp {
                 hook_window: hook_window.clone(),
                 last_complete_seq: Cell::new(None),
                 deferred: Mutex::new(None),
+                virtual_formats,
+                virtual_current: Cell::new(None),
             });
         });
         // SAFETY: window created on this thread.
@@ -1024,7 +1084,111 @@ mod imp {
         }
         // Normally already reset in WM_DESTROY (an error can also end the loop).
         *hook_window.lock().unwrap_or_else(PoisonError::into_inner) = 0;
+        // Virtual files still on the clipboard are removed before OLE stops (never
+        // flushed: that would download them). Our reference goes too, before
+        // `OleUninitialize`.
+        STATE.with(|s| {
+            if let Some(state) = s.get() {
+                if let Err(e) = clear_virtual(state, None) {
+                    tracing::warn!(error = %e, "virtual files could not be cleared at shutdown");
+                }
+                drop(state.virtual_current.take());
+            }
+        });
         tracing::debug!("clipboard thread stopped");
+    }
+
+    /// `OleUninitialize` when the clipboard thread ends.
+    struct OleGuard;
+
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            // SAFETY: balances the successful `OleInitialize` of this thread.
+            unsafe { OleUninitialize() };
+        }
+    }
+
+    /// `OleSetClipboard`, retried like `OpenClipboard` while the clipboard is busy.
+    fn ole_set_clipboard(obj: Option<&IDataObject>) -> io::Result<()> {
+        let mut attempt = 0;
+        loop {
+            // SAFETY: called on the clipboard thread (OLE initialized); `obj` is a valid
+            // data object, which OLE references for as long as it keeps it.
+            let result = unsafe {
+                match obj {
+                    Some(obj) => OleSetClipboard(obj),
+                    None => OleSetClipboard(None),
+                }
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) if e.code() == CLIPBRD_E_CANT_OPEN && attempt + 1 < OPEN_RETRIES => {
+                    attempt += 1;
+                    std::thread::sleep(OPEN_RETRY_DELAY);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Whether `obj` is still the clipboard's data object. A raw call: the binding
+    /// maps `S_FALSE` (not current) to `Ok` like `S_OK`.
+    fn is_current_clipboard(obj: &IDataObject) -> bool {
+        ::windows::core::link!("ole32.dll" "system" fn OleIsCurrentClipboard(pdataobj: *mut core::ffi::c_void) -> ::windows::core::HRESULT);
+        // SAFETY: a valid interface pointer, only queried.
+        unsafe { OleIsCurrentClipboard(::windows::core::Interface::as_raw(obj)) == S_OK }
+    }
+
+    /// Puts virtual files on the clipboard: their data object, built here, with
+    /// `OleSetClipboard` (which opens and empties the clipboard itself; no lock is
+    /// held across it). Returns the sequence number read just after; the echo is told
+    /// by its origin format, as for Win32 writes.
+    fn write_virtual(
+        state: &ThreadState,
+        offer: OfferId,
+        manifest: &FileManifest,
+        open: Arc<dyn OpenFile>,
+    ) -> io::Result<u32> {
+        let obj = virtual_files::data_object(offer, manifest, open, &state.virtual_formats);
+        ole_set_clipboard(Some(&obj))?;
+        // SAFETY: plain FFI query.
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        // The previous object (replaced by this one) is released outside the cell.
+        drop(state.virtual_current.replace(Some((offer, obj))));
+        tracing::debug!(
+            seq,
+            entries = manifest.entries().len(),
+            files = manifest.files().count(),
+            total_bytes = manifest.total_bytes(),
+            "virtual files written to clipboard"
+        );
+        Ok(seq)
+    }
+
+    /// Removes our virtual files from the clipboard with `OleSetClipboard(NULL)` if they
+    /// are still there (and are `offer`'s, when given). Returns whether it did. An object
+    /// no longer on the clipboard is forgotten (an application may still hold it).
+    fn clear_virtual(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
+        let Some((held, obj)) = state.virtual_current.take() else {
+            return Ok(false);
+        };
+        if !is_current_clipboard(&obj) {
+            return Ok(false);
+        }
+        if offer.is_some_and(|o| o != held) {
+            state.virtual_current.set(Some((held, obj)));
+            return Ok(false);
+        }
+        match ole_set_clipboard(None) {
+            Ok(()) => {
+                tracing::debug!("virtual files cleared from the clipboard");
+                Ok(true)
+            }
+            Err(e) => {
+                state.virtual_current.set(Some((held, obj)));
+                Err(e)
+            }
+        }
     }
 
     fn create_window() -> io::Result<HWND> {
@@ -1454,6 +1618,14 @@ mod imp {
                 drop(payloads); // wipes the text-like buffers before answering
                 let _ = reply.send(result);
             }
+            Request::WriteVirtual {
+                offer,
+                manifest,
+                open,
+                reply,
+            } => {
+                let _ = reply.send(write_virtual(state, offer, &manifest, open));
+            }
             Request::Clear { offer, reply } => {
                 let _ = reply.send(expire_if_origin(state, offer));
             }
@@ -1576,6 +1748,8 @@ mod imp {
             // SAFETY: plain FFI query, the clipboard still open by this thread.
             unsafe { GetClipboardSequenceNumber() }
         };
+        // Our `EmptyClipboard` replaced any virtual files of ours (OLE released them).
+        drop(state.virtual_current.take());
         tracing::debug!(
             seq,
             formats = payloads.len(),
@@ -1747,11 +1921,16 @@ mod imp {
         }
     }
 
-    /// `WM_RENDERALLFORMATS` / `clear_unrendered`: if a declared format of our offer is
-    /// still unrendered and we still own the clipboard, empties it (never renders).
-    /// With `offer`, only if the delayed formats are that offer's (they are dropped
-    /// whenever the clipboard content is replaced). Returns whether it did.
+    /// `WM_RENDERALLFORMATS` / `clear_unrendered`: if our virtual files are still on
+    /// the clipboard (never rendered: their bytes only come through this process),
+    /// removes them; else, if a declared format of our offer is still unrendered and we
+    /// still own the clipboard, empties it (never renders). With `offer`, only if the
+    /// virtual files or the delayed formats are that offer's (the delayed formats are
+    /// dropped whenever the clipboard content is replaced). Returns whether it did.
     fn empty_if_unrendered(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
+        if clear_virtual(state, offer)? {
+            return Ok(true);
+        }
         let unrendered = must_empty(
             state
                 .deferred()
@@ -1987,8 +2166,20 @@ mod imp {
             assert!(!must_empty(Some(&deferred(false, false, vec![])), &f));
         }
 
+        /// The Win32 parts of `on_demand_parts`.
+        fn win32_parts(
+            content: &ClipboardContent,
+            on_demand: OnDemand,
+        ) -> io::Result<(WipedPayloads, Option<DelayedSpec>)> {
+            match on_demand_parts(content, on_demand)? {
+                Parts::Win32(p, d) => Ok((p, d)),
+                Parts::Virtual(..) => panic!("Win32 parts expected"),
+            }
+        }
+
         #[test]
         fn on_demand_parts_add_the_drop_effect_with_cf_hdrop() {
+            let on_demand_parts = win32_parts;
             let slots = |p: &WipedPayloads| p.0.iter().map(|(s, _)| *s).collect::<Vec<_>>();
             let deferred = |files, image| OnDemand::Deferred {
                 files,
@@ -2028,9 +2219,9 @@ mod imp {
         }
 
         #[test]
-        fn on_demand_parts_do_not_support_virtual_files_yet() {
-            use crate::clipboard::{FileStream, OpenFile};
-            use crate::transfer::manifest::{EntryKind, FileEntry, FileManifest};
+        fn virtual_files_go_to_ole_and_carry_nothing_else() {
+            use crate::clipboard::FileStream;
+            use crate::transfer::manifest::{EntryKind, FileEntry};
             struct NoFile;
             impl OpenFile for NoFile {
                 fn open(&self, _: OfferId, _: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
@@ -2045,14 +2236,18 @@ mod imp {
                 },
             }])
             .unwrap();
-            let files = OnDemand::Virtual {
-                manifest,
+            let files = || OnDemand::Virtual {
+                manifest: manifest.clone(),
                 open: Arc::new(NoFile),
             };
-            let err = on_demand_parts(&ClipboardContent::default(), files)
+            match on_demand_parts(&ClipboardContent::default(), files()).unwrap() {
+                Parts::Virtual(m, _) => assert_eq!(m, manifest),
+                Parts::Win32(..) => panic!("virtual files are put by OLE"),
+            }
+            let err = on_demand_parts(&ClipboardContent::from_text("t"), files())
                 .err()
                 .unwrap();
-            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
 
         fn tiny_png() -> Bytes {
