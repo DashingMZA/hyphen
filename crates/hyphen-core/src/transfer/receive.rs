@@ -1,5 +1,5 @@
 //! Receive side of a file transfer: every write stays inside
-//! `<root>\<offer hex>` (`root` is `%LOCALAPPDATA%\HyphenData\recus` in the
+//! `<root>\<offer hex>-<local part>` (`root` is `%LOCALAPPDATA%\HyphenData\recus` in the
 //! node), every received file is marked as coming from the Internet zone
 //! (Mark-of-the-Web), and old offer folders are purged.
 //!
@@ -65,16 +65,26 @@
 //! relative opens by path on the server, so there this guarantee is only as
 //! good as the server's.
 //!
-//! Same offer twice: an offer folder being filled is registered in this
-//! process; a second `create` of the same offer fails (`Io`) until the first
-//! `OfferDir` is finished or gone, and the purges leave it alone. A folder to
-//! remove (failed download, leftover, purge) is first renamed, synchronously,
-//! to a unique tombstone `<hex>.<n>.del` next to it, and only the tombstone is
-//! removed (possibly in the background): a removal never hits a newer folder
-//! of the same offer. Leftover tombstones are removed by the purges.
+//! Folder names: `<offer hex>-<local part>`. The offer id is chosen by the
+//! peer (a member may reuse the id of another member's offer); the 8-hex local
+//! part is chosen here and the folder is created exclusively, a name already
+//! taken being skipped for another local part. So each download has a folder of
+//! its own: a download never names, fills, checks (`finish` lists only its own
+//! folder), publishes or removes another one, also of the same offer id, and
+//! an `OfferDir` removes its folder only if it made it. Folders named
+//! `<offer hex>` alone (made before) are still recognized and purged. The
+//! purges keep by offer id (`keep`): every folder of a kept offer id stays, so
+//! a reused id can only keep more, never remove a folder another kept offer's
+//! files are in; the age sweep removes the rest.
+//!
+//! Folders being filled are registered in this process, and the purges leave
+//! them alone. A folder to remove (failed download, purge) is first renamed,
+//! synchronously, to a unique tombstone `<folder>.<n>.del` next to it, and only
+//! the tombstone is removed (possibly in the background). Leftover tombstones
+//! are removed by the purges.
 //! An `OfferDir` has a single owner and must be dropped, finished or
 //! discarded: one that is leaked (`mem::forget`, a task never polled again)
-//! blocks its offer with `Io` until the process restarts.
+//! keeps its folder registered (never purged) until the process restarts.
 //!
 //! The registry compares paths as spelled, after the same lexical
 //! normalization in `create` and the purges (`std::path::absolute`, which
@@ -140,8 +150,14 @@ const ZONE_STREAM: &str = ":Zone.Identifier";
 
 /// Size of the copy buffer (and so of each write to the file).
 const WRITE_BUF: usize = 256 * 1024;
-/// Length of an offer folder name.
+/// Length of the offer id part of an offer folder name (32 hex chars).
 const OFFER_DIR_LEN: usize = 32;
+/// Length of the local part after it (`-` and 8 hex chars), chosen here, never by
+/// a peer. Folders of Hyphen 0.2.0 before this (`<offer hex>` alone) are still
+/// recognized by the purges.
+const LOCAL_PART_LEN: usize = 9;
+/// Names tried for one download before giving up (each taken one is skipped).
+const NAME_ATTEMPTS: u32 = 16;
 /// Suffix of a tombstone, after `<hex>.<n>`.
 const TOMB_SUFFIX: &str = ".del";
 
@@ -149,6 +165,22 @@ const TOMB_SUFFIX: &str = ".del";
 static LIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Source of the `<n>` of tombstone names.
 static TOMB_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Source of the local part of offer folder names.
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh local part for an offer folder name: time, process id and a sequence
+/// number mixed into 32 bits. Not secret: the folder is created exclusively, and
+/// a name already taken is skipped, so it only has to come from here.
+fn local_part() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos
+        ^ u64::from(std::process::id()).rotate_left(40)
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed ^ (mixed >> 32)) as u32
+}
 
 fn live() -> MutexGuard<'static, Vec<String>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -159,7 +191,8 @@ fn live_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
-/// `<root>\<offer hex>` being filled. Dropping it without `finish` removes the folder.
+/// `<root>\<offer hex>-<local part>` being filled. Dropping it without `finish` removes the
+/// folder (only ever one it made).
 pub struct OfferDir {
     /// `\\?\` path of the offer folder, for its removal; empty once released.
     dir: PathBuf,
@@ -183,6 +216,8 @@ pub struct OfferDir {
     /// A `write_next` failed: nothing more is accepted.
     failed: bool,
     finished: bool,
+    /// The offer folder was made by this `OfferDir`: only then is it ever removed.
+    created: bool,
     /// Test hook: writing the next mark fails.
     #[cfg(test)]
     fail_mark: bool,
@@ -269,13 +304,18 @@ fn folder_ids(
 impl OfferDir {
     /// Opens `root` (created if missing), which must be a directory and not a reparse
     /// point, checks free space >= manifest.total_bytes() + DISK_MARGIN (`NoSpace`),
-    /// removes any leftover folder of this offer, creates it fresh relative to `root`'s
-    /// handle and every `Dir` entry in order, each relative to its parent's handle.
+    /// creates a fresh offer folder `<offer hex>-<local part>` relative to `root`'s
+    /// handle (exclusively: a name already there is skipped for another local part,
+    /// never removed or reused) and every `Dir` entry in order, each relative to its
+    /// parent's handle.
     ///
-    /// The parent of `root` (`HyphenData`, created if missing) must also be a plain
-    /// directory and `root` is opened relative to it; nothing above it is checked. The
-    /// same offer already being filled in this process -> `Io`. Any failure (`Io`) after
-    /// the offer folder is made removes it before returning. Blocking: see the module doc.
+    /// The offer id is the peer's choice: the local part is not. So a download never
+    /// names, reuses or removes another download's folder, also of the same offer id
+    /// (another peer may reuse it). The parent of `root` (`HyphenData`, created if
+    /// missing) must also be a plain directory and `root` is opened relative to it;
+    /// nothing above it is checked. Any failure (`Io`) after the offer folder is made
+    /// removes it before returning; nothing else is ever removed. Blocking: see the
+    /// module doc.
     pub fn create(
         root: &Path,
         offer: OfferId,
@@ -288,53 +328,57 @@ impl OfferDir {
         if !enough_space(free, manifest.total_bytes()) {
             return Err(FetchFailure::NoSpace);
         }
-        let name = offer_dir_name(offer);
-        let dir = vroot.join(&name);
-        let key = live_key(&dir);
-        {
-            let mut live = live();
-            if live.contains(&key) {
-                return Err(FetchFailure::Io);
+        for _ in 0..NAME_ATTEMPTS {
+            let name = format!("{}-{:08x}", offer_dir_name(offer), local_part());
+            let dir = vroot.join(&name);
+            let key = live_key(&dir);
+            {
+                let mut live = live();
+                if live.contains(&key) {
+                    continue;
+                }
+                live.push(key.clone());
             }
-            live.push(key.clone());
+            // Registered: from here on, the drop of `od` releases it (and removes the
+            // folder only once this `od` made it).
+            let mut od = OfferDir {
+                dir,
+                key,
+                shown: shown_root.join(&name),
+                offer: None,
+                chain: None,
+                offer_id: None,
+                folder_ids: HashMap::new(),
+                file_ids: Vec::new(),
+                manifest: manifest.clone(),
+                next: 0,
+                failed: false,
+                finished: false,
+                created: false,
+                #[cfg(test)]
+                fail_mark: false,
+            };
+            match od.make_tree(&root_dir, OsStr::new(&name)) {
+                Ok(()) => return Ok(od),
+                // Taken (a leftover, or anything else): left alone, another name.
+                Err(e) if !od.created && e.kind() == io::ErrorKind::AlreadyExists => {
+                    od.release(None);
+                }
+                Err(_) => {
+                    od.release(None);
+                    return Err(FetchFailure::Io);
+                }
+            }
         }
-        // Registered: from here on, the drop of `od` releases it.
-        let mut od = OfferDir {
-            dir,
-            key,
-            shown: shown_root.join(&name),
-            offer: None,
-            chain: None,
-            offer_id: None,
-            folder_ids: HashMap::new(),
-            file_ids: Vec::new(),
-            manifest: manifest.clone(),
-            next: 0,
-            failed: false,
-            finished: false,
-            #[cfg(test)]
-            fail_mark: false,
-        };
-        if od.make_tree(&root_dir, OsStr::new(&name)).is_err() {
-            od.release(None);
-            return Err(FetchFailure::Io);
-        }
-        Ok(od)
+        Err(FetchFailure::Io)
     }
 
-    /// Replaces any leftover by a fresh offer folder `name` in `root`, holding every
+    /// Makes the fresh offer folder `name` in `root` (exclusively), holding every
     /// `Dir` entry, and records their identities.
     fn make_tree(&mut self, root: &Dir, name: &OsStr) -> io::Result<()> {
-        match fs::symlink_metadata(&self.dir) {
-            Ok(_) => {
-                let tomb = entomb(&self.dir)?;
-                let _ = remove_entry(&tomb); // a leftover tombstone goes with the purges
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
         // Made here, through these handles: plain folders by construction.
         let offer = Arc::new(root.create_dir(name)?);
+        self.created = true;
         self.offer_id = Some(handle::identity(offer.as_file())?);
         self.offer = Some(offer.clone());
         let mut chain = Chain::new(offer);
@@ -364,8 +408,14 @@ impl OfferDir {
         self.drop_handles();
         let dir = std::mem::take(&mut self.dir);
         let key = std::mem::take(&mut self.key);
-        if !dir.as_os_str().is_empty() {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if self.created {
             release(dir, key, rt);
+        } else {
+            // Never made by this download: whatever is there is not ours.
+            live().retain(|k| *k != key);
         }
     }
 
@@ -711,13 +761,12 @@ fn entomb(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("no free tombstone name"))
 }
 
-/// `<32 hex>.<anything>.del`: a tombstone made by `entomb`.
+/// `<offer folder name>.<anything>.del`: a tombstone made by `entomb`.
 fn is_tombstone(name: &str) -> bool {
-    name.len() > OFFER_DIR_LEN + 1 + TOMB_SUFFIX.len()
-        && name.is_char_boundary(OFFER_DIR_LEN)
-        && is_offer_dir_name(&name[..OFFER_DIR_LEN])
-        && name[OFFER_DIR_LEN..].starts_with('.')
-        && name.ends_with(TOMB_SUFFIX)
+    let Some((folder, rest)) = name.split_once('.') else {
+        return false;
+    };
+    is_offer_dir_name(folder) && rest.len() > TOMB_SUFFIX.len() && name.ends_with(TOMB_SUFFIX)
 }
 
 /// Copies exactly `size` bytes from `bytes` into `file` (created and marked by
@@ -787,7 +836,8 @@ fn create_marked(
     }
 }
 
-/// The offer folder name: 32 lowercase hex chars.
+/// The offer id part of an offer folder name: 32 lowercase hex chars (the whole
+/// name of a folder made before 0.2.0's local part; see [`offer_of_dir_name`]).
 pub fn offer_dir_name(offer: OfferId) -> String {
     use std::fmt::Write;
     offer
@@ -799,12 +849,62 @@ pub fn offer_dir_name(offer: OfferId) -> String {
         })
 }
 
-/// A name `offer_dir_name` can produce.
-fn is_offer_dir_name(name: &str) -> bool {
-    name.len() == OFFER_DIR_LEN
-        && name
-            .bytes()
+/// The offer of an offer folder name: `<32 lowercase hex>-<8 lowercase hex>` (made by
+/// [`OfferDir::create`]) or `<32 lowercase hex>` alone (made by earlier versions,
+/// still purged). `None` for any other name.
+pub fn offer_of_dir_name(name: &str) -> Option<OfferId> {
+    let lower_hex = |s: &str| {
+        s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let offer = name.get(..OFFER_DIR_LEN)?;
+    let rest = name.get(OFFER_DIR_LEN..)?;
+    let local_ok = rest.is_empty()
+        || (rest.len() == LOCAL_PART_LEN && rest.starts_with('-') && lower_hex(&rest[1..]));
+    if !lower_hex(offer) || !local_ok {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&offer[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(OfferId(id))
+}
+
+/// A name of an offer folder (see [`offer_of_dir_name`]).
+fn is_offer_dir_name(name: &str) -> bool {
+    offer_of_dir_name(name).is_some()
+}
+
+/// The offer folders of `offer` in `root` (test helper: names have a local part).
+#[cfg(any(test, feature = "test-util"))]
+pub fn offer_dirs(root: &Path, offer: OfferId) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(offer_of_dir_name)
+                .is_some_and(|o| o == offer)
+        })
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// The one offer folder of `offer` in `root`, or, when there is none, its name the
+/// old way (`<offer hex>`, which does not exist) (test helper).
+#[cfg(any(test, feature = "test-util"))]
+pub fn offer_dir(root: &Path, offer: OfferId) -> PathBuf {
+    let found = offer_dirs(root, offer);
+    assert!(found.len() <= 1, "{} folders of one offer", found.len());
+    found
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| root.join(offer_dir_name(offer)))
 }
 
 /// `free` covers `total` plus `DISK_MARGIN`.
@@ -843,15 +943,18 @@ pub fn free_space(_path: &Path) -> io::Result<u64> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-/// Removes every offer folder in `root` except `keep`. Entries whose name is not 32 hex
-/// chars are left alone. Never follows links (`remove_dir_all`). Returns how many went.
+/// Removes every offer folder in `root` except those of `keep`. Entries that are not offer
+/// folders ([`offer_of_dir_name`]) are left alone. Never follows links (`remove_dir_all`). Returns how many went.
 ///
 /// Nothing is removed unless `root` and its parent are plain directories. An offer folder
 /// being filled (a live `OfferDir`) is left alone. Every tombstone (`<hex>.<n>.del`) is
 /// removed too, and not counted. Blocking.
 pub fn purge_except(root: &Path, keep: Option<OfferId>) -> usize {
-    let keep = keep.map(offer_dir_name);
-    purge(root, || true, |name, _| keep.as_deref() != Some(name))
+    purge(
+        root,
+        || true,
+        |name, _| keep.is_none() || offer_of_dir_name(name) != keep,
+    )
 }
 
 /// Orders the purges of one receive folder. Whoever places a newer offer (whose
@@ -880,11 +983,10 @@ impl PurgeEpoch {
 /// download finished (after the `advance` that preceded it) is never removed by a
 /// purge scheduled before it (C5). Blocking.
 pub fn purge_except_at(root: &Path, keep: &[OfferId], epoch: &PurgeEpoch, ticket: u64) -> usize {
-    let keep: Vec<String> = keep.iter().copied().map(offer_dir_name).collect();
     purge(
         root,
         || epoch.current() == ticket,
-        |name, _| !keep.iter().any(|k| k == name),
+        |name, _| !offer_of_dir_name(name).is_some_and(|o| keep.contains(&o)),
     )
 }
 
@@ -1240,7 +1342,7 @@ mod tests {
         let mut od = OfferDir::create(&root, O1, &m).unwrap();
         assert!(swapped.get(), "the hook did not run");
         od.write_next(&mut &b"data"[..]).await.unwrap();
-        let base = root.join(offer_dir_name(O1));
+        let base = offer_dir(&root, O1);
         let f = base.join("d.old").join("f");
         assert_eq!(fs::read(&f).unwrap(), b"data");
         assert_eq!(motw_of(&f).unwrap(), ZONE_IDENTIFIER);
@@ -1272,7 +1374,7 @@ mod tests {
         assert!(swapped.get(), "the hook did not run");
         od.write_next(&mut &b"data"[..]).await.unwrap();
         od.write_next(&mut &b"g"[..]).await.unwrap();
-        let base = root.join(offer_dir_name(O1));
+        let base = offer_dir(&root, O1);
         assert_eq!(
             fs::read(base.join("d").join("s.old").join("f")).unwrap(),
             b"data"
@@ -1332,7 +1434,7 @@ mod tests {
         assert_eq!(fs::read(root.join("moved").join("b")).unwrap(), b"b");
         // The offer folder's path leads to T: never handed to the clipboard.
         assert_eq!(od.finish(), Err(FetchFailure::Io));
-        assert!(wait_gone(&root.join(offer_dir_name(O1))).await);
+        assert!(wait_gone(&offer_dir(&root, O1)).await);
         assert_eq!(
             fs::read_dir(&t).unwrap().count(),
             0,
@@ -1343,8 +1445,8 @@ mod tests {
     #[tokio::test]
     async fn a_file_replaced_after_writing_fails_the_finish() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = offer_dir(tmp.path(), O1);
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         od.write_next(&mut &b"b"[..]).await.unwrap();
         // Same name, same bytes, but another file (without the mark).
@@ -1369,7 +1471,6 @@ mod tests {
             .unwrap()
         };
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         let fill = || async {
             let mut od = OfferDir::create(tmp.path(), O1, &m()).unwrap();
             od.write_next(&mut &b"aa"[..]).await.unwrap();
@@ -1378,6 +1479,7 @@ mod tests {
         };
         // Nothing planted: published, the empty folder included.
         let od = fill().await;
+        let base = od.shown.clone();
         assert_eq!(od.finish().unwrap(), vec![base.join("d"), base.join("b")]);
 
         type Plant = fn(&Path);
@@ -1397,6 +1499,7 @@ mod tests {
         ];
         for (what, plant) in plants {
             let od = fill().await;
+            let base = od.shown.clone();
             plant(&base);
             assert_eq!(od.finish(), Err(FetchFailure::Io), "{what}");
             assert!(wait_gone(&base).await, "{what}");
@@ -1463,9 +1566,9 @@ mod tests {
         let t = tmp.path().join("T");
         fs::create_dir(&t).unwrap();
         fs::write(t.join("outside.exe"), "x").unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         let m = FileManifest::new(vec![dir(&["e"]), file(&["b"], b"b")]).unwrap();
         let mut od = OfferDir::create(tmp.path(), O1, &m).unwrap();
+        let base = od.shown.clone();
         junction_in_place(&base.join("e"), &t);
         assert!(
             base.join("e").join("outside.exe").exists(),
@@ -1482,6 +1585,7 @@ mod tests {
         // A folder held open for the next write is checked too.
         let m = FileManifest::new(vec![dir(&["d"]), file(&["d", "f"], b"f")]).unwrap();
         let mut od = OfferDir::create(tmp.path(), O1, &m).unwrap();
+        let base = od.shown.clone();
         junction_in_place(&base.join("d"), &t);
         assert_eq!(od.write_next(&mut &b"f"[..]).await, Err(FetchFailure::Io));
         od.discard().await;
@@ -1498,7 +1602,6 @@ mod tests {
     #[tokio::test]
     async fn a_file_changed_after_writing_is_not_published() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         type Change = fn(&Path);
         let changes: [(&str, Change); 4] = [
             ("bytes added", |f| {
@@ -1526,6 +1629,7 @@ mod tests {
             let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
             od.write_next(&mut &b"aa"[..]).await.unwrap();
             od.write_next(&mut &b"b"[..]).await.unwrap();
+            let base = od.shown.clone();
             assert_eq!(motw_of(&base.join("b")).unwrap(), ZONE_IDENTIFIER);
             change(&base.join("b"));
             assert_eq!(od.finish(), Err(FetchFailure::Io), "{what}");
@@ -1589,8 +1693,8 @@ mod tests {
     #[tokio::test]
     async fn a_finished_download_never_handed_over_is_removed() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         od.write_next(&mut &b"b"[..]).await.unwrap();
         let finished = od.finish_held().unwrap();
@@ -1599,6 +1703,7 @@ mod tests {
         assert!(wait_gone(&base).await);
         // Handed over: the folder stays.
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         od.write_next(&mut &b"b"[..]).await.unwrap();
         let paths = od.finish_held().unwrap().into_paths();
@@ -1614,8 +1719,8 @@ mod tests {
     async fn a_file_held_without_sharing_still_finishes() {
         use std::os::windows::fs::OpenOptionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = offer_dir(tmp.path(), O1);
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         od.write_next(&mut &b"b"[..]).await.unwrap();
         let held = fs::OpenOptions::new()
@@ -1653,8 +1758,8 @@ mod tests {
     #[tokio::test]
     async fn the_mark_is_in_place_before_any_data() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         let mut r = MarkFirst {
             file: base.join("d").join("a"),
             checked: false,
@@ -1667,6 +1772,7 @@ mod tests {
         // A mark that cannot be written fails the download, and the file goes
         // at once (before the offer folder does).
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         od.fail_mark = true;
         assert_eq!(od.write_next(&mut &b"aa"[..]).await, Err(FetchFailure::Io));
         assert!(fs::symlink_metadata(base.join("d").join("a")).is_err());
@@ -1690,6 +1796,28 @@ mod tests {
         false
     }
 
+    /// Folder names: the offer id, then the local part (or none, the old way);
+    /// nothing else is an offer folder.
+    #[test]
+    fn offer_folder_names_are_parsed_strictly() {
+        let hex = offer_dir_name(O2);
+        assert_eq!(offer_of_dir_name(&hex), Some(O2));
+        assert_eq!(offer_of_dir_name(&format!("{hex}-0123abcd")), Some(O2));
+        for bad in [
+            format!("{hex}-0123ABCD"),
+            format!("{hex}-0123abc"),
+            format!("{hex}-0123abcde"),
+            format!("{hex}x0123abcd"),
+            format!("{hex}-0123abcd.7.del"),
+            hex.to_uppercase(),
+            hex[..31].to_string(),
+            "é".repeat(20),
+            String::new(),
+        ] {
+            assert_eq!(offer_of_dir_name(&bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn offer_dir_name_is_32_lowercase_hex() {
         let mut id = [0u8; 16];
@@ -1709,7 +1837,7 @@ mod tests {
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         od.write_next(&mut &b"b"[..]).await.unwrap();
         let paths = od.finish().unwrap();
-        let base = root.join(offer_dir_name(O1));
+        let base = offer_dir(&root, O1);
         assert_eq!(paths, vec![base.join("d"), base.join("b")]);
         assert_eq!(fs::read(base.join("d").join("a")).unwrap(), b"aa");
         assert_eq!(fs::read(base.join("b")).unwrap(), b"b");
@@ -1739,9 +1867,9 @@ mod tests {
     #[tokio::test]
     async fn wrong_bytes_are_corrupt_and_remove_the_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
 
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         assert_eq!(
             od.write_next(&mut &b"ab"[..]).await,
             Err(FetchFailure::Corrupt)
@@ -1755,6 +1883,7 @@ mod tests {
         assert!(wait_gone(&base).await);
 
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         assert_eq!(
             od.write_next(&mut &b"a"[..]).await,
             Err(FetchFailure::Corrupt)
@@ -1764,12 +1893,14 @@ mod tests {
 
         // Not every file written: finish fails, the folder goes.
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         assert_eq!(od.finish(), Err(FetchFailure::Corrupt));
         assert!(wait_gone(&base).await);
 
         // discard removes it before returning.
         let od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         od.discard().await;
         assert!(!base.exists());
     }
@@ -1794,7 +1925,7 @@ mod tests {
         // The purges do not walk through it either.
         fs::create_dir(target.join(offer_dir_name(O2))).unwrap();
         assert_eq!(purge_except(&root, None), 0);
-        assert!(target.join(offer_dir_name(O2)).exists());
+        assert!(offer_dir(&target, O2).exists());
     }
 
     #[tokio::test]
@@ -1810,12 +1941,8 @@ mod tests {
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         od.write_next(&mut &b"b"[..]).await.unwrap();
         let paths = od.finish().unwrap();
-        assert_eq!(paths[1], root.join(offer_dir_name(O1)).join("b"));
-        let landed = real
-            .join("HyphenData")
-            .join(RECEIVED_DIR)
-            .join(offer_dir_name(O1))
-            .join("b");
+        assert_eq!(paths[1], offer_dir(&root, O1).join("b"));
+        let landed = offer_dir(&real.join("HyphenData").join(RECEIVED_DIR), O1).join("b");
         assert_eq!(fs::read(landed).unwrap(), b"b");
         assert_eq!(purge_except(&root, None), 1);
     }
@@ -1835,21 +1962,22 @@ mod tests {
     #[tokio::test]
     async fn a_failed_download_never_removes_the_retry() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
-        for _ in 0..20 {
+        for i in 0..20 {
             let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
             od.write_next(&mut &b"aa"[..]).await.unwrap();
             assert!(od.write_next(&mut &b"x"[..]).await.is_err());
             drop(od); // removal handed to the blocking pool
             let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+            let base = od.shown.clone();
             od.write_next(&mut &b"aa"[..]).await.unwrap();
             od.write_next(&mut &b"b"[..]).await.unwrap();
             od.finish().unwrap();
-            // Let every background removal run, then check the retry is whole.
+            // Let every background removal run, then check the retry is whole
+            // (the retries before it stay: each has its own folder).
             let tombs_gone = async {
                 for _ in 0..500 {
                     let n = fs::read_dir(tmp.path()).unwrap().count();
-                    if n == 1 {
+                    if n == i + 1 {
                         return true;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1862,65 +1990,141 @@ mod tests {
         }
     }
 
+    /// A peer reusing the offer id of another download (finished and on the
+    /// clipboard, or still being filled) never reaches its folder: the new download
+    /// gets a folder of its own, and its failure removes that one only.
+    #[tokio::test]
+    async fn a_reused_offer_id_never_touches_another_downloads_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        p.write_next(&mut &b"aa"[..]).await.unwrap();
+        p.write_next(&mut &b"b"[..]).await.unwrap();
+        let published = p.finish().unwrap();
+        // Q reuses the id: its download fails, then another is dropped unused.
+        let mut q = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        q.write_next(&mut &b"aa"[..]).await.unwrap();
+        assert!(q.write_next(&mut &b"x"[..]).await.is_err());
+        q.discard().await;
+        let q2 = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        drop(q2);
+        // A download being filled is not taken over either.
+        let mut live = OfferDir::create(tmp.path(), O2, &sample()).unwrap();
+        live.write_next(&mut &b"aa"[..]).await.unwrap();
+        let q3 = OfferDir::create(tmp.path(), O2, &sample()).unwrap();
+        q3.discard().await;
+        live.write_next(&mut &b"b"[..]).await.unwrap();
+        let live = live.finish().unwrap();
+        for p in published.iter().chain(&live) {
+            assert!(p.exists(), "another download's folder was removed");
+        }
+        let b = published[1].clone();
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+    }
+
     #[tokio::test]
     async fn a_live_offer_folder_is_not_taken_over() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
-        assert_eq!(
-            OfferDir::create(tmp.path(), O1, &sample()).err(),
-            Some(FetchFailure::Io)
-        );
-        // Nor purged while it is filled.
+        let base = od.shown.clone();
+        // The same offer again: a folder of its own.
+        let other = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        assert_ne!(other.shown, base);
+        assert_eq!(offer_dirs(tmp.path(), O1).len(), 2);
+        // Neither is purged while it is filled.
         assert_eq!(purge_except(tmp.path(), None), 0);
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         assert!(base.join("d").join("a").exists());
+        other.discard().await;
+        assert!(base.join("d").join("a").exists());
         od.discard().await;
         assert!(!base.exists());
-        // Released: the offer can be created again.
-        let od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
-        od.discard().await;
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
     async fn a_folder_that_cannot_be_renamed_is_removed_in_place_then_released() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
         let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
+        let key = od.key.clone();
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         // An open handle inside makes the rename of the folder fail.
         let held = fs::File::open(base.join("d").join("a")).unwrap();
         assert!(fs::rename(&base, tmp.path().join("probe")).is_err());
         drop(od); // in-place removal on the blocking pool, still registered
         drop(held);
-        // Unregistered once that removal is over: the offer can be created again.
-        let mut again = None;
+        // Unregistered once that removal is over.
+        let mut released = false;
         for _ in 0..500 {
-            if let Ok(od) = OfferDir::create(tmp.path(), O1, &sample()) {
-                again = Some(od);
+            if !live().contains(&key) {
+                released = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let mut od = again.expect("the offer stays registered");
+        assert!(released, "the folder stays registered");
+        assert!(!base.exists());
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        let base = od.shown.clone();
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         od.write_next(&mut &b"b"[..]).await.unwrap();
         od.finish().unwrap();
         assert_eq!(fs::read(base.join("b")).unwrap(), b"b");
     }
 
+    /// A folder already there with the offer's id (a leftover of an earlier
+    /// version, or another download's) is never reused nor removed: a new
+    /// download makes its own, and removes only that one.
     #[test]
-    fn leftover_folder_of_the_same_offer_is_replaced() {
+    fn a_leftover_folder_of_the_same_offer_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().join(offer_dir_name(O1));
-        fs::create_dir_all(base.join("d")).unwrap();
-        fs::write(base.join("junk"), b"x").unwrap();
+        let old = tmp.path().join(offer_dir_name(O1));
+        fs::create_dir_all(old.join("d")).unwrap();
+        fs::write(old.join("junk"), b"x").unwrap();
         let od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
-        assert!(!base.join("junk").exists());
-        assert!(base.join("d").is_dir());
+        let base = od.shown.clone();
+        assert_ne!(base, old);
+        assert!(base.join("d").is_dir() && !base.join("junk").exists());
         drop(od);
         assert!(!base.exists()); // no runtime: removed at once
+        assert!(
+            old.join("junk").exists(),
+            "a folder it did not make was removed"
+        );
+    }
+
+    /// A name already taken (whatever made it) is skipped for another local part,
+    /// never opened or removed: the drop of a download that did not make its
+    /// folder removes nothing.
+    #[test]
+    fn a_download_removes_only_a_folder_it_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let theirs = tmp.path().join(format!("{}-00000001", offer_dir_name(O1)));
+        fs::create_dir(&theirs).unwrap();
+        fs::write(theirs.join("f"), b"x").unwrap();
+        let mut od = OfferDir {
+            dir: verbatim(&theirs).unwrap(),
+            key: "test: never registered".into(),
+            shown: theirs.clone(),
+            offer: None,
+            chain: None,
+            offer_id: None,
+            folder_ids: HashMap::new(),
+            file_ids: Vec::new(),
+            manifest: sample(),
+            next: 0,
+            failed: false,
+            finished: false,
+            created: false,
+            fail_mark: false,
+        };
+        let root = Dir::open_path_no_follow(&verbatim(tmp.path()).unwrap()).unwrap();
+        let name = theirs.file_name().unwrap().to_owned();
+        let e = od.make_tree(&root, &name).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!od.created);
+        drop(od);
+        assert_eq!(fs::read(theirs.join("f")).unwrap(), b"x");
     }
 
     #[test]
@@ -1938,7 +2142,7 @@ mod tests {
         let got = OfferDir::create(tmp.path(), O1, &m);
         if aliased {
             assert_eq!(got.err(), Some(FetchFailure::Io));
-            assert!(!tmp.path().join(offer_dir_name(O1)).exists());
+            assert!(!offer_dir(tmp.path(), O1).exists());
         } else {
             assert!(got.is_ok());
         }
@@ -1955,7 +2159,7 @@ mod tests {
         let mut od = OfferDir::create(&root, O1, &m).unwrap();
         od.write_next(&mut &b"xyz"[..]).await.unwrap();
         let paths = od.finish().unwrap();
-        assert_eq!(paths, vec![root.join(offer_dir_name(O1)).join(&a)]);
+        assert_eq!(paths, vec![offer_dir(&root, O1).join(&a)]);
     }
 
     /// C5: offer A schedules a purge keeping A; before it runs, B replaces A, is
@@ -1978,7 +2182,7 @@ mod tests {
         );
         // A purge with the current ticket still works.
         assert_eq!(purge_except_at(tmp.path(), &[], &epoch, epoch.current()), 1);
-        assert!(!tmp.path().join(offer_dir_name(O2)).exists());
+        assert!(!offer_dir(tmp.path(), O2).exists());
     }
 
     /// Every folder of `keep` stays (the current offer and the drained ones whose
@@ -1995,16 +2199,18 @@ mod tests {
             purge_except_at(tmp.path(), &[O1, o3], &epoch, epoch.current()),
             1
         );
-        assert!(tmp.path().join(offer_dir_name(O1)).exists());
-        assert!(!tmp.path().join(offer_dir_name(O2)).exists());
-        assert!(tmp.path().join(offer_dir_name(o3)).exists());
+        assert!(offer_dir(tmp.path(), O1).exists());
+        assert!(!offer_dir(tmp.path(), O2).exists());
+        assert!(offer_dir(tmp.path(), o3).exists());
     }
 
     #[test]
     fn purge_rules() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        fs::create_dir_all(root.join(offer_dir_name(O1)).join("sub")).unwrap();
+        // O1 named as now, O2 the old way (no local part): both are offer folders.
+        let o1 = format!("{}-0000002a", offer_dir_name(O1));
+        fs::create_dir_all(root.join(&o1).join("sub")).unwrap();
         fs::create_dir(root.join(offer_dir_name(O2))).unwrap();
         fs::create_dir(root.join("keep-me")).unwrap();
         fs::write(root.join("x"), b"x").unwrap();
@@ -2015,6 +2221,8 @@ mod tests {
         fs::write(root.join(&tomb_file), b"t").unwrap();
         assert!(is_tombstone(&tomb) && !is_tombstone("keep-me.del"));
         assert!(!is_tombstone(&format!("{}x1.del", offer_dir_name(O2))));
+        assert!(is_tombstone(&format!("{o1}.9{TOMB_SUFFIX}")));
+        assert!(!is_tombstone(&format!("{o1}{TOMB_SUFFIX}")));
 
         assert_eq!(purge_except(root, Some(O1)), 1);
         let mut left: Vec<String> = fs::read_dir(root)
@@ -2022,18 +2230,18 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        let mut want = vec![offer_dir_name(O1), "keep-me".into(), "x".into()];
+        let mut want = vec![o1.clone(), "keep-me".into(), "x".into()];
         want.sort();
         assert_eq!(left, want);
 
         let now = SystemTime::now();
         assert_eq!(purge_older_than(root, now, PURGE_AGE), 0);
-        assert!(root.join(offer_dir_name(O1)).exists());
+        assert!(offer_dir(root, O1).exists());
         assert_eq!(
             purge_older_than(root, now + Duration::from_secs(25 * 3600), PURGE_AGE),
             1
         );
-        assert!(!root.join(offer_dir_name(O1)).exists());
+        assert!(!offer_dir(root, O1).exists());
         assert!(root.join("keep-me").exists() && root.join("x").exists());
         // A missing root is nothing to purge.
         assert_eq!(purge_except(&root.join("none"), None), 0);

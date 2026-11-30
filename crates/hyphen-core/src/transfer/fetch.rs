@@ -458,7 +458,7 @@ impl ServeTasks {
 
 /// Client side over any stream pair: writes the request, reads the status, then the bytes.
 ///
-/// The files land in `root/<offer hex>` through [`OfferDir`]; any failure after
+/// The files land in `root/<offer hex>-<local part>` through [`OfferDir`]; any failure after
 /// it is made removes it (`discard`) before returning. Dropping the future
 /// (a deadline) leaves the removal to `OfferDir`'s drop, in the background.
 pub async fn fetch_files_on<W, R>(
@@ -666,7 +666,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Tracked<R> {
 mod tests {
     use super::*;
     use crate::identity::Identity;
-    use crate::transfer::receive::offer_dir_name;
+    use crate::transfer::receive::offer_dir;
     use crate::transfer::source::scan;
     use crate::transport::{Alpn, Transport};
     use hyphen_proto::read_frame;
@@ -793,7 +793,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(srv.await.unwrap(), Wanted::AllFiles);
-        let base = root.join(offer_dir_name(OFFER));
+        let base = offer_dir(&root, OFFER);
         assert_eq!(paths, vec![base.join("d"), base.join("b")]);
         assert_eq!(fs::read(base.join("d").join("a")).unwrap(), b"aaa");
         assert_eq!(
@@ -855,7 +855,7 @@ mod tests {
         let got = fetch_files_on(client.0, client.1, OFFER, &files.manifest, &root).await;
         srv.await.unwrap();
         assert_eq!(got, Err(FetchFailure::Changed));
-        assert!(!root.join(offer_dir_name(OFFER)).exists());
+        assert!(!offer_dir(&root, OFFER).exists());
     }
 
     /// Truncates `victim` to 10 bytes on write call number `at` (1-based),
@@ -906,7 +906,7 @@ mod tests {
         let got = fetch_files_on(client.0, client.1, OFFER, &files.manifest, &root).await;
         srv.await.unwrap();
         assert_eq!(got, Err(FetchFailure::Corrupt));
-        assert!(!root.join(offer_dir_name(OFFER)).exists());
+        assert!(!offer_dir(&root, OFFER).exists());
 
         // The second file shrinks after the pre-check (first write: the status),
         // before it is opened.
@@ -954,7 +954,7 @@ mod tests {
             let got = fetch_files_on(client.0, client.1, OFFER, &files.manifest, &root).await;
             srv.await.unwrap();
             assert_eq!(got, Err(FetchFailure::Corrupt));
-            assert!(!root.join(offer_dir_name(OFFER)).exists());
+            assert!(!offer_dir(&root, OFFER).exists());
         }
 
         // Right hash, but the header says 64x64 where the offer said 64x65.
@@ -1024,7 +1024,7 @@ mod tests {
             fetch_image_on(client.0, client.1, OFFER, &image).await,
             Err(FetchFailure::SourceGone)
         );
-        assert!(!root.join(offer_dir_name(OFFER)).exists());
+        assert!(!offer_dir(&root, OFFER).exists());
     }
 
     /// Sets its flag when dropped.

@@ -22,7 +22,7 @@ use hyphen_core::pairing::PairError;
 use hyphen_core::store::PlainProtector;
 use hyphen_core::sync::SkipReason;
 use hyphen_core::transfer::fetch::MAX_REQUEST_FRAME;
-use hyphen_core::transfer::receive::offer_dir_name;
+use hyphen_core::transfer::receive::{offer_dir, offer_of_dir_name};
 use hyphen_core::transfer::{FetchFailure, MAX_TRANSFER_BYTES};
 use hyphen_core::transport::{
     raw, Alpn, Transport, ALPN_PAIR, ALPN_PAIR_V1, ALPN_SYNC, CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER,
@@ -2031,7 +2031,7 @@ async fn deferred_write(
 
 /// The received folder of `offer` in `dir`'s receive folder.
 fn received_folder(dir: &TempDir, offer: OfferId) -> PathBuf {
-    dir.path().join("recus").join(offer_dir_name(offer))
+    offer_dir(&dir.path().join("recus"), offer)
 }
 
 fn files_of(r: Result<Rendered, FetchFailure>) -> Vec<PathBuf> {
@@ -2054,6 +2054,7 @@ async fn folder_is_downloaded_only_when_pasted() {
 
     let got = files_of(paste(&cb, RenderKind::Files).await);
     assert_eq!(got.len(), 2);
+    let folder = received_folder(&db, offer);
     for (g, p) in got.iter().zip(&paths) {
         assert!(g.starts_with(&folder), "{g:?}");
         assert_eq!(g.file_name(), p.file_name());
@@ -2883,11 +2884,15 @@ async fn revoking_a_peer_stops_its_running_transfer() {
     assert!(revoked.elapsed() < Duration::from_secs(3));
 }
 
-/// Received offer folders (32 hex characters) in `dir`'s receive folder.
+/// Received offer folders in `dir`'s receive folder.
 fn offer_folders(dir: &TempDir) -> usize {
     std::fs::read_dir(dir.path().join("recus")).map_or(0, |list| {
         list.flatten()
-            .filter(|e| e.file_name().to_str().is_some_and(|n| n.len() == 32))
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| offer_of_dir_name(n).is_some())
+            })
             .count()
     })
 }

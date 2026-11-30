@@ -6655,7 +6655,8 @@ async fn sweep_received(root: PathBuf) {
     }
 }
 
-/// The received offer whose folder (`<root>\<offer hex>\...`) holds `path`, if any.
+/// The received offer whose folder (`<root>\<offer hex>[-<local part>]\...`) holds
+/// `path`, if any.
 /// `root` is absolute; components compare without ASCII case, as Windows does.
 fn received_offer_of(root: &Path, path: &Path) -> Option<OfferId> {
     let mut parts = path.components();
@@ -6668,16 +6669,9 @@ fn received_offer_of(root: &Path, path: &Path) -> Option<OfferId> {
     let Some(Component::Normal(name)) = parts.next() else {
         return None;
     };
-    let name = name.to_str()?;
-    if name.len() != 32 {
-        return None;
-    }
-    let mut id = [0u8; 16];
-    for (i, byte) in id.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(name.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    // Only the spelling `offer_dir_name` makes (lowercase hex) is an offer folder.
-    (crate::transfer::receive::offer_dir_name(OfferId(id)) == name).then_some(OfferId(id))
+    // Only the spellings `OfferDir::create` makes (lowercase hex, with its local
+    // part, or without it for a folder made before) are offer folders.
+    crate::transfer::receive::offer_of_dir_name(name.to_str()?)
 }
 
 /// What a fetch request gets, decided by the node alone: only from our own current
@@ -8510,6 +8504,9 @@ mod tests {
             id.map(crate::transfer::receive::offer_dir_name),
             Some(hex.to_string())
         );
+        // With the local part `OfferDir::create` adds.
+        let local = root.join(format!("{hex}-0badf00d")).join("a.txt");
+        assert_eq!(received_offer_of(root, &local), id);
         // Case-insensitive above the offer folder, as Windows compares.
         let upper = Path::new(r"c:\USERS\u\appdata\local\hyphendata\RECUS")
             .join(hex)
@@ -8518,6 +8515,9 @@ mod tests {
         for other in [
             root.join("not-an-offer").join("x"),
             root.join(hex.to_uppercase()).join("x"),
+            root.join(format!("{hex}-0BADF00D")).join("x"),
+            root.join(format!("{hex}-0badf00")).join("x"),
+            root.join(format!("{hex}x0badf00d")).join("x"),
             PathBuf::from(r"C:\Users\u\Documents\a.txt"),
             root.to_path_buf(),
         ] {
