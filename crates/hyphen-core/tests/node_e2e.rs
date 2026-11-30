@@ -2707,6 +2707,30 @@ async fn fetches_are_refused_unless_for_the_current_offer() {
     drop((raw, raw2, send));
 }
 
+/// Connects `raw` to `node` with a current `Hello` and keeps reading the stream the
+/// node opens (dropping it would stop it: the node's next write would fail and
+/// close the connection). Returns the connection and its control stream.
+async fn raw_conn_reading(
+    raw: &Transport,
+    node: &NodeHandle,
+) -> (quinn::Connection, quinn::SendStream) {
+    let (conn, _) = raw
+        .connect(node.local_addr(), Alpn::Sync, Some(node.device_id()))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    hyphen_proto::write_frame(&mut send, &hello_now())
+        .await
+        .unwrap();
+    let reader = conn.clone();
+    tokio::spawn(async move {
+        if let Ok((_s, mut recv)) = reader.accept_bi().await {
+            while hyphen_proto::read_frame(&mut recv).await.is_ok() {}
+        }
+    });
+    (conn, send)
+}
+
 /// Lifts `stall_serve_io` when dropped (also on a failed assertion), so the
 /// runtime never waits forever for a stalled blocking job.
 struct LiftStall(NodeHandle);
@@ -2752,7 +2776,7 @@ async fn stuck_serves_body() {
     a.stall_serve_io(true);
     let (mut stuck, mut busy) = (0usize, 0usize);
     for round in 0..ROUNDS {
-        let (conn, _ctl) = raw_conn_with(&raw, &a, &hello_now()).await;
+        let (conn, _ctl) = raw_conn_reading(&raw, &a).await;
         eventually(secs(3), || connected_to(&a, c_id)).await;
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         hyphen_proto::write_frame(&mut send, &fetch_env(&offer.id, Item::AllFiles(true)))
@@ -2770,7 +2794,10 @@ async fn stuck_serves_body() {
                 body: Some(Body::FetchResponse(r)),
             })) if r.status == 3 => busy += 1,
             Ok(Ok(_)) => panic!("round {round}: not a Busy answer"),
-            Ok(Err(e)) => panic!("round {round}: stuck {stuck}, busy {busy}, stream failed: {e}"),
+            Ok(Err(e)) => panic!(
+                "round {round}: stuck {stuck}, busy {busy}, stream failed: {e} ({:?})",
+                conn.close_reason()
+            ),
         }
         // The member goes away: the serve is cancelled with its connection.
         conn.close(0u32.into(), b"");
@@ -2787,7 +2814,7 @@ async fn stuck_serves_body() {
     assert_eq!(a.serving(c_id).await, MAX_SERVES_PER_PEER);
 
     // A member's log is still merged on the blocking pool.
-    let (conn, mut ctl) = raw_conn_with(&raw, &a, &hello_now()).await;
+    let (conn, mut ctl) = raw_conn_reading(&raw, &a).await;
     eventually(secs(3), || connected_to(&a, c_id)).await;
     let before = jobs_run(&a).await;
     let log = load_log(da.path(), a.device_id()).entries();
