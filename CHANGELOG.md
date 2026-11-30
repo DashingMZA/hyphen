@@ -30,6 +30,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   out (simultaneous pairings on machines that cannot see each other can still exceed 10). A
   group log flooded past 1,000 entries stops the group: nothing is shared any more and a new
   group must be created.
+- The group file (`group.pb`) now also holds this machine's trust for « Exiger un appairage
+  direct » and is checked whole at start (length and hash of its content, every entry valid):
+  a damaged file is set aside unread instead of being partly used, and saving it replaces it
+  in one step, flushed to disk. With the option, a change made by a machine you have not
+  approved, and every change built on top of it, has no effect on this machine until you
+  approve that machine; a machine retiring itself is applied everywhere.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

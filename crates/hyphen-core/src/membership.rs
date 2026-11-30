@@ -30,6 +30,9 @@
 //! - A `Checkpoint` names its parents and changes nothing else. `Revoke` has no
 //!   `keeps` any more (field 2 is reserved): soundness replaces it.
 //! - `created_ms` is informational: no rule reads it (backdating changes nothing).
+//! - `group.pb` holds a `StoredGroup` (the entries, this machine's `strict` flag
+//!   and approvals: a local record, never sent) inside an envelope checked before
+//!   decoding (local trust rule 10).
 //! - The 0.1.x log file (`membership.pb`) is never read: at start the node renames
 //!   it to `membership-0.1.pb.old` ([`Membership::set_aside_old_file`]), so the app
 //!   can tell "old group" from "corrupt file" and tell the user to create a new
@@ -78,11 +81,12 @@
 //!    with their past (an entry received before its parent is dropped and comes
 //!    back with the sender's next full log). Before saturation nothing stored is
 //!    ever dropped.
-//! 3. *State.* `active_members()` = `active(W)`, `revoked()` = `revoked(W)`. A
-//!    member's `MemberInfo` takes its name and `introduced_by` from the sound Add of
-//!    `W` reaching it with the smallest id among those whose signer is admitted
-//!    (founder: the Genesis name, `None`); `introducer_revoked` = its introducer is
-//!    in `revoked(W)`.
+//! 3. *State.* Without local trust (strict mode off): `active_members()` =
+//!    `active(W)`, `revoked()` = `revoked(W)`; under strict mode, the same function
+//!    on the counted set of the local view (below). A member's `MemberInfo` takes
+//!    its name and `introduced_by` from the sound Add of the evaluated set reaching
+//!    it with the smallest id among those whose signer is admitted (founder: the
+//!    Genesis name, `None`); `introducer_revoked` = its introducer is revoked there.
 //! 4. *Revoked only grows, until saturation.* `revoked(W)` is a union over the
 //!    stored Revokes and `W` only grows while the log is not saturated, so until
 //!    then nothing removes a device from it, and a device in it is never active.
@@ -109,17 +113,87 @@
 //! 7. *Overfull.* [`Membership::is_overfull`] iff more than [`OVERFULL_MEMBERS`]
 //!    members are active. Membership is unaffected (members can still revoke, so
 //!    the group can recover); the node stops sharing and pairing meanwhile.
-//! 8. *Local operations* (`add`, `revoke`, `checkpoint`): compute the heads and the
+//! 8. *Local operations* (`add`, `revoke`, `retire`, `checkpoint`, `pin`): compute
+//!    the heads (those of the clean set `C`, every stored head for a pin) and the
 //!    chain, check every entry to be signed with rule 1 (on the past it will have)
 //!    and that `|W| +` the entries to sign `≤ MAX_ENTRIES`, otherwise return the
 //!    error without signing anything; then sign and `merge` once. The heads of a
 //!    chain come in this order: first one head whose past (itself included)
 //!    contains an Add of the signer (any head for the founder), then the others in
 //!    id order. Every link is a Checkpoint whose past contains that Add, so it is
-//!    valid; the final entry has the whole set as its past, where the signer is
-//!    active (the precondition of `add` and `revoke`). Hence an active member can
-//!    always sign a chain, whatever the number and spread of the proofs of its
-//!    admission path; the only limit is `LogFull`.
+//!    valid; the final entry has the heads' whole past as its own, where the signer
+//!    is active (checked there: the precondition of `add`, `revoke` and `retire`).
+//!    Hence an active member can always sign a chain, whatever the number and
+//!    spread of the proofs of its admission path; the only limit is `LogFull`.
+//!
+//! ## Local trust: « Exiger un appairage direct »
+//!
+//! Each machine evaluates the stored set with its own [`LocalTrust`]: `me`, the
+//! `strict` flag and the `approved` devices (every direct pairing, every member the
+//! user turns sharing on for). It is stored with the log and never sent; nothing
+//! here changes what is stored, sent or valid. With `W` the stored set:
+//!
+//! 1. *Accepted history* `AH` = ⋃ `{x} ∪ past(x)` over the stored entries `x`
+//!    signed by `me`. Nothing else extends it, not even an Add whose subject is
+//!    `me`.
+//! 2. *Suspended* `S` (strict only) = the non-Genesis entries signed by neither
+//!    `me` nor an approved device and not in `AH`. No kind of entry is exempt.
+//! 3. *Clean set* `C` = the entries `e` with `({e} ∪ past(e)) ∩ S = ∅`: past-closed;
+//!    `C = W` without strict mode. What is built on a suspended entry waits.
+//! 4. *Local view* = `active(C ∪ SR(W))`, `SR(W)` being every stored
+//!    self-revocation, in `C` or not: a self-revocation applies in full on every
+//!    machine (it revokes its subject and judges its subject's Adds, exactly as in
+//!    the global view; the machines its signer added outside its past are removed,
+//!    possibly this one, which is intended). The Revokes that count are
+//!    `J = Revokes(C) ∪ SR(W)`; Adds come from `C` only; every other suspended
+//!    entry has no effect. `active_members`, `is_active`, `revoked` and
+//!    `MemberInfo` come from this view; the global view `active(W)` is computed
+//!    too (rule 12). A saturated log has no active member whatever the trust.
+//! 5. *Heads.* [`Membership::heads`] = the maximal entries of `C`. Every automatic
+//!    entry (`add`, `revoke`, `retire`, `checkpoint`, chains) names them, so its
+//!    past is inside `C`: `AH` only grows by entries of `C`, and `S` and `C` are
+//!    unchanged except for the new entry itself. A suspended retirement is never
+//!    named (it counts through `SR(W)`; naming it would accept its suspended
+//!    ancestors).
+//! 6. *Pins.* [`Membership::pin`] signs a Checkpoint (chain if needed) naming every
+//!    stored head: its past is `W`, which is thereby accepted. An ordinary
+//!    Checkpoint; called after a join and every time strict mode is turned on.
+//! 7. *Pending.* [`Membership::pending`] = the entries of `W \ C` that are Adds of
+//!    a subject not active locally, or Revokes of another device than their signer;
+//!    `waits_for` = the signers of `S ∩ ({e} ∪ past(e))`.
+//!    [`Membership::paused`] = the subjects of pending Revokes active locally,
+//!    other than `me`: a pure function of the log and the trust, so it survives
+//!    restarts and ends when the change stops being pending.
+//! 8. A clone carries its trust (presentations are judged with it).
+//! 9. *The counted sets never shrink* (outside saturation): an arriving entry
+//!    changes neither the past nor the status of an older entry (`approved` and
+//!    `AH` only grow); `approve` only shrinks `S`; `set_strict(false)` makes `C = W`;
+//!    `set_strict(true)` from off always pins first (so `S = ∅` right after); no
+//!    operation removes an approval; the trust is restored from `group.pb`, never
+//!    recomputed. So `C`, `W`, `SR(W)` and `J` only grow: local `revoked()` only
+//!    grows and no revocation is ever un-applied; an admission judged by a larger
+//!    `J` can only lose soundness.
+//! 10. *No partial recovery.* `load` accepts `group.pb` only if the envelope
+//!     (`b"HYPHEN-GROUP\0"`, version 1 (u32 LE), payload length (u64 LE) equal to the
+//!     bytes after the header, BLAKE3-256 of the payload), the `StoredGroup`
+//!     decoding, every entry (all of them check and re-validate, none dropped, at
+//!     most [`MAX_STORED_ENTRIES`]) and every approval (32 bytes, at most
+//!     [`MAX_APPROVED`]) pass; anything else is corruption: the file is set aside
+//!     whole (`group.pb.corrupt-<unix ms>`) and [`LoadOutcome::Corrupt`] returned.
+//!     `save` writes a flushed temporary file renamed over `group.pb` in one step.
+//! 11. *Liveness.* `approve` accepts any device, revoked or not (a revoked key
+//!     stays revoked; the changes it signed while a member count); turning strict
+//!     mode off then on accepts everything (pin).
+//! 12. *Signing requires being a member in both views.* `add`, `revoke` and
+//!     `retire` return [`MembershipError::RemovedElsewhere`] (nothing signed) unless
+//!     `me` is active locally and in `active(W)`. Then no stored Revoke has `me` as
+//!     subject, and an entry signed on the heads of `C` is globally valid (`me` is
+//!     active in `active(C)`, since the local view is `active(C ∪ SR(W)) ⊆
+//!     active(C)`) and, for an Add, globally sound: it means on every machine what
+//!     the UI says. `pin` (a Checkpoint) stays allowed.
+//! 13. *This PC removed by its introducer's retirement.* A stored retirement
+//!     without `me`'s admission in its past un-admits `me` here as everywhere (not
+//!     revoked: being paired again from another member brings it back).
 //!
 //! ## Properties
 //!
@@ -190,9 +264,12 @@
 //! (16 words) and at most that many entries hold one. Cost per new entry: one scan
 //! of its bitset (≤ 1 001 bits), at most 16 word ANDs per Revoke in its past, one
 //! bit test per Add, a search over at most one edge per Add; for a full frame
-//! (≤ 1 000 new entries) about 10⁷ word operations, plus one evaluation of the
-//! result. Memory: about 130 KB of bitsets plus O(|U|) scratch. Nothing iterates
-//! to a fixed point.
+//! (≤ 1 000 new entries) about 10⁷ word operations, plus the evaluation of the
+//! result: `AH`, `S` and `C` as bitsets (one pass of 16-word operations per
+//! entry), then two evaluations of `active` (the global view on `W`, the local
+//! view on `C ∪ SR(W)`) and the pending changes (one 16-word AND per entry outside
+//! `C`). Memory: about 130 KB of bitsets plus O(|U|) scratch. Nothing iterates to
+//! a fixed point.
 //!
 //! A merge into a log without a group keeps nothing unless the batch itself holds
 //! a Genesis: entries received before any Genesis are dropped, not buffered. Peers
@@ -207,7 +284,7 @@ use std::io;
 use std::path::Path;
 
 use hyphen_proto::v1::{
-    entry::Kind, Add, Checkpoint, Entry, Genesis, MembershipSync, Revoke, SignedEntry,
+    entry::Kind, Add, Checkpoint, Entry, Genesis, Revoke, SignedEntry, StoredGroup,
 };
 use prost::Message;
 
@@ -296,7 +373,65 @@ pub enum MembershipError {
     /// The operation would take the log past [`MAX_ENTRIES`], or the log is
     /// saturated (rule 6): nothing was signed.
     LogFull,
+    /// This machine is active locally but not in the global view of the stored log
+    /// (local trust rule 12): it cannot add, remove or retire; nothing was signed.
+    RemovedElsewhere,
 }
+
+/// The local trust of this machine for its group («Exiger un appairage direct»),
+/// stored with the log in `group.pb` and never sent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LocalTrust {
+    /// This machine: the pasts of its own entries are the accepted history.
+    pub me: Option<DeviceId>,
+    /// "Exiger un appairage direct".
+    pub strict: bool,
+    /// Machines whose changes count without being in the accepted history.
+    pub approved: BTreeSet<DeviceId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingKind {
+    Add { subject: DeviceId },
+    Revoke { subject: DeviceId },
+}
+
+/// A change of another machine that waits under strict mode (local trust rule 7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingChange {
+    pub id: EntryId,
+    pub signer: DeviceId,
+    pub kind: PendingKind,
+    /// Signers of the suspended entries this change waits for (itself included
+    /// when suspended).
+    pub waits_for: BTreeSet<DeviceId>,
+}
+
+/// What [`Membership::load`] found.
+// Returned once per start; boxing the log would only add an allocation.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum LoadOutcome {
+    /// No `group.pb` (or one without any entry).
+    NoGroup,
+    Loaded(Membership),
+    /// `group.pb` failed one of the checks of local trust rule 10: it was moved to
+    /// `group.pb.corrupt-<unix ms>` and is never read again.
+    Corrupt,
+}
+
+/// Most approved devices: every device named by a stored entry (a signer or a
+/// subject) can be approved, and a log names at most this many.
+pub const MAX_APPROVED: usize = 2 * MAX_STORED_ENTRIES + 1;
+/// `group.pb` starts with this magic, then the format version (u32 LE), the
+/// payload length (u64 LE) and the BLAKE3 of the payload.
+const GROUP_FILE_MAGIC: &[u8; 13] = b"HYPHEN-GROUP\0";
+const GROUP_FILE_VERSION: u32 = 1;
+const GROUP_FILE_HEADER: usize = GROUP_FILE_MAGIC.len() + 4 + 8 + 32;
+/// Largest `StoredGroup` payload: a saturated log, the strict flag and
+/// [`MAX_APPROVED`] approvals, each with its tag and length.
+const MAX_GROUP_PAYLOAD_BYTES: usize =
+    MAX_STORED_ENTRIES * (1 + 2 + MAX_SIGNED_ENTRY_BYTES) + 2 + MAX_APPROVED * (1 + 1 + 32);
 
 #[derive(Debug, Default, PartialEq)]
 pub struct MergeOutcome {
@@ -342,13 +477,27 @@ struct Group {
     genesis_id: EntryId,
 }
 
-/// State derived from the entry set (rule 3).
+/// State derived from the entry set and the trust (rule 3, local trust rules 1–7).
 #[derive(Clone, Debug, Default)]
 struct Derived {
-    /// `revoked(W)`.
+    /// The local view: `revoked(P)` and `active(P)` for `P = C ∪ SR(W)` (empty
+    /// when saturated), sorted by id. Without strict mode `P = W`.
     revoked: BTreeSet<DeviceId>,
-    /// `active(W)` (empty when saturated), sorted by id.
     active: BTreeMap<DeviceId, MemberInfo>,
+    /// The global view: `revoked(W)` and `active(W)` (empty when saturated).
+    global_revoked: BTreeSet<DeviceId>,
+    global_active: BTreeSet<DeviceId>,
+    /// `AH`, `S`, `C` and `J = Revokes(C) ∪ SR(W)`, as entry ids (`C` gives the
+    /// heads; the others are read by the tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    accepted: BTreeSet<EntryId>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    suspended: BTreeSet<EntryId>,
+    clean: BTreeSet<EntryId>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    judging: BTreeSet<EntryId>,
+    /// Local trust rule 7, in id order.
+    pending: Vec<PendingChange>,
 }
 
 /// Work of one merge (logged; tests read it).
@@ -368,6 +517,8 @@ pub struct Membership {
     group: Option<Group>,
     /// Every stored entry (the Genesis included), by id.
     entries: BTreeMap<EntryId, Stored>,
+    /// This machine's trust (stored in `group.pb`, carried by clones).
+    trust: LocalTrust,
     derived: Derived,
     /// `merge` calls so far (tests: a local operation merges once).
     #[cfg(test)]
@@ -915,32 +1066,39 @@ impl Membership {
         m
     }
 
-    /// Loads `group.pb` ([`FILE_NAME`]) from `dir`; a 0.1.x `membership.pb` is never read.
+    /// Loads `group.pb` ([`FILE_NAME`]) from `dir`, the log and the trust of `me`;
+    /// a 0.1.x `membership.pb` is never read.
     ///
-    /// Missing file → `Ok(empty)`. Undecodable content (or entries yielding no
-    /// valid group) → the file is quarantined (`group.pb.corrupt-<unix ms>`) and
-    /// `Ok(empty)` is returned. Any other I/O error, including a failed
-    /// quarantine, is returned so that a later `save` cannot destroy the file.
-    pub fn load(dir: &Path) -> io::Result<Self> {
+    /// Missing file → [`LoadOutcome::NoGroup`]. A file that fails any check of
+    /// local trust rule 10 (envelope, exact length, BLAKE3, decoding, every entry
+    /// valid and stored, at most [`MAX_STORED_ENTRIES`] entries, approvals of 32
+    /// bytes) is moved to `group.pb.corrupt-<unix ms>` → [`LoadOutcome::Corrupt`]:
+    /// nothing of it is used. Any other I/O error, including a failed quarantine,
+    /// is returned so that a later `save` cannot destroy the file. At most
+    /// `GROUP_FILE_HEADER + MAX_GROUP_PAYLOAD_BYTES + 1` bytes are read.
+    pub fn load(dir: &Path, me: DeviceId) -> io::Result<LoadOutcome> {
+        use std::io::Read;
         let path = dir.join(FILE_NAME);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::empty()),
+        let mut bytes = Vec::new();
+        match std::fs::File::open(&path) {
+            Ok(f) => f
+                .take((GROUP_FILE_HEADER + MAX_GROUP_PAYLOAD_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LoadOutcome::NoGroup),
             Err(e) => return Err(e),
         };
-        let decoded = MembershipSync::decode(bytes.as_slice());
-        let m = match &decoded {
-            Ok(sync) => Self::from_entries(sync.entries.clone()),
-            Err(_) => Self::empty(),
-        };
-        let corrupt = match decoded {
-            Err(_) => true,
-            Ok(sync) => !sync.entries.is_empty() && m.group.is_none(),
-        };
-        if corrupt {
-            quarantine(&path)?;
+        match decode_group_file(&bytes, me) {
+            Some(Some(m)) => Ok(LoadOutcome::Loaded(m)),
+            Some(None) => Ok(LoadOutcome::NoGroup),
+            None => {
+                quarantine(&path)?;
+                tracing::warn!(
+                    bytes = bytes.len(),
+                    "group.pb is damaged: set aside, no group until paired again or recreated"
+                );
+                Ok(LoadOutcome::Corrupt)
+            }
         }
-        Ok(m)
     }
 
     /// True when `dir` holds a membership log file (valid or not).
@@ -977,11 +1135,16 @@ impl Membership {
         remove_if_present(&dir.join(OLD_FILE_SET_ASIDE))
     }
 
+    /// Writes the entries and the trust to `group.pb` in one atomic replace (a
+    /// flushed temporary file renamed over the old one, write-through): a failure
+    /// leaves the old file.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
-        let sync = MembershipSync {
+        let stored = StoredGroup {
             entries: self.entries(),
+            strict: self.trust.strict,
+            approved: self.trust.approved.iter().map(|d| d.0.to_vec()).collect(),
         };
-        write_atomic(&dir.join(FILE_NAME), &sync.encode_to_vec())
+        write_atomic(&dir.join(FILE_NAME), &group_file(&stored.encode_to_vec()))
     }
 
     /// All stored entries (Genesis included), in id order.
@@ -1099,6 +1262,11 @@ impl Membership {
         {
             self.last_cost = cost;
         }
+        self.outcome(&before, changed)
+    }
+
+    /// The members that became active and inactive locally since `before`.
+    fn outcome(&self, before: &BTreeMap<DeviceId, MemberInfo>, changed: bool) -> MergeOutcome {
         MergeOutcome {
             changed,
             joined: self
@@ -1116,11 +1284,25 @@ impl Membership {
         }
     }
 
+    /// Recomputes the derived state from the stored set and the trust (after a
+    /// trust change): the members that became active and inactive, `changed` false.
+    fn refresh(&mut self) -> MergeOutcome {
+        let Some(group) = self.group.clone() else {
+            return MergeOutcome::default();
+        };
+        let mut cost = Cost::default();
+        let dag = resolve(&group, &self.entries, &BTreeMap::new(), &mut cost);
+        let before = std::mem::take(&mut self.derived.active);
+        self.recompute(&dag, &mut cost);
+        self.outcome(&before, false)
+    }
+
     pub fn group_id(&self) -> Option<GroupId> {
         self.group.as_ref().map(|g| g.id)
     }
 
-    /// Active members (`active(W)`, rule 3), sorted by device id. Empty when saturated.
+    /// Active members of the local view (`active(C ∪ SR(W))`, local trust rule 4;
+    /// `active(W)` without strict mode), sorted by device id. Empty when saturated.
     pub fn active_members(&self) -> Vec<MemberInfo> {
         self.derived.active.values().cloned().collect()
     }
@@ -1140,19 +1322,139 @@ impl Membership {
         self.derived.active.len() > OVERFULL_MEMBERS
     }
 
-    /// Subjects of the stored Revokes (`revoked(W)`, rule 4), for `add`'s check
-    /// and the UI. It only grows while the log is not saturated; a saturated log's
-    /// kept prefix may lack stored Revokes (nobody is active then), so check
+    /// Subjects of the Revokes of the local view (`revoked(C ∪ SR(W))`, rule 4 and
+    /// local trust rule 4; `revoked(W)` without strict mode), for the UI. It only
+    /// grows while the log is not saturated (local trust rule 9); a saturated
+    /// log's kept prefix may lack stored Revokes (nobody is active then), so check
     /// [`Membership::is_saturated`] before drawing any conclusion from a
     /// revocation appearing or disappearing.
     pub fn revoked(&self) -> BTreeSet<DeviceId> {
         self.derived.revoked.clone()
     }
 
-    /// Signs an Add of `subject` (rule 8). `NotMember` unless this machine is
-    /// active; `Ok(())` without signing if the subject is active; `Revoked` if a
-    /// stored Revoke names the subject; `GroupFull` with [`MAX_MEMBERS`] active;
-    /// `LogFull` if the log is saturated or the entries would not fit.
+    /// The trust this log is evaluated with.
+    pub fn trust(&self) -> &LocalTrust {
+        &self.trust
+    }
+
+    /// Sets this machine (local trust rule 1). Called once, after `load` or when a
+    /// log is built for a join; `me` changes only with a new identity, which
+    /// deletes `group.pb`.
+    pub fn set_me(&mut self, me: DeviceId) {
+        self.trust.me = Some(me);
+        self.refresh();
+    }
+
+    /// Adds `id` to the approved devices (never removes anything; local trust rules
+    /// 9 and 11): any device can be approved, revoked or not (a revoked key stays
+    /// revoked; the changes it signed while a member count). Returns the members
+    /// that became active / inactive locally, `changed` false. At most
+    /// [`MAX_APPROVED`] devices: beyond (never reached by honest use, a log names
+    /// fewer devices), nothing changes.
+    pub fn approve(&mut self, id: DeviceId) -> MergeOutcome {
+        if self.trust.approved.contains(&id) {
+            return MergeOutcome::default();
+        }
+        if self.trust.approved.len() >= MAX_APPROVED {
+            tracing::warn!("approval refused: too many approved devices");
+            return MergeOutcome::default();
+        }
+        self.trust.approved.insert(id);
+        self.refresh()
+    }
+
+    /// "Exiger un appairage direct" (local trust rule 9). Off: strict = false.
+    /// Off → on: ALWAYS signs a [`Membership::pin`] first (its error is returned
+    /// and nothing changes, `LogFull` near the cap), then strict = true; the
+    /// outcome then has `changed` true (the pin was stored). On → on and off → off
+    /// change nothing. `identity` must be this machine (`trust().me`).
+    pub fn set_strict(
+        &mut self,
+        on: bool,
+        identity: &Identity,
+        now_ms: u64,
+    ) -> Result<MergeOutcome, MembershipError> {
+        if on == self.trust.strict {
+            return Ok(MergeOutcome::default());
+        }
+        if !on {
+            self.trust.strict = false;
+            return Ok(self.refresh());
+        }
+        self.pin(identity, now_ms)?;
+        self.trust.strict = true;
+        let mut outcome = self.refresh();
+        outcome.changed = true;
+        Ok(outcome)
+    }
+
+    /// The end of a join (Task 10): signs a [`Membership::pin`] (the received
+    /// history is accepted whole), approves `host` (the authenticated pairing
+    /// peer) and sets the stored strict flag to `strict` directly: after the pin
+    /// `S` is empty whatever the flag, so nothing that counts changes. Atomic: on
+    /// an error nothing changed.
+    pub fn join_pin(
+        &mut self,
+        identity: &Identity,
+        host: DeviceId,
+        strict: bool,
+        now_ms: u64,
+    ) -> Result<Vec<SignedEntry>, MembershipError> {
+        let pin = self.pin(identity, now_ms)?;
+        if self.trust.approved.len() < MAX_APPROVED {
+            self.trust.approved.insert(host);
+        }
+        self.trust.strict = strict;
+        self.refresh();
+        Ok(pin)
+    }
+
+    /// Subjects of the pending Revokes (local trust rule 7) that are active locally
+    /// and are not `me`: sharing with them is paused while the change waits.
+    pub fn paused(&self) -> BTreeSet<DeviceId> {
+        self.derived
+            .pending
+            .iter()
+            .filter_map(|c| match c.kind {
+                PendingKind::Revoke { subject } => Some(subject),
+                PendingKind::Add { .. } => None,
+            })
+            .filter(|s| self.is_active(s) && Some(*s) != self.trust.me)
+            .collect()
+    }
+
+    /// `me` is active locally but not in the global view of the stored log (local
+    /// trust rule 12): `add`, `revoke` and `retire` return `RemovedElsewhere`.
+    pub fn removed_elsewhere(&self) -> bool {
+        self.trust
+            .me
+            .is_some_and(|me| self.is_active(&me) && !self.derived.global_active.contains(&me))
+    }
+
+    /// Adds and Revokes of other machines (self-revocations excepted) that wait
+    /// under strict mode (local trust rule 7), in id order. Empty when saturated.
+    pub fn pending(&self) -> Vec<PendingChange> {
+        self.derived.pending.clone()
+    }
+
+    /// `NotMember` unless `me` is active locally, then `RemovedElsewhere` unless it
+    /// is also active in the global view (local trust rule 12).
+    fn may_change_the_group(&self, me: &DeviceId) -> Result<(), MembershipError> {
+        if !self.is_active(me) {
+            return Err(MembershipError::NotMember);
+        }
+        if !self.derived.global_active.contains(me) {
+            return Err(MembershipError::RemovedElsewhere);
+        }
+        Ok(())
+    }
+
+    /// Signs an Add of `subject` (rule 8) on the heads of the clean set. In this
+    /// order: `LogFull` if the log is saturated; `NotMember` unless this machine is
+    /// active locally, `RemovedElsewhere` unless it is also active globally;
+    /// `Ok(())` without signing if the subject is active; `Revoked` if any stored
+    /// Revoke names the subject; `GroupFull` with [`MAX_MEMBERS`] active; `LogFull`
+    /// if the entries would not fit.
     pub fn add(
         &mut self,
         identity: &Identity,
@@ -1164,13 +1466,11 @@ impl Membership {
         if self.is_saturated() {
             return Err(MembershipError::LogFull);
         }
-        if !self.is_active(&identity.device_id()) {
-            return Err(MembershipError::NotMember);
-        }
+        self.may_change_the_group(&identity.device_id())?;
         if self.is_active(&subject) {
             return Ok(());
         }
-        if self.derived.revoked.contains(&subject) {
+        if self.derived.global_revoked.contains(&subject) {
             return Err(MembershipError::Revoked);
         }
         if self.derived.active.len() >= MAX_MEMBERS {
@@ -1185,13 +1485,16 @@ impl Membership {
             })),
             parents: Vec::new(),
         };
-        self.sign_local(identity, now_ms, Some(entry)).map(|_| ())
+        let heads = self.heads();
+        self.sign_local(identity, now_ms, Some(entry), heads)
+            .map(|_| ())
     }
 
-    /// Signs a Revoke of `subject` (rule 8). In this order: `LogFull` if the log is
-    /// saturated; `NotMember` unless this machine is active; `SelfRevoke` for this
-    /// machine; `NotMember` unless the subject is active; `LastPeer` with two
-    /// members left; `LogFull` if the entries would not fit.
+    /// Signs a Revoke of `subject` (rule 8) on the heads of the clean set. In this
+    /// order: `LogFull` if the log is saturated; `NotMember` unless this machine is
+    /// active locally, `RemovedElsewhere` unless it is also active globally;
+    /// `SelfRevoke` for this machine; `NotMember` unless the subject is active;
+    /// `LastPeer` with two members left; `LogFull` if the entries would not fit.
     pub fn revoke(
         &mut self,
         identity: &Identity,
@@ -1203,9 +1506,7 @@ impl Membership {
             return Err(MembershipError::LogFull);
         }
         let me = identity.device_id();
-        if !self.is_active(&me) {
-            return Err(MembershipError::NotMember);
-        }
+        self.may_change_the_group(&me)?;
         if subject == me {
             return Err(MembershipError::SelfRevoke);
         }
@@ -1225,13 +1526,61 @@ impl Membership {
         };
         // The entry cap (LogFull) is checked in `sign_local`, before anything is
         // signed.
-        self.sign_local(identity, now_ms, Some(entry)).map(|_| ())
+        let heads = self.heads();
+        self.sign_local(identity, now_ms, Some(entry), heads)
+            .map(|_| ())
     }
 
-    /// Entries a new entry builds on: every stored entry with no stored child
-    /// (Genesis included, entries of revoked signers too: survivors need their
-    /// past), in id order. Empty without a group.
+    /// Signs this machine's permanent retirement, a self-revocation (`Revoke` whose
+    /// subject is its signer), on the heads of the clean set (rule 8; Task 13 uses
+    /// it for identity rotation). `LogFull` if the log is saturated or the entries
+    /// would not fit; `NotMember` unless this machine is active locally;
+    /// `RemovedElsewhere` unless it is also active globally (local trust rule 12);
+    /// no `LastPeer` rule. Returns the retirement (signed last, after any chain).
+    pub fn retire(
+        &mut self,
+        identity: &Identity,
+        now_ms: u64,
+    ) -> Result<SignedEntry, MembershipError> {
+        let group_id = self.group_id().ok_or(MembershipError::NoGroup)?;
+        if self.is_saturated() {
+            return Err(MembershipError::LogFull);
+        }
+        let me = identity.device_id();
+        self.may_change_the_group(&me)?;
+        let entry = Entry {
+            group_id: group_id.to_vec(),
+            created_ms: now_ms,
+            kind: Some(Kind::Revoke(Revoke {
+                subject: me.0.to_vec(),
+            })),
+            parents: Vec::new(),
+        };
+        let heads = self.heads();
+        let mut signed = self.sign_local(identity, now_ms, Some(entry), heads)?;
+        Ok(signed.pop().expect("the retirement is signed last"))
+    }
+
+    /// Entries this machine's automatic entries build on (local trust rule 5): the
+    /// maximal entries of the clean set `C` (every stored entry with no stored
+    /// child without strict mode; Genesis included, entries of revoked signers
+    /// too: survivors need their past), in id order. Empty without a group.
     pub fn heads(&self) -> Vec<EntryId> {
+        let clean = &self.derived.clean;
+        let named: BTreeSet<&EntryId> = clean
+            .iter()
+            .filter_map(|id| self.entries.get(id))
+            .flat_map(|s| &s.parents)
+            .collect();
+        clean
+            .iter()
+            .filter(|id| !named.contains(id))
+            .copied()
+            .collect()
+    }
+
+    /// Every stored entry with no stored child, in id order: what a pin names.
+    fn stored_heads(&self) -> Vec<EntryId> {
         let named: BTreeSet<&EntryId> = self.entries.values().flat_map(|s| &s.parents).collect();
         self.entries
             .keys()
@@ -1240,12 +1589,12 @@ impl Membership {
             .collect()
     }
 
-    /// Signs the chain of checkpoints that names every head (each link names up to
-    /// [`MAX_PARENTS`] ids, the previous link of the chain first), merges it in
-    /// one `merge` call and returns it. Atomic: nothing is signed on an error
-    /// (rule 8). The signer must have been admitted (rule 1), not necessarily be
-    /// active: `NotMember` otherwise; `LogFull` if the log is saturated or the
-    /// chain would not fit.
+    /// Signs the chain of checkpoints that names every head of the clean set (each
+    /// link names up to [`MAX_PARENTS`] ids, the previous link of the chain
+    /// first), merges it in one `merge` call and returns it. Atomic: nothing is
+    /// signed on an error (rule 8). The signer must have been admitted in that
+    /// past (rule 1), not necessarily be active: `NotMember` otherwise; `LogFull`
+    /// if the log is saturated or the chain would not fit.
     pub fn checkpoint(
         &mut self,
         identity: &Identity,
@@ -1255,24 +1604,37 @@ impl Membership {
         if self.is_saturated() {
             return Err(MembershipError::LogFull);
         }
-        self.sign_local(identity, now_ms, None)
+        let heads = self.heads();
+        self.sign_local(identity, now_ms, None, heads)
     }
 
-    /// Number of entries `sign_local` would sign for `entry` (`None`: a checkpoint).
-    fn signing_count(&self, entry: Option<&Entry>) -> usize {
-        let heads = self.heads().len();
-        match entry {
-            None => chain_shape(heads).len(),
-            Some(e) if heads <= parent_room(e).max(1) => 1,
-            Some(_) => chain_shape(heads).len() + 1,
+    /// Signs a Checkpoint (a chain if needed) naming EVERY head of the stored set
+    /// (local trust rule 6): its past is the whole stored history, which this
+    /// machine thereby accepts. Called only at the end of a join and when strict
+    /// mode is turned on (Task 10). Same atomicity, validity and `LogFull` rules as
+    /// `checkpoint`; allowed while `removed_elsewhere()` (only being admitted
+    /// counts). `identity` must be this machine (`trust().me`): `NotMember`
+    /// otherwise.
+    pub fn pin(
+        &mut self,
+        identity: &Identity,
+        now_ms: u64,
+    ) -> Result<Vec<SignedEntry>, MembershipError> {
+        self.group_id().ok_or(MembershipError::NoGroup)?;
+        if self.is_saturated() {
+            return Err(MembershipError::LogFull);
         }
+        if self.trust.me != Some(identity.device_id()) {
+            return Err(MembershipError::NotMember);
+        }
+        let heads = self.stored_heads();
+        self.sign_local(identity, now_ms, None, heads)
     }
 
     /// The heads in chain order (rule 8): first the smallest head whose past
     /// (itself included) holds an Add of `me` (unchanged for the founder), then
     /// the others in id order.
-    fn chain_heads(&self, dag: &Dag, me: DeviceId) -> Vec<EntryId> {
-        let mut heads = self.heads();
+    fn chain_heads(dag: &Dag, me: DeviceId, mut heads: Vec<EntryId>) -> Vec<EntryId> {
         let Some(&me) = dag.device_numbers.get(&me) else {
             return heads;
         };
@@ -1297,7 +1659,7 @@ impl Membership {
     }
 
     /// Signs `entry` (without parents yet; `None`: a checkpoint chain only) on the
-    /// current heads, with the checkpoint chain it needs when the heads do not fit
+    /// heads `base` (id order), with the checkpoint chain it needs when they do not fit
     /// in it (the entry then names only the chain's last link), after checking
     /// every entry to sign with rule 1 and the entry cap; merges everything in one
     /// `merge` call and returns every entry signed. Nothing is signed on an error.
@@ -1306,15 +1668,34 @@ impl Membership {
         identity: &Identity,
         now_ms: u64,
         entry: Option<Entry>,
+        base: Vec<EntryId>,
     ) -> Result<Vec<SignedEntry>, MembershipError> {
         let group = self.group.clone().ok_or(MembershipError::NoGroup)?;
-        if self.entries.len() + self.signing_count(entry.as_ref()) > MAX_ENTRIES {
+        let me = identity.device_id();
+        // Under strict mode only this machine signs: its entries are what extends
+        // the accepted history (local trust rule 1).
+        if self.trust.strict && self.trust.me != Some(me) {
+            return Err(MembershipError::NotMember);
+        }
+        let signing = match &entry {
+            None => chain_shape(base.len()).len(),
+            Some(e) if base.len() <= parent_room(e).max(1) => 1,
+            Some(_) => chain_shape(base.len()).len() + 1,
+        };
+        if self.entries.len() + signing > MAX_ENTRIES {
             return Err(MembershipError::LogFull);
         }
         let mut cost = Cost::default();
         let dag = resolve(&group, &self.entries, &BTreeMap::new(), &mut cost);
-        let me = identity.device_id();
-        let heads = self.chain_heads(&dag, me);
+        // The past every entry signed here builds on: `base` and its pasts (the
+        // clean set for automatic entries, the stored set for a pin).
+        let mut base_past: Bits = [0; WORDS];
+        dag.extend_past(
+            &mut base_past,
+            base.iter().map(|h| dag.position[h]),
+            &mut cost,
+        );
+        let heads = Self::chain_heads(&dag, me, base.clone());
         let chained = match &entry {
             None => true,
             Some(e) => heads.len() > parent_room(e).max(1),
@@ -1336,11 +1717,11 @@ impl Membership {
                 return Err(MembershipError::NotMember);
             }
         }
-        // The final entry's past is the whole log plus the chain, which changes
-        // nothing that counts: the signer must be active in the stored log.
+        // The final entry's past is `base_past` plus the chain, which changes
+        // nothing that counts: the signer must be active there.
         if let Some(e) = &entry {
             let mut eval = Eval::default();
-            eval.run(&dag, &dag.all(), &mut cost);
+            eval.run(&dag, &base_past, &mut cost);
             if !me_number.is_some_and(|n| eval.is_active(n)) {
                 return Err(MembershipError::NotMember);
             }
@@ -1356,7 +1737,7 @@ impl Membership {
         if let Some(mut e) = entry {
             e.parents = match signed.last() {
                 Some(link) => parent_bytes(&[entry_id(link)]),
-                None => parent_bytes(&self.heads()),
+                None => parent_bytes(&base),
             };
             signed.push(sign(identity, &e));
         }
@@ -1367,24 +1748,85 @@ impl Membership {
         Ok(signed)
     }
 
-    /// Recomputes the state from the stored set (rule 3), `dag` being its order.
+    /// Recomputes the state from the stored set and the trust (rule 3, local trust
+    /// rules 1–7), `dag` being the stored set's order: `AH`, `S`, `C` and the
+    /// counted set `C ∪ SR(W)` as bitsets, then the global view `active(W)`, the
+    /// local view `active(C ∪ SR(W))` and the pending changes.
     fn recompute(&mut self, dag: &Dag, cost: &mut Cost) {
         let Some(group) = self.group.clone() else {
             self.derived = Derived::default();
             return;
         };
-        let revoked: BTreeSet<DeviceId> = self
-            .entries
-            .values()
-            .filter_map(|s| match s.parsed {
-                Parsed::Revoke { subject } => Some(subject),
-                _ => None,
-            })
-            .collect();
-        let mut active = BTreeMap::new();
-        if !self.is_saturated() {
-            let mut eval = Eval::default();
+        let n = dag.len();
+        let number = |d: &DeviceId| dag.device_numbers.get(d).copied();
+        let me = self.trust.me.as_ref().and_then(number);
+        let approved: BTreeSet<u32> = self.trust.approved.iter().filter_map(number).collect();
+        // AH: the entries of `me` and their pasts.
+        let mut accepted: Bits = [0; WORDS];
+        for i in 0..n {
+            if Some(dag.nodes[i].signer) == me {
+                for (w, x) in accepted.iter_mut().zip(&dag.past[i]) {
+                    *w |= x;
+                }
+                set_bit(&mut accepted, i);
+            }
+        }
+        // S (strict only): signed by neither `me` nor an approved device, not in AH.
+        let mut suspended: Bits = [0; WORDS];
+        if self.trust.strict {
+            for (i, node) in dag.nodes.iter().enumerate() {
+                if node.kind != NodeKind::Genesis
+                    && Some(node.signer) != me
+                    && !approved.contains(&node.signer)
+                    && !has_bit(&accepted, i)
+                {
+                    set_bit(&mut suspended, i);
+                }
+            }
+        }
+        // C: no suspended entry in `{e} ∪ past(e)`; the counted set adds SR(W).
+        let mut clean: Bits = [0; WORDS];
+        let mut counted: Bits = [0; WORDS];
+        let mut judging: Bits = [0; WORDS];
+        for (i, node) in dag.nodes.iter().enumerate() {
+            let touches = has_bit(&suspended, i)
+                || dag.past[i].iter().zip(&suspended).any(|(a, b)| a & b != 0);
+            let retirement = node.kind == NodeKind::Revoke && node.subject == node.signer;
+            if !touches {
+                set_bit(&mut clean, i);
+            }
+            if !touches || retirement {
+                set_bit(&mut counted, i);
+                if node.kind == NodeKind::Revoke {
+                    set_bit(&mut judging, i);
+                }
+            }
+        }
+        cost.operations += (2 * n * WORDS) as u64;
+        let saturated = self.is_saturated();
+        let device = |n: u32| dag.devices[n as usize];
+        let revoked_in = |set: &Bits| -> BTreeSet<DeviceId> {
+            ones(set)
+                .filter(|&i| dag.nodes[i].kind == NodeKind::Revoke)
+                .map(|i| device(dag.nodes[i].subject))
+                .collect()
+        };
+        let mut eval = Eval::default();
+        // The global view `active(W)` (local trust rule 12).
+        let mut global_active = BTreeSet::new();
+        if !saturated {
             eval.run(dag, &dag.all(), cost);
+            global_active = (0..dag.devices.len() as u32)
+                .filter(|&d| eval.is_active(d))
+                .map(device)
+                .collect();
+        }
+        let global_revoked = revoked_in(&dag.all());
+        // The local view `active(C ∪ SR(W))` (local trust rule 4).
+        let revoked = revoked_in(&counted);
+        let mut active = BTreeMap::new();
+        if !saturated {
+            eval.run(dag, &counted, cost);
             // Per subject, the sound Add with the smallest id whose signer is admitted.
             let mut introductions: BTreeMap<u32, (EntryId, u32)> = BTreeMap::new();
             for (k, &a) in eval.adds.iter().enumerate() {
@@ -1435,7 +1877,84 @@ impl Membership {
                 active.insert(device, info);
             }
         }
-        self.derived = Derived { revoked, active };
+        // Local trust rule 7: entries outside C that are Adds of a subject not
+        // active locally, or Revokes of another device than their signer.
+        let mut pending = Vec::new();
+        if !saturated {
+            for (i, node) in dag.nodes.iter().enumerate() {
+                if has_bit(&clean, i) {
+                    continue;
+                }
+                let kind = match node.kind {
+                    NodeKind::Add if !active.contains_key(&device(node.subject)) => {
+                        PendingKind::Add {
+                            subject: device(node.subject),
+                        }
+                    }
+                    NodeKind::Revoke if node.subject != node.signer => PendingKind::Revoke {
+                        subject: device(node.subject),
+                    },
+                    _ => continue,
+                };
+                let mut waits: Bits = dag.past[i];
+                set_bit(&mut waits, i);
+                for (w, s) in waits.iter_mut().zip(&suspended) {
+                    *w &= s;
+                }
+                pending.push(PendingChange {
+                    id: dag.ids[i],
+                    signer: device(node.signer),
+                    kind,
+                    waits_for: ones(&waits).map(|j| device(dag.nodes[j].signer)).collect(),
+                });
+            }
+            pending.sort_by_key(|c| c.id);
+        }
+        let ids = |bits: &Bits| -> BTreeSet<EntryId> { ones(bits).map(|i| dag.ids[i]).collect() };
+        self.derived = Derived {
+            revoked,
+            active,
+            global_revoked,
+            global_active,
+            accepted: ids(&accepted),
+            suspended: ids(&suspended),
+            clean: ids(&clean),
+            judging: ids(&judging),
+            pending,
+        };
+    }
+
+    /// The same log evaluated with `trust` (tests: a trust set without a pin).
+    #[cfg(test)]
+    fn with_trust(mut self, trust: LocalTrust) -> Self {
+        self.trust = trust;
+        self.refresh();
+        self
+    }
+
+    /// `AH` (local trust rule 1).
+    #[cfg(test)]
+    fn accepted_ids(&self) -> BTreeSet<EntryId> {
+        self.derived.accepted.clone()
+    }
+
+    /// `S` (local trust rule 2).
+    #[cfg(test)]
+    fn suspended_ids(&self) -> BTreeSet<EntryId> {
+        self.derived.suspended.clone()
+    }
+
+    /// `C` (local trust rule 3): the entries whose Adds and Revokes count.
+    #[cfg(test)]
+    fn counted_ids(&self) -> BTreeSet<EntryId> {
+        self.derived.clean.clone()
+    }
+
+    /// `J = Revokes(C) ∪ SR(W)` (local trust rule 9): the Revokes that revoke and
+    /// judge soundness locally.
+    #[cfg(test)]
+    fn judging_ids(&self) -> BTreeSet<EntryId> {
+        self.derived.judging.clone()
     }
 }
 
@@ -1467,6 +1986,63 @@ fn checkpoint_chain(
     chain
 }
 
+/// The bytes of `group.pb` for `payload` (an encoded `StoredGroup`): magic,
+/// version (u32 LE), payload length (u64 LE), BLAKE3-256 of the payload, payload.
+fn group_file(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(GROUP_FILE_HEADER + payload.len());
+    out.extend_from_slice(GROUP_FILE_MAGIC);
+    out.extend_from_slice(&GROUP_FILE_VERSION.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(blake3::hash(payload).as_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Local trust rule 10 on the bytes of `group.pb`: `None` if anything is wrong
+/// (the file is then corrupt as a whole), `Some(None)` for a valid file without
+/// entries, else the log with the stored trust of `me`. Never panics; the work is
+/// bounded by the payload bound and [`MAX_STORED_ENTRIES`].
+fn decode_group_file(bytes: &[u8], me: DeviceId) -> Option<Option<Membership>> {
+    let (header, payload) = bytes.split_at_checked(GROUP_FILE_HEADER)?;
+    let (magic, rest) = header.split_at(GROUP_FILE_MAGIC.len());
+    let (version, rest) = rest.split_at(4);
+    let (length, hash) = rest.split_at(8);
+    if magic != GROUP_FILE_MAGIC
+        || u32::from_le_bytes(version.try_into().ok()?) != GROUP_FILE_VERSION
+        || u64::from_le_bytes(length.try_into().ok()?) != payload.len() as u64
+        || payload.len() > MAX_GROUP_PAYLOAD_BYTES
+        || blake3::hash(payload).as_bytes() != hash
+    {
+        return None;
+    }
+    let stored = StoredGroup::decode(payload).ok()?;
+    if stored.entries.len() > MAX_STORED_ENTRIES || stored.approved.len() > MAX_APPROVED {
+        return None;
+    }
+    let approved: BTreeSet<DeviceId> = stored
+        .approved
+        .iter()
+        .map(|a| DeviceId::from_slice(a))
+        .collect::<Option<_>>()?;
+    if stored.entries.is_empty() {
+        return Some(None);
+    }
+    let count = stored.entries.len();
+    let mut m = Membership::from_entries(stored.entries);
+    // Every entry re-validates with the stored set as its own union: none dropped
+    // (a duplicate, an invalid entry or one of another group is corruption).
+    if m.group.is_none() || m.entries.len() != count {
+        return None;
+    }
+    m.trust = LocalTrust {
+        me: Some(me),
+        strict: stored.strict,
+        approved,
+    };
+    m.refresh();
+    Some(Some(m))
+}
+
 fn remove_if_present(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -1478,7 +2054,9 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::identity::Identity;
-    use hyphen_proto::v1::{entry::Kind, Add, Checkpoint, Entry, Genesis, Revoke, SignedEntry};
+    use hyphen_proto::v1::{
+        entry::Kind, Add, Checkpoint, Entry, Genesis, MembershipSync, Revoke, SignedEntry,
+    };
     use prost::Message;
 
     fn ids() -> (Identity, Identity, Identity, Identity) {
@@ -1856,7 +2434,10 @@ mod tests {
         );
         assert!(!old.exists());
         assert!(Membership::old_file_present(dir.path()));
-        assert_eq!(Membership::load(dir.path()).unwrap().group_id(), None);
+        assert!(matches!(
+            Membership::load(dir.path(), Identity::generate("me").device_id()).unwrap(),
+            LoadOutcome::NoGroup
+        ));
         let names = |d: &Path| -> Vec<String> {
             std::fs::read_dir(d)
                 .unwrap()
@@ -2000,7 +2581,12 @@ mod tests {
     fn corrupted_log_is_quarantined() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("group.pb"), [0xff; 40]).unwrap();
-        assert_eq!(Membership::load(dir.path()).unwrap().group_id(), None);
+        let me = Identity::generate("me").device_id();
+        assert!(matches!(
+            Membership::load(dir.path(), me).unwrap(),
+            LoadOutcome::Corrupt
+        ));
+        assert!(!dir.path().join("group.pb").exists());
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -2017,9 +2603,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = Membership::create_group(&a, "pc-a", 1);
         m.save(dir.path()).unwrap();
+        let reloaded = loaded(dir.path(), &a);
+        assert_eq!(reloaded.group_id(), m.group_id());
+        assert_eq!(reloaded.entries(), m.entries());
+        assert_eq!(reloaded.trust().me, Some(a.device_id()));
+        // The file is the envelope of Task 9 rule 10.
+        let bytes = std::fs::read(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(&bytes[..13], b"HYPHEN-GROUP\0");
+        assert_eq!(&bytes[13..17], &1u32.to_le_bytes());
+        let len = u64::from_le_bytes(bytes[17..25].try_into().unwrap()) as usize;
+        assert_eq!(len, bytes.len() - GROUP_FILE_HEADER);
         assert_eq!(
-            Membership::load(dir.path()).unwrap().group_id(),
-            m.group_id()
+            &bytes[25..57],
+            blake3::hash(&bytes[GROUP_FILE_HEADER..]).as_bytes()
         );
     }
 
@@ -2285,10 +2881,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // A directory in place of the file: reading it fails with an error other than NotFound.
         std::fs::create_dir(dir.path().join("group.pb")).unwrap();
-        assert!(Membership::load(dir.path()).is_err());
+        let me = Identity::generate("me").device_id();
+        assert!(Membership::load(dir.path(), me).is_err());
         assert!(dir.path().join("group.pb").exists());
         let empty = tempfile::tempdir().unwrap();
-        assert_eq!(Membership::load(empty.path()).unwrap().group_id(), None);
+        assert!(matches!(
+            Membership::load(empty.path(), me).unwrap(),
+            LoadOutcome::NoGroup
+        ));
     }
 
     #[test]
@@ -3212,7 +3812,7 @@ mod tests {
         assert_eq!(active_set(&m), ids_set(&[&h]));
         let dir = tempfile::tempdir().unwrap();
         m.save(dir.path()).unwrap();
-        assert_same_state(&Membership::load(dir.path()).unwrap(), &m);
+        assert_same_state(&loaded(dir.path(), &h), &m);
         // Ten past-closed batches: each carries the base and its share of the flood.
         let (base, flood) = all.split_at(4);
         let mut batched = Membership::empty();
@@ -3259,10 +3859,10 @@ mod tests {
         assert_eq!(m.entries(), kept);
         let dir = tempfile::tempdir().unwrap();
         m.save(dir.path()).unwrap();
-        let loaded = Membership::load(dir.path()).unwrap();
-        assert!(loaded.is_saturated());
-        assert_eq!(loaded.entries(), kept);
-        assert!(loaded.active_members().is_empty());
+        let reloaded = loaded(dir.path(), &h);
+        assert!(reloaded.is_saturated());
+        assert_eq!(reloaded.entries(), kept);
+        assert!(reloaded.active_members().is_empty());
         let fresh = Membership::from_entries(kept.clone());
         assert!(fresh.is_saturated());
         assert!(!fresh.is_active(&r.device_id()));
@@ -3312,9 +3912,9 @@ mod tests {
             .collect();
         let dir = tempfile::tempdir().unwrap();
         union.save(dir.path()).unwrap();
-        let loaded = Membership::load(dir.path()).unwrap();
+        let reloaded = loaded(dir.path(), &h);
         let prefix_alone = Membership::from_entries(union.entries());
-        for m in [&union, &merged, &loaded, &prefix_alone] {
+        for m in [&union, &merged, &reloaded, &prefix_alone] {
             assert!(m.is_saturated());
             let kept: BTreeSet<EntryId> = m.entries().iter().map(entry_id).collect();
             assert_eq!(kept, expected);
@@ -3413,6 +4013,807 @@ mod tests {
         assert_eq!(chain.len(), 70);
         assert_eq!(m.heads().len(), 1);
         assert_eq!(m.entries().len(), 901 + 70);
+    }
+
+    // --- Local trust (Task 9): X is `me`, H approved unless stated ---
+
+    /// `entries` evaluated with the trust of `me`: strict, `approved`, no pin.
+    fn strict_log(me: &Identity, approved: &[&Identity], entries: Vec<SignedEntry>) -> Membership {
+        Membership::from_entries(entries).with_trust(LocalTrust {
+            me: Some(me.device_id()),
+            strict: true,
+            approved: ids_set(approved),
+        })
+    }
+
+    /// The global view of the same stored set (Task 8's function, no trust).
+    fn global(m: &Membership) -> Membership {
+        Membership::from_entries(m.entries())
+    }
+
+    fn id_set(es: &[&SignedEntry]) -> BTreeSet<EntryId> {
+        es.iter().map(|e| entry_id(e)).collect()
+    }
+
+    fn change(e: &SignedEntry, kind: PendingKind, waits: &[&Identity]) -> PendingChange {
+        PendingChange {
+            id: entry_id(e),
+            signer: DeviceId::from_slice(&e.signer).unwrap(),
+            kind,
+            waits_for: ids_set(waits),
+        }
+    }
+
+    fn sorted(mut changes: Vec<PendingChange>) -> Vec<PendingChange> {
+        changes.sort_by_key(|c| c.id);
+        changes
+    }
+
+    /// Entries stored by `after` and not by `before`.
+    fn new_entries(before: &[SignedEntry], after: &Membership) -> Vec<SignedEntry> {
+        let old: BTreeSet<EntryId> = before.iter().map(entry_id).collect();
+        after
+            .entries()
+            .into_iter()
+            .filter(|e| !old.contains(&entry_id(e)))
+            .collect()
+    }
+
+    fn loaded(dir: &Path, me: &Identity) -> Membership {
+        match Membership::load(dir, me.device_id()).unwrap() {
+            LoadOutcome::Loaded(m) => m,
+            other => panic!("not loaded: {other:?}"),
+        }
+    }
+
+    /// `g`, `aX=H:+X[g]`, `p=X:CP[aX]`, `aZ=H:+Z[p]`.
+    fn joined_x() -> (Identity, Identity, Identity, GroupId, Vec<SignedEntry>) {
+        let (h, x, z, _) = ids();
+        let (_, gid, g) = founded(&h);
+        let a_x = v2_add(&h, &gid, 2, &x, &[&g]);
+        let p = v2_checkpoint(&x, &gid, 3, &[&a_x]);
+        let a_z = v2_add(&h, &gid, 4, &z, &[&p]);
+        (h, x, z, gid, vec![g, a_x, p, a_z])
+    }
+
+    #[test]
+    fn introduced_member_cannot_revoke_under_strict_mode() {
+        let (h, x, z, gid, base) = joined_x();
+        let r = v2_revoke(&z, &gid, 5, &h, &[&base[3]]);
+        let s = v2_revoke(&z, &gid, 6, &x, &[&base[3]]);
+        let mut all = base;
+        all.extend([r.clone(), s.clone()]);
+        let m = strict_log(&x, &[&h], all.clone());
+        assert_eq!(active_set(&m), ids_set(&[&h, &x, &z]));
+        assert_eq!(m.suspended_ids(), id_set(&[&r, &s]));
+        let revoke = |d: &Identity| PendingKind::Revoke {
+            subject: d.device_id(),
+        };
+        assert_eq!(
+            m.pending(),
+            sorted(vec![
+                change(&r, revoke(&h), &[&z]),
+                change(&s, revoke(&x), &[&z])
+            ])
+        );
+        let off = Membership::from_entries(all).with_trust(LocalTrust {
+            me: Some(x.device_id()),
+            strict: false,
+            approved: ids_set(&[&h]),
+        });
+        assert_eq!(off.revoked(), ids_set(&[&h, &x]));
+        assert_eq!(active_set(&off), ids_set(&[&z]));
+        assert!(off.pending().is_empty());
+    }
+
+    #[test]
+    fn a_second_admission_of_me_does_not_extend_the_accepted_history() {
+        let (h, x, z, _) = ids();
+        let (_, gid, g) = founded(&h);
+        let a = v2_add(&h, &gid, 2, &x, &[&g]);
+        let p = v2_checkpoint(&x, &gid, 3, &[&a]);
+        let b = v2_add(&h, &gid, 4, &z, &[&p]);
+        let r = v2_revoke(&z, &gid, 5, &h, &[&b]);
+        let t = v2_add(&z, &gid, 6, &x, &[&r]);
+        let base = vec![g, a, p, b.clone()];
+        let mut apart = strict_log(&x, &[&h], base.clone());
+        apart.merge(vec![r.clone()]);
+        apart.merge(vec![t.clone()]);
+        let mut together = strict_log(&x, &[&h], base);
+        together.merge(vec![r.clone(), t.clone()]);
+        for m in [&apart, &together] {
+            assert!(m.entries().contains(&t), "t is valid");
+            assert!(m.is_active(&h.device_id()));
+            assert_eq!(
+                m.pending(),
+                vec![change(
+                    &r,
+                    PendingKind::Revoke {
+                        subject: h.device_id()
+                    },
+                    &[&z]
+                )]
+            );
+            assert!(!m.accepted_ids().contains(&entry_id(&r)));
+            assert!(!m.accepted_ids().contains(&entry_id(&t)));
+            assert_eq!(m.heads(), vec![entry_id(&b)]);
+        }
+        assert_eq!(apart.entries(), together.entries());
+    }
+
+    #[test]
+    fn automatic_entries_never_pin_suspended_entries() {
+        let (h, x, z, gid, base) = joined_x();
+        let (w, d, q) = (
+            Identity::generate("w"),
+            Identity::generate("d"),
+            Identity::generate("q"),
+        );
+        let a_w = v2_add(&h, &gid, 5, &w, &[&base[3]]);
+        let r = v2_revoke(&z, &gid, 6, &w, &[&a_w]);
+        let add_d = v2_add(&h, &gid, 7, &d, &[&r]);
+        let mut all = base;
+        all.extend([a_w.clone(), r.clone(), add_d.clone()]);
+        let mut m = strict_log(&x, &[&h], all);
+        assert!(m.entries().contains(&add_d));
+        assert!(m.is_active(&w.device_id()));
+        assert!(!m.is_active(&d.device_id()));
+        let expected = sorted(vec![
+            change(
+                &r,
+                PendingKind::Revoke {
+                    subject: w.device_id(),
+                },
+                &[&z],
+            ),
+            change(
+                &add_d,
+                PendingKind::Add {
+                    subject: d.device_id(),
+                },
+                &[&z],
+            ),
+        ]);
+        assert_eq!(m.pending(), expected);
+        assert_eq!(m.heads(), vec![entry_id(&a_w)]);
+        let suspended = m.suspended_ids();
+        let before = m.entries();
+        let chain = m.checkpoint(&x, 10).unwrap();
+        m.add(&x, q.device_id(), "q", 11).unwrap();
+        let new = new_entries(&before, &m);
+        assert_eq!(new.len(), 2);
+        assert!(new.contains(&chain[0]));
+        let log = m.entries();
+        for e in &new {
+            let past = id_set(&closure_in(&log, e).iter().collect::<Vec<_>>());
+            assert!(!past.contains(&entry_id(&r)) && !past.contains(&entry_id(&add_d)));
+        }
+        assert_eq!(m.pending(), expected);
+        assert_eq!(m.suspended_ids(), suspended);
+        assert!(m.is_active(&w.device_id()));
+        let out = m.approve(z.device_id());
+        assert!(!m.is_active(&w.device_id()));
+        assert!(m.is_active(&d.device_id()) && m.is_active(&q.device_id()));
+        assert!(out.revoked.contains(&w.device_id()));
+        assert!(out.joined.iter().any(|i| i.id == d.device_id()));
+        assert!(!out.changed);
+    }
+
+    #[test]
+    fn introduced_member_cannot_add_under_strict_mode() {
+        let (h, x, z, gid, mut all) = joined_x();
+        let q = Identity::generate("q");
+        let add_q = v2_add(&z, &gid, 5, &q, &[&all[3]]);
+        all.push(add_q.clone());
+        let m = strict_log(&x, &[&h], all);
+        assert!(!m.is_active(&q.device_id()));
+        assert_eq!(
+            m.pending(),
+            vec![change(
+                &add_q,
+                PendingKind::Add {
+                    subject: q.device_id()
+                },
+                &[&z]
+            )]
+        );
+    }
+
+    #[test]
+    fn approval_makes_suspended_changes_count() {
+        let (h, x, z, gid, mut all) = joined_x();
+        all.push(v2_revoke(&z, &gid, 5, &h, &[&all[3]]));
+        let mut m = strict_log(&x, &[&h], all);
+        assert!(m.is_active(&h.device_id()));
+        assert_eq!(m.paused(), ids_set(&[&h]));
+        let out = m.approve(z.device_id());
+        assert!(!m.is_active(&h.device_id()));
+        assert!(m.revoked().contains(&h.device_id()));
+        assert!(out.revoked.contains(&h.device_id()));
+        assert!(m.paused().is_empty());
+        assert!(m.pending().is_empty());
+        assert!(m.trust().approved.contains(&z.device_id()));
+    }
+
+    #[test]
+    fn a_remote_revocation_of_an_approved_signer_does_not_unapply_its_changes() {
+        let (h, x, z, gid, mut base) = joined_x();
+        let v = Identity::generate("v");
+        let a_v = v2_add(&h, &gid, 5, &v, &[&base[3]]);
+        let r = v2_revoke(&z, &gid, 6, &v, &[&a_v]);
+        base.push(a_v.clone());
+        let check = |m: &Membership| {
+            assert!(!m.is_active(&v.device_id()));
+            assert!(!m.is_active(&z.device_id()));
+            assert!(m.revoked().is_superset(&ids_set(&[&v, &z])));
+            assert!(m.trust().approved.contains(&z.device_id()));
+            assert!(m.pending().is_empty());
+        };
+        for t in [
+            v2_revoke(&h, &gid, 7, &z, &[&a_v]),
+            v2_revoke(&z, &gid, 8, &z, &[&a_v]),
+        ] {
+            let mut m = strict_log(&x, &[&h, &z], base.clone());
+            m.merge(vec![r.clone()]);
+            assert!(!m.is_active(&v.device_id()));
+            // No entry signed by X in between.
+            m.merge(vec![t.clone()]);
+            check(&m);
+            let dir = tempfile::tempdir().unwrap();
+            m.save(dir.path()).unwrap();
+            let reloaded = loaded(dir.path(), &x);
+            check(&reloaded);
+            assert_eq!(reloaded.trust(), m.trust());
+            let mut one = strict_log(&x, &[&h, &z], base.clone());
+            one.merge(vec![r.clone(), t.clone()]);
+            check(&one);
+            assert_eq!(one.entries(), m.entries());
+        }
+    }
+
+    #[test]
+    fn an_unapproved_retirement_applies_in_full() {
+        let (h, x, z, q) = ids();
+        let d = Identity::generate("d");
+        let (_, gid, g) = founded(&h);
+        let a_z = v2_add(&h, &gid, 2, &z, &[&g]);
+        let a_q = v2_add(&z, &gid, 3, &q, &[&a_z]);
+        let a_x = v2_add(&h, &gid, 4, &x, &[&a_q]);
+        let p = v2_checkpoint(&x, &gid, 5, &[&a_x]);
+        let s = v2_revoke(&z, &gid, 6, &z, &[&a_z]);
+        let all = vec![
+            g.clone(),
+            a_z.clone(),
+            a_q.clone(),
+            a_x.clone(),
+            p.clone(),
+            s.clone(),
+        ];
+        let mut m = strict_log(&x, &[&h], all);
+        let history = id_set(&[&g, &a_z, &a_q, &a_x, &p]);
+        assert_eq!(m.accepted_ids(), history);
+        assert_eq!(m.suspended_ids(), id_set(&[&s]));
+        assert_eq!(m.counted_ids(), history);
+        assert_eq!(m.judging_ids(), id_set(&[&s]));
+        assert_eq!(m.revoked(), ids_set(&[&z]));
+        assert!(!m.is_active(&q.device_id()), "aQ is not in past(s)");
+        assert_eq!(active_set(&m), ids_set(&[&h, &x]));
+        assert_eq!(active_set(&global(&m)), ids_set(&[&h, &x]));
+        assert!(!m.removed_elsewhere());
+        assert_eq!(m.heads(), vec![entry_id(&p)]);
+        let chain = m.checkpoint(&x, 10).unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(parents_of(&chain[0]), vec![entry_id(&p)]);
+        assert!(!m.accepted_ids().contains(&entry_id(&s)));
+        m.add(&x, d.device_id(), "d", 11).unwrap();
+        let add_d = add_of(&m, &d);
+        let g_view = global(&m);
+        assert!(g_view.entries().contains(&add_d), "globally valid");
+        assert!(g_view.is_active(&d.device_id()), "globally sound");
+        assert!(m.is_active(&d.device_id()));
+        assert!(m.pending().is_empty());
+        let out = m.approve(z.device_id());
+        assert_eq!(
+            m.counted_ids(),
+            m.entries().iter().map(entry_id).collect::<BTreeSet<_>>()
+        );
+        assert_eq!(active_set(&m), ids_set(&[&h, &x, &d]));
+        assert!(out.joined.is_empty() && out.revoked.is_empty());
+    }
+
+    #[test]
+    fn a_retirement_that_ignores_my_admission_removes_me() {
+        let (h, x, z, q) = ids();
+        let (_, gid, g) = founded(&h);
+        let a_z = v2_add(&h, &gid, 2, &z, &[&g]);
+        let a_x = v2_add(&z, &gid, 3, &x, &[&a_z]);
+        let p = v2_checkpoint(&x, &gid, 4, &[&a_x]);
+        let s = v2_revoke(&z, &gid, 5, &z, &[&a_z]);
+        let mut m = strict_log(
+            &x,
+            &[&h],
+            vec![g.clone(), a_z.clone(), a_x.clone(), p.clone(), s.clone()],
+        );
+        assert_eq!(m.suspended_ids(), id_set(&[&s]));
+        assert_eq!(m.counted_ids(), id_set(&[&g, &a_z, &a_x, &p]));
+        assert_eq!(m.judging_ids(), id_set(&[&s]));
+        assert_eq!(active_set(&m), ids_set(&[&h]));
+        assert_eq!(active_set(&global(&m)), ids_set(&[&h]));
+        assert!(!m.revoked().contains(&x.device_id()), "not revoked");
+        let entries = m.entries();
+        assert_eq!(
+            m.add(&x, q.device_id(), "q", 10),
+            Err(MembershipError::NotMember)
+        );
+        assert_eq!(
+            m.revoke(&x, h.device_id(), 10),
+            Err(MembershipError::NotMember)
+        );
+        assert_eq!(m.retire(&x, 10), Err(MembershipError::NotMember));
+        assert_eq!(m.entries(), entries);
+        // Leaving, then being paired again from H.
+        let mut host = Membership::from_entries(m.entries());
+        host.add(&h, x.device_id(), "x", 20).unwrap();
+        let mut again = Membership::from_entries(host.entries()).with_trust(LocalTrust {
+            me: Some(x.device_id()),
+            strict: false,
+            approved: BTreeSet::new(),
+        });
+        again.join_pin(&x, h.device_id(), true, 21).unwrap();
+        assert!(again.trust().strict);
+        assert!(again.is_active(&x.device_id()));
+        assert!(global(&again).is_active(&x.device_id()));
+        again.add(&x, q.device_id(), "q", 22).unwrap();
+        let add_q = add_of(&again, &q);
+        let g_view = global(&again);
+        assert!(g_view.entries().contains(&add_q));
+        assert!(g_view.is_active(&q.device_id()));
+    }
+
+    #[test]
+    fn a_retirement_behind_a_suspended_ancestor_still_applies_in_full() {
+        let (h, x, u, q) = ids();
+        let d = Identity::generate("d");
+        let (_, gid, g) = founded(&h);
+        let a_x = v2_add(&h, &gid, 2, &x, &[&g]);
+        let p = v2_checkpoint(&x, &gid, 3, &[&a_x]);
+        let a_u = v2_add(&h, &gid, 4, &u, &[&p]);
+        let cu = v2_checkpoint(&u, &gid, 5, &[&a_u]);
+        let s = v2_revoke(&h, &gid, 6, &h, &[&cu]);
+        let a_q = v2_add(&h, &gid, 7, &q, &[&a_u]);
+        let all = vec![
+            g.clone(),
+            a_x.clone(),
+            p.clone(),
+            a_u.clone(),
+            cu.clone(),
+            s.clone(),
+            a_q.clone(),
+        ];
+        let mut m = strict_log(&x, &[&h], all);
+        assert_eq!(m.entries().len(), 7);
+        assert_eq!(m.accepted_ids(), id_set(&[&g, &a_x, &p]));
+        assert_eq!(m.suspended_ids(), id_set(&[&cu]));
+        assert_eq!(m.counted_ids(), id_set(&[&g, &a_x, &p, &a_u, &a_q]));
+        assert_eq!(m.judging_ids(), id_set(&[&s]));
+        assert_eq!(m.revoked(), ids_set(&[&h]));
+        assert_eq!(active_set(&m), ids_set(&[&x, &u]));
+        assert_eq!(active_set(&global(&m)), ids_set(&[&x, &u]));
+        assert!(!m.is_active(&q.device_id()));
+        assert_eq!(m.heads(), vec![entry_id(&a_q)]);
+        let chain = m.checkpoint(&x, 10).unwrap();
+        assert_eq!(parents_of(&chain[0]), vec![entry_id(&a_q)]);
+        assert!(!m.accepted_ids().contains(&entry_id(&cu)));
+        assert_eq!(m.suspended_ids(), id_set(&[&cu]));
+        m.add(&x, d.device_id(), "d", 11).unwrap();
+        let add_d = add_of(&m, &d);
+        let g_view = global(&m);
+        assert!(g_view.entries().contains(&add_d));
+        assert!(g_view.is_active(&d.device_id()) && m.is_active(&d.device_id()));
+    }
+
+    #[test]
+    fn a_machine_removed_elsewhere_cannot_change_the_group() {
+        let (h, x, z, gid, mut all) = joined_x();
+        let q = Identity::generate("q");
+        let r = v2_revoke(&z, &gid, 5, &x, &[&all[3]]);
+        all.push(r.clone());
+        let m = strict_log(&x, &[&h], all.clone());
+        assert_eq!(m.suspended_ids(), id_set(&[&r]));
+        assert_eq!(
+            m.counted_ids(),
+            id_set(&all[..4].iter().collect::<Vec<_>>())
+        );
+        assert!(m.judging_ids().is_empty());
+        assert_eq!(active_set(&m), ids_set(&[&h, &x, &z]));
+        assert_eq!(active_set(&global(&m)), ids_set(&[&h, &z]));
+        let refuses = |mut m: Membership| {
+            assert!(m.removed_elsewhere());
+            let entries = m.entries();
+            assert_eq!(
+                m.add(&x, q.device_id(), "q", 10),
+                Err(MembershipError::RemovedElsewhere)
+            );
+            assert_eq!(
+                m.revoke(&x, h.device_id(), 10),
+                Err(MembershipError::RemovedElsewhere)
+            );
+            assert_eq!(m.retire(&x, 10), Err(MembershipError::RemovedElsewhere));
+            assert_eq!(m.entries(), entries);
+            let mut pinned = m.clone();
+            let pin = pinned.pin(&x, 11).unwrap();
+            assert!(global(&pinned).entries().contains(pin.last().unwrap()));
+            // The pin accepts the whole stored history, the removal included.
+            assert!(!pinned.is_active(&x.device_id()));
+            m
+        };
+        let mut m = refuses(m);
+        m.approve(z.device_id());
+        assert!(!m.is_active(&x.device_id()));
+        assert!(m.revoked().contains(&x.device_id()));
+        assert!(!m.removed_elsewhere());
+        // Variant: X admitted by I, whose revocation does not cover that admission.
+        let i = Identity::generate("i");
+        let (_, gid, g) = founded(&h);
+        let a_i = v2_add(&h, &gid, 2, &i, &[&g]);
+        let a_z = v2_add(&h, &gid, 3, &z, &[&a_i]);
+        let a_x = v2_add(&i, &gid, 4, &x, &[&a_i]);
+        let p = v2_checkpoint(&x, &gid, 5, &[&a_x]);
+        let r = v2_revoke(&z, &gid, 6, &i, &[&a_z]);
+        let m = strict_log(&x, &[&h, &i], vec![g, a_i, a_z, a_x, p, r.clone()]);
+        assert_eq!(m.suspended_ids(), id_set(&[&r]));
+        assert_eq!(active_set(&m), ids_set(&[&h, &i, &z, &x]));
+        assert_eq!(active_set(&global(&m)), ids_set(&[&h, &z]));
+        assert!(!global(&m).revoked().contains(&x.device_id()));
+        refuses(m);
+    }
+
+    #[test]
+    fn set_strict_on_always_pins() {
+        let h = Identity::generate("h");
+        let (_, gid, g) = founded(&h);
+        let mut all = vec![g.clone()];
+        all.extend((0..3).map(|i| v2_checkpoint(&h, &gid, 2 + i, &[&g])));
+        let mut m = Membership::from_entries(all).with_trust(LocalTrust {
+            me: Some(h.device_id()),
+            strict: false,
+            approved: BTreeSet::new(),
+        });
+        let heads: BTreeSet<EntryId> = m.heads().into_iter().collect();
+        assert_eq!(heads.len(), 3);
+        let before = m.entries();
+        let out = m.set_strict(true, &h, 10).unwrap();
+        assert!(m.trust().strict && out.changed);
+        let pin = new_entries(&before, &m);
+        assert_eq!(pin.len(), 1);
+        assert!(matches!(decoded(&pin[0]).kind, Some(Kind::Checkpoint(_))));
+        assert_eq!(
+            parents_of(&pin[0]).into_iter().collect::<BTreeSet<_>>(),
+            heads
+        );
+        let entries = m.entries();
+        assert_eq!(m.set_strict(true, &h, 11).unwrap(), MergeOutcome::default());
+        assert_eq!(m.entries(), entries);
+        m.set_strict(false, &h, 12).unwrap();
+        assert!(!m.trust().strict);
+        assert_eq!(m.entries(), entries);
+        m.set_strict(true, &h, 13).unwrap();
+        let second = new_entries(&entries, &m);
+        assert_eq!(second.len(), 1);
+        assert_eq!(parents_of(&second[0]), vec![entry_id(&pin[0])]);
+        // At the cap: refused, strict stays off, nothing signed.
+        let mut chain = vec![g];
+        for i in 0..MAX_ENTRIES as u64 - 1 {
+            let prev = chain.last().unwrap().clone();
+            chain.push(v2_checkpoint(&h, &gid, 100 + i, &[&prev]));
+        }
+        let mut full = Membership::from_entries(chain).with_trust(LocalTrust {
+            me: Some(h.device_id()),
+            strict: false,
+            approved: BTreeSet::new(),
+        });
+        assert_eq!(full.entries().len(), MAX_ENTRIES);
+        let entries = full.entries();
+        assert_eq!(
+            full.set_strict(true, &h, 5_000),
+            Err(MembershipError::LogFull)
+        );
+        assert!(!full.trust().strict);
+        assert_eq!(full.entries(), entries);
+    }
+
+    #[test]
+    fn strict_off_then_on_never_resurrects() {
+        let (h, x, z, q) = ids();
+        let (_, gid, g) = founded(&h);
+        let a_z = v2_add(&h, &gid, 2, &z, &[&g]);
+        let a_q = v2_add(&z, &gid, 3, &q, &[&a_z]);
+        let a_x = v2_add(&h, &gid, 4, &x, &[&a_q]);
+        let p = v2_checkpoint(&x, &gid, 5, &[&a_x]);
+        let s = v2_revoke(&z, &gid, 6, &z, &[&a_z]);
+        let all = vec![g, a_z, a_q, a_x, p.clone(), s.clone()];
+        for automatic in [false, true] {
+            let mut m = strict_log(&x, &[&h], all.clone());
+            let mut top = p.clone();
+            if automatic {
+                top = m.checkpoint(&x, 7).unwrap().remove(0);
+                assert_eq!(parents_of(&top), vec![entry_id(&p)]);
+            }
+            let stored: BTreeSet<EntryId> = m.entries().iter().map(entry_id).collect();
+            let mut without_s = stored.clone();
+            without_s.remove(&entry_id(&s));
+            assert_eq!(m.counted_ids(), without_s);
+            assert_eq!(m.judging_ids(), id_set(&[&s]));
+            assert!(!m.is_active(&q.device_id()));
+            let mut counted = m.counted_ids();
+            m.set_strict(false, &x, 8).unwrap();
+            assert_eq!(m.counted_ids(), stored);
+            assert!(m.counted_ids().is_superset(&counted));
+            assert!(!m.is_active(&q.device_id()));
+            counted = m.counted_ids();
+            let before = m.entries();
+            m.set_strict(true, &x, 9).unwrap();
+            let pin = new_entries(&before, &m);
+            assert_eq!(pin.len(), 1);
+            assert_eq!(
+                parents_of(&pin[0]).into_iter().collect::<BTreeSet<_>>(),
+                id_set(&[&top, &s])
+            );
+            assert!(m.suspended_ids().is_empty());
+            assert_eq!(
+                m.counted_ids(),
+                m.entries().iter().map(entry_id).collect::<BTreeSet<_>>()
+            );
+            assert!(m.counted_ids().is_superset(&counted));
+            assert!(!m.is_active(&q.device_id()));
+            assert!(m.revoked().contains(&z.device_id()));
+        }
+    }
+
+    #[test]
+    fn history_before_my_pin_is_not_reevaluated() {
+        let (h, x, z, w) = ids();
+        let (_, gid, g) = founded(&h);
+        let a_z = v2_add(&h, &gid, 2, &z, &[&g]);
+        let a_w = v2_add(&h, &gid, 3, &w, &[&a_z]);
+        let r_w = v2_revoke(&z, &gid, 4, &w, &[&a_w]);
+        let a_x = v2_add(&h, &gid, 5, &x, &[&r_w]);
+        let p = v2_checkpoint(&x, &gid, 6, &[&a_x]);
+        let mut m = strict_log(&x, &[&h], vec![g, a_z, a_w, r_w, a_x, p.clone()]);
+        assert!(m.suspended_ids().is_empty());
+        assert!(!m.is_active(&w.device_id()));
+        let u = v2_revoke(&z, &gid, 7, &h, &[&p]);
+        m.merge(vec![u.clone()]);
+        assert!(!m.is_active(&w.device_id()));
+        assert!(m.is_active(&h.device_id()));
+        assert_eq!(
+            m.pending(),
+            vec![change(
+                &u,
+                PendingKind::Revoke {
+                    subject: h.device_id()
+                },
+                &[&z]
+            )]
+        );
+    }
+
+    #[test]
+    fn pin_accepts_the_whole_received_history() {
+        let (h, x, z, w) = ids();
+        let (_, gid, g) = founded(&h);
+        let a_z = v2_add(&h, &gid, 2, &z, &[&g]);
+        let a_w = v2_add(&h, &gid, 3, &w, &[&a_z]);
+        let r_w = v2_revoke(&z, &gid, 4, &w, &[&a_w]);
+        let a_x = v2_add(&h, &gid, 5, &x, &[&r_w]);
+        let mut m = strict_log(&x, &[&h], vec![g, a_z, a_w, r_w.clone(), a_x.clone()]);
+        assert_eq!(m.suspended_ids(), id_set(&[&r_w]));
+        assert!(m.is_active(&w.device_id()));
+        let pin = m.pin(&x, 6).unwrap();
+        assert_eq!(pin.len(), 1);
+        assert_eq!(parents_of(&pin[0]), vec![entry_id(&a_x)]);
+        assert!(!m.is_active(&w.device_id()));
+        assert!(m.is_active(&x.device_id()));
+        assert!(m.pending().is_empty());
+        assert!(m.suspended_ids().is_empty());
+    }
+
+    #[test]
+    fn self_revocation_of_an_unapproved_member_always_counts() {
+        let (h, x, z, gid, base) = joined_x();
+        let z_out = v2_revoke(&z, &gid, 5, &z, &[&base[3]]);
+        let mut all = base.clone();
+        all.push(z_out.clone());
+        let m = strict_log(&x, &[&h], all);
+        assert_eq!(m.suspended_ids(), id_set(&[&z_out]));
+        assert_eq!(m.counted_ids(), id_set(&base.iter().collect::<Vec<_>>()));
+        assert_eq!(m.revoked(), ids_set(&[&z]));
+        assert_eq!(active_set(&m), ids_set(&[&h, &x]));
+        assert!(m.pending().is_empty());
+        // Z adds Q, then retires with that addition in its past.
+        let q = Identity::generate("q");
+        let add_q = v2_add(&z, &gid, 6, &q, &[&base[3]]);
+        let z_out = v2_revoke(&z, &gid, 7, &z, &[&add_q]);
+        let mut all = base.clone();
+        all.extend([add_q.clone(), z_out.clone()]);
+        let mut m = strict_log(&x, &[&h], all);
+        assert_eq!(m.suspended_ids(), id_set(&[&add_q, &z_out]));
+        assert_eq!(m.counted_ids(), id_set(&base.iter().collect::<Vec<_>>()));
+        assert_eq!(m.revoked(), ids_set(&[&z]));
+        assert!(!m.is_active(&q.device_id()));
+        assert_eq!(active_set(&m), ids_set(&[&h, &x]));
+        assert_eq!(
+            m.pending(),
+            vec![change(
+                &add_q,
+                PendingKind::Add {
+                    subject: q.device_id()
+                },
+                &[&z]
+            )]
+        );
+        // Z is revoked: approving it is still allowed (rule 11).
+        let out = m.approve(z.device_id());
+        assert!(m.suspended_ids().is_empty());
+        assert_eq!(
+            m.counted_ids(),
+            m.entries().iter().map(entry_id).collect::<BTreeSet<_>>()
+        );
+        assert!(m.is_active(&q.device_id()));
+        assert!(out.joined.iter().any(|i| i.id == q.device_id()));
+        assert!(!m.is_active(&z.device_id()));
+        assert_eq!(active_set(&m), active_set(&global(&m)));
+    }
+
+    /// Paths of the quarantined group files in `dir`.
+    fn quarantined_groups(dir: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("group.pb.corrupt-")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_damaged_group_file_is_never_read_partially() {
+        let (h, z, v, _) = ids();
+        let (_, gid, g) = founded(&h);
+        let a_z = v2_add(&h, &gid, 2, &z, &[&g]);
+        let a_v = v2_add(&h, &gid, 3, &v, &[&a_z]);
+        let r = v2_revoke(&z, &gid, 4, &v, &[&a_v]);
+        let m = Membership::from_entries(vec![g, a_z, a_v, r]).with_trust(LocalTrust {
+            me: Some(h.device_id()),
+            strict: true,
+            approved: ids_set(&[&h, &z]),
+        });
+        assert!(m.revoked().contains(&v.device_id()));
+        let dir = tempfile::tempdir().unwrap();
+        m.save(dir.path()).unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let intact = std::fs::read(&path).unwrap();
+        let reloaded = loaded(dir.path(), &h);
+        assert!(reloaded.revoked().contains(&v.device_id()));
+        assert_eq!(reloaded.trust(), m.trust());
+        let me = h.device_id();
+        // `load` on `bytes` written as `group.pb` in `dir`: Corrupt, and the bytes
+        // set aside unchanged.
+        let corrupt_in = |dir: &Path, bytes: &[u8]| {
+            let path = dir.join(FILE_NAME);
+            std::fs::write(&path, bytes).unwrap();
+            let outcome = Membership::load(dir, me).unwrap();
+            assert!(
+                matches!(outcome, LoadOutcome::Corrupt),
+                "damaged file loaded: {outcome:?}"
+            );
+            let set_aside = quarantined_groups(dir);
+            assert_eq!(set_aside.len(), 1);
+            assert_eq!(std::fs::read(&set_aside[0]).unwrap(), bytes);
+            assert!(!path.exists());
+            std::fs::remove_file(&set_aside[0]).unwrap();
+        };
+        let corrupt = |bytes: &[u8]| corrupt_in(dir.path(), bytes);
+        // Every truncation, every single-bit flip and one appended byte, through
+        // the file (several folders in parallel: each case renames a file).
+        let mut damaged: Vec<Vec<u8>> = (0..intact.len()).map(|n| intact[..n].to_vec()).collect();
+        for i in 0..intact.len() {
+            for bit in 0..8 {
+                let mut flipped = intact.clone();
+                flipped[i] ^= 1 << bit;
+                damaged.push(flipped);
+            }
+        }
+        let mut longer = intact.clone();
+        longer.push(0);
+        damaged.push(longer);
+        std::thread::scope(|s| {
+            for chunk in damaged.chunks(damaged.len().div_ceil(8)) {
+                let corrupt_in = &corrupt_in;
+                s.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    for bytes in chunk {
+                        corrupt_in(dir.path(), bytes);
+                    }
+                });
+            }
+        });
+        // A valid envelope around a payload whose entry fails `check`.
+        let mut stored = StoredGroup::decode(&intact[GROUP_FILE_HEADER..]).unwrap();
+        stored.entries[1].signature[0] ^= 1;
+        corrupt(&group_file(&stored.encode_to_vec()));
+        // ... around an approval that is not a device id.
+        let mut stored = StoredGroup::decode(&intact[GROUP_FILE_HEADER..]).unwrap();
+        stored.approved[0].pop();
+        corrupt(&group_file(&stored.encode_to_vec()));
+        // ... around an entry that does not re-validate (an outsider's checkpoint).
+        let mut stored = StoredGroup::decode(&intact[GROUP_FILE_HEADER..]).unwrap();
+        let first = stored.entries[0].clone();
+        stored
+            .entries
+            .push(v2_checkpoint(&Identity::generate("o"), &gid, 9, &[&first]));
+        corrupt(&group_file(&stored.encode_to_vec()));
+        // A temp file of an interrupted save next to the intact file is ignored.
+        std::fs::write(&path, &intact).unwrap();
+        std::fs::write(dir.path().join(".group.pb.1.0.tmp"), &intact[..10]).unwrap();
+        let reloaded = loaded(dir.path(), &h);
+        assert!(reloaded.revoked().contains(&v.device_id()));
+        assert_eq!(reloaded.entries(), m.entries());
+    }
+
+    #[test]
+    fn a_change_built_on_an_unapproved_retirement_waits_until_approved() {
+        let (h, x, z, gid, mut all) = joined_x();
+        let d = Identity::generate("d");
+        let z_out = v2_revoke(&z, &gid, 5, &z, &[&all[3]]);
+        let add_d = v2_add(&h, &gid, 6, &d, &[&z_out]);
+        all.extend([z_out.clone(), add_d.clone()]);
+        let mut m = strict_log(&x, &[&h], all);
+        assert!(m.entries().contains(&add_d));
+        assert_eq!(m.suspended_ids(), id_set(&[&z_out]));
+        assert!(!m.counted_ids().contains(&entry_id(&add_d)));
+        assert!(!m.is_active(&d.device_id()));
+        assert!(m.revoked().contains(&z.device_id()));
+        assert_eq!(
+            m.pending(),
+            vec![change(
+                &add_d,
+                PendingKind::Add {
+                    subject: d.device_id()
+                },
+                &[&z]
+            )]
+        );
+        m.approve(z.device_id());
+        assert!(m.is_active(&d.device_id()));
+        assert!(!m.is_active(&z.device_id()));
+        assert!(m.pending().is_empty());
+    }
+
+    #[test]
+    fn direct_host_changes_count_under_strict_mode() {
+        let (h, x, _, gid, mut all) = joined_x();
+        let d = Identity::generate("d");
+        all.truncate(3);
+        all.push(v2_add(&h, &gid, 5, &d, &[&all[2]]));
+        let m = strict_log(&x, &[&h], all);
+        assert!(m.is_active(&d.device_id()));
+        assert!(m.pending().is_empty());
+    }
+
+    #[test]
+    fn strict_presentation_of_an_unapproved_introduction_is_refused() {
+        let (h, x, z, gid, all) = joined_x();
+        let q = Identity::generate("q");
+        let m = strict_log(&x, &[&h], all.clone());
+        let mut candidate = m.clone();
+        assert_eq!(candidate.trust(), m.trust(), "a clone carries its trust");
+        candidate.merge(vec![v2_add(&z, &gid, 5, &q, &[&all[3]])]);
+        assert!(!candidate.is_active(&q.device_id()));
+        assert!(!m.is_active(&q.device_id()));
     }
 
     /// Splitmix64: a deterministic generator for the fixtures below.
@@ -3603,7 +5004,7 @@ mod tests {
         assert_eq!(frame.len(), MAX_STORED_ENTRIES);
 
         let started = Instant::now();
-        let mut m = Membership::from_entries(stored_entries);
+        let m = Membership::from_entries(stored_entries);
         let build_time = started.elapsed();
         let build_cost = m.last_cost;
         assert_eq!(
@@ -3612,11 +5013,22 @@ mod tests {
             "the stored log lost entries"
         );
         assert_eq!(m.active_members().len() + m.revoked().len(), 10);
+        // Every merge below also evaluates a strict local view (Task 9): a machine
+        // that signed nothing and approved two members, so that most of the log is
+        // suspended or built on suspended entries.
+        let trust = LocalTrust {
+            me: Some(Identity::generate("me").device_id()),
+            strict: true,
+            approved: [0, 1].iter().map(|&i| members[i].device_id()).collect(),
+        };
+        let mut m = m.with_trust(trust.clone());
+        let suspended = m.suspended_ids().len();
+        assert!(suspended > 100, "only {suspended} suspended entries");
         // The pass stops once MAX_STORED_ENTRIES entries are valid, so how many
         // frame entries it evaluates depends on the (random) ids. The same frame
         // merged into the 10 base entries alone validates 991 of them (every Revoke
         // with a full evaluation of `active`): the most one frame can cost.
-        let mut small = Membership::from_entries(base.clone());
+        let mut small = Membership::from_entries(base.clone()).with_trust(trust);
         let started = Instant::now();
         small.merge(frame.clone());
         let small_time = started.elapsed();
@@ -3632,7 +5044,7 @@ mod tests {
         let mut chosen: Vec<EntryId> = Vec::new();
         let mut covered: BTreeSet<EntryId> = BTreeSet::new();
         let closures: Vec<(EntryId, BTreeSet<EntryId>)> = m
-            .heads()
+            .stored_heads()
             .into_iter()
             .map(|h| {
                 let e = log.iter().find(|e| entry_id(e) == h).unwrap();
@@ -3736,7 +5148,8 @@ mod tests {
         };
         println!(
             "full_adversarial_log ({profile}): stored log of {} entries ({revokes} Revokes, \
-             {} distinct parent sets) built in {build_time:?} ({} evaluations, {} operations); \
+             {} distinct parent sets, {suspended} suspended in the strict local view) built \
+             in {build_time:?} ({} evaluations, {} operations); \
              merge of the 1 001-entry frame in {merge_time:?} ({} entries ordered, {} evaluations, \
              {} operations); same frame into the 10 base entries in {small_time:?} ({} entries \
              ordered, {} evaluations, {} operations)",
@@ -4137,6 +5550,14 @@ mod tests {
                         _ => None,
                     })
                     .collect();
+                let admitted = self.admitted(set);
+                let active = admitted.difference(&revoked).copied().collect();
+                (active, revoked)
+            }
+
+            /// `admitted(set)`: the least set holding the founder and closed under
+            /// the sound Adds of `set`.
+            fn admitted(&mut self, set: &BTreeSet<EntryId>) -> BTreeSet<DeviceId> {
                 let adds: Vec<EntryId> = set
                     .iter()
                     .filter(|e| matches!(self.entries[*e].2, RefKind::Add(_)))
@@ -4163,8 +5584,61 @@ mod tests {
                         break;
                     }
                 }
-                let active = admitted.difference(&revoked).copied().collect();
-                (active, revoked)
+                admitted
+            }
+
+            /// Task 9's local view, from its definition: the accepted history
+            /// (pasts of `me`'s entries), the suspended entries, the clean set, the
+            /// judging Revokes and `active(C ∪ SR(W))`.
+            fn local(&mut self, stored: &BTreeSet<EntryId>, trust: &LocalTrust) -> LocalRef {
+                let mut accepted = BTreeSet::new();
+                for id in stored {
+                    if Some(self.entries[id].0) == trust.me {
+                        accepted.insert(*id);
+                        accepted.extend(self.past(id).expect("stored entries are complete"));
+                    }
+                }
+                let mut suspended = BTreeSet::new();
+                if trust.strict {
+                    for id in stored {
+                        let (signer, _, kind) = self.entries[id].clone();
+                        if kind != RefKind::Genesis
+                            && Some(signer) != trust.me
+                            && !trust.approved.contains(&signer)
+                            && !accepted.contains(id)
+                        {
+                            suspended.insert(*id);
+                        }
+                    }
+                }
+                let mut clean = BTreeSet::new();
+                let mut counted = BTreeSet::new();
+                for id in stored {
+                    let past = self.past(id).expect("stored entries are complete");
+                    if !suspended.contains(id) && past.is_disjoint(&suspended) {
+                        clean.insert(*id);
+                        counted.insert(*id);
+                    }
+                    if let (s, _, RefKind::Revoke(t)) = &self.entries[id] {
+                        if s == t {
+                            counted.insert(*id);
+                        }
+                    }
+                }
+                let judging = counted
+                    .iter()
+                    .filter(|id| matches!(self.entries[*id].2, RefKind::Revoke(_)))
+                    .copied()
+                    .collect();
+                let (active, revoked) = self.active(&counted);
+                LocalRef {
+                    accepted,
+                    suspended,
+                    clean,
+                    judging,
+                    active,
+                    revoked,
+                }
             }
 
             fn is_valid(&mut self, id: &EntryId) -> bool {
@@ -4249,6 +5723,125 @@ mod tests {
             Reference::new(&run.genesis, entries).state()
         }
 
+        /// Task 9's sets and view (`AH`, `S`, `C`, `J`, local active and revoked).
+        #[derive(Debug, PartialEq)]
+        struct LocalRef {
+            accepted: BTreeSet<EntryId>,
+            suspended: BTreeSet<EntryId>,
+            clean: BTreeSet<EntryId>,
+            judging: BTreeSet<EntryId>,
+            active: BTreeSet<DeviceId>,
+            revoked: BTreeSet<DeviceId>,
+        }
+
+        fn local_of(m: &Membership) -> LocalRef {
+            LocalRef {
+                accepted: m.accepted_ids(),
+                suspended: m.suspended_ids(),
+                clean: m.counted_ids(),
+                judging: m.judging_ids(),
+                active: active_set(m),
+                revoked: m.revoked(),
+            }
+        }
+
+        /// The reference local view of `m`'s stored set under `m`'s trust.
+        fn reference_local(run: &Run, m: &Membership) -> LocalRef {
+            let entries = m.entries();
+            let mut reference = Reference::new(&run.genesis, &entries);
+            let stored = reference.state().stored;
+            assert_eq!(
+                stored,
+                entries.iter().map(entry_id).collect::<BTreeSet<_>>()
+            );
+            reference.local(&stored, m.trust())
+        }
+
+        /// A step of `trust_changes_never_shrink_the_counted_set`.
+        #[derive(Clone, Debug)]
+        enum Step {
+            /// The next delivery of the script's logs.
+            Deliver,
+            Approve(usize),
+            Strict(bool),
+            SaveLoad,
+            /// An approved signer revokes `subject`, or itself, on the stored heads.
+            Remote {
+                signer: usize,
+                subject: usize,
+                retire: bool,
+            },
+            /// `me` signs an Add, a Revoke, a retirement or a checkpoint.
+            Mine {
+                kind: u8,
+                subject: usize,
+            },
+            /// A member that is not approved revokes `me` (or `subject`) on the
+            /// stored heads: under strict mode, `me` may then be removed elsewhere.
+            Hostile {
+                signer: usize,
+                subject: Option<usize>,
+            },
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                4 => Just(Step::Deliver),
+                2 => (0..KEYS).prop_map(Step::Approve),
+                2 => any::<bool>().prop_map(Step::Strict),
+                1 => Just(Step::SaveLoad),
+                2 => (any::<usize>(), 0..KEYS, any::<bool>())
+                    .prop_map(|(signer, subject, retire)| Step::Remote { signer, subject, retire }),
+                2 => (0..4u8, 0..HONEST).prop_map(|(kind, subject)| Step::Mine { kind, subject }),
+                1 => (any::<usize>(), prop::option::of(0..KEYS))
+                    .prop_map(|(signer, subject)| Step::Hostile { signer, subject }),
+            ]
+        }
+
+        /// A Revoke of `subject` signed by `signer` on the stored heads of `m` (as
+        /// many as fit).
+        fn revoke_on_stored_heads(
+            m: &Membership,
+            signer: &Identity,
+            subject: DeviceId,
+            ms: u64,
+        ) -> SignedEntry {
+            let mut entry = Entry {
+                group_id: m.group_id().unwrap().to_vec(),
+                created_ms: ms,
+                kind: Some(Kind::Revoke(Revoke {
+                    subject: subject.0.to_vec(),
+                })),
+                parents: Vec::new(),
+            };
+            let mut heads = m.stored_heads();
+            heads.truncate(parent_room(&entry).max(1));
+            entry.parents = parent_bytes(&heads);
+            v2_signed(signer, &entry)
+        }
+
+        /// `me` signs an operation of `kind` (0 Add, 1 Revoke, 2 retirement, 3
+        /// checkpoint); true when an Add, a Revoke or a retirement was signed.
+        fn sign_mine(
+            m: &mut Membership,
+            me: &Identity,
+            kind: u8,
+            subject: DeviceId,
+            ms: u64,
+        ) -> bool {
+            let before = m.entries().len();
+            let signed = match kind {
+                0 => m.add(me, subject, "n", ms).is_ok(),
+                1 => m.revoke(me, subject, ms).is_ok(),
+                2 => m.retire(me, ms).is_ok(),
+                _ => {
+                    let _ = m.checkpoint(me, ms);
+                    false
+                }
+            };
+            signed && m.entries().len() > before
+        }
+
         /// The scripts really exercise what the properties are about: concurrent
         /// branches, backdated entries, entries of revoked signers (stored when valid
         /// on an older past), refused entries and unsound admissions.
@@ -4312,6 +5905,87 @@ mod tests {
                 "fewer than 20% of the entries stored"
             );
             assert!(total.refused * 5 >= total.signed, "fewer than 20% refused");
+        }
+
+        /// The scripts give the local-trust properties something to check: under
+        /// strict mode (approved: the founder), suspended entries, suspended
+        /// self-revocations, pending changes, a local view different from the
+        /// global one and machines removed elsewhere.
+        #[test]
+        fn strict_scripts_cover_the_interesting_cases() {
+            let mut runner = proptest::test_runner::TestRunner::deterministic();
+            let strategy = script();
+            let cases = 64;
+            let mut with = [0usize; 5];
+            let mut rng = Rng(0x5354_5249_4354);
+            for i in 0..cases {
+                let script = strategy.new_tree(&mut runner).unwrap().current();
+                let run = run(&script);
+                let me = &run.keys[1 + i % (HONEST - 1)];
+                // As the proptests draw them: a few approved keys, often none.
+                let approved = (0..KEYS)
+                    .filter(|_| rng.below(4) == 0)
+                    .map(|k| run.keys[k].device_id())
+                    .collect();
+                // And a pin of `me` on one replica's log, when admitted there.
+                let mut all = union(&run);
+                let log = run.logs[rng.below(run.logs.len())].clone();
+                let mut replica = Membership::from_entries(log).with_trust(LocalTrust {
+                    me: Some(me.device_id()),
+                    ..LocalTrust::default()
+                });
+                if let Ok(pin) = replica.pin(me, 100_000) {
+                    all.extend(pin);
+                }
+                let m = Membership::from_entries(all).with_trust(LocalTrust {
+                    me: Some(me.device_id()),
+                    strict: true,
+                    approved,
+                });
+                let suspended_retirement = m.suspended_ids().iter().any(|id| {
+                    let e = &m.entries[id];
+                    matches!(e.parsed, Parsed::Revoke { subject } if subject == e.signer)
+                });
+                let differs = active_set(&m) != active_set(&global(&m));
+                // A hostile step as `trust_changes_never_shrink_the_counted_set`
+                // draws them: an unapproved member revokes `me` on the stored heads.
+                let mut hostile = m.clone();
+                let gid = hostile.group_id().unwrap();
+                if let Some(k) = (0..HONEST).find(|&k| {
+                    let id = run.keys[k].device_id();
+                    id != me.device_id()
+                        && !hostile.trust().approved.contains(&id)
+                        && global(&hostile).is_active(&id)
+                }) {
+                    let heads: Vec<SignedEntry> = hostile
+                        .stored_heads()
+                        .iter()
+                        .take(MAX_PARENTS - 1)
+                        .map(|h| hostile.entries[h].signed.clone())
+                        .collect();
+                    let refs: Vec<&SignedEntry> = heads.iter().collect();
+                    hostile.merge(vec![v2_revoke(&run.keys[k], &gid, 200_000, me, &refs)]);
+                }
+                for (k, hit) in [
+                    !m.suspended_ids().is_empty(),
+                    suspended_retirement,
+                    !m.pending().is_empty(),
+                    differs,
+                    hostile.removed_elsewhere(),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    with[k] += usize::from(hit);
+                }
+            }
+            println!(
+                "strict scripts ({cases}): with [suspended, suspended self-revocation, pending, \
+                 local view ≠ global, removed elsewhere]: {with:?}"
+            );
+            for (k, n) in with.iter().enumerate() {
+                assert!(*n >= cases / 16, "category {k} in only {n} scripts");
+            }
         }
 
         proptest! {
@@ -4378,6 +6052,203 @@ mod tests {
                 prop_assert!(!theirs(&all.entries()));
                 prop_assert_eq!(&state_of(&all), &reference(&run, &run.signed));
             }
+
+            /// Task 9: under strict mode, a suspended entry counts only if it is a
+            /// self-revocation, and then exactly as in the global view; `me`'s
+            /// automatic entries never change what is suspended.
+            #[test]
+            fn strict_view_never_counts_a_suspended_change(
+                script in script(),
+                me in 0..HONEST,
+                approved in prop::collection::btree_set(0..KEYS, 0..4),
+                pins in prop::collection::vec(any::<usize>(), 0..3),
+                ops in prop::collection::vec((0..4u8, 0..HONEST), 0..6),
+            ) {
+                let run = run(&script);
+                let me_key = &run.keys[me];
+                let mut all = union(&run);
+                let mut ms = 100_000;
+                // Pins signed by `me` on some replica's log (when admitted there).
+                for pick in pins {
+                    let log = run.logs[pick % run.logs.len()].clone();
+                    let mut replica = Membership::from_entries(log).with_trust(LocalTrust {
+                        me: Some(me_key.device_id()),
+                        ..LocalTrust::default()
+                    });
+                    ms += 1;
+                    if let Ok(pin) = replica.pin(me_key, ms) {
+                        all.extend(pin);
+                    }
+                }
+                let trust = LocalTrust {
+                    me: Some(me_key.device_id()),
+                    strict: true,
+                    approved: approved.iter().map(|&k| run.keys[k].device_id()).collect(),
+                };
+                let mut m = Membership::from_entries(all).with_trust(trust);
+                let expected = reference_local(&run, &m);
+                prop_assert_eq!(&local_of(&m), &expected);
+                let mut reference = Reference::new(&run.genesis, &m.entries());
+                let kind_of = |r: &Reference, id: &EntryId| r.entries[id].clone();
+                // No non-self Revoke of S revokes: every revoked device is the subject
+                // of a clean Revoke or of a stored self-revocation.
+                for d in m.revoked() {
+                    let counted = expected.judging.iter().any(|id| {
+                        let (s, _, k) = kind_of(&reference, id);
+                        k == RefKind::Revoke(d) && (expected.clean.contains(id) || s == d)
+                    });
+                    prop_assert!(counted, "revoked by a suspended Revoke only");
+                }
+                // No Add of S admits: every active member but the founder is the
+                // subject of a clean Add.
+                for d in active_set(&m) {
+                    let admitted_by_clean = d == reference.founder
+                        || expected.clean.iter().any(|id| kind_of(&reference, id).2 == RefKind::Add(d));
+                    prop_assert!(admitted_by_clean, "admitted by a suspended Add");
+                }
+                // A suspended self-revocation revokes its subject; besides the clean
+                // set's own view, the only devices lost are its subjects and the
+                // admissions that depended on their Adds.
+                let retirements: BTreeSet<EntryId> = expected
+                    .judging
+                    .iter()
+                    .filter(|id| {
+                        let (s, _, k) = kind_of(&reference, id);
+                        k == RefKind::Revoke(s)
+                    })
+                    .copied()
+                    .collect();
+                let retired: BTreeSet<DeviceId> =
+                    retirements.iter().map(|id| kind_of(&reference, id).0).collect();
+                prop_assert!(m.revoked().is_superset(&retired));
+                let (clean_view, _) = reference.active(&expected.clean);
+                let with_retirements: BTreeSet<EntryId> =
+                    expected.clean.union(&retirements).copied().collect();
+                let admitted = reference.admitted(&with_retirements);
+                prop_assert!(clean_view.is_superset(&active_set(&m)));
+                for d in clean_view.difference(&active_set(&m)) {
+                    prop_assert!(retired.contains(d) || !admitted.contains(d));
+                }
+                // `me`'s automatic operations never change S, never name it, and are
+                // valid in the global view.
+                let suspended = m.suspended_ids();
+                for (kind, subject) in ops {
+                    ms += 1;
+                    let before = m.entries();
+                    sign_mine(&mut m, me_key, kind, run.keys[subject].device_id(), ms);
+                    prop_assert_eq!(&m.suspended_ids(), &suspended);
+                    let log = m.entries();
+                    let global_view = Membership::from_entries(log.clone());
+                    for e in new_entries(&before, &m) {
+                        prop_assert_eq!(&e.signer, &me_key.device_id().0.to_vec());
+                        prop_assert!(global_view.entries().contains(&e));
+                        let past: BTreeSet<EntryId> =
+                            closure_in(&log, &e).iter().map(entry_id).collect();
+                        prop_assert!(past.is_disjoint(&suspended));
+                    }
+                    prop_assert_eq!(&local_of(&m), &reference_local(&run, &m));
+                }
+            }
+
+            /// Task 9 rule 9: whatever arrives and whatever the user does, the
+            /// counted set `C`, the judging Revokes `J` and the local `revoked()` only
+            /// grow, and `me` only signs entries that are globally valid and sound.
+            #[test]
+            fn trust_changes_never_shrink_the_counted_set(
+                script in script(),
+                seed in any::<u64>(),
+                me in 0..HONEST,
+                strict in any::<bool>(),
+                steps in prop::collection::vec(step(), 1..24),
+            ) {
+                let run = run(&script);
+                let me_key = &run.keys[me];
+                let mut batches = deliveries(&run, seed).into_iter();
+                let mut m = Membership::from_entries(vec![run.genesis.clone()]).with_trust(LocalTrust {
+                    me: Some(me_key.device_id()),
+                    strict,
+                    approved: BTreeSet::new(),
+                });
+                let dir = tempfile::tempdir().unwrap();
+                let mut ms = 200_000u64;
+                let mut counted = m.counted_ids();
+                let mut judging = m.judging_ids();
+                let mut revoked = m.revoked();
+                for step in steps {
+                    ms += 1;
+                    match step {
+                        Step::Deliver => {
+                            if let Some(batch) = batches.next() {
+                                m.merge(batch);
+                            }
+                        }
+                        Step::Approve(k) => {
+                            m.approve(run.keys[k].device_id());
+                        }
+                        Step::Strict(on) => {
+                            let _ = m.set_strict(on, me_key, ms);
+                        }
+                        Step::SaveLoad => {
+                            m.save(dir.path()).unwrap();
+                            let trust = m.trust().clone();
+                            m = loaded(dir.path(), me_key);
+                            prop_assert_eq!(m.trust(), &trust);
+                        }
+                        Step::Remote { signer, subject, retire } => {
+                            let approved: Vec<usize> = (0..KEYS)
+                                .filter(|&k| m.trust().approved.contains(&run.keys[k].device_id()))
+                                .collect();
+                            if !approved.is_empty() {
+                                let s = approved[signer % approved.len()];
+                                let subject = if retire { s } else { subject };
+                                let e = revoke_on_stored_heads(&m, &run.keys[s], run.keys[subject].device_id(), ms);
+                                m.merge(vec![e]);
+                            }
+                        }
+                        Step::Hostile { signer, subject } => {
+                            let global_view = Membership::from_entries(m.entries());
+                            let hostile: Vec<usize> = (0..KEYS)
+                                .filter(|&k| {
+                                    let id = run.keys[k].device_id();
+                                    !m.trust().approved.contains(&id) && global_view.is_active(&id)
+                                })
+                                .filter(|&k| k != me)
+                                .collect();
+                            if !hostile.is_empty() {
+                                let s = hostile[signer % hostile.len()];
+                                let subject = subject.map_or(me_key.device_id(), |k| run.keys[k].device_id());
+                                let e = revoke_on_stored_heads(&m, &run.keys[s], subject, ms);
+                                m.merge(vec![e]);
+                            }
+                        }
+                        Step::Mine { kind, subject } => {
+                            let before = m.entries();
+                            if sign_mine(&mut m, me_key, kind, run.keys[subject].device_id(), ms) {
+                                let log = m.entries();
+                                let stored: BTreeSet<EntryId> = log.iter().map(entry_id).collect();
+                                let mut reference = Reference::new(&run.genesis, &log);
+                                for e in new_entries(&before, &m) {
+                                    let id = entry_id(&e);
+                                    prop_assert!(reference.is_valid(&id), "not globally valid");
+                                    if matches!(decoded(&e).kind, Some(Kind::Add(_))) {
+                                        prop_assert!(reference.sound(&id, &stored), "not globally sound");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    prop_assert!(!m.is_saturated());
+                    let now = (m.counted_ids(), m.judging_ids(), m.revoked());
+                    prop_assert!(now.0.is_superset(&counted), "C shrank after {:?}", step);
+                    prop_assert!(now.1.is_superset(&judging), "J shrank after {:?}", step);
+                    prop_assert!(now.2.is_superset(&revoked), "revoked shrank after {:?}", step);
+                    for member in m.active_members() {
+                        prop_assert!(!now.2.contains(&member.id));
+                    }
+                    prop_assert_eq!(&local_of(&m), &reference_local(&run, &m));
+                    (counted, judging, revoked) = now;
+                }
+            }
         }
     }
 
@@ -4443,6 +6314,48 @@ mod tests {
                 }
                 // Never under the 0.1.x context.
                 prop_assert!(check(&old_signed(&key, &entry)).is_none());
+            }
+
+            /// The `group.pb` decoder (bytes read from disk) never panics, on
+            /// arbitrary bytes and on a valid envelope around an arbitrary payload.
+            #[test]
+            fn group_file_decoder_never_panics(
+                bytes in prop::collection::vec(any::<u8>(), 0..2048),
+                payload in prop::collection::vec(any::<u8>(), 0..2048),
+            ) {
+                let me = DeviceId([1; 32]);
+                let _ = decode_group_file(&bytes, me);
+                let _ = decode_group_file(&group_file(&payload), me);
+            }
+
+            /// Any change of one byte of a valid `group.pb`, any truncation and any
+            /// appended bytes are refused as a whole.
+            #[test]
+            fn a_changed_group_file_is_refused(
+                at in any::<usize>(),
+                delta in 1u8..=255,
+                cut in any::<usize>(),
+                tail in prop::collection::vec(any::<u8>(), 1..8),
+            ) {
+                let (h, b) = (Identity::generate("h"), Identity::generate("b"));
+                let mut m = Membership::create_group(&h, "h", 1);
+                m.add(&h, b.device_id(), "b", 2).unwrap();
+                let stored = StoredGroup {
+                    entries: m.entries(),
+                    strict: true,
+                    approved: vec![b.device_id().0.to_vec()],
+                };
+                let file = group_file(&stored.encode_to_vec());
+                let me = h.device_id();
+                let intact = decode_group_file(&file, me);
+                prop_assert!(intact.as_ref().is_some_and(|m| m.as_ref().is_some_and(|m| m.trust().strict)));
+                let mut changed = file.clone();
+                changed[at % file.len()] ^= delta;
+                prop_assert!(decode_group_file(&changed, me).is_none());
+                prop_assert!(decode_group_file(&file[..cut % file.len()], me).is_none());
+                let mut longer = file.clone();
+                longer.extend(tail);
+                prop_assert!(decode_group_file(&longer, me).is_none());
             }
         }
     }

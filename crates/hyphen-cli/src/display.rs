@@ -32,6 +32,11 @@ const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
 const LOG_FULL: &str = "Le journal du groupe est plein : plus aucun ajout ni retrait n'est \
      possible. Créez un nouveau groupe sur une machine et ajoutez-y les autres.";
 
+/// Task 9 rule 12 (Task 10 gives the full text, with the names of the signers).
+const REMOVED_ELSEWHERE: &str = "Pour les autres machines du groupe, cette machine a été \
+     retirée ; ce retrait attend votre approbation ici. En attendant, cette machine ne peut ni \
+     ajouter ni retirer de machine.";
+
 /// Shown at start-up when another node (the application or another `hyphen`) holds
 /// the instance lock of the data folder.
 pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé pour ce dossier de données \
@@ -212,6 +217,7 @@ pub fn describe_error(error: &NodeError) -> String {
             MembershipError::GroupFull => GROUP_FULL.to_string(),
             MembershipError::Revoked => REVOKED.to_string(),
             MembershipError::LogFull => LOG_FULL.to_string(),
+            MembershipError::RemovedElsewhere => REMOVED_ELSEWHERE.to_string(),
         },
         NodeError::Pair(e) => match e {
             PairError::WrongCode => "Appairage refusé : code incorrect.".to_string(),

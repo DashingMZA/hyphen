@@ -140,8 +140,10 @@ fn data_dir_from(local_app_data: Option<OsString>) -> io::Result<PathBuf> {
 /// Makes every temporary file name of this process unique.
 static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Writes `bytes` to a temporary file next to `path`, then renames it over `path`.
-/// Creates the parent directory if needed.
+/// Writes `bytes` to a temporary file next to `path`, flushes it to disk, renames
+/// it over `path` in one step and flushes again (so the rename is on disk when this
+/// returns). A failure before the rename leaves the old file. Creates the parent
+/// directory if needed.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let parent = match path.parent() {
@@ -162,8 +164,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut f = std::fs::File::create_new(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
+        // One rename over the existing file, never "delete, then rename" (a crash
+        // in between would leave no file). On Windows `rename` replaces with POSIX
+        // semantics, so a reader holding the old file open does not make it fail
+        // (`MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` does: measured, most
+        // saves then fail while another process reads the file). The temp file
+        // stays open (shared for delete) across the rename.
+        std::fs::rename(&tmp, path)?;
+        // Write-through: flushing the renamed file commits its metadata, the new
+        // name included, before returning.
+        f.sync_all()
     })();
     if let Err(e) = &result {
         tracing::warn!(kind = ?e.kind(), "atomic write failed");
@@ -261,6 +271,46 @@ mod tests {
             data_dir_from(Some(OsString::from(r"C:\x"))).unwrap(),
             PathBuf::from(r"C:\x\HyphenData")
         );
+    }
+
+    /// A reader never sees a missing or partial file while it is replaced (NTFS:
+    /// the replace is one rename over the existing file, never delete-then-rename).
+    #[test]
+    fn a_reader_never_sees_a_missing_or_partial_file_during_saves() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("group.pb");
+        let (a, b) = (vec![0xAA; 64 * 1024], vec![0xBB; 96 * 1024]);
+        write_atomic(&p, &a).unwrap();
+        let done = AtomicBool::new(false);
+        let (saved, failed, reads) = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut reads = 0u32;
+                while !done.load(Ordering::Relaxed) {
+                    match std::fs::read(&p) {
+                        Ok(bytes) => assert!(bytes == a || bytes == b, "partial file read"),
+                        Err(e) => panic!("the file could not be read: {:?}", e.kind()),
+                    }
+                    reads += 1;
+                }
+                reads
+            });
+            let (mut saved, mut failed) = (0u32, 0u32);
+            for i in 0..200 {
+                match write_atomic(&p, if i % 2 == 0 { &b } else { &a }) {
+                    Ok(()) => saved += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            (saved, failed, reader.join().unwrap())
+        });
+        println!("{saved} saves, {failed} failed, {reads} concurrent reads");
+        assert!(reads > 0);
+        // A failed save leaves the old file (above); most saves succeed.
+        assert!(saved >= 150, "{saved} saves, {failed} failed");
+        // No temp file left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

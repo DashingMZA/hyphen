@@ -16,7 +16,7 @@ use hyphen_core::clipboard::{
 };
 use hyphen_core::config::{Config, FileTransfer};
 use hyphen_core::identity::{DeviceId, Identity};
-use hyphen_core::membership::{entry_id, EntryId, Membership, MembershipError};
+use hyphen_core::membership::{entry_id, EntryId, LoadOutcome, Membership, MembershipError};
 use hyphen_core::node::{Applied, Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
 use hyphen_core::pairing::PairError;
 use hyphen_core::store::PlainProtector;
@@ -35,6 +35,14 @@ use hyphen_proto::v1::{
 use quinn::ConnectionError;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
+
+/// The log stored in `dir` (`group.pb`), evaluated for `me`.
+fn load_log(dir: &Path, me: DeviceId) -> Membership {
+    match Membership::load(dir, me).unwrap() {
+        LoadOutcome::Loaded(m) => m,
+        other => panic!("group.pb not loaded: {other:?}"),
+    }
+}
 
 fn localhost() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -430,7 +438,7 @@ async fn present_then(
     padding: usize,
 ) -> (Transport, quinn::Connection, quinn::SendStream) {
     let a_identity = Identity::load_or_create(da, &PlainProtector, "a").unwrap();
-    let mut log = Membership::load(da).unwrap();
+    let mut log = load_log(da, a_identity.device_id());
     log.add(&a_identity, d.device_id(), "d", 10).unwrap();
     let raw = Transport::bind(d, localhost()).unwrap();
     let conn = silent_conn(&raw, a).await;
@@ -549,7 +557,7 @@ async fn presented_log_that_revokes_us_members_is_rejected() {
     // A log of the right group that adds d but also revokes c, signed by a.
     let a_identity = Identity::load_or_create(da.path(), &PlainProtector, "a").unwrap();
     let d = Identity::generate("d");
-    let mut log = Membership::load(da.path()).unwrap();
+    let mut log = load_log(da.path(), a_identity.device_id());
     log.add(&a_identity, d.device_id(), "d", 10).unwrap();
     log.revoke(&a_identity, c.device_id(), 11).unwrap();
     let (code, opened) = present(&d, &b, log.entries()).await;
@@ -1148,7 +1156,7 @@ async fn revocation_learned_at_the_entry_cap_is_enforced() {
     })
     .await;
     // b saved the revocation.
-    let saved = Membership::load(dirs[1].path()).unwrap();
+    let saved = load_log(dirs[1].path(), ids[1].device_id());
     assert!(!saved.is_active(&c_id), "revocation not saved by b");
     assert!(saved.is_active(&b_id));
     assert_eq!(saved.entries().len(), MAX_ENTRIES);
@@ -1585,7 +1593,7 @@ async fn pairing_into_a_full_group_reports_group_full() {
     a.shutdown().await;
     // Fill the group offline, signed by a.
     let a_identity = Identity::load_or_create(da.path(), &PlainProtector, "a").unwrap();
-    let mut log = Membership::load(da.path()).unwrap();
+    let mut log = load_log(da.path(), a_identity.device_id());
     for i in 1..MAX_MEMBERS {
         let id = Identity::generate("x").device_id();
         log.add(&a_identity, id, "x", 10 + i as u64).unwrap();

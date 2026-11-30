@@ -49,6 +49,12 @@ message Revoke { bytes subject = 1; reserved 2; }
 message Checkpoint {}
 message MembershipSync { repeated SignedEntry entries = 1; }
 
+// The payload of the local file `group.pb` (never sent): the stored entries and this
+// machine's trust for the group ("Exiger un appairage direct"). `approved` holds
+// 32-byte device ids. The file wraps it in an envelope (magic, version, length,
+// BLAKE3) checked before decoding.
+message StoredGroup { repeated SignedEntry entries = 1; bool strict = 2; repeated bytes approved = 3; }
+
 message PairStart { bytes spake = 1; string device_name = 2; }
 message PairReply { bytes spake = 1; }
 message PairConfirm { bytes confirm = 1; }

@@ -75,7 +75,7 @@ use crate::clipboard::{
 use crate::config::{Config, FileTransfer};
 use crate::discovery::{DiscoveredPeer, Discovery};
 use crate::identity::{DeviceId, Identity};
-use crate::membership::{MemberInfo, Membership, MembershipError, MergeOutcome};
+use crate::membership::{LoadOutcome, MemberInfo, Membership, MembershipError, MergeOutcome};
 use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
 use crate::store::Protector;
 use crate::sync::{
@@ -533,7 +533,12 @@ impl Node {
                 !Membership::is_stored(&data_dir),
             )?;
         let me = identity.device_id();
-        let membership = Membership::load(&data_dir)?;
+        // A damaged group.pb has been set aside by `load` (logged there): no group.
+        // Task 10 reports it to the user.
+        let membership = match Membership::load(&data_dir, me)? {
+            LoadOutcome::Loaded(m) => m,
+            LoadOutcome::NoGroup | LoadOutcome::Corrupt => Membership::empty(),
+        };
         // `disabled_peers` holds ids of the old group: cleared (and saved) with a
         // readable config, only while no group exists (also at each start while a
         // set-aside failed: harmless, without a group it refers to nobody). With a
