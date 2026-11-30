@@ -663,7 +663,9 @@ pub fn describe_error(error: &NodeError) -> String {
         e if e.is_config_still_unreadable() => CONFIG_STILL_PAUSED.to_string(),
         e if e.is_stopped() => "Hyphen est en cours d'arrêt.".to_string(),
         // Its text is the French message.
-        NodeError::Io(e) if error.is_join_cancelled() => e.to_string(),
+        NodeError::Io(e) if error.is_join_cancelled() || error.is_join_in_progress() => {
+            e.to_string()
+        }
         e if e.is_identity_reset() => "Nouvelle identité créée : Hyphen doit redémarrer \
              avant d'appairer cette machine."
             .to_string(),
@@ -1741,6 +1743,10 @@ mod tests {
         assert!(
             describe_error(&io_of(io::Error::other(hyphen_core::node::JoinCancelled)))
                 .starts_with("Appairage annulé")
+        );
+        assert_eq!(
+            describe_error(&io_of(io::Error::other(hyphen_core::node::JoinInProgress))),
+            "Une demande pour rejoindre un groupe est en cours : attendez sa fin."
         );
         // Raw texts never reach the window.
         let secret = "détail-interne";

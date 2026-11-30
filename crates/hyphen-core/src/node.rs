@@ -96,6 +96,13 @@
 //! group, the state and the episode), a join replaces it; a retry adopts it only
 //! in the group (`group_gen`) it was built in.
 //!
+//! While a join of this machine waits for its host (`joining`, from `start_join`
+//! to its `JoinDone`, or `JoinLost` if its task ends without one), opening
+//! pairing (which creates a group if there is none), a second join, `leave`, and
+//! resetting or rotating the identity are refused (`JoinInProgress`): the host
+//! has already saved this machine as a member, so a join whose result could not
+//! be adopted would leave it there as a member that never comes, holding a slot.
+//!
 //! Identity rotation (`node/rotation.rs`, the design there): the retirement is
 //! signed on a copy and saved before it is adopted and sent; a failed save sends
 //! nothing and keeps nothing pending (unlike `commit_local`). While a rotation
@@ -745,6 +752,21 @@ impl fmt::Display for JoinCancelled {
 
 impl std::error::Error for JoinCancelled {}
 
+/// Refused while a join of this machine waits for its host: opening pairing (or
+/// creating a group), another join, leaving, resetting or rotating the identity.
+/// Carried as `NodeError::Io`; see [`NodeError::is_join_in_progress`]. Its text
+/// is the French message shown to the user.
+#[derive(Debug)]
+pub struct JoinInProgress;
+
+impl fmt::Display for JoinInProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Une demande pour rejoindre un groupe est en cours : attendez sa fin.")
+    }
+}
+
+impl std::error::Error for JoinInProgress {}
+
 /// Settings not saved: `config.toml` was invalid at start and is still there (it is
 /// never overwritten). Carried as `NodeError::Io` (`InvalidData`); see
 /// [`NodeError::is_config_unreadable`].
@@ -796,6 +818,11 @@ impl NodeError {
     /// A join cancelled by a leave or an identity reset made while it ran.
     pub fn is_join_cancelled(&self) -> bool {
         self.io_is::<JoinCancelled>()
+    }
+
+    /// Refused while a join of this machine is in progress.
+    pub fn is_join_in_progress(&self) -> bool {
+        self.io_is::<JoinInProgress>()
     }
 
     /// Settings refused because `config.toml` was invalid at start.
@@ -1131,6 +1158,7 @@ impl Node {
             blocked_besides_stop: config.disabled_peer_ids(),
             config,
             paused,
+            joining: false,
             unsaved: None,
             storage_notified: false,
             config_frozen: false,
@@ -1432,6 +1460,9 @@ impl NodeHandle {
 
     /// Joins the group of the member at `addr` with the code it shows.
     /// Fails with `AlreadyInGroup` if this machine already belongs to a group.
+    /// While it waits for the host, `open_pairing`, another `join`, `leave_group`,
+    /// `reset_identity` and the rotations fail with
+    /// [`NodeError::is_join_in_progress`].
     pub async fn join(&self, addr: SocketAddr, code: &str) -> Result<(), NodeError> {
         let code = PairingCode::parse(code).ok_or(NodeError::Pair(PairError::WrongCode))?;
         self.request(|reply| Cmd::Join { addr, code, reply })
@@ -1888,6 +1919,8 @@ enum Msg {
         result: Result<(DeviceId, Vec<SignedEntry>), NodeError>,
         reply: oneshot::Sender<Result<(), NodeError>>,
     },
+    /// A join task ended without `JoinDone` (it panicked or was aborted).
+    JoinLost,
     /// Time to retry saving the unsaved membership state (`StorageFailed`).
     RetrySave,
     /// A rotation's `RETIRE_WAIT` is over (see `node/rotation.rs`).
@@ -1981,6 +2014,29 @@ fn merge_received(base: &mut Membership, entries: Vec<SignedEntry>, central: &At
         central.fetch_add(1, Ordering::SeqCst);
     }
     base.merge(entries).changed
+}
+
+/// Reports a join task's end to the central task: its `JoinDone`, or `JoinLost`
+/// if it is dropped without one (panic, abort), so `State::joining` never stays
+/// set.
+struct JoinGuard {
+    tx: mpsc::UnboundedSender<Msg>,
+    sent: bool,
+}
+
+impl JoinGuard {
+    fn done(mut self, msg: Msg) {
+        self.sent = true;
+        let _ = self.tx.send(msg);
+    }
+}
+
+impl Drop for JoinGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.tx.send(Msg::JoinLost);
+        }
+    }
 }
 
 /// Holds one serve slot of `peer`; frees it (`ServeDone`) when dropped, however the
@@ -2349,6 +2405,9 @@ struct State {
     /// Set through `set_paused` (or at start with an unreadable `config.toml`):
     /// part of `sharing_stopped`.
     paused: bool,
+    /// A join of this machine waits for its host (`start_join` until its
+    /// `JoinDone` or `JoinLost`): see `check_not_joining`.
+    joining: bool,
     /// A membership state computed but not saved (`StorageFailed`): never adopted
     /// until a save succeeds; later merges go into it, never into `membership`.
     unsaved: Option<Unsaved>,
@@ -2889,8 +2948,10 @@ impl State {
                 result,
                 reply,
             } => {
-                // A leave or an identity reset since the join started cancels it:
-                // nothing it received is saved or adopted (C7).
+                self.joining = false;
+                // A change of group since the join started cancels it: nothing it
+                // received is saved or adopted (C7; a leave or an identity reset
+                // is now refused while a join runs).
                 let result = if group_gen != self.group_gen {
                     tracing::info!(
                         "join cancelled: left the group or reset the identity meanwhile"
@@ -2901,6 +2962,7 @@ impl State {
                 };
                 let _ = reply.send(result);
             }
+            Msg::JoinLost => self.joining = false,
             Msg::RetrySave => {
                 self.retry_scheduled = false;
                 self.retry_unsaved();
@@ -4578,15 +4640,31 @@ impl State {
         let me = self.me;
         let name = self.device_name.clone();
         let group_gen = self.group_gen;
+        // Cleared by `JoinDone`, or by `JoinLost` if the task ends without one.
+        self.joining = true;
         self.tasks.spawn(async move {
+            let guard = JoinGuard {
+                tx: tx.clone(),
+                sent: false,
+            };
             let result = join_remote(&transport, addr, &code, me, &name).await;
-            let _ = tx.send(Msg::JoinDone {
+            guard.done(Msg::JoinDone {
                 addr,
                 group_gen,
                 result,
                 reply,
             });
         });
+    }
+
+    /// Refused while a join of this machine waits for its host (`JoinInProgress`):
+    /// its result would be lost, or adopted over a group made meanwhile, and the
+    /// host has already saved this machine as a member.
+    fn check_not_joining(&self) -> Result<(), NodeError> {
+        if self.joining {
+            return Err(NodeError::Io(io::Error::other(JoinInProgress)));
+        }
+        Ok(())
     }
 
     /// Joiner side, once the host answered: `host` is the TLS identity of the
@@ -4703,9 +4781,11 @@ impl State {
 
     fn leave(&mut self) -> Result<(), NodeError> {
         self.check_not_rotating()?;
-        // A join still waiting for its host is cancelled, and a host pairing still
-        // running can no longer add its joiner (also by `reset_identity`, which
-        // leaves first), even if deleting the log fails below.
+        // Refused while a join waits for its host (`check_not_joining`; also
+        // `reset_identity`, which leaves first). A host pairing still running can
+        // no longer add its joiner, even if deleting the log fails below; a join
+        // started before this `group_gen` would be cancelled (`JoinCancelled`).
+        self.check_not_joining()?;
         self.group_gen += 1;
         if let Err(e) = Membership::delete(&self.data_dir) {
             // Still in this group: its unsaved state (and the episode) stays valid
@@ -4763,6 +4843,7 @@ impl State {
     /// restart (the running name would be announced instead of the new one).
     fn check_can_pair(&self) -> Result<(), NodeError> {
         self.check_not_rotating()?;
+        self.check_not_joining()?;
         self.check_identity_current()?;
         if self.config.device_name != self.device_name {
             return Err(NodeError::Io(io::Error::other(RenamePending)));

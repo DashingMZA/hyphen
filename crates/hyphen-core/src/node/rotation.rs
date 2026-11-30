@@ -324,7 +324,10 @@ impl State {
         expect: Option<(RotationExpect, Option<GroupId>)>,
         reply: oneshot::Sender<Result<Rotation, NodeError>>,
     ) {
-        if let Err(e) = self.check_not_rotating() {
+        if let Err(e) = self
+            .check_not_rotating()
+            .and_then(|()| self.check_not_joining())
+        {
             let _ = reply.send(Err(e));
             return;
         }

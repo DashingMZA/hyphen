@@ -3867,47 +3867,64 @@ async fn held_host() -> (
     (addr, code, checked_rx, go_tx, task)
 }
 
-/// C7: leaving (or resetting the identity) while a join waits for its host's
-/// answer cancels that join: the log received afterwards is neither saved nor
-/// adopted.
+/// Final review A1 (replaces C7's cancellation): while a join waits for its
+/// host's answer, nothing that would make its result unusable is allowed:
+/// opening pairing (creating a group, then adopting a machine the join would
+/// not keep: a phantom member on the host), a second join, leaving, resetting
+/// or rotating the identity are refused; the join then completes normally.
 #[tokio::test]
-async fn leave_or_reset_during_a_pending_join_cancels_it() {
-    for reset in [false, true] {
-        let (b, _cb, db) = spawn("b").await;
-        let (addr, code, checked, go, host) = held_host().await;
-        let join = tokio::spawn({
-            let b = b.clone();
-            async move { b.join(addr, &code).await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), checked)
-            .await
-            .expect("the host never checked the code")
-            .unwrap();
-        if reset {
-            b.reset_identity().await.unwrap();
-        } else {
-            b.leave_group().await.unwrap();
-        }
-        go.send(()).unwrap();
-        let r = tokio::time::timeout(Duration::from_secs(10), join)
-            .await
-            .expect("join never answered")
-            .unwrap();
+async fn group_changes_are_refused_while_a_join_is_in_progress() {
+    let (b, _cb, db) = spawn("b").await;
+    let (addr, code, checked, go, host) = held_host().await;
+    let join = tokio::spawn({
+        let (b, code) = (b.clone(), code.clone());
+        async move { b.join(addr, &code).await }
+    });
+    tokio::time::timeout(secs(5), checked)
+        .await
+        .expect("the host never checked the code")
+        .unwrap();
+    let refused = |r: Result<(), NodeError>, what: &str| {
         assert!(
-            r.as_ref().is_err_and(NodeError::is_join_cancelled),
-            "reset {reset}: join not cancelled: {r:?}"
+            r.as_ref().is_err_and(NodeError::is_join_in_progress),
+            "{what} not refused: {r:?}"
         );
-        assert!(
-            !Membership::is_stored(db.path()),
-            "reset {reset}: the received log was saved"
-        );
-        assert!(
-            b.members().await.iter().all(|m| m.is_self),
-            "reset {reset}: the received log was adopted"
-        );
-        let _ = host.await;
-        b.shutdown().await;
-    }
+    };
+    refused(b.open_pairing().await.map(drop), "open_pairing");
+    refused(b.join(addr, &code).await, "a second join");
+    refused(b.leave_group().await, "leave");
+    refused(b.reset_identity().await.map(drop), "reset_identity");
+    refused(b.rotate_identity().await.map(drop), "rotate_identity");
+    assert!(!Membership::is_stored(db.path()), "a group was created");
+    go.send(()).unwrap();
+    let r = tokio::time::timeout(secs(10), join)
+        .await
+        .expect("join never answered")
+        .unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    assert!(Membership::is_stored(db.path()));
+    let _ = host.await;
+    // The join is over: the group can be used.
+    b.open_pairing().await.unwrap();
+    b.shutdown().await;
+}
+
+/// Every end of a join clears its "in progress" state: a failed join (wrong
+/// code), then pairing works.
+#[tokio::test]
+async fn a_failed_join_no_longer_blocks_pairing() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    let code = a.open_pairing().await.unwrap();
+    let wrong = if code.as_str() == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    let r = b.join(a.local_addr(), wrong).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(!r.as_ref().is_err_and(NodeError::is_join_in_progress));
+    b.open_pairing().await.unwrap();
 }
 
 /// Opens a raw connection of `raw` to `node` and writes `first` on its control

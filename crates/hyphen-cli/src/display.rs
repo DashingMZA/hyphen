@@ -653,7 +653,9 @@ pub fn describe_error(error: &NodeError) -> String {
         e @ NodeError::Io(_) if e.is_rename_pending() => RENAME_PENDING.to_string(),
         e @ NodeError::Io(_) if e.is_config_still_unreadable() => CONFIG_STILL_PAUSED.to_string(),
         // Its text is the complete French message.
-        NodeError::Io(e) if error.is_join_cancelled() => e.to_string(),
+        NodeError::Io(e) if error.is_join_cancelled() || error.is_join_in_progress() => {
+            e.to_string()
+        }
         NodeError::Io(e) => format!("Erreur : {e}"),
     }
 }
@@ -903,6 +905,11 @@ mod tests {
     fn a_cancelled_join_is_shown_as_is() {
         let e = NodeError::Io(std::io::Error::other(hyphen_core::node::JoinCancelled));
         assert!(describe_error(&e).starts_with("Appairage annulé"));
+        let e = NodeError::Io(std::io::Error::other(hyphen_core::node::JoinInProgress));
+        assert_eq!(
+            describe_error(&e),
+            "Une demande pour rejoindre un groupe est en cours : attendez sa fin."
+        );
     }
 
     #[test]
