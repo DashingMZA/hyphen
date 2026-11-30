@@ -302,6 +302,8 @@ ui-column-state = Status
 ui-column-sharing = Sharing
 ui-column-actions = Actions
 ui-no-other-machine = No other machine in the group. Use "Add a machine" or "Join a group".
+# Shown instead of the "Revoke" button in a group of two machines.
+ui-two-machines = In a group of two machines, neither can be revoked. To stop sharing with the other one, use "Leave the group" under "Advanced".
 ui-advanced = Advanced
 ui-leave-group = Leave the group
 ui-new-identity = New identity
