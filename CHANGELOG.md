@@ -65,7 +65,9 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   nothing is shared until Hyphen confirms it, and **Nouvelle identité** says that the retirement of
   the old key may already be recorded.
 - While a join request is in progress, adding a machine, creating a group, joining again, leaving
-  or changing identity is refused, so the host no longer keeps a member that never arrives.
+  or changing identity is refused, so the host no longer keeps a member that never arrives. A join
+  request now always ends, after about two minutes at most, even if the other machine stops
+  answering.
 - The group file (`group.pb`, which now also holds your direct pairing approvals) is checked as a
   whole at start: a damaged file is set aside, not used, and the window says how to recover.
 - **Nouvelle identité** and the command-line `reset-identity` first retire the old identity when
