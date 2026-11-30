@@ -71,6 +71,17 @@
 //! (`RotationBlock::Retired`), so a new rotation signs nothing and resets at once;
 //! the window then says that the retirement may not have been confirmed (never
 //! that the old key stays accepted).
+//!
+//! Connections during the wait: they are kept for the acknowledgement. The
+//! rotation alone never cuts one (`cut_off_unshareable`: an offer already being
+//! written to a member it shares with, decided before the rotation, is finished,
+//! and the retirement log queued behind it then goes out), while nothing new is
+//! offered, accepted, served or downloaded. Another reason to stop sharing with a
+//! peer (switched off, paused, unapproved, `StorageFailed`, saturated, overfull)
+//! still cuts that peer's offer and connection. A connection lost during the wait
+//! is not re-established (this machine is not active: it neither accepts nor
+//! dials); with no other member answering, the rotation ends `NotRetired` at
+//! `RETIRE_WAIT`, and the window says the retirement was not confirmed.
 
 use std::io;
 use std::path::Path;

@@ -7700,3 +7700,106 @@ async fn a_merge_held_across_a_rotation_never_undoes_it() {
         assert_eq!(retirements_by(&old.entries(), b_old).len(), 1);
     }
 }
+
+// --- Task 13: an offer being written when a rotation starts ---
+
+/// A and B paired; B starts writing a large text to A and stalls mid-offer.
+async fn offer_stalled_mid_write() -> (Spawned, Spawned) {
+    let (a, ca, da) = spawn("a").await;
+    let (b, cb, db) = spawn("b").await;
+    pair(&a, &b).await;
+    eventually(secs(3), || async {
+        connected_to(&b, a.device_id()).await && connected_to(&a, b.device_id()).await
+    })
+    .await;
+    b.stall_mid_offer(a.device_id(), true).await;
+    cb.copy_text(&"q".repeat(1_500_000));
+    // The writer is inside the offer (its first chunk written).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ((a, ca, da), (b, cb, db))
+}
+
+/// The rotation alone does not cut an offer already being written to a member it
+/// shares with: the connection survives, so the retirement queued behind the offer
+/// still reaches A, which acknowledges it.
+#[tokio::test]
+async fn an_offer_being_written_does_not_cut_the_retirement_off() {
+    let ((a, ca, _da), (b, _cb, db)) = offer_stalled_mid_write().await;
+    let (a_id, b_old) = (a.device_id(), b.device_id());
+    let group = b.rotation_info().await.group;
+    let rotating = tokio::spawn({
+        let b = b.clone();
+        async move {
+            b.rotate_identity_expecting(RotationExpect::Retirement, group)
+                .await
+        }
+    });
+    eventually(secs(3), || {
+        let signed = !retirements_by(&load_log(db.path(), b_old).entries(), b_old).is_empty();
+        async move { signed }
+    })
+    .await;
+    assert_eq!(b.connection_count(a_id).await, 1, "the connection was cut");
+    b.stall_mid_offer(a_id, false).await;
+    let rotation = tokio::time::timeout(RETIRE_WAIT * time_scale() + secs(2), rotating)
+        .await
+        .expect("the rotation stays stuck")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(rotation, Rotation::Retired { acked_by, .. } if acked_by == a_id),
+        "{rotation:?}"
+    );
+    // The offer decided before the rotation was completed; nothing else was.
+    let _ = ca;
+}
+
+/// Another reason to stop sharing with that peer during the wait (here sharing
+/// switched off) still cuts the offer being written, and its connection.
+#[tokio::test]
+async fn another_block_during_the_wait_still_cuts_the_offer() {
+    let ((a, _ca, _da), (b, _cb, db)) = offer_stalled_mid_write().await;
+    let (a_id, b_old) = (a.device_id(), b.device_id());
+    let rotating = waiting_rotation(&b, db.path()).await;
+    assert_eq!(b.connection_count(a_id).await, 1);
+    b.set_peer_sharing(a_id, false).await.unwrap();
+    eventually(secs(5), || async { b.connection_count(a_id).await == 0 }).await;
+    let rotation = tokio::time::timeout(RETIRE_WAIT * time_scale() + secs(3), rotating)
+        .await
+        .expect("the rotation stays stuck")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(rotation, Rotation::NotRetired { new_id } if new_id != b_old),
+        "{rotation:?}"
+    );
+}
+
+/// While a rotation waits, no new offer is sent or accepted, and no serve or
+/// download starts (B's copy reaches nobody; A's copy is not taken by B).
+#[tokio::test]
+async fn nothing_is_shared_while_a_rotation_waits() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, db) = spawn("b").await;
+    let a_id = a.device_id();
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&b, a_id)).await;
+    a.fail_next_saves(usize::MAX).await; // A cannot acknowledge: B waits
+    let rotating = waiting_rotation(&b, db.path()).await;
+    let served = b.serves_started().await;
+    cb.copy_text("pendant le retrait");
+    ca.copy_text("vers B pendant le retrait");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_ne!(ca.current_text().as_deref(), Some("pendant le retrait"));
+    assert_ne!(
+        cb.current_text().as_deref(),
+        Some("vers B pendant le retrait")
+    );
+    assert_eq!(b.serves_started().await, served);
+    assert_eq!(
+        b.connection_count(a_id).await,
+        1,
+        "kept for the acknowledgement"
+    );
+    let _ = tokio::time::timeout(RETIRE_WAIT * time_scale() + secs(3), rotating).await;
+}

@@ -5248,33 +5248,11 @@ impl State {
     /// waits for a serve or a download to end. `force`: reconfigure the engine even
     /// if nothing changed (new settings).
     fn refresh_blocked(&mut self, force: bool) {
-        let mut blocked: HashSet<DeviceId> = self.disabled.clone();
-        blocked.extend(self.membership.paused());
-        // «Exiger un appairage direct», from the trust stored in group.pb (not from
-        // config.toml, whose `disabled_peers` may lag behind it): no member that is
-        // not approved is shared with while it is strict.
-        blocked.extend(self.unapproved_members());
-        // Sources and connected peers that are no longer members (revoked,
-        // un-admitted, the group left): their offers stop now.
-        let sources: Vec<DeviceId> = self
-            .peers
-            .values()
-            .chain(self.standby.values())
-            .chain(self.pending.values())
-            .map(|c| c.peer)
-            .chain(self.remote.as_ref().map(|r| r.from))
-            .chain(self.draining.iter().map(|r| r.from))
-            .collect();
-        blocked.extend(
-            sources
-                .iter()
-                .copied()
-                .filter(|p| !self.membership.is_active(p)),
-        );
+        let mut blocked = self.blocked_peers_besides_stop();
         let stopped = self.sharing_stopped();
         if stopped {
             blocked.extend(self.membership.active_members().into_iter().map(|m| m.id));
-            blocked.extend(sources);
+            blocked.extend(self.connected_sources());
         }
         blocked.remove(&self.me);
         let changed = blocked != self.blocked;
@@ -5286,13 +5264,56 @@ impl State {
         self.cut_off_unshareable();
     }
 
+    /// Peers and offer sources (connected, or whose offers are on the clipboard).
+    fn connected_sources(&self) -> Vec<DeviceId> {
+        self.peers
+            .values()
+            .chain(self.standby.values())
+            .chain(self.pending.values())
+            .map(|c| c.peer)
+            .chain(self.remote.as_ref().map(|r| r.from))
+            .chain(self.draining.iter().map(|r| r.from))
+            .collect()
+    }
+
+    /// The peers blocked for themselves (switched off, paused, not approved under
+    /// strict mode, no longer members), whether or not the group shares at all.
+    fn blocked_peers_besides_stop(&self) -> HashSet<DeviceId> {
+        let mut blocked: HashSet<DeviceId> = self.disabled.clone();
+        blocked.extend(self.membership.paused());
+        // «Exiger un appairage direct», from the trust stored in group.pb (not from
+        // config.toml, whose `disabled_peers` may lag behind it): no member that is
+        // not approved is shared with while it is strict.
+        blocked.extend(self.unapproved_members());
+        // Sources and connected peers that are no longer members (revoked,
+        // un-admitted, the group left): their offers stop now.
+        blocked.extend(
+            self.connected_sources()
+                .into_iter()
+                .filter(|p| !self.membership.is_active(p)),
+        );
+        blocked.remove(&self.me);
+        blocked
+    }
+
     /// Everything of a peer that is not shareable now (`shares_with`: not an active
     /// member, blocked, or the group shares nothing), whatever the reason: its
     /// serves are aborted, its offer on the clipboard (`remote`) and the drained
     /// ones are dropped (their downloads aborted, their pastes answered
     /// `SourceGone`), and its connections cut off any offer queued or being
     /// written. Idempotent; fire-and-forget (nothing waits for those tasks).
+    ///
+    /// One exception, for the connection only: when a pending rotation is the only
+    /// reason a peer is not shareable (`node/rotation.rs`), its writer is not told
+    /// to cut, so that an offer already being written (decided before the
+    /// rotation) does not close the connection the acknowledgement must come
+    /// back on. Nothing new is offered meanwhile (the engine blocks every peer).
     fn cut_off_unshareable(&mut self) {
+        let rotation_only = self.retiring.is_some()
+            && !(self.unsaved.is_some()
+                || self.membership.is_overfull()
+                || self.membership.is_saturated());
+        let besides = rotation_only.then(|| self.blocked_peers_besides_stop());
         for c in self
             .peers
             .values()
@@ -5303,7 +5324,10 @@ impl State {
             if block {
                 c.abort_serves();
             }
-            c.blocked.store(block);
+            let only_the_rotation = besides
+                .as_ref()
+                .is_some_and(|b| self.membership.is_active(&c.peer) && !b.contains(&c.peer));
+            c.blocked.store(block && !only_the_rotation);
         }
         if let Some(from) = self.remote.as_ref().map(|r| r.from) {
             if !self.shares_with(from) {
