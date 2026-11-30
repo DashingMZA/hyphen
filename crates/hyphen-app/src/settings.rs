@@ -467,7 +467,7 @@ pub fn group_view(status: &GroupStatus, me: &DeviceId) -> GroupView {
     match &status.excluded {
         Some(Exclusion::Revoked) => banners.push(banner("exclue", true, SELF_REVOKED)),
         Some(Exclusion::AdmissionLost { introducer }) => {
-            let text = admission_lost_text(&shown_name(introducer));
+            let text = admission_lost_text(introducer.as_ref().map(shown_name).as_deref());
             banners.push(banner("exclue", true, &text));
         }
         None => {}
@@ -850,15 +850,17 @@ mod tests {
                 ("direct", true, direct),
             ]
         );
-        let lost = GroupStatus {
-            excluded: Some(Exclusion::AdmissionLost {
-                introducer: named(2, "pc\u{202e}-z"),
-            }),
+        let lost = |introducer| GroupStatus {
+            excluded: Some(Exclusion::AdmissionLost { introducer }),
             ..GroupStatus::default()
         };
         assert_eq!(
-            banners(&lost),
-            [("exclue", true, admission_lost_text("pc-z"))]
+            banners(&lost(Some(named(2, "pc\u{202e}-z")))),
+            [("exclue", true, admission_lost_text(Some("pc-z")))]
+        );
+        assert_eq!(
+            banners(&lost(None)),
+            [("exclue", true, admission_lost_text(None))]
         );
     }
 

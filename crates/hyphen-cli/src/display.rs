@@ -70,13 +70,19 @@ pub fn strict_not_applied_text(cause: &str) -> String {
     format!("« Exiger un appairage direct » n'a pas pu être activé. {cause}")
 }
 
-pub fn admission_lost_text(introducteur: &str) -> String {
+/// `introducteur`: who added this machine; `None` when no machine can be named.
+pub fn admission_lost_text(introducteur: Option<&str>) -> String {
+    let why = match introducteur {
+        Some(introducteur) => format!(
+            " : « {introducteur} », la machine qui l'avait ajoutée, s'est retirée du groupe sans \
+             tenir compte de cet ajout (ajout fait pendant une coupure réseau, ou clé volée)"
+        ),
+        None => String::new(),
+    };
     format!(
-        "Cette machine ne fait plus partie du groupe : « {introducteur} », la machine qui \
-         l'avait ajoutée, s'est retirée du groupe sans tenir compte de cet ajout (ajout fait \
-         pendant une coupure réseau, ou clé volée). Hyphen ne partage plus rien avec ce groupe. \
-         Pour revenir : quittez le groupe sur cette machine, puis faites-la rajouter depuis une \
-         autre machine du groupe (Ajouter une machine)."
+        "Cette machine ne fait plus partie du groupe{why}. Hyphen ne partage plus rien avec ce \
+         groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la rajouter \
+         depuis une autre machine du groupe (Ajouter une machine)."
     )
 }
 
@@ -378,7 +384,9 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
         NodeEvent::GroupOverfull => GROUP_OVERFULL.to_string(),
         NodeEvent::StorageFailed => STORAGE_FAILED.to_string(),
         NodeEvent::GroupFileCorrupt => GROUP_FILE_CORRUPT.to_string(),
-        NodeEvent::AdmissionLost { introducer } => admission_lost_text(&name(introducer)),
+        NodeEvent::AdmissionLost { introducer } => {
+            admission_lost_text(introducer.as_ref().map(&name).as_deref())
+        }
         NodeEvent::StrictNotApplied { cause } => {
             strict_not_applied_text(&describe_error(&NodeError::Membership(*cause)))
         }
@@ -877,6 +885,17 @@ mod tests {
             paused_peer_text(false, &none, &none),
             "Partage suspendu : un retrait qui attend votre approbation concerne aussi cette \
              machine. Le partage restera suspendu tant qu'il est en attente."
+        );
+        let lost = |introducer| describe_event(&NodeEvent::AdmissionLost { introducer }, name);
+        assert!(lost(Some(id(3))).starts_with(
+            "Cette machine ne fait plus partie du groupe : « Portable », la machine qui l'avait \
+             ajoutée, s'est retirée"
+        ));
+        assert_eq!(
+            lost(None),
+            "Cette machine ne fait plus partie du groupe. Hyphen ne partage plus rien avec ce \
+             groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la \
+             rajouter depuis une autre machine du groupe (Ajouter une machine)."
         );
         assert_eq!(
             describe_event(&NodeEvent::StorageFailed, name),

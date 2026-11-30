@@ -314,9 +314,10 @@ pub enum NodeEvent {
     GroupFileCorrupt,
     /// This machine is no longer admitted (not revoked): `introducer`, the machine
     /// that added it, retired without covering that addition (local trust rule 13).
-    /// Handled like `SelfRevoked`.
+    /// `None` when no other machine can be named as having added it (never this
+    /// one). Handled like `SelfRevoked`.
     AdmissionLost {
-        introducer: DeviceId,
+        introducer: Option<DeviceId>,
     },
     /// «Exiger un appairage direct» is on in `config.toml` but could not be applied
     /// to the group at start (`cause`: `LogFull` for a full log): the option stays
@@ -467,9 +468,9 @@ impl std::error::Error for GroupStopped {}
 pub enum Exclusion {
     Revoked,
     /// Not revoked: no longer admitted (local trust rule 13). `introducer`: who
-    /// added this machine.
+    /// added this machine; `None` when the log names no other machine for that.
     AdmissionLost {
-        introducer: NamedDevice,
+        introducer: Option<NamedDevice>,
     },
 }
 
@@ -3507,9 +3508,8 @@ impl State {
         if m.revoked().contains(&self.me) {
             return Some(Exclusion::Revoked);
         }
-        let introducer = m.introducer_of(&self.me).unwrap_or(self.me);
         Some(Exclusion::AdmissionLost {
-            introducer: self.named(introducer),
+            introducer: m.introducer_of(&self.me).map(|by| self.named(by)),
         })
     }
 
@@ -4242,7 +4242,7 @@ impl State {
                 self.emit(NodeEvent::SelfRevoked);
             } else {
                 tracing::warn!("this machine is no longer admitted in the group");
-                let introducer = mine.introduced_by.unwrap_or(me);
+                let introducer = mine.introduced_by.filter(|by| *by != me);
                 self.emit(NodeEvent::AdmissionLost { introducer });
             }
             self.close_all(CLOSE_REVOKED);

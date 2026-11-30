@@ -19,10 +19,13 @@
 //!
 //! The states told once per episode (this machine out of the group, a group that
 //! cannot be saved, is full, overfull or damaged, the direct pairing option not
-//! applied) are never held back. A reader too slow for a burst loses its oldest
-//! events: once it has read the rest, those of these states that still hold and
-//! that no notification told are notified from [`GroupStatus`]
-//! ([`Notifier::untold_states`]).
+//! applied) are never held back, except « overfull »: another member can end
+//! that episode and start the next at will (one removal, one addition), so it is
+//! shown at most once per [`GROUPED_WINDOW`]; the window's banner holds as long
+//! as the state does. A reader too slow for a burst loses its oldest events:
+//! once it has read the rest, those of these states that still hold and that no
+//! notification told in the last window are notified from [`GroupStatus`]
+//! ([`Notifier::untold_states`]), through the same [`Notifier::decide`].
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -165,9 +168,12 @@ pub struct Notifier {
     pending: PendingToasts,
     joined: MemberToasts,
     removed: MemberToasts,
-    /// The once-per-episode states a notification told ([`kind`]), until one is
-    /// seen ended.
-    told_states: HashSet<&'static str>,
+    /// The once-per-episode states a notification told ([`kind`]) and when
+    /// ([`Notifier::untold_states`]).
+    told_states: HashMap<&'static str, Instant>,
+    /// When « overfull » was last shown. Apart from `told_states`, so that
+    /// nothing that forgets a told state lifts its hold.
+    overfull_shown: Option<Instant>,
     budget: ToastBudget,
 }
 
@@ -194,6 +200,10 @@ impl Notifier {
             NodeEvent::PendingChange(change) => !self.pending.alone(change.id, now),
             NodeEvent::MemberJoined { .. } => !self.joined.alone(now),
             NodeEvent::MemberRevoked(_) => !self.removed.alone(now),
+            // Another member can end and restart these episodes at will.
+            NodeEvent::GroupOverfull => self
+                .overfull_shown
+                .is_some_and(|shown| now.saturating_duration_since(shown) < GROUPED_WINDOW),
             _ => false,
         };
         if held_back {
@@ -209,7 +219,10 @@ impl Notifier {
             self.incompatible.insert(*id);
         }
         if is_once_per_episode(event) {
-            self.told_states.insert(kind(event));
+            self.told_states.insert(kind(event), now);
+        }
+        if *event == NodeEvent::GroupOverfull {
+            self.overfull_shown = Some(now);
         }
         Some(toast)
     }
@@ -248,19 +261,23 @@ impl Notifier {
 
     /// After events were lost, once the rest is read: the once-per-episode states
     /// holding in `status` that no notification told, as the events that report
-    /// them (for [`Notifier::decide`]). A told state seen ended here is
-    /// forgotten, so that it is told again if lost again.
-    pub fn untold_states(&mut self, status: &GroupStatus) -> Vec<NodeEvent> {
+    /// them (for [`Notifier::decide`]). A told state is forgotten, so that it is
+    /// told again if lost again, once seen ended here or [`GROUPED_WINDOW`] after
+    /// it was shown (an episode can end and the next start unseen).
+    pub fn untold_states(&mut self, status: &GroupStatus, now: Instant) -> Vec<NodeEvent> {
         let held = states_held(status);
-        self.told_states
-            .retain(|told| held.iter().any(|event| kind(event) == *told));
+        self.told_states.retain(|told, shown| {
+            now.saturating_duration_since(*shown) < GROUPED_WINDOW
+                && held.iter().any(|event| kind(event) == *told)
+        });
         held.into_iter()
-            .filter(|event| !self.told_states.contains(kind(event)))
+            .filter(|event| !self.told_states.contains_key(kind(event)))
             .collect()
     }
 }
 
-/// The states that are reported once per episode: never bounded.
+/// The states that are reported once per episode: outside the grouped bounds
+/// (« overfull » has its own hold, in [`Notifier::decide`]).
 fn is_once_per_episode(event: &NodeEvent) -> bool {
     matches!(
         event,
@@ -279,7 +296,7 @@ fn states_held(status: &GroupStatus) -> Vec<NodeEvent> {
     let excluded = status.excluded.as_ref().map(|excluded| match excluded {
         Exclusion::Revoked => NodeEvent::SelfRevoked,
         Exclusion::AdmissionLost { introducer } => NodeEvent::AdmissionLost {
-            introducer: introducer.0,
+            introducer: introducer.as_ref().map(|by| by.0),
         },
     });
     [
@@ -476,10 +493,13 @@ pub async fn notify_untold_states(
     names: &mut Names,
 ) {
     let status = core.node().group_status().await;
-    if let Some(Exclusion::AdmissionLost { introducer }) = &status.excluded {
-        names.learn(introducer.0, &introducer.1);
+    if let Some(Exclusion::AdmissionLost {
+        introducer: Some((by, name)),
+    }) = &status.excluded
+    {
+        names.learn(*by, name);
     }
-    for event in notifier.untold_states(&status) {
+    for event in notifier.untold_states(&status, Instant::now()) {
         notify(app, core, notifier, names, &event).await;
     }
 }
@@ -737,7 +757,9 @@ mod tests {
             },
             NodeEvent::MemberRevoked(id(2)),
             NodeEvent::SelfRevoked,
-            NodeEvent::AdmissionLost { introducer: id(2) },
+            NodeEvent::AdmissionLost {
+                introducer: Some(id(2)),
+            },
             NodeEvent::PendingChange(PendingChange {
                 id: [7; 32],
                 signer: id(3),
@@ -935,14 +957,90 @@ mod tests {
         assert_eq!(n.summary_due(), Some(t0 + GROUPED_SETTLE));
         assert_eq!(summaries(&mut n, t0 + GROUPED_SETTLE, &[]).len(), 1);
         assert_eq!(n.summary_due(), Some(second + GROUPED_SETTLE));
-        // The once-per-episode states are never held back.
+        // The once-per-episode states are not held back by that bound (only
+        // « overfull » has a hold of its own, tested below).
         let mut n = Notifier::new();
         raised(&mut n, (0..500).map(joined), t0);
-        for _ in 0..20 {
+        for round in 0..20 {
             for ev in once_per_episode() {
-                assert!(n.decide(&ev, false, &id(1), name, t0).is_some(), "{ev:?}");
+                let held = round > 0 && ev == NodeEvent::GroupOverfull;
+                let shown = n.decide(&ev, false, &id(1), name, t0).is_some();
+                assert_eq!(shown, !held, "{ev:?} in round {round}");
             }
         }
+    }
+
+    /// A lag check offers states again, through [`Notifier::decide`]: it cannot
+    /// lift the hold of « overfull », also after seeing the state ended.
+    #[test]
+    fn a_lag_does_not_lift_the_overfull_hold() {
+        let t0 = Instant::now();
+        let mut n = Notifier::new();
+        let overfull = GroupStatus {
+            overfull: true,
+            ..GroupStatus::default()
+        };
+        let event = NodeEvent::GroupOverfull;
+        assert!(n.decide(&event, false, &id(1), name, t0).is_some());
+        // Seen ended at a lag check, so the told state is forgotten...
+        let later = t0 + Duration::from_secs(1);
+        assert_eq!(n.untold_states(&GroupStatus::default(), later), []);
+        // ...and overfull again, that event lost: offered, still held.
+        for _ in 0..3 {
+            assert_eq!(
+                n.untold_states(&overfull, later),
+                [NodeEvent::GroupOverfull]
+            );
+            assert!(n.decide(&event, false, &id(1), name, later).is_none());
+        }
+        let next = t0 + GROUPED_WINDOW;
+        assert!(n.decide(&event, false, &id(1), name, next).is_some());
+        assert_eq!(n.untold_states(&overfull, next), []);
+    }
+
+    /// A state can end and start again with no lag check seeing it end: a told
+    /// state is also forgotten after a window, so that a later episode lost to a
+    /// lag is told.
+    #[test]
+    fn a_told_state_is_forgotten_after_a_window() {
+        let t0 = Instant::now();
+        let mut n = Notifier::new();
+        let failed = GroupStatus {
+            storage_failed: true,
+            ..GroupStatus::default()
+        };
+        let event = NodeEvent::StorageFailed;
+        assert!(n.decide(&event, false, &id(1), name, t0).is_some());
+        // Saved again, then failing again, and that second event lost.
+        let soon = t0 + GROUPED_WINDOW - Duration::from_millis(1);
+        assert_eq!(n.untold_states(&failed, soon), []);
+        let next = t0 + GROUPED_WINDOW;
+        assert_eq!(n.untold_states(&failed, next), [NodeEvent::StorageFailed]);
+    }
+
+    /// Another member can end an overfull episode and start the next at will (one
+    /// removal of its own extra key, one addition): the node reports each, one
+    /// notification is shown per window (the banner holds meanwhile).
+    #[test]
+    fn overfull_episodes_are_notified_once_per_window() {
+        let t0 = Instant::now();
+        let mut n = Notifier::new();
+        let overfull = |n: &mut Notifier, at| {
+            n.decide(&NodeEvent::GroupOverfull, false, &id(1), name, at)
+                .is_some()
+        };
+        let step = GROUPED_WINDOW / 100;
+        let shown = (0..50u32)
+            .filter(|i| overfull(&mut n, t0 + step * *i))
+            .count();
+        assert_eq!(shown, 1);
+        // Held back episodes do not extend the hold: it counts from the one shown.
+        assert!(!overfull(
+            &mut n,
+            t0 + GROUPED_WINDOW - Duration::from_millis(1)
+        ));
+        assert!(overfull(&mut n, t0 + GROUPED_WINDOW));
+        assert!(!overfull(&mut n, t0 + GROUPED_WINDOW + step));
     }
 
     fn once_per_episode() -> [NodeEvent; 7] {
@@ -952,7 +1050,9 @@ mod tests {
             NodeEvent::GroupOverfull,
             NodeEvent::GroupFileCorrupt,
             NodeEvent::SelfRevoked,
-            NodeEvent::AdmissionLost { introducer: id(3) },
+            NodeEvent::AdmissionLost {
+                introducer: Some(id(3)),
+            },
             NodeEvent::StrictNotApplied {
                 cause: MembershipError::LogFull,
             },
@@ -988,30 +1088,36 @@ mod tests {
             n.decide(&ev, false, &id(1), name, Instant::now());
         }
         // Once read out: only what no notification told.
-        assert_eq!(n.untold_states(&held), [NodeEvent::StorageFailed]);
+        assert_eq!(
+            n.untold_states(&held, Instant::now()),
+            [NodeEvent::StorageFailed]
+        );
         let now = Instant::now();
         assert!(n
             .decide(&NodeEvent::StorageFailed, false, &id(1), name, now)
             .is_some());
-        assert_eq!(n.untold_states(&held), []);
+        assert_eq!(n.untold_states(&held, Instant::now()), []);
         // An episode seen ended is forgotten: held again, it is told again.
         let saved = GroupStatus {
             storage_failed: false,
             ..held.clone()
         };
-        assert_eq!(n.untold_states(&saved), []);
-        assert_eq!(n.untold_states(&held), [NodeEvent::StorageFailed]);
+        assert_eq!(n.untold_states(&saved, Instant::now()), []);
+        assert_eq!(
+            n.untold_states(&held, Instant::now()),
+            [NodeEvent::StorageFailed]
+        );
         // Every once-per-episode state is read back from the status.
         let mut all = held;
         all.saturated = true;
         all.overfull = true;
         all.file_corrupt = true;
         all.strict_not_applied = Some(MembershipError::LogFull);
-        let mut told = Notifier::new().untold_states(&all);
+        let mut told = Notifier::new().untold_states(&all, Instant::now());
         all.excluded = Some(Exclusion::AdmissionLost {
-            introducer: (id(3), "pc-c".to_string()),
+            introducer: Some((id(3), "pc-c".to_string())),
         });
-        told.push(Notifier::new().untold_states(&all)[4].clone());
+        told.push(Notifier::new().untold_states(&all, Instant::now())[4].clone());
         for ev in once_per_episode() {
             assert!(told.contains(&ev), "{ev:?} in {told:?}");
         }

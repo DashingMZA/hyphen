@@ -138,14 +138,20 @@ fn same_names(a: &[String], b: &[String]) -> bool {
 }
 
 /// This machine is no longer admitted: the machine that added it retired without
-/// covering that addition. `introducteur`: its name, already cleaned.
-pub fn admission_lost_text(introducteur: &str) -> String {
+/// covering that addition. `introducteur`: its name, already cleaned; `None`
+/// when no machine can be named, and then nothing is said about who added it.
+pub fn admission_lost_text(introducteur: Option<&str>) -> String {
+    let why = match introducteur {
+        Some(introducteur) => format!(
+            " : « {introducteur} », la machine qui l'avait ajoutée, s'est retirée du groupe sans \
+             tenir compte de cet ajout (ajout fait pendant une coupure réseau, ou clé volée)"
+        ),
+        None => String::new(),
+    };
     format!(
-        "Cette machine ne fait plus partie du groupe : « {introducteur} », la machine qui \
-         l'avait ajoutée, s'est retirée du groupe sans tenir compte de cet ajout (ajout fait \
-         pendant une coupure réseau, ou clé volée). Hyphen ne partage plus rien avec ce groupe. \
-         Pour revenir : quittez le groupe sur cette machine, puis faites-la rajouter depuis une \
-         autre machine du groupe (Ajouter une machine)."
+        "Cette machine ne fait plus partie du groupe{why}. Hyphen ne partage plus rien avec ce \
+         groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la rajouter \
+         depuis une autre machine du groupe (Ajouter une machine)."
     )
 }
 
@@ -654,7 +660,9 @@ pub fn toast_for(
         NodeEvent::GroupOverfull => GROUP_OVERFULL.to_string(),
         NodeEvent::StorageFailed => STORAGE_FAILED.to_string(),
         NodeEvent::GroupFileCorrupt => GROUP_FILE_CORRUPT.to_string(),
-        NodeEvent::AdmissionLost { introducer } => admission_lost_text(&named(introducer)),
+        NodeEvent::AdmissionLost { introducer } => {
+            admission_lost_text(introducer.as_ref().map(named).as_deref())
+        }
         NodeEvent::StrictNotApplied { cause } => strict_not_applied_notice(*cause),
         NodeEvent::PeerConnected(_)
         | NodeEvent::PeerDisconnected(_)
@@ -1052,8 +1060,19 @@ mod tests {
                         malveillante). Par sécurité, Hyphen ne partage plus rien avec ce groupe. \
                         Retirez des machines (page Machines) ou créez un nouveau groupe.";
         assert_eq!(body(NodeEvent::GroupOverfull), some(overfull));
+        // Nobody to name (never « this machine added itself »).
         assert_eq!(
-            body(NodeEvent::AdmissionLost { introducer: id(3) }),
+            body(NodeEvent::AdmissionLost { introducer: None }),
+            some(
+                "Cette machine ne fait plus partie du groupe. Hyphen ne partage plus rien avec \
+                 ce groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la \
+                 rajouter depuis une autre machine du groupe (Ajouter une machine)."
+            )
+        );
+        assert_eq!(
+            body(NodeEvent::AdmissionLost {
+                introducer: Some(id(3))
+            }),
             some(
                 "Cette machine ne fait plus partie du groupe : « Portable », la machine qui \
                  l'avait ajoutée, s'est retirée du groupe sans tenir compte de cet ajout (ajout \

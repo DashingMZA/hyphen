@@ -1481,12 +1481,12 @@ impl Membership {
 
     /// Who added `id` according to the stored log, member or not: the signer of
     /// its stored Add with the smallest id, preferring a revoked signer (whose
-    /// retirement can have un-admitted `id`, local trust rule 13). `None` for the
-    /// founder and for a device no Add names.
+    /// retirement can have un-admitted `id`, local trust rule 13). `None` when no
+    /// other device's Add names `id` (never `id` itself).
     pub fn introducer_of(&self, id: &DeviceId) -> Option<DeviceId> {
         let signers = || {
             self.entries.values().filter_map(|s| match &s.parsed {
-                Parsed::Add { subject, .. } if subject == id => Some(s.signer),
+                Parsed::Add { subject, .. } if subject == id && s.signer != *id => Some(s.signer),
                 _ => None,
             })
         };
@@ -4672,6 +4672,14 @@ mod tests {
         log.merge(retired.entries());
         assert!(!log.is_active(&x.device_id()));
         assert_eq!(log.introducer_of(&x.device_id()), Some(z.device_id()));
+        // An addition a device signed of itself never makes it its own
+        // introducer.
+        let mut own = Membership::create_group(&h, "h", 1);
+        let genesis = own.entries()[0].clone();
+        let of_itself = v2_add(&h, &own.group_id().unwrap(), 2, &h, &[&genesis]);
+        own.merge(vec![of_itself]);
+        assert_eq!(own.entries().len(), 2, "the entry is valid");
+        assert_eq!(own.introducer_of(&h.device_id()), None);
         assert_eq!(
             log.introducer_of(&Identity::generate("s").device_id()),
             None

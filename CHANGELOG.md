@@ -59,7 +59,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one notification per kind counts the others, and the **Machines** page lists twenty waiting
   changes while still offering to approve every machine any of them waits for. What stops
   sharing or removes this machine is always notified, also when its event was lost in such
-  a burst.
+  a burst; only « more than 16 machines », which can be ended and caused again at will, is
+  notified at most once in 10 minutes (its banner stays while it holds).
 - « Removed elsewhere » and a paused machine name who asked for the removal and, when
   different, which machine to approve; an approval's confirmation shows the machine's short
   identifier after its name; no message can quote an empty list of names any more.

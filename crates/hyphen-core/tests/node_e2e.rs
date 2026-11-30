@@ -5359,7 +5359,9 @@ async fn admission_lost_is_handled_like_a_revocation() {
     raw_h.send(&sync_env(lr.entries())).await;
     let z_id = z.device_id();
     expect_event(&mut events, secs(3), |e| {
-        *e == NodeEvent::AdmissionLost { introducer: z_id }
+        *e == NodeEvent::AdmissionLost {
+            introducer: Some(z_id),
+        }
     })
     .await;
     assert!(!drained(&mut events).contains(&NodeEvent::SelfRevoked));
@@ -5372,7 +5374,7 @@ async fn admission_lost_is_handled_like_a_revocation() {
     // Shown from the state, long after the event: also after a restart (no
     // event then), until the group is left.
     let lost = Some(Exclusion::AdmissionLost {
-        introducer: (z_id, "z".to_string()),
+        introducer: Some((z_id, "z".to_string())),
     });
     assert_eq!(x.group_status().await.excluded, lost);
     x.shutdown().await;
@@ -5380,6 +5382,25 @@ async fn admission_lost_is_handled_like_a_revocation() {
     assert_eq!(x.group_status().await.excluded, lost);
     x.leave_group().await.unwrap();
     assert_eq!(x.group_status().await.excluded, None);
+}
+
+/// A stored group that never names this machine (a `group.pb` copied from
+/// elsewhere): it is out of it, and nobody added it, least of all itself.
+#[tokio::test]
+async fn a_group_that_never_added_this_machine_names_no_introducer() {
+    let dx = tempfile::tempdir().unwrap();
+    identity_of(dx.path(), "x");
+    let h = Identity::generate("h");
+    let mut log = Membership::create_group(&h, "h", 1);
+    let z = Identity::generate("z").device_id();
+    log.add(&h, z, "z", 2).unwrap();
+    log.save(dx.path()).unwrap();
+    let (x, _cx) = start_at("x", dx.path(), localhost(), config("x")).await;
+    let excluded = x.group_status().await.excluded;
+    assert_eq!(
+        excluded,
+        Some(Exclusion::AdmissionLost { introducer: None })
+    );
 }
 
 use hyphen_core::node::Exclusion;
