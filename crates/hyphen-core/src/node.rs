@@ -5989,7 +5989,9 @@ impl Notice {
 /// preparation is forwarded at once. A wait still going on after `notice_delay`
 /// (the jobs just cancelled usually end long before) is reported to the central task,
 /// once until a preparation starts again; it tells the user only if the engine would
-/// share that copy. The held copy keeps its delivery token, so a received immediate
+/// share that copy (otherwise a later copy's wait is reported again; the log line
+/// stays once per episode). A deferred image that replaces the waiting copy hands
+/// the time of the wait on to the change the adapter reports next. The held copy keeps its delivery token, so a received immediate
 /// write ready meanwhile may be held for it, up to `IMMEDIATE_DEADLINE` (see
 /// `State::finish_immediate`), as for a preparation that is slow to end.
 ///
@@ -6012,6 +6014,12 @@ async fn forward_clipboard(
     let jobs = Arc::new(Preparations::default());
     // The user was told that a copy waits at the cap (see `Msg::PreparationsStuck`).
     let told = Arc::new(AtomicBool::new(false));
+    // The cap was logged in this episode. Apart from `told`, which the central task
+    // clears when it says nothing.
+    let mut logged = false;
+    // The notice of a waiting copy that a deferred image replaced: the change the
+    // adapter reports again keeps it.
+    let mut carried = None;
     loop {
         // Each snapshot gets its permit as soon as it leaves the channel (no await in
         // between), so an abort at any point still releases the gate.
@@ -6020,7 +6028,7 @@ async fn forward_clipboard(
             None => match snapshots.rx.recv().await {
                 Some(s) => {
                     let permit = ImagePermit::of(&gate, &s);
-                    (s, permit, Delivery::start(&delivering), None)
+                    (s, permit, Delivery::start(&delivering), carried.take())
                 }
                 None => break,
             },
@@ -6036,6 +6044,7 @@ async fn forward_clipboard(
             }
         }
         if snapshot.image_deferred {
+            carried = Notice::inherited(notice);
             continue;
         }
         if snapshot.needs_preparation() {
@@ -6061,12 +6070,16 @@ async fn forward_clipboard(
                     () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)),
                         if due.is_some() =>
                     {
-                        if !told.swap(true, Ordering::SeqCst) {
+                        if !std::mem::replace(&mut logged, true) {
                             tracing::warn!(
                                 alive = MAX_PREPARATIONS,
                                 "clipboard preparations at the cap; the latest copy waits \
                                  (slow or unresponsive disk?)"
                             );
+                            #[cfg(test)]
+                            tests::CAP_LOGS.with(|n| n.set(n.get() + 1));
+                        }
+                        if !told.swap(true, Ordering::SeqCst) {
                             let stuck = Msg::PreparationsStuck {
                                 copy: LocalCopy::of(&snapshot),
                                 told: Arc::clone(&told),
@@ -6084,6 +6097,7 @@ async fn forward_clipboard(
             // the next one to wait is told again. (This also ends the episode when
             // the waiting copy was replaced by one that needed no preparation.)
             told.store(false, Ordering::SeqCst);
+            logged = false;
             // Set when this job is superseded, or when the forwarder stops (abort).
             let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
             let flag = Arc::clone(&cancel.0);
@@ -7519,6 +7533,84 @@ mod tests {
         assert!(after >= delay, "{after:?}");
         // Counted again from the newer copy, it would be one and a half delays.
         assert!(after < delay + delay / 2, "{after:?}");
+        forward.abort();
+    }
+
+    /// A deferred image that replaces the waiting copy is dropped (the adapter
+    /// reports it again): the copy reported again keeps the time of the wait.
+    #[tokio::test]
+    async fn a_deferred_image_does_not_put_the_notice_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let delay = scaled(Duration::from_secs(2));
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            delay,
+        ));
+        stick_four(&snaps_tx, root).await;
+
+        let waiting_since = Instant::now();
+        snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
+        tokio::time::sleep(delay / 2).await;
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 6,
+                image_deferred: true,
+                ..Default::default()
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // The change reported again once the gate is free.
+        snaps_tx.send(stuck_snapshot(root, 7)).unwrap();
+        assert_eq!(next_sent(&mut rx).await, None);
+        let after = waiting_since.elapsed();
+        assert!(after >= delay, "{after:?}");
+        assert!(after < delay + delay / 2, "{after:?}");
+        forward.abort();
+    }
+
+    thread_local! {
+        /// The warnings that a copy waits at the cap, logged on this thread (the
+        /// forwarder of a test runs on the test's own thread).
+        pub(super) static CAP_LOGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The central task clears `told` when it says nothing (a copy it would not
+    /// share), so that a later copy is still reported; the log line stays once per
+    /// episode.
+    #[tokio::test]
+    async fn the_cap_is_logged_once_per_episode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            SOON,
+        ));
+        stick_four(&snaps_tx, root).await;
+        for seq in 5..=7 {
+            snaps_tx.send(stuck_snapshot(root, seq)).unwrap();
+            let sent = tokio::time::timeout(scaled(Duration::from_secs(5)), rx.recv())
+                .await
+                .expect("nothing sent");
+            let Some(Msg::PreparationsStuck { told, .. }) = sent else {
+                panic!("expected the notice");
+            };
+            // Not a copy the engine would share: nothing said.
+            told.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(CAP_LOGS.with(std::cell::Cell::get), 1);
         forward.abort();
     }
 
