@@ -306,15 +306,22 @@ fn the_identity_rotation_is_confirmed_with_hyphens_text() {
         .find("await api.identityRotationInfo()")
         .expect("the confirmation is not read from Hyphen");
     let confirmed = rotate
-        .find("if (!window.confirm(question)) return;")
+        .find("if (!window.confirm(question.confirm)) return;")
         .expect("no confirmation");
-    let sent = rotate.find("api.resetIdentity()").expect("no rotation");
+    let sent = rotate
+        .find("api.resetIdentity(question.retire)")
+        .expect("no rotation, or not with what was confirmed");
     assert!(asked < confirmed && confirmed < sent);
-    assert!(rotate.contains("banner(\"machines-banniere\", text, \"ok\")"));
+    assert!(rotate.contains("banner(\"machines-banniere\", answer.banner, \"ok\")"));
+    // When the retirement confirmed is no longer possible, the new question is asked.
+    let again = rotate
+        .find("question = answer.again;")
+        .expect("no new question");
+    assert!(sent < again && again < rotate.find("continue;").unwrap());
     assert_eq!(js.matches("api.resetIdentity(").count(), 1);
     assert_eq!(js.matches("api.identityRotationInfo(").count(), 1);
     assert!(js.contains(r#"invoke("identity_rotation_info")"#));
-    assert!(js.contains(r#"invoke("reset_identity")"#));
+    assert!(js.contains(r#"invoke("reset_identity", { retire })"#));
     let html = read("ui/index.html");
     // A distinctive part of each of the six texts (and of the not-in-group banner).
     for text in [
@@ -325,6 +332,13 @@ fn the_identity_rotation_is_confirmed_with_hyphens_text() {
         "Ancienne identité retirée",
         "le retrait de l'ancienne n'a pas été confirmé",
         "Nouvelle identité créée",
+        "a déjà signé son retrait",
+        "rien à retirer",
+        "aucune machine ne peut plus être retirée",
+        "est en cours : réessayez",
+        "rajoutez cette machine",
+        "rien n'a été réinitialisé",
+        "confirmez de nouveau",
     ] {
         assert!(!js.contains(text), "app.js holds « {text} »");
         assert!(!html.contains(text), "index.html holds « {text} »");

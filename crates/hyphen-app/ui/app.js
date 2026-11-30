@@ -24,10 +24,13 @@
     // target: { kind: "nearby", index, id } | { kind: "address", text }
     join: (target, code) => invoke("join", { target, code }),
     leaveGroup: () => invoke("leave_group"),
-    // The confirmation of « Nouvelle identité » (Hyphen words it for the group).
+    // The confirmation of « Nouvelle identité » (Hyphen words it for the group):
+    // { confirm, retire }.
     identityRotationInfo: () => invoke("identity_rotation_info"),
-    // Retires the old identity first when it can; answers the banner text.
-    resetIdentity: () => invoke("reset_identity"),
+    // Retires the old identity first when it can. retire: what was confirmed.
+    // Answers { banner } once done, or { again: { confirm, retire } } when the
+    // retirement confirmed is no longer possible (nothing done: ask again).
+    resetIdentity: (retire) => invoke("reset_identity", { retire }),
     oldGroupClosed: () => invoke("old_group_closed"),
     appInfo: () => invoke("app_info"),
   };
@@ -503,11 +506,20 @@
     button.disabled = true;
     try {
       // Read at the click: whether the old identity can be retired now, and how.
-      const question = await api.identityRotationInfo();
-      if (!window.confirm(question)) return;
-      banner("machines-banniere", "Nouvelle identité en cours de création…", "info");
-      const text = await api.resetIdentity();
-      banner("machines-banniere", text, "ok");
+      let question = await api.identityRotationInfo();
+      for (;;) {
+        if (!window.confirm(question.confirm)) return;
+        banner("machines-banniere", "Nouvelle identité en cours de création…", "info");
+        const answer = await api.resetIdentity(question.retire);
+        if (answer.again) {
+          // Nothing was done: the retirement confirmed is no longer possible.
+          banner("machines-banniere", "");
+          question = answer.again;
+          continue;
+        }
+        banner("machines-banniere", answer.banner, "ok");
+        return;
+      }
     } catch (e) {
       banner("machines-banniere", errorText(e), "erreur");
     } finally {

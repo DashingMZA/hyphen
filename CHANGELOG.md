@@ -66,8 +66,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of the old key is then refused by that group for good. The confirmation says beforehand
   whether this is possible; when no machine is connected (or this machine is already removed
   elsewhere), the old key stays accepted and Hyphen says which machine to remove from another
-  one, before and after (a message that stays until you close it). While it waits, nothing is
-  shared. The old group log is kept aside (`group.pb.corrupt-…`) with the old identity.
+  one, before and after (a message that stays until you close it). If that changes while the
+  question is open, Hyphen asks again rather than doing less than announced. A machine that is
+  no longer a member, or whose group log is full, is told so. While it waits, nothing is
+  shared and leaving the group, pairing or any other group change is refused. The old
+  group log is kept aside as `group.pb.retired-…` (only the latest one) with the old identity.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

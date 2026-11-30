@@ -8,7 +8,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
-use crate::app_core::AppCore;
+use crate::app_core::{AppCore, RotationOutcome, RotationQuestion};
 use crate::messages::{BAD_REQUEST, RESTARTING};
 use crate::settings::{
     GroupView, JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm,
@@ -224,17 +224,40 @@ pub async fn leave_group(app: AppHandle, core: State<'_, AppCore>) -> Result<(),
 /// The confirmation « Nouvelle identité » asks now (whether the old identity can
 /// be retired, and how).
 #[tauri::command]
-pub async fn identity_rotation_info(core: State<'_, AppCore>) -> Result<String, String> {
-    Ok(core.rotation_confirm().await)
+pub async fn identity_rotation_info(core: State<'_, AppCore>) -> Result<RotationQuestion, String> {
+    Ok(core.rotation_question().await)
+}
+
+/// What [`reset_identity`] answers: the banner of a rotation done, or the new
+/// question when the retirement confirmed is no longer possible (nothing done).
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RotationAnswer {
+    pub banner: Option<String>,
+    pub again: Option<RotationQuestion>,
 }
 
 /// « Nouvelle identité »: the old identity is retired first when a member can
-/// acknowledge it (up to `RETIRE_WAIT`), then the application restarts. `Ok`: the
-/// banner to show.
+/// acknowledge it (up to `RETIRE_WAIT`), then the application restarts. `retire`:
+/// what the user confirmed (`RotationQuestion::retire`).
 #[tauri::command]
-pub async fn reset_identity(app: AppHandle, core: State<'_, AppCore>) -> Result<String, String> {
+pub async fn reset_identity(
+    app: AppHandle,
+    core: State<'_, AppCore>,
+    retire: serde_json::Value,
+) -> Result<RotationAnswer, String> {
     refuse_if_restarting(&app)?;
-    let rotated = core.rotate_identity().await?;
+    let retire: bool = parse(retire)?;
+    let rotated = match core.rotate_identity(retire).await? {
+        RotationOutcome::AskAgain(question) => {
+            tracing::info!("rotation not done: asking again");
+            return Ok(RotationAnswer {
+                banner: None,
+                again: Some(question),
+            });
+        }
+        RotationOutcome::Done(rotated) => rotated,
+    };
     tracing::info!(
         unconfirmed = rotated.unconfirmed,
         "identity rotated from the window: restarting"
@@ -245,7 +268,10 @@ pub async fn reset_identity(app: AppHandle, core: State<'_, AppCore>) -> Result<
     } else {
         restart_soon(&app, &core);
     }
-    Ok(rotated.banner)
+    Ok(RotationAnswer {
+        banner: Some(rotated.banner),
+        again: None,
+    })
 }
 
 /// Like [`restart_soon`], once the user has closed a message box showing `text`.

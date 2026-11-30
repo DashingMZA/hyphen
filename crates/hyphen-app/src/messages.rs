@@ -289,6 +289,59 @@ pub fn rotation_not_retired_text(nom: &str) -> String {
     )
 }
 
+/// Confirmation of « Nouvelle identité » when this machine already signed its
+/// retirement (an interrupted rotation). `nom`: this machine's name, cleaned.
+pub fn rotation_self_retired_text(nom: &str) -> String {
+    format!(
+        "L'ancienne identité de cette machine a déjà signé son retrait du groupe (opération \
+         interrompue). Créer la nouvelle identité ? Si ce retrait n'a pas été confirmé, vérifiez \
+         depuis une autre machine du groupe que « {nom} » n'y figure plus, sinon retirez-la \
+         (page Machines, « Révoquer »). Il faudra rajouter cette machine (Ajouter une machine). \
+         Hyphen redémarrera."
+    )
+}
+
+/// Confirmation of « Nouvelle identité » when this machine is no longer a member
+/// (removed by another one, or no longer admitted): nothing to retire.
+pub const ROTATION_NOT_A_MEMBER: &str = "Cette machine ne fait plus partie du groupe : son \
+     ancienne identité n'y est plus acceptée et il n'y a rien à retirer. Créer une nouvelle \
+     identité ? Il faudra ensuite rajouter cette machine depuis une autre machine du groupe \
+     (Ajouter une machine). Hyphen redémarrera.";
+/// Confirmation of « Nouvelle identité » in a saturated group.
+pub const ROTATION_SATURATED: &str = "Le journal du groupe est plein et ce groupe ne partage \
+     plus rien : il n'y a rien à retirer. Créer une nouvelle identité ? Il faudra créer un \
+     nouveau groupe et y ajouter vos machines. Hyphen redémarrera.";
+/// Confirmation of « Nouvelle identité » when the group log is at its cap.
+pub const ROTATION_LOG_FULL: &str = "Le journal du groupe est plein : l'ancienne identité ne \
+     peut pas être retirée, et aucune machine ne peut plus être retirée de ce groupe. Créer \
+     quand même une nouvelle identité ? L'ancienne clé restera acceptée par ce groupe : créez un \
+     nouveau groupe et ajoutez-y vos machines. Hyphen redémarrera.";
+/// After « Nouvelle identité » on a machine that was no longer a member.
+pub const ROTATION_DONE_PAIR_AGAIN: &str = "Nouvelle identité créée : rajoutez cette machine \
+     depuis une autre machine du groupe (Ajouter une machine). Hyphen redémarre.";
+/// After « Nouvelle identité » in a full or saturated group.
+pub const ROTATION_DONE_NEW_GROUP: &str = "Nouvelle identité créée : créez un nouveau groupe et \
+     ajoutez-y vos machines. Hyphen redémarre.";
+/// A change refused while « Nouvelle identité » waits for another machine.
+pub const ROTATION_IN_PROGRESS: &str =
+    "La création d'une nouvelle identité est en cours : réessayez dans quelques secondes.";
+/// The group changed while « Nouvelle identité » waited: nothing was reset.
+pub const ROTATION_ABORTED: &str = "Le groupe a changé pendant la création de la nouvelle \
+     identité : rien n'a été réinitialisé. Réessayez.";
+/// What « Nouvelle identité » can do changed since it was confirmed (the window
+/// asks again with the new text; this is the fallback).
+pub const ROTATION_CHANGED: &str =
+    "La situation du groupe a changé : confirmez de nouveau la nouvelle identité.";
+
+/// The retirement was confirmed by `machine` (cleaned), but the new identity could
+/// not be created.
+pub fn rotation_retired_not_reset_text(machine: &str) -> String {
+    format!(
+        "Ancienne identité retirée (confirmé par « {machine} »), mais la nouvelle identité n'a \
+         pas pu être créée : réessayez (page Machines, « Nouvelle identité »)."
+    )
+}
+
 /// The kinds of pending change texts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PendingText {
@@ -527,6 +580,13 @@ pub fn describe_error(error: &NodeError) -> String {
             .map(removed_elsewhere_notice)
             .unwrap_or_default(),
         e if e.is_group_not_saved() => GROUP_NOT_SAVED.to_string(),
+        e if e.is_rotation_in_progress() => ROTATION_IN_PROGRESS.to_string(),
+        e if e.is_rotation_aborted() => ROTATION_ABORTED.to_string(),
+        e if e.is_rotation_changed() => ROTATION_CHANGED.to_string(),
+        e if e.retired_not_reset().is_some() => e
+            .retired_not_reset()
+            .map(|r| rotation_retired_not_reset_text(&shown_name(&r.acked_by)))
+            .unwrap_or_default(),
         e if e.strict_not_applied().is_some() => e
             .strict_not_applied()
             .map(strict_not_applied_notice)
@@ -1396,6 +1456,50 @@ mod tests {
             IDENTITY_CREATED,
             "Nouvelle identité créée : Hyphen redémarre."
         );
+    }
+
+    /// Task 13 review: what « Nouvelle identité » says when this machine cannot
+    /// retire anything (M3), while it waits (I1) and after a late failure (M4).
+    #[test]
+    fn rotation_state_texts_are_exact() {
+        assert_eq!(
+            rotation_self_retired_text("Portable"),
+            "L'ancienne identité de cette machine a déjà signé son retrait du groupe \
+             (opération interrompue). Créer la nouvelle identité ? Si ce retrait n'a pas été \
+             confirmé, vérifiez depuis une autre machine du groupe que « Portable » n'y figure \
+             plus, sinon retirez-la (page Machines, « Révoquer »). Il faudra rajouter cette \
+             machine (Ajouter une machine). Hyphen redémarrera."
+        );
+        for (text, never) in [
+            (ROTATION_NOT_A_MEMBER, "restera acceptée"),
+            (ROTATION_SATURATED, "restera acceptée"),
+            (ROTATION_NOT_A_MEMBER, "Révoquer"),
+            (ROTATION_SATURATED, "Révoquer"),
+            (ROTATION_LOG_FULL, "Révoquer"),
+        ] {
+            assert!(!text.contains(never), "{text}");
+        }
+        assert_eq!(
+            ROTATION_IN_PROGRESS,
+            "La création d'une nouvelle identité est en cours : réessayez dans quelques \
+             secondes."
+        );
+        let in_progress = NodeError::Io(io::Error::other(hyphen_core::node::RotationInProgress));
+        assert_eq!(describe_error(&in_progress), ROTATION_IN_PROGRESS);
+        let late = NodeError::Io(io::Error::other(hyphen_core::node::RetiredNotReset {
+            acked_by: (id(4), "Bureau\u{202e}".to_string()),
+        }));
+        assert_eq!(
+            describe_error(&late),
+            "Ancienne identité retirée (confirmé par « Bureau »), mais la nouvelle identité n'a \
+             pas pu être créée : réessayez (page Machines, « Nouvelle identité »)."
+        );
+        let unnamed = NodeError::Io(io::Error::other(hyphen_core::node::RetiredNotReset {
+            acked_by: (id(4), String::new()),
+        }));
+        assert!(describe_error(&unnamed).contains(&format!("« {} »", id(4).short())));
+        let aborted = NodeError::Io(io::Error::other(hyphen_core::node::RotationAborted));
+        assert_eq!(describe_error(&aborted), ROTATION_ABORTED);
     }
 
     #[test]

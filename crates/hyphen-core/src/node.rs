@@ -64,8 +64,11 @@
 //! Identity rotation (`node/rotation.rs`, the design there): the retirement is
 //! signed on a copy and saved before it is adopted and sent; a failed save sends
 //! nothing and keeps nothing pending (unlike `commit_local`). While a rotation
-//! waits for a member's acknowledgement, nothing is shared; the first member log
-//! holding the retirement ends it (read in `on_membership` before any merge).
+//! waits for a member's acknowledgement, nothing is shared and every change of the
+//! group, its trust or a pairing is refused (`RotationInProgress`); the first
+//! member log holding the retirement ends it (read in `on_membership` before any
+//! merge); only the group it started in is then set aside
+//! (`group.pb.retired-<ms>`) and left.
 //!
 //! «Exiger un appairage direct» from `config.toml` (settings, a repaired file,
 //! the start) that cannot apply for another reason (`LogFull`) leaves the option
@@ -195,7 +198,10 @@ use crate::transport::{
 use crate::wire::read_checked_frame;
 
 mod rotation;
-pub use rotation::{Rotation, RotationInfo, RETIRE_WAIT};
+pub use rotation::{
+    RetiredNotReset, Rotation, RotationAborted, RotationBlock, RotationChanged, RotationExpect,
+    RotationInProgress, RotationInfo, RETIRED_LOG_PREFIX, RETIRE_WAIT,
+};
 
 /// First wait between two dial attempts to the same target.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -719,6 +725,28 @@ impl NodeError {
     pub fn strict_not_applied(&self) -> Option<MembershipError> {
         self.io_ref::<StrictNotApplied>().map(|s| s.cause)
     }
+
+    /// Refused while a rotation waits for its acknowledgement.
+    pub fn is_rotation_in_progress(&self) -> bool {
+        self.io_is::<RotationInProgress>()
+    }
+
+    /// A rotation confirmed as a retirement that can no longer be made: nothing
+    /// was done.
+    pub fn is_rotation_changed(&self) -> bool {
+        self.io_is::<RotationChanged>()
+    }
+
+    /// The group changed while a rotation waited: nothing was reset.
+    pub fn is_rotation_aborted(&self) -> bool {
+        self.io_is::<RotationAborted>()
+    }
+
+    /// A rotation whose retirement was acknowledged but whose new identity could
+    /// not be created.
+    pub fn retired_not_reset(&self) -> Option<&RetiredNotReset> {
+        self.io_ref::<RetiredNotReset>()
+    }
 }
 
 fn not_saved(e: &io::Error) -> NodeError {
@@ -1241,11 +1269,34 @@ impl NodeHandle {
     /// nothing (`NotRetired`). Without a reachable member, when removed elsewhere,
     /// or with `LogFull`: nothing is signed (it would be lost with the log), reset
     /// at once (`NotRetired`). An unsaved membership state that still cannot be
-    /// saved refuses the rotation (nothing changes).
+    /// saved refuses the rotation (nothing changes). While it waits, changes of the
+    /// group are refused (`NodeError::is_rotation_in_progress`). No expectation
+    /// is checked: the window uses [`NodeHandle::rotate_identity_expecting`].
     pub async fn rotate_identity(&self) -> Result<Rotation, NodeError> {
-        self.request(Cmd::RotateIdentity)
+        self.request(|reply| Cmd::RotateIdentity(None, reply))
             .await
             .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// [`NodeHandle::rotate_identity`] for what the user confirmed: confirmed as a
+    /// retirement that can no longer be made, nothing is done
+    /// (`NodeError::is_rotation_changed`: ask again); confirmed without one, it
+    /// retires anyway when it now can.
+    pub async fn rotate_identity_expecting(
+        &self,
+        expect: RotationExpect,
+    ) -> Result<Rotation, NodeError> {
+        self.request(|reply| Cmd::RotateIdentity(Some(expect), reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Test helper: while `fail`, a rotation fails after its wait (setting the old
+    /// log aside), before the identity is reset.
+    #[cfg(feature = "test-util")]
+    pub async fn fail_rotation_finish(&self, fail: bool) {
+        self.request(|reply| Cmd::FailRotationFinish(fail, reply))
+            .await;
     }
 
     /// Test helper: while `blocked`, every connection with `peer` is closed at
@@ -1410,7 +1461,12 @@ enum Cmd {
     Leave(oneshot::Sender<Result<(), NodeError>>),
     ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
     RotationInfo(oneshot::Sender<RotationInfo>),
-    RotateIdentity(oneshot::Sender<Result<Rotation, NodeError>>),
+    RotateIdentity(
+        Option<RotationExpect>,
+        oneshot::Sender<Result<Rotation, NodeError>>,
+    ),
+    #[cfg(feature = "test-util")]
+    FailRotationFinish(bool, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     BlockPeer(DeviceId, bool, oneshot::Sender<()>),
     SetPaused(bool, oneshot::Sender<Result<Option<Applied>, NodeError>>),
@@ -2019,6 +2075,8 @@ struct TestHooks {
     crash_at: Option<CrashPoint>,
     /// `block_peer`: no connection with these peers is kept.
     cut: HashSet<DeviceId>,
+    /// `fail_rotation_finish`: setting the old log aside fails (after the wait).
+    fail_rotation_finish: bool,
 }
 
 /// Where an adopted membership change is relayed (the log, to established peers).
@@ -2406,7 +2464,7 @@ impl State {
             Cmd::ResetIdentity(reply) => {
                 // A rotation under way resets the identity itself.
                 let result = match self.retiring {
-                    Some(_) => Err(NodeError::Io(io::Error::other(IdentityReset))),
+                    Some(_) => Err(rotation::in_progress()),
                     None => self.reset_identity(),
                 };
                 let _ = reply.send(result);
@@ -2414,7 +2472,12 @@ impl State {
             Cmd::RotationInfo(reply) => {
                 let _ = reply.send(self.rotation_info());
             }
-            Cmd::RotateIdentity(reply) => self.rotate_identity(reply),
+            Cmd::RotateIdentity(expect, reply) => self.rotate_identity(expect, reply),
+            #[cfg(feature = "test-util")]
+            Cmd::FailRotationFinish(fail, reply) => {
+                self.test_hooks.fail_rotation_finish = fail;
+                let _ = reply.send(());
+            }
             #[cfg(feature = "test-util")]
             Cmd::BlockPeer(peer, blocked, reply) => {
                 self.block_peer(peer, blocked);
@@ -2496,6 +2559,10 @@ impl State {
             Cmd::SetPaused(paused, reply) => {
                 let mut reloaded = None;
                 if !paused && self.config.invalid_on_disk {
+                    if let Err(e) = self.check_not_rotating() {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
                     match self.reload_config() {
                         Ok(applied) => reloaded = Some(applied),
                         Err(e) => {
@@ -2564,6 +2631,10 @@ impl State {
         let renamed = new.device_name != self.config.device_name;
         if renamed && self.membership.group_id().is_some() {
             return Err(MembershipError::AlreadyInGroup.into());
+        }
+        // «Exiger un appairage direct» changes the trust: not while a rotation waits.
+        if new.require_direct_pairing != self.config.require_direct_pairing {
+            self.check_not_rotating()?;
         }
         let restart_required = self.restart_required(&new);
         let strict = new.require_direct_pairing;
@@ -2646,6 +2717,7 @@ impl State {
 
     /// See [`NodeHandle::approve_signer`].
     fn approve_signer(&mut self, id: DeviceId) -> Result<(), NodeError> {
+        self.check_not_rotating()?;
         if self.membership.group_id().is_none() {
             return Err(MembershipError::NoGroup.into());
         }
@@ -2658,6 +2730,7 @@ impl State {
     /// Adds `id` to the stored approvals: computed on a copy, saved, then adopted
     /// (events, revocations it applies, pauses it lifts). Never removes anything.
     fn approve(&mut self, id: DeviceId) -> Result<(), NodeError> {
+        self.check_not_rotating()?;
         if self.membership.group_id().is_none() || self.membership.trust().approved.contains(&id) {
             return Ok(());
         }
@@ -3757,6 +3830,7 @@ impl State {
     /// identity), computed on a copy, saved, and only then adopted: the joiner's
     /// answer (`PairResult`, built from the returned entries) is sent only after.
     fn add_member(&mut self, peer: DeviceId, name: &str) -> Result<Vec<SignedEntry>, NodeError> {
+        self.check_not_rotating()?;
         self.check_group_usable()?;
         let mut m = self.membership.clone();
         m.add(&self.identity, peer, name, now_ms())
@@ -3910,6 +3984,7 @@ impl State {
         change: impl FnOnce(&mut Membership, &Identity) -> Result<(), MembershipError>,
         relay: Relay,
     ) -> Result<(), NodeError> {
+        self.check_not_rotating()?;
         let mut m = match self.unsaved.as_ref() {
             Some(u) if u.group_gen == self.group_gen => u.candidate.clone(),
             _ => self.membership.clone(),
@@ -3930,6 +4005,7 @@ impl State {
     }
 
     fn leave(&mut self) -> Result<(), NodeError> {
+        self.check_not_rotating()?;
         // A join still waiting for its host is cancelled, and a host pairing still
         // running can no longer add its joiner (also by `reset_identity`, which
         // leaves first), even if deleting the log fails below.
@@ -3984,6 +4060,7 @@ impl State {
     /// `open_pairing` and `join` need the identity in use and no rename waiting for a
     /// restart (the running name would be announced instead of the new one).
     fn check_can_pair(&self) -> Result<(), NodeError> {
+        self.check_not_rotating()?;
         self.check_identity_current()?;
         if self.config.device_name != self.device_name {
             return Err(NodeError::Io(io::Error::other(RenamePending)));
