@@ -96,7 +96,10 @@
 //! handle open inside, such as a file still being written by a cancelled
 //! `write_next` on the blocking pool), the folder stays registered while it
 //! is removed in place (same blocking-pool rule, outside the registry lock)
-//! and is unregistered afterwards, so even then nothing races.
+//! and is unregistered afterwards, so even then nothing races. A download that
+//! passed its final check stays registered until [`Finished::into_paths`] hands
+//! it over: a [`Finished`] dropped instead (the fetch cancelled while the check
+//! ran on the blocking pool) removes the folder the same way.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -460,7 +463,17 @@ impl OfferDir {
     /// mark changed since -> `Io`, and the folder is removed: the clipboard never gets a
     /// path that leads elsewhere, or to a file without its mark. Blocking (two opens per
     /// file, one per folder and one listing per folder).
-    pub fn finish(mut self) -> Result<Vec<PathBuf>, FetchFailure> {
+    pub fn finish(self) -> Result<Vec<PathBuf>, FetchFailure> {
+        self.finish_held().map(Finished::into_paths)
+    }
+
+    /// [`OfferDir::finish`] in two steps: the check, then [`Finished::into_paths`],
+    /// which hands the folder over. Until then the folder stays registered, and a
+    /// `Finished` dropped without being handed over (its receiver gone: the fetch
+    /// was cancelled while this ran on the blocking pool) removes it like a failed
+    /// download, instead of leaving a complete folder nobody uses until the next
+    /// purge.
+    pub fn finish_held(mut self) -> Result<Finished, FetchFailure> {
         if self.failed || self.next != self.manifest.files().count() {
             return Err(FetchFailure::Corrupt);
         }
@@ -474,11 +487,8 @@ impl OfferDir {
             .top_level()
             .map(|i| self.shown.join(&entries[i].path[0]))
             .collect();
-        self.finished = true;
         self.drop_handles();
-        self.dir = PathBuf::new(); // the folder stays
-        live().retain(|k| *k != self.key);
-        Ok(paths)
+        Ok(Finished { od: self, paths })
     }
 
     /// The check of [`OfferDir::finish`].
@@ -595,6 +605,33 @@ fn only_made(folder: &Dir, made: Option<&HashSet<&str>>) -> io::Result<()> {
             "a received folder holds a name not made here",
         )),
         None => Ok(()),
+    }
+}
+
+/// A received folder checked by [`OfferDir::finish_held`], not yet handed over.
+/// Dropped without [`Finished::into_paths`], it removes the folder.
+pub struct Finished {
+    od: OfferDir,
+    paths: Vec<PathBuf>,
+}
+
+impl fmt::Debug for Finished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Finished")
+            .field("paths", &self.paths.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Finished {
+    /// Hands the folder over: it stays (until a purge) and is unregistered; returns
+    /// the absolute paths of the top-level entries (CF_HDROP order).
+    pub fn into_paths(self) -> Vec<PathBuf> {
+        let Finished { mut od, paths } = self;
+        od.finished = true;
+        od.dir = PathBuf::new(); // the folder stays
+        live().retain(|k| *k != od.key);
+        paths
     }
 }
 
@@ -1508,6 +1545,30 @@ mod tests {
         drop(OfferDir::create(&other.join(RECEIVED_DIR), O1, &sample()).unwrap());
         assert!(sddl(&other, RECEIVED_DIR).starts_with("D:P"));
         assert_eq!(sddl(tmp.path(), "HyphenData"), data_dacl);
+    }
+
+    /// A verified download whose result is never taken (the fetch cancelled while
+    /// `finish` ran on the blocking pool) is removed like a failed one, and its offer
+    /// can be created again.
+    #[tokio::test]
+    async fn a_finished_download_never_handed_over_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(offer_dir_name(O1));
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let finished = od.finish_held().unwrap();
+        assert!(base.join("b").exists());
+        drop(finished);
+        assert!(wait_gone(&base).await);
+        // Handed over: the folder stays.
+        let mut od = OfferDir::create(tmp.path(), O1, &sample()).unwrap();
+        od.write_next(&mut &b"aa"[..]).await.unwrap();
+        od.write_next(&mut &b"b"[..]).await.unwrap();
+        let paths = od.finish_held().unwrap().into_paths();
+        assert_eq!(paths, vec![base.join("d"), base.join("b")]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(base.join("b").exists());
     }
 
     /// The final check only reads identities (attribute access): a received file
