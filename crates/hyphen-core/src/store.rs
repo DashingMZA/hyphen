@@ -131,8 +131,8 @@ fn data_dir_from(local_app_data: Option<OsString>) -> io::Result<PathBuf> {
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "la variable d'environnement LOCALAPPDATA est absente : indiquez le dossier \
-                 des données avec --data-dir",
+                "the LOCALAPPDATA environment variable is missing: give the data folder with \
+                 --data-dir",
             )
         })
 }

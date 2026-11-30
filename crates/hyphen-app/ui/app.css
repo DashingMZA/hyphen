@@ -104,7 +104,7 @@ legend { padding: 0 4px; font-weight: 600; }
 label { display: block; margin-bottom: 4px; }
 label.en-ligne { display: inline; margin: 0 0 0 6px; }
 
-input[type="text"], input[type="number"], textarea {
+input[type="text"], input[type="number"], textarea, select {
   font: inherit;
   color: var(--texte);
   background: var(--fond);

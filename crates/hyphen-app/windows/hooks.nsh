@@ -45,7 +45,26 @@
 ; The program comes last: if the string were ever cut (1024 characters), the profile
 ; and address restrictions would still be there.
 !define HYPHEN_FW_ADD_ARGS `advfirewall firewall add rule name="Hyphen" dir=in action=allow protocol=UDP profile=private,domain remoteip=localsubnet program="$INSTDIR\hyphen-app.exe"`
-!define HYPHEN_FW_BROAD_WARNING "Une règle du pare-feu Windows autorise Hyphen plus largement que nécessaire (profil Public, toutes les adresses ou tous les protocoles). L'installateur ne la modifie pas : elle reste active tant que vous ne la retirez pas, avec ou sans la règle limitée au réseau local. Pour la retirer, voir docs/installation.md, section « Broad firewall rules »."
+; Hyphen's own installer texts. Tauri's template includes this file before it loads
+; the installer's languages, so they cannot be LangString declarations here: the
+; text is picked while installing, from $LANGUAGE (HYPHEN_PICK).
+!define HYPHEN_FW_BROAD_WARNING_EN `A Windows firewall rule lets Hyphen through more widely than needed (Public profile, any address or any protocol). The installer does not change it: it stays active until you remove it, with or without the rule limited to the local network. To remove it, see docs/installation.md, section "Broad firewall rules".`
+!define HYPHEN_FW_BROAD_WARNING_FR `Une règle du pare-feu Windows autorise Hyphen plus largement que nécessaire (profil Public, toutes les adresses ou tous les protocoles). L'installateur ne la modifie pas : elle reste active tant que vous ne la retirez pas, avec ou sans la règle limitée au réseau local. Pour la retirer, voir docs/installation.md, section « Broad firewall rules ».`
+!define HYPHEN_FW_ADDING_EN `Adding the Hyphen firewall rule (administrator permission requested)`
+!define HYPHEN_FW_ADDING_FR `Ajout de la règle de pare-feu Hyphen (autorisation administrateur demandée)`
+!define HYPHEN_FW_BROAD_LOG_EN `A firewall rule that is too broad lets Hyphen through: it is not changed`
+!define HYPHEN_FW_BROAD_LOG_FR `Une règle de pare-feu trop large autorise Hyphen : elle n'est pas modifiée`
+; Windows language identifier of the French installer; any other gets English, the
+; installer's first language.
+!define HYPHEN_LANGID_FRENCH 1036
+
+; OUT = the text of NAME (_EN or _FR) in the installer's language.
+!macro HYPHEN_PICK OUT NAME
+  StrCpy ${OUT} `${${NAME}_EN}`
+  ${If} $LANGUAGE == ${HYPHEN_LANGID_FRENCH}
+    StrCpy ${OUT} `${${NAME}_FR}`
+  ${EndIf}
+!macroend
 
 ; Puts the program path of $INSTDIR in the environment the check inherits. Uses $1.
 !macro HYPHEN_FW_EXPORT_PROGRAM
@@ -79,19 +98,26 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; The uninstaller reads its language here, and asks for one when the value is
+  ; missing. NSIS writes it from the install page only, which a silent install
+  ; never shows. MANUPRODUCTKEY is Tauri's installer template definition.
+  WriteRegStr HKCU "${MANUPRODUCTKEY}" "Installer Language" "$LANGUAGE"
   ${IfNot} ${Silent}
     !insertmacro HYPHEN_FW_RUN_CHECK
     !insertmacro HYPHEN_FW_DECODE
     ${If} $2 == 0
-      DetailPrint "Ajout de la règle de pare-feu Hyphen (autorisation administrateur demandée)"
+      !insertmacro HYPHEN_PICK $1 HYPHEN_FW_ADDING
+      DetailPrint "$1"
       ExecShellWait "runas" "$SYSDIR\netsh.exe" `${HYPHEN_FW_ADD_ARGS}` SW_HIDE
     ${EndIf}
     ${If} $3 != 0
-      DetailPrint "Une règle de pare-feu trop large autorise Hyphen : elle n'est pas modifiée"
+      !insertmacro HYPHEN_PICK $1 HYPHEN_FW_BROAD_LOG
+      DetailPrint "$1"
       ; $PassiveMode is Tauri's installer template variable (/P). An automatic
       ; update runs passively and must not wait for a click.
       ${If} $PassiveMode <> 1
-        MessageBox MB_OK|MB_ICONEXCLAMATION "${HYPHEN_FW_BROAD_WARNING}"
+        !insertmacro HYPHEN_PICK $1 HYPHEN_FW_BROAD_WARNING
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$1"
       ${EndIf}
     ${EndIf}
   ${EndIf}

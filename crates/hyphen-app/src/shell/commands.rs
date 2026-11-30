@@ -1,6 +1,8 @@
 //! The commands the settings window invokes: one per `AppCore` method plus
-//! `app_info`. Each returns `Result<T, String>` whose error is a French message.
+//! `app_info` and `ui_strings`. Each returns `Result<T, _>` whose error carries a
+//! message in the current language.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -9,7 +11,8 @@ use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
 use crate::app_core::{AppCore, RotationOutcome, RotationQuestion};
-use crate::messages::{BAD_REQUEST, RESTARTING};
+use crate::i18n;
+use crate::messages::{bad_request, restarting};
 use crate::settings::{
     GroupView, JoinTarget, MemberView, NearbyView, PairingView, SaveResult, SettingsForm,
     SettingsView,
@@ -33,6 +36,7 @@ pub const COMMANDS: &[&str] = &[
     "reset_identity",
     "old_group_closed",
     "app_info",
+    "ui_strings",
 ];
 
 /// Lets the window receive its answer (and show the message) before the process
@@ -45,8 +49,8 @@ fn updates_locked() -> bool {
     crate::shell::updater::updates_locked()
 }
 
-/// Arguments the window sent, read here so that a malformed one is a French
-/// message rather than Tauri's own text. Only the kind and position of the error
+/// Arguments the window sent, read here so that a malformed one is a message of
+/// ours rather than Tauri's own text. Only the kind and position of the error
 /// are logged (never the value, which may be a pairing code).
 fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| {
@@ -56,7 +60,7 @@ fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, 
             column = e.column(),
             "malformed command arguments"
         );
-        BAD_REQUEST.to_string()
+        bad_request()
     })
 }
 
@@ -76,10 +80,10 @@ impl RestartGuard {
     }
 }
 
-/// `Err(RESTARTING)` once a restart is scheduled.
+/// `Err(restarting)` once a restart is scheduled.
 fn refuse_if_restarting(app: &AppHandle) -> Result<(), String> {
     match app.try_state::<RestartGuard>() {
-        Some(guard) if guard.is_set() => Err(RESTARTING.to_string()),
+        Some(guard) if guard.is_set() => Err(restarting()),
         _ => Ok(()),
     }
 }
@@ -119,9 +123,12 @@ pub async fn save_settings(
         // The saved (or kept) setting decides; a failure joins the banner.
         let saved = core.node().config().await;
         // Updates turned off: an update found earlier is no longer offered.
-        if !saved.updates_enabled && crate::shell::updater::drop_ready(&app) {
-            tray::refresh(&app, &core).await;
+        if !saved.updates_enabled {
+            crate::shell::updater::drop_ready(&app);
         }
+        // The menu follows the offer and the language; a changed language also
+        // reaches the window.
+        tray::refresh(&app, &core).await;
         let wanted = saved.autostart;
         if let Err(text) = crate::shell::apply_autostart(&app, wanted) {
             result.message = Some(match result.message.take() {
@@ -195,6 +202,24 @@ pub async fn open_pairing(app: AppHandle, core: State<'_, AppCore>) -> Result<Pa
     Ok(view)
 }
 
+/// Why a join failed.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinRefusal {
+    pub message: String,
+    /// The typed code cannot be used again: the window clears it.
+    pub new_code: bool,
+}
+
+impl From<String> for JoinRefusal {
+    fn from(message: String) -> Self {
+        JoinRefusal {
+            new_code: crate::messages::needs_new_code(&message),
+            message,
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn nearby(core: State<'_, AppCore>) -> Result<Vec<NearbyView>, String> {
     Ok(core.nearby().await)
@@ -206,7 +231,7 @@ pub async fn join(
     core: State<'_, AppCore>,
     target: serde_json::Value,
     code: serde_json::Value,
-) -> Result<(), String> {
+) -> Result<(), JoinRefusal> {
     let target: JoinTarget = parse(target)?;
     let code: Zeroizing<String> = Zeroizing::new(parse(code)?);
     core.join(target, &code).await?;
@@ -316,6 +341,26 @@ pub async fn app_info(app: AppHandle, core: State<'_, AppCore>) -> Result<AppInf
     })
 }
 
+/// The texts of the settings window in the current language.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiStrings {
+    /// The current language's tag (the page's `lang`).
+    pub language: String,
+    pub texts: BTreeMap<String, String>,
+    /// The languages the settings offer.
+    pub languages: Vec<i18n::Language>,
+}
+
+#[tauri::command]
+pub async fn ui_strings() -> Result<UiStrings, String> {
+    Ok(UiStrings {
+        language: i18n::current_tag(),
+        texts: i18n::ui_texts(&i18n::current()),
+        languages: i18n::offered().to_vec(),
+    })
+}
+
 /// The handler registered by the shell (the names of [`COMMANDS`]).
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
@@ -334,6 +379,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         reset_identity,
         old_group_closed,
         app_info,
+        ui_strings,
     ]
 }
 
@@ -342,11 +388,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_arguments_are_a_french_message() {
+    fn malformed_arguments_are_a_message_of_ours() {
         let e = parse::<SettingsForm>(serde_json::json!({ "port": null })).unwrap_err();
-        assert_eq!(e, BAD_REQUEST);
+        assert_eq!(e, bad_request());
         let e = parse::<JoinTarget>(serde_json::json!({ "kind": "autre" })).unwrap_err();
-        assert_eq!(e, BAD_REQUEST);
+        assert_eq!(e, bad_request());
+    }
+
+    #[test]
+    fn only_a_spent_code_is_cleared() {
+        use hyphen_core::node::NodeError;
+        use hyphen_core::pairing::PairError;
+        let refusal = |e| JoinRefusal::from(crate::messages::describe_error(&NodeError::Pair(e)));
+        for spent in [
+            PairError::WrongCode,
+            PairError::Expired,
+            PairError::TooManyAttempts,
+            PairError::Internal,
+        ] {
+            assert!(refusal(spent).new_code, "{spent:?}");
+        }
+        for kept in [PairError::Protocol, PairError::Io, PairError::GroupFull] {
+            assert!(!refusal(kept).new_code, "{kept:?}");
+        }
+        assert!(!JoinRefusal::from(crate::messages::bad_address()).new_code);
+        let json = serde_json::to_value(refusal(PairError::WrongCode)).unwrap();
+        assert!(json.get("newCode").is_some() && json.get("message").is_some());
     }
 
     #[test]

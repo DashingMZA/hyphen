@@ -11,8 +11,8 @@ vulnerability, do **not** open a public issue: follow [SECURITY.md](SECURITY.md)
 - Hyphen is deliberately small in scope (Windows 11, local network only, up to 10 machines per
   group). Changes that widen that scope (Internet relay, other platforms) need a discussion first.
 - Project language is **English**: code, comments, commit messages, issues, pull requests and
-  documentation. The application interface is currently French only; translating it is tracked
-  in the issue tracker (label `i18n`).
+  documentation. The application and its installer are available in English and French; see
+  [Translating Hyphen](#translating-hyphen). The `hyphen` command-line tool is English only.
 
 ## Development setup
 
@@ -69,6 +69,94 @@ which ones you ran.
   "Upgrading from 0.1.x" in the README).
 - New dependencies: prefer well-maintained crates; `aws-lc` must stay out of the dependency tree
   (CI checks it).
+
+## Translating Hyphen
+
+The application's texts (tray menu and tooltip, notifications, message boxes, settings window,
+error messages) are [Fluent](https://projectfluent.org) catalogs, one per language:
+`crates/hyphen-app/locales/<tag>/hyphen.ftl`. English (`en`) is the reference and the fallback;
+French (`fr`) is also complete. Adding a language to the application needs no Rust. Logs and the
+`hyphen` command-line tool are not translated.
+
+### Adding a language
+
+1. Copy `crates/hyphen-app/locales/en/hyphen.ftl` to
+   `crates/hyphen-app/locales/<tag>/hyphen.ftl`, where `<tag>` is a language tag in its usual
+   capitalisation (`de`, `pt-BR`). Read the comments for translators at the top of the English
+   file and above its messages.
+2. Set `language-name` to the name of the language in that language: the **Language** list shows
+   it.
+3. Translate the values only:
+   - keep the message names (keys) as they are;
+   - keep the variables, such as `{ $name }`. You may move them within their message, but not use
+     a variable that the English message does not use;
+   - in a selector, do not translate the values the code passes (`[yes]`, `[named]`, with their
+     `*[no]` and `*[here]` defaults). For counts, use the plural categories of your language
+     (`[one]`, `[few]`, …), always with one default variant marked `*`;
+   - translate the terms too (the entries whose name starts with `-`, such as `-new-code`): each
+     catalog needs its own definition of every term it refers to;
+   - keep one message per line, because a line break is shown to the user. Only a selector spans
+     several lines, and the text of each variant stays on one line. Keep the `{ " " }` spaces;
+   - do not translate product, file and program names (the English file lists them), nor `port`
+     in the `config.toml` line quoted by `port-in-use`;
+   - a text that quotes a button or a menu item quotes it exactly as your catalog translates it;
+   - messages whose name starts with `ui-` (the settings window) take plain variables only, no
+     selector.
+4. Run `cargo test -p hyphen-app --lib i18n -- --nocapture`.
+
+A language is offered by the application (in the **Language** list and when it follows Windows)
+only once its catalog has every English message and defines every term and message it refers to.
+Until then the catalog can stay in the
+repository, unused: the command above prints what it lacks (`catalog <tag> is not offered, it
+lacks: [...]`). The same tests fail on a catalog that does not parse, has a message English does
+not have, uses a variable that the English message does not use, or has a selector in a `ui-`
+message. A new English message makes the other catalogs incomplete until it is translated.
+
+A complete catalog is picked up when the application is built: there is no list of languages to
+edit. Following Windows, Hyphen takes the first of the user's preferred languages that it offers,
+matching the full tag first, then the language alone (`fr-CA` gets `fr`), else English.
+
+### New texts in a pull request
+
+Add every new text of the application to **both** the `en` and `fr` catalogs (if you do not
+write French, say so in the pull request so the wording can be checked). Never write it as a
+literal in the code or in `ui/`:
+
+- in Rust, use `tr!("key")` or `tr!("key", name = value)`: the key and the argument names are
+  checked against the English catalog at compile time;
+- in the settings window, name the message `ui-…` and use a `data-i18n`, `data-i18n-label` or
+  `data-i18n-placeholder` attribute in `ui/index.html`, or `t("ui-…")` with a literal key in
+  `ui/app.js`. Tests check that each key asked for exists and that each `ui-` message is used.
+
+The command-line tool's texts stay in English in `crates/hyphen-cli`.
+
+### Installer language (optional)
+
+The installer's language is separate from the application's: a language added to the
+application works without it, and the installer then runs in English unless Windows is displayed
+in one of its languages. It has English and French today. Adding one takes more than a
+translation, and some Rust test code:
+
+1. In `crates/hyphen-app/tauri.conf.json`, add the NSIS name of the language (`German`, for
+   example) to `bundle.windows.nsis.languages`. Keep `English` first: it is the fallback. Tauri
+   provides the texts of its own installer messages for a limited set of languages; for another
+   one you would also have to supply them (`customLanguageFiles`, never tried here).
+2. In `crates/hyphen-app/windows/hooks.nsh`, Hyphen's own installer texts are three pairs of
+   `!define`s ending in `_EN` and `_FR`: `HYPHEN_FW_BROAD_WARNING`, `HYPHEN_FW_ADDING` and
+   `HYPHEN_FW_BROAD_LOG`. Add a variant of each with your own suffix. Keep the section name
+   "Broad firewall rules" in English in the warning (it is a heading of the installation guide),
+   keep the backtick delimiters, and keep each string well under 1,024 characters.
+3. In the same file, defining the texts is not enough: the `HYPHEN_PICK` macro only chooses
+   between English and French. Define the Windows language identifier of your language next to
+   `HYPHEN_LANGID_FRENCH` (German is 1031), and add to the macro an `${If}` block that copies
+   your variant when `$LANGUAGE` equals that identifier. Without it, your installer shows
+   Hyphen's own texts in English.
+4. Update `crates/hyphen-app/tests/conf.rs`: it expects exactly `English` and `French` in
+   `tauri.conf.json`. Its checks of the firewall warning name the English and French texts only:
+   add yours.
+5. Build the installer (`cargo tauri build`) and try it on a Windows displayed in that language,
+   including the broad firewall rule warning (steps 4.10 and 5.17 of
+   [`docs/manual-testing.md`](docs/manual-testing.md)).
 
 ## Commits and pull requests
 

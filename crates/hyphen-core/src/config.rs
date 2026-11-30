@@ -27,6 +27,8 @@ pub const MAX_FILE_CAP_MIB: u32 = 50;
 pub const MAX_EXCLUDED_APPS: usize = 100;
 /// Longest excluded-application entry kept, in characters.
 pub const MAX_EXCLUDED_APP_LEN: usize = 260;
+/// Longest `language` tag kept, in characters.
+const MAX_LANGUAGE_LEN: usize = 35;
 /// Most `disabled_peers` entries kept.
 pub const MAX_DISABLED_PEERS: usize = 1000;
 
@@ -79,6 +81,9 @@ pub struct Config {
     pub updates_enabled: bool,
     /// The one-time Deskflow reminder was shown.
     pub deskflow_reminder_shown: bool,
+    /// Language of the application's texts (a tag such as `en` or `fr`); empty:
+    /// follow the Windows display language. The command-line tool ignores it.
+    pub language: String,
     /// Set by [`Config::load`] when `config.toml` exists but could not be read or
     /// parsed (defaults are then in use). While that file is still there, `save`
     /// refuses to replace it, and the node starts paused (its `disabled_peers`,
@@ -117,6 +122,7 @@ impl Default for Config {
             notify_received: false,
             updates_enabled: true,
             deskflow_reminder_shown: false,
+            language: String::new(),
             invalid_on_disk: false,
             #[cfg(feature = "test-util")]
             text_expiry_override: None,
@@ -149,7 +155,8 @@ impl Config {
     /// runtime: expiry clamped to 10..=600 s, blank name becomes [`default_device_name`],
     /// port 0 the default port, `file_cap_mib` clamped to 1..=50, excluded apps trimmed
     /// (blanks, case-insensitive duplicates and entries over 260 characters removed, at
-    /// most 100 kept), `disabled_peers` limited to valid ids, lowercased and deduplicated.
+    /// most 100 kept), `disabled_peers` limited to valid ids, lowercased and deduplicated,
+    /// `language` trimmed and emptied if over 35 characters.
     pub fn normalized(mut self) -> Config {
         self.text_expiry_secs = self
             .text_expiry_secs
@@ -161,6 +168,10 @@ impl Config {
             self.port = DEFAULT_PORT;
         }
         self.file_cap_mib = self.file_cap_mib.clamp(MIN_FILE_CAP_MIB, MAX_FILE_CAP_MIB);
+        self.language = match self.language.trim() {
+            tag if tag.chars().count() <= MAX_LANGUAGE_LEN => tag.to_string(),
+            _ => String::new(),
+        };
 
         let mut seen = HashSet::new();
         self.excluded_apps = std::mem::take(&mut self.excluded_apps)
@@ -546,6 +557,23 @@ mod tests {
         };
         assert_eq!(c.disabled_peer_ids(), HashSet::from([a]));
         assert!(c.sharing_disabled(&a));
+    }
+
+    #[test]
+    fn language_defaults_to_empty_and_is_trimmed_and_bounded() {
+        let old = toml::from_str::<Config>("device_name = \"pc\"").unwrap();
+        assert_eq!(old.language, "");
+        let normalized = |tag: &str| {
+            Config {
+                language: tag.to_string(),
+                ..Config::default()
+            }
+            .normalized()
+            .language
+        };
+        assert_eq!(normalized(" fr "), "fr");
+        assert_eq!(normalized(&"x".repeat(35)), "x".repeat(35));
+        assert_eq!(normalized(&"x".repeat(36)), "");
     }
 
     #[test]

@@ -181,15 +181,13 @@ pub enum Rotation {
 
 /// A change of the group, its trust or a pairing refused while a rotation waits
 /// for its acknowledgement. Carried as `NodeError::Io`; see
-/// [`NodeError::is_rotation_in_progress`]. Its text is the French message shown.
+/// [`NodeError::is_rotation_in_progress`].
 #[derive(Debug)]
 pub struct RotationInProgress;
 
 impl std::fmt::Display for RotationInProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "La création d'une nouvelle identité est en cours : réessayez dans quelques secondes.",
-        )
+        f.write_str("a new identity is being created: try again in a few seconds")
     }
 }
 
@@ -197,16 +195,13 @@ impl std::error::Error for RotationInProgress {}
 
 /// A rotation confirmed as a retirement whose retirement could not be saved:
 /// nothing was signed, sent, left or reset. Carried as `NodeError::Io`; see
-/// [`NodeError::is_retirement_not_saved`]. Its text is the French message shown.
+/// [`NodeError::is_retirement_not_saved`].
 #[derive(Debug)]
 pub struct RetirementNotSaved;
 
 impl std::fmt::Display for RetirementNotSaved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "Hyphen n'a pas pu enregistrer le retrait de l'ancienne clé (disque plein ou accès \
-             refusé) : rien n'a changé. Réessayez.",
-        )
+        f.write_str("the old key's retirement could not be saved (disk full or access denied); nothing changed, try again")
     }
 }
 
@@ -216,18 +211,13 @@ impl std::error::Error for RetirementNotSaved {}
 /// already be recorded (a restart may read it). Nothing was sent, no identity was
 /// created; the retired state is kept unsaved (`StorageFailed`: nothing shared
 /// until a save succeeds, then adopted). Carried as `NodeError::Io`; see
-/// [`NodeError::is_retirement_maybe_saved`]. Its text is the French message shown.
+/// [`NodeError::is_retirement_maybe_saved`].
 #[derive(Debug)]
 pub struct RetirementMaybeSaved;
 
 impl std::fmt::Display for RetirementMaybeSaved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "Hyphen n'a pas pu confirmer l'enregistrement du retrait de l'ancienne clé : il est \
-             peut-être déjà enregistré sur ce disque. Aucune nouvelle identité n'a été créée et \
-             plus rien n'est partagé tant que le disque n'accepte pas l'enregistrement ; Hyphen \
-             réessaie automatiquement.",
-        )
+        f.write_str("the old key's retirement may already be saved on this disk, but this could not be confirmed; no new identity was created and nothing is shared until a save succeeds (retried automatically)")
     }
 }
 

@@ -20,19 +20,21 @@ use hyphen_core::pairing::CODE_TTL;
 use hyphen_core::store::Protector;
 use tokio::sync::Mutex;
 
+use crate::i18n;
 use crate::messages::{
-    describe_error, rotation_not_retired_text, rotation_reachable_text,
-    rotation_removed_elsewhere_notice, rotation_removed_elsewhere_text, rotation_retired_text,
-    rotation_self_retired_text, rotation_unreachable_text, BAD_ADDRESS, BAD_REQUEST, CONFIG_PAUSED,
-    IDENTITY_CREATED, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME, RESTART_FOR_PORT,
-    ROTATION_DONE_NEW_GROUP, ROTATION_DONE_PAIR_AGAIN, ROTATION_LOG_FULL, ROTATION_NOT_A_MEMBER,
-    ROTATION_NOT_IN_GROUP, ROTATION_SATURATED, UNKNOWN_HOST, UNKNOWN_MACHINE,
+    bad_address, bad_request, config_paused, describe_error, identity_created, nearby_gone,
+    rename_in_group, restart_for_name, restart_for_port, rotation_done_new_group,
+    rotation_done_pair_again, rotation_log_full, rotation_not_a_member, rotation_not_in_group,
+    rotation_not_retired_text, rotation_reachable_text, rotation_removed_elsewhere_notice,
+    rotation_removed_elsewhere_text, rotation_retired_text, rotation_saturated,
+    rotation_self_retired_text, rotation_unreachable_text, unknown_host, unknown_machine,
 };
 use crate::settings::{
     apply_form, display_name, group_view, member_views, parse_address, settings_view, spaced_code,
     FieldError, GroupView, JoinTarget, MemberView, NearbyView, PairingView, SaveResult,
     SettingsForm, SettingsView,
 };
+use crate::tr;
 
 #[derive(Clone)]
 pub struct AppOptions {
@@ -58,7 +60,7 @@ pub struct Status {
 }
 
 /// Outcome of [`AppCore::toggle_pause`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Toggled {
     /// The new paused state.
     pub paused: bool,
@@ -67,7 +69,7 @@ pub struct Toggled {
     pub settings_reloaded: bool,
     /// That file's port or device name needs a restart (the shell restarts, as
     /// after a settings save): the message to show.
-    pub restart: Option<&'static str>,
+    pub restart: Option<String>,
 }
 
 struct Shared {
@@ -193,23 +195,28 @@ impl AppCore {
     /// Returns the new paused state (the node's, never a copy of it), and whether a
     /// resume read a repaired `config.toml` again. A resume the node refuses
     /// (`config.toml` still unreadable: sharing stays paused) -> `Err` with the
-    /// French message to show.
+    /// message to show.
     pub async fn toggle_pause(&self) -> Result<Toggled, String> {
         let _toggling = self.shared.toggling.lock().await;
         let new = !self.shared.node.is_paused().await;
+        let language = self.shared.node.config().await.language;
         let applied = self
             .shared
             .node
             .set_paused(new)
             .await
             .map_err(|e| describe_error(&e))?;
+        // A repaired config.toml may name another language: used from here on.
+        if applied.is_some() {
+            self.follow_language(&language).await;
+        }
         let mut restart = None;
         if applied.is_some_and(|a| a.restart_required) {
             let port = self.shared.node.config().await.port;
             restart = Some(if port != self.shared.start_port {
-                RESTART_FOR_PORT
+                restart_for_port()
             } else {
-                RESTART_FOR_NAME
+                restart_for_name()
             });
         }
         Ok(Toggled {
@@ -220,18 +227,27 @@ impl AppCore {
     }
 
     /// What to tell the user at start-up: `config.toml` was unreadable, so the node
-    /// started paused ([`CONFIG_PAUSED`]); `None` otherwise.
-    pub async fn startup_notice(&self) -> Option<&'static str> {
+    /// started paused ([`config_paused`]); `None` otherwise.
+    pub async fn startup_notice(&self) -> Option<String> {
         self.shared
             .node
             .config()
             .await
             .invalid_on_disk
-            .then_some(CONFIG_PAUSED)
+            .then(config_paused)
+    }
+
+    /// Makes the configured language the current one when the setting differs
+    /// from `before`.
+    async fn follow_language(&self, before: &str) {
+        let now = self.shared.node.config().await.language;
+        if now != before {
+            i18n::apply(&now);
+        }
     }
 
     /// A Hyphen 0.1.x group was set aside on this machine and no group exists yet:
-    /// the start-up notification ([`crate::messages::OLD_GROUP_NOTICE`]) and the
+    /// the start-up notification ([`crate::messages::old_group_notice`]) and the
     /// window's banner are shown while it is true.
     pub async fn old_group_closed(&self) -> bool {
         self.shared.node.old_group_closed().await
@@ -260,12 +276,14 @@ impl AppCore {
         let port = new.port;
         match self.shared.node.apply_config(new).await {
             Ok(applied) => {
+                // First, so that the answer is already in the new language.
+                self.follow_language(&current.language).await;
                 let restart = applied.restart_required;
                 let message = restart.then(|| {
                     if port != self.shared.start_port {
-                        RESTART_FOR_PORT
+                        restart_for_port()
                     } else {
-                        RESTART_FOR_NAME
+                        restart_for_name()
                     }
                     .to_string()
                 });
@@ -279,17 +297,20 @@ impl AppCore {
             Err(NodeError::Membership(MembershipError::AlreadyInGroup)) => SaveResult {
                 errors: vec![FieldError {
                     field: "deviceName",
-                    message: RENAME_IN_GROUP.to_string(),
+                    message: rename_in_group(),
                 }],
                 restart: false,
                 message: None,
             },
             Err(e) => {
                 tracing::warn!("settings not saved");
+                // config.toml is written before the part that failed: a new
+                // language may be saved.
+                self.follow_language(&current.language).await;
                 let message = if e.is_config_unreadable() {
                     describe_error(&e)
                 } else {
-                    format!("Réglages non enregistrés. {}", describe_error(&e))
+                    tr!("settings-not-saved", cause = describe_error(&e))
                 };
                 SaveResult {
                     errors: Vec::new(),
@@ -405,18 +426,18 @@ impl AppCore {
                     .get(index)
                     .filter(|p| p.id.to_hex().eq_ignore_ascii_case(id.trim()))
                     .and_then(|p| preferred(&p.addrs))
-                    .ok_or_else(|| NEARBY_GONE.to_string())?
+                    .ok_or_else(nearby_gone)?
             }
             JoinTarget::Address { text } => {
-                let (host, port) = parse_address(&text).map_err(|()| BAD_ADDRESS.to_string())?;
+                let (host, port) = parse_address(&text).map_err(|()| bad_address())?;
                 let resolved = tokio::net::lookup_host((host.as_str(), port))
                     .await
                     .map_err(|e| {
                         tracing::info!(kind = ?e.kind(), "join address not resolved");
-                        UNKNOWN_HOST.to_string()
+                        unknown_host()
                     })?;
                 let addrs: Vec<SocketAddr> = resolved.collect();
-                preferred(&addrs).ok_or_else(|| UNKNOWN_HOST.to_string())?
+                preferred(&addrs).ok_or_else(unknown_host)?
             }
         };
         self.shared
@@ -458,15 +479,15 @@ impl AppCore {
 
     async fn question_for(&self, info: &RotationInfo) -> RotationQuestion {
         let confirm = if !info.in_group {
-            ROTATION_NOT_IN_GROUP.to_string()
+            rotation_not_in_group()
         } else {
             match info.blocked {
                 Some(RotationBlock::Retired) => rotation_self_retired_text(&self.own_name().await),
                 Some(RotationBlock::Revoked | RotationBlock::NotAdmitted) => {
-                    ROTATION_NOT_A_MEMBER.to_string()
+                    rotation_not_a_member()
                 }
-                Some(RotationBlock::Saturated) => ROTATION_SATURATED.to_string(),
-                Some(RotationBlock::LogFull) => ROTATION_LOG_FULL.to_string(),
+                Some(RotationBlock::Saturated) => rotation_saturated(),
+                Some(RotationBlock::LogFull) => rotation_log_full(),
                 None if info.removed_elsewhere => {
                     match self.shared.node.group_status().await.removed_elsewhere {
                         Some(removed) => rotation_removed_elsewhere_notice(&removed),
@@ -498,7 +519,7 @@ impl AppCore {
     ) -> Result<RotationOutcome, String> {
         let group = match group {
             None => None,
-            Some(hex) => Some(parse_group_hex(hex).ok_or_else(|| BAD_REQUEST.to_string())?),
+            Some(hex) => Some(parse_group_hex(hex).ok_or_else(bad_request)?),
         };
         let info = self.rotation_info().await;
         // Names as the group knew them, before the group is left.
@@ -538,16 +559,14 @@ impl AppCore {
                     false,
                 )
             }
-            Rotation::NotRetired { .. } if !info.in_group => {
-                done(IDENTITY_CREATED.to_string(), false)
-            }
+            Rotation::NotRetired { .. } if !info.in_group => done(identity_created(), false),
             Rotation::NotRetired { .. } => match info.blocked {
                 Some(RotationBlock::Revoked | RotationBlock::NotAdmitted) => {
-                    done(ROTATION_DONE_PAIR_AGAIN.to_string(), false)
+                    done(rotation_done_pair_again(), false)
                 }
-                Some(RotationBlock::Saturated) => done(ROTATION_DONE_NEW_GROUP.to_string(), false),
+                Some(RotationBlock::Saturated) => done(rotation_done_new_group(), false),
                 // The old key stays accepted by a group that can remove nobody.
-                Some(RotationBlock::LogFull) => done(ROTATION_DONE_NEW_GROUP.to_string(), true),
+                Some(RotationBlock::LogFull) => done(rotation_done_new_group(), true),
                 Some(RotationBlock::Retired) | None => done(rotation_not_retired_text(&own), true),
             },
         })
@@ -574,13 +593,13 @@ impl AppCore {
 
 /// Another member's id sent by the window, or « Machine inconnue. ».
 fn member_id(id_hex: &str) -> Result<DeviceId, String> {
-    DeviceId::from_hex(id_hex.trim()).ok_or_else(|| UNKNOWN_MACHINE.to_string())
+    DeviceId::from_hex(id_hex.trim()).ok_or_else(unknown_machine)
 }
 
 /// An action on another member: « not a member » is about that machine.
 fn describe_member_error(error: &NodeError) -> String {
     match error {
-        NodeError::Membership(MembershipError::NotMember) => UNKNOWN_MACHINE.to_string(),
+        NodeError::Membership(MembershipError::NotMember) => unknown_machine(),
         e => describe_error(e),
     }
 }

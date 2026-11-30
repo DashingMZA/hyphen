@@ -14,12 +14,14 @@ use hyphen_core::membership::PendingKind;
 use hyphen_core::node::{Exclusion, GroupStatus, MemberStatus, NamedDevice, PendingNotice};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
 use crate::messages::{
-    admission_lost_text, approve_confirm_text, peer_paused_text, pending_more_text,
-    pending_notice_text, removed_elsewhere_notice, shown_name, strict_not_applied_notice,
-    GROUP_FILE_CORRUPT, GROUP_OVERFULL, GROUP_SATURATED, RENAME_IN_GROUP, SELF_REVOKED,
-    STORAGE_FAILED, STRICT_OFF_CONFIRM,
+    admission_lost_text, approve_confirm_text, group_file_corrupt, group_overfull, group_saturated,
+    peer_paused_text, pending_more_text, pending_notice_text, removed_elsewhere_notice,
+    rename_in_group, self_revoked, shown_name, storage_failed, strict_not_applied_notice,
+    strict_off_confirm,
 };
+use crate::tr;
 
 /// Longest device name, in bytes (as the node stores it).
 pub const MAX_NAME_BYTES: usize = 64;
@@ -29,13 +31,6 @@ pub const DEFAULT_JOIN_PORT: u16 = 47600;
 const MAX_HOST_LEN: usize = 253;
 const MIN_EXPIRY_SECS: i64 = 10;
 const MAX_EXPIRY_SECS: i64 = 600;
-
-const BAD_NAME: &str = "Nom invalide : 1 à 64 caractères, sans caractère de contrôle.";
-const BAD_PORT: &str = "Port invalide (1 à 65535).";
-const BAD_CAP: &str = "Taille maximale : 1 à 50 Mio.";
-const BAD_EXPIRY: &str = "Durée d'expiration : 10 à 600 secondes.";
-const TOO_MANY_APPS: &str = "Exclusions : 100 programmes au maximum.";
-const BAD_FILE_TRANSFER: &str = "Mode de transfert inconnu.";
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +53,8 @@ pub struct SettingsView {
     pub updates_enabled: bool,
     pub updates_locked: bool,
     pub version: String,
+    /// A language tag, or empty to follow the Windows display language.
+    pub language: String,
 }
 
 /// The form as the window sends it. Numbers are wide (`i64`) so that an out-of-range
@@ -77,6 +74,8 @@ pub struct SettingsForm {
     pub require_direct_pairing: bool,
     pub notify_received: bool,
     pub updates_enabled: bool,
+    /// Empty, or one of the offered language tags.
+    pub language: String,
 }
 
 impl From<&SettingsView> for SettingsForm {
@@ -94,6 +93,7 @@ impl From<&SettingsView> for SettingsForm {
             require_direct_pairing: v.require_direct_pairing,
             notify_received: v.notify_received,
             updates_enabled: v.updates_enabled,
+            language: v.language.clone(),
         }
     }
 }
@@ -143,7 +143,18 @@ pub fn settings_view(c: &Config, in_group: bool, updates_locked: bool) -> Settin
         updates_enabled: c.updates_enabled && !updates_locked,
         updates_locked,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        // A language no longer offered shows as « same as Windows ».
+        language: if offers(&c.language) {
+            c.language.clone()
+        } else {
+            String::new()
+        },
     }
+}
+
+/// Whether `tag` is an offered language.
+fn offers(tag: &str) -> bool {
+    i18n::offered().iter().any(|l| l.tag == tag)
 }
 
 /// A program name such as `KeePass.exe`: no path, ends with `.exe`.
@@ -173,9 +184,9 @@ pub fn apply_form(
     let name = form.device_name.trim();
     if name != current.device_name {
         if in_group {
-            errors.push(field_error("deviceName", RENAME_IN_GROUP));
+            errors.push(field_error("deviceName", rename_in_group()));
         } else if name.is_empty() || name.len() > MAX_NAME_BYTES || clean_name_chars(name) != name {
-            errors.push(field_error("deviceName", BAD_NAME));
+            errors.push(field_error("deviceName", tr!("bad-name")));
         } else {
             new.device_name = name.to_string();
         }
@@ -183,19 +194,19 @@ pub fn apply_form(
 
     match u16::try_from(form.port) {
         Ok(port) if port >= 1 => new.port = port,
-        _ => errors.push(field_error("port", BAD_PORT)),
+        _ => errors.push(field_error("port", tr!("bad-port"))),
     }
 
     match u32::try_from(form.file_cap_mib) {
         Ok(cap) if (MIN_FILE_CAP_MIB..=MAX_FILE_CAP_MIB).contains(&cap) => new.file_cap_mib = cap,
-        _ => errors.push(field_error("fileCapMib", BAD_CAP)),
+        _ => errors.push(field_error("fileCapMib", tr!("bad-cap"))),
     }
 
     new.text_expiry_enabled = form.text_expiry_enabled;
     if (MIN_EXPIRY_SECS..=MAX_EXPIRY_SECS).contains(&form.text_expiry_secs) {
         new.text_expiry_secs = form.text_expiry_secs.unsigned_abs();
     } else if form.text_expiry_enabled {
-        errors.push(field_error("textExpirySecs", BAD_EXPIRY));
+        errors.push(field_error("textExpirySecs", tr!("bad-expiry")));
     }
 
     let apps: Vec<String> = form
@@ -206,16 +217,13 @@ pub fn apply_form(
         .collect();
     // The cap first: an oversized list is one error, never one per entry.
     if apps.len() > MAX_EXCLUDED_APPS {
-        errors.push(field_error("excludedApps", TOO_MANY_APPS));
+        errors.push(field_error("excludedApps", tr!("too-many-apps")));
     } else {
         for (i, app) in apps.iter().enumerate() {
             if !valid_app(app) {
                 errors.push(field_error(
                     "excludedApps",
-                    format!(
-                        "Exclusion n° {} : nom de programme attendu, par exemple KeePass.exe.",
-                        i + 1
-                    ),
+                    tr!("bad-excluded-app", number = (i + 1)),
                 ));
             }
         }
@@ -225,7 +233,7 @@ pub fn apply_form(
     match form.file_transfer.as_str() {
         "differe" => new.file_transfer = FileTransfer::Differe,
         "immediat" => new.file_transfer = FileTransfer::Immediat,
-        _ => errors.push(field_error("fileTransfer", BAD_FILE_TRANSFER)),
+        _ => errors.push(field_error("fileTransfer", tr!("bad-file-transfer"))),
     }
 
     new.autostart = form.autostart;
@@ -233,6 +241,11 @@ pub fn apply_form(
     new.require_direct_pairing = form.require_direct_pairing;
     new.notify_received = form.notify_received;
     new.updates_enabled = form.updates_enabled;
+    if form.language.is_empty() || offers(&form.language) {
+        new.language = form.language;
+    } else {
+        errors.push(field_error("language", tr!("bad-language")));
+    }
 
     if errors.is_empty() {
         Ok(new.normalized())
@@ -452,37 +465,33 @@ fn pending_view(notice: &PendingNotice, me: &DeviceId) -> PendingView {
 /// What the window shows of `status` (`me`: this machine). The banner of a 0.1.x
 /// group set aside is the window's own and comes after these.
 pub fn group_view(status: &GroupStatus, me: &DeviceId) -> GroupView {
-    let banner = |kind, error, text: &str| BannerView {
-        kind,
-        error,
-        text: text.to_string(),
-    };
+    let banner = |kind, error, text: String| BannerView { kind, error, text };
     let mut banners = Vec::new();
     if status.storage_failed {
-        banners.push(banner("stockage", true, STORAGE_FAILED));
+        banners.push(banner("stockage", true, storage_failed()));
     }
     if status.saturated {
-        banners.push(banner("sature", true, GROUP_SATURATED));
+        banners.push(banner("sature", true, group_saturated()));
     }
     if status.overfull {
-        banners.push(banner("surnombre", true, GROUP_OVERFULL));
+        banners.push(banner("surnombre", true, group_overfull()));
     }
     if status.file_corrupt {
-        banners.push(banner("fichier", true, GROUP_FILE_CORRUPT));
+        banners.push(banner("fichier", true, group_file_corrupt()));
     }
     match &status.excluded {
-        Some(Exclusion::Revoked) => banners.push(banner("exclue", true, SELF_REVOKED)),
+        Some(Exclusion::Revoked) => banners.push(banner("exclue", true, self_revoked())),
         Some(Exclusion::AdmissionLost { introducer }) => {
             let text = admission_lost_text(introducer.as_ref().map(shown_name).as_deref());
-            banners.push(banner("exclue", true, &text));
+            banners.push(banner("exclue", true, text));
         }
         None => {}
     }
     if let Some(removed) = &status.removed_elsewhere {
-        banners.push(banner("retiree", false, &removed_elsewhere_notice(removed)));
+        banners.push(banner("retiree", false, removed_elsewhere_notice(removed)));
     }
     if let Some(cause) = status.strict_not_applied {
-        banners.push(banner("direct", true, &strict_not_applied_notice(cause)));
+        banners.push(banner("direct", true, strict_not_applied_notice(cause)));
     }
     let mut ordered: Vec<&PendingNotice> = status.pending.iter().collect();
     ordered.sort_by_key(|notice| urgency(notice));
@@ -495,7 +504,7 @@ pub fn group_view(status: &GroupStatus, me: &DeviceId) -> GroupView {
             .collect(),
         hidden: hidden_view(shown, hidden),
         strict_off_confirm: (!status.pending.is_empty() || status.pending_unsaved)
-            .then(|| STRICT_OFF_CONFIRM.to_string()),
+            .then(strict_off_confirm),
     }
 }
 
@@ -606,7 +615,7 @@ pub struct SaveResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::{removed_elsewhere_text, strict_not_applied_text, LOG_FULL};
+    use crate::messages::{log_full, removed_elsewhere_text, strict_not_applied_text};
     use hyphen_core::membership::{MemberInfo, MembershipError, PendingChange};
     use hyphen_core::node::{PeerPaused, RemovedElsewhereBy};
 
@@ -634,9 +643,9 @@ mod tests {
                 "excludedApps"
             ]
         );
-        assert_eq!(errors[0].message, BAD_PORT);
-        assert_eq!(errors[1].message, BAD_CAP);
-        assert_eq!(errors[2].message, BAD_EXPIRY);
+        assert_eq!(errors[0].message, tr!("bad-port"));
+        assert_eq!(errors[1].message, tr!("bad-cap"));
+        assert_eq!(errors[2].message, tr!("bad-expiry"));
         assert_eq!(
             errors[3].message,
             "Exclusion n° 1 : nom de programme attendu, par exemple KeePass.exe."
@@ -725,7 +734,7 @@ mod tests {
             f.device_name = bad.to_string();
             assert_eq!(
                 apply_form(&c, f, false).unwrap_err()[0].message,
-                BAD_NAME,
+                tr!("bad-name"),
                 "{bad:?}"
             );
         }
@@ -860,15 +869,15 @@ mod tests {
         };
         let removed = removed_elsewhere_text(&["ab".to_string()], &[DeviceId([3; 32]).short()]);
         // The sentence of the notification.
-        let direct = strict_not_applied_text(LOG_FULL);
+        let direct = strict_not_applied_text(&log_full());
         assert_eq!(
             banners(&all),
             [
-                ("stockage", true, STORAGE_FAILED.to_string()),
-                ("sature", true, GROUP_SATURATED.to_string()),
-                ("surnombre", true, GROUP_OVERFULL.to_string()),
-                ("fichier", true, GROUP_FILE_CORRUPT.to_string()),
-                ("exclue", true, SELF_REVOKED.to_string()),
+                ("stockage", true, storage_failed()),
+                ("sature", true, group_saturated()),
+                ("surnombre", true, group_overfull()),
+                ("fichier", true, group_file_corrupt()),
+                ("exclue", true, self_revoked()),
                 ("retiree", false, removed),
                 ("direct", true, direct),
             ]
@@ -993,7 +1002,7 @@ mod tests {
         };
         assert_eq!(
             group_view(&unsaved, &me).strict_off_confirm.as_deref(),
-            Some(STRICT_OFF_CONFIRM)
+            Some(strict_off_confirm().as_str())
         );
     }
 

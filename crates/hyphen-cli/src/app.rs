@@ -29,40 +29,40 @@ use crate::command::{
 };
 use crate::display::{
     connect_message, describe_error, describe_event_for, display_name, format_code, format_peers,
-    is_silent, join_hint, nearby_empty_message, port_in_use, reset_warning, restart_for_config,
-    rotation_result, safe_name, stdin_error, AfterRotation, ALREADY_RUNNING, CONFIG_RELOADED, HELP,
-    INVALID_CONFIG, OLD_GROUP_NOTICE, RETIRING,
+    is_silent, join_hint, missed_events, nearby_empty_message, port_in_use, reset_warning,
+    restart_for_config, rotation_result, safe_name, stdin_error, AfterRotation, ALREADY_RUNNING,
+    CONFIG_RELOADED, HELP, INVALID_CONFIG, OLD_GROUP_NOTICE, RETIRING,
 };
 use crate::input::ZeroizingLines;
 
-/// Presse-papiers partagé entre PC Windows du réseau local (texte seul).
+/// Clipboard shared between Windows PCs on the local network.
 #[derive(Parser, Debug)]
 #[command(
     name = "hyphen",
     version,
     disable_help_flag = true,
     disable_version_flag = true,
-    help_template = "{about}\n\nUtilisation : {usage}\n\nOptions :\n{options}",
+    help_template = "{about}\n\nUsage: {usage}\n\nOptions:\n{options}",
     override_usage = "hyphen [OPTIONS]"
 )]
 struct Args {
-    /// Dossier des données (par défaut : %LOCALAPPDATA%\HyphenData)
-    #[arg(long, value_name = "DOSSIER")]
+    /// Data folder (default: %LOCALAPPDATA%\HyphenData)
+    #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
-    /// Port UDP d'écoute, 1 à 65535 (remplace celui de config.toml pour cette exécution
-    /// seulement ; défaut : 47600)
+    /// UDP listening port, 1 to 65535 (replaces the one in config.toml for this run
+    /// only; default: 47600)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     port: Option<u16>,
-    /// Désactive la découverte automatique (mDNS)
+    /// Turn off automatic discovery (mDNS)
     #[arg(long)]
     no_mdns: bool,
-    /// Journaux détaillés (niveau debug)
+    /// Verbose logs (debug level)
     #[arg(long)]
     verbose: bool,
-    /// Affiche cette aide
+    /// Show this help
     #[arg(short = 'h', long, action = clap::ArgAction::Help)]
     help: Option<bool>,
-    /// Affiche la version
+    /// Show the version
     #[arg(short = 'V', long, action = clap::ArgAction::Version)]
     version: Option<bool>,
 }
@@ -81,7 +81,7 @@ pub fn run() -> ExitCode {
     let data_dir = match args.data_dir.clone().map_or_else(default_data_dir, Ok) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("Impossible de trouver le dossier des données : {e}");
+            eprintln!("Could not find the data folder: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -102,7 +102,7 @@ pub fn run() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("Impossible de démarrer l'exécution asynchrone : {e}");
+            eprintln!("Could not start the async runtime: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -119,9 +119,7 @@ fn claim_data_folder(data_dir: &Path) -> Result<InstanceLock, String> {
     match InstanceLock::acquire_waiting(data_dir, START_LOCK_WAIT) {
         Ok(Some(lock)) => Ok(lock),
         Ok(None) => Err(ALREADY_RUNNING.to_string()),
-        Err(e) => Err(format!(
-            "Démarrage impossible : verrou d'instance indisponible ({e})."
-        )),
+        Err(e) => Err(format!("Could not start: instance lock unavailable ({e}).")),
     }
 }
 
@@ -137,7 +135,7 @@ async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
     let clipboard = match WindowsClipboard::start() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("Impossible d'accéder au presse-papiers Windows : {e}");
+            eprintln!("Could not access the Windows clipboard: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -154,20 +152,17 @@ async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
     {
         Ok(node) => node,
         Err(e) => {
-            eprintln!(
-                "Démarrage impossible : {}",
-                start_failure_text(&e, bind.port())
-            );
+            eprintln!("Could not start: {}", start_failure_text(&e, bind.port()));
             return ExitCode::FAILURE;
         }
     };
 
     println!(
-        "Hyphen : {device_name} ({}), à l'écoute sur {}.",
+        "Hyphen: {device_name} ({}), listening on {}.",
         node.device_id().short(),
         node.local_addr()
     );
-    println!("Tapez `help` pour la liste des commandes.");
+    println!("Type `help` for the list of commands.");
     if node.old_group_closed().await {
         println!("{OLD_GROUP_NOTICE}");
     }
@@ -184,7 +179,7 @@ async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
             ExitCode::FAILURE
         }
     };
-    println!("Arrêt en cours...");
+    println!("Shutting down...");
     printer.abort();
     node.shutdown().await;
     drop(clipboard);
@@ -259,7 +254,7 @@ async fn print_events(node: NodeHandle, mut events: broadcast::Receiver<NodeEven
         let event = match events.recv().await {
             Ok(event) => event,
             Err(RecvError::Lagged(missed)) => {
-                println!("({missed} événements non affichés)");
+                println!("{}", missed_events(missed));
                 continue;
             }
             Err(RecvError::Closed) => return,
@@ -324,7 +319,7 @@ impl Session {
     async fn handle_line(&mut self, line: &str) -> bool {
         if let Some((expect, group)) = self.confirm_reset.take() {
             if !is_confirmation(line) {
-                println!("Réinitialisation annulée.");
+                println!("Reset cancelled.");
                 return true;
             }
             // The old identity is retired first when a connected member can confirm
@@ -379,7 +374,7 @@ impl Session {
         };
         match command {
             Command::Add => match self.node.open_pairing().await {
-                Ok(code) => println!("Code : {} (valable 2 minutes)", format_code(code.as_str())),
+                Ok(code) => println!("Code: {} (valid for 2 minutes)", format_code(code.as_str())),
                 Err(e) => println!("{}", describe_error(&e)),
             },
             Command::Nearby => {
@@ -391,7 +386,7 @@ impl Session {
                     let addr = peer
                         .addrs
                         .first()
-                        .map_or_else(|| "adresse inconnue".to_string(), ToString::to_string);
+                        .map_or_else(|| "unknown address".to_string(), ToString::to_string);
                     println!(
                         "{}. {} ({}) — {addr}",
                         i + 1,
@@ -404,7 +399,7 @@ impl Session {
                 match resolve_join_target(&target, &self.nearby) {
                     Ok(addr) => match self.node.join(addr, &code).await {
                         Ok(()) => {
-                            println!("Groupe rejoint. Tapez `peers` pour voir les machines.")
+                            println!("Group joined. Type `peers` to see the machines.")
                         }
                         Err(e) => {
                             println!("{}", describe_error(&e));
@@ -432,7 +427,7 @@ impl Session {
                                 .iter()
                                 .find(|m| m.info.id == id)
                                 .map_or_else(|| id.short(), |m| safe_name(&m.info.name));
-                            println!("{name} a été révoqué du groupe.");
+                            println!("{name} was revoked from the group.");
                         }
                         Err(e) => println!("{}", describe_error(&e)),
                     },
@@ -440,14 +435,14 @@ impl Session {
                 }
             }
             Command::Leave => match self.node.leave_group().await {
-                Ok(()) => println!("Vous avez quitté le groupe."),
+                Ok(()) => println!("You left the group."),
                 Err(e) => println!("{}", describe_error(&e)),
             },
             Command::ResetIdentity => {
                 self.ask_reset().await;
             }
             Command::Pause => match self.node.set_paused(true).await {
-                Ok(_) => println!("Synchronisation en pause."),
+                Ok(_) => println!("Syncing paused."),
                 Err(e) => println!("{}", describe_error(&e)),
             },
             Command::Resume => match self.node.set_paused(false).await {
@@ -458,7 +453,7 @@ impl Session {
                     if reloaded.is_some_and(|a| a.restart_required) {
                         println!("{}", restart_for_config(self.port_overridden));
                     }
-                    println!("Synchronisation reprise.");
+                    println!("Syncing resumed.");
                 }
                 Err(e) => println!("{}", describe_error(&e)),
             },
@@ -487,22 +482,24 @@ mod tests {
     }
 
     #[test]
-    fn help_is_in_french() {
+    fn help_is_in_english() {
         let help = Args::command().render_help().to_string();
-        for french in [
-            "Utilisation : hyphen",
-            "Options :",
-            "Affiche cette aide",
-            "Affiche la version",
+        for english in [
+            "Usage: hyphen",
+            "Options:",
+            "--data-dir <DIR>",
+            "Show this help",
+            "Show the version",
         ] {
-            assert!(help.contains(french), "{help}");
+            assert!(help.contains(english), "{help}");
         }
-        for english in ["Usage:", "Print help", "Print version"] {
-            assert!(!help.contains(english), "{help}");
+        // Our own help and version options, not clap's default ones.
+        for absent in ["Print help", "Print version"] {
+            assert!(!help.contains(absent), "{help}");
         }
         // `--port` is never saved (see `bind_for`).
         assert!(
-            help.contains("remplace celui de config.toml pour cette exécution seulement"),
+            help.contains("replaces the one in config.toml for this run only"),
             "{help}"
         );
     }
@@ -571,10 +568,10 @@ mod tests {
     }
 
     /// An antivirus or an indexer may hold the file for a moment: no false
-    /// « déjà lancé ».
+    /// "already running".
     #[test]
     fn a_briefly_held_lock_file_is_waited_for() {
-        let dir = TestDir::new("bref");
+        let dir = TestDir::new("brief");
         let held = InstanceLock::acquire(&dir.0).unwrap().expect("first");
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -587,7 +584,7 @@ mod tests {
 
     #[test]
     fn a_held_lock_is_refused_after_the_wait() {
-        let dir = TestDir::new("tenu");
+        let dir = TestDir::new("held");
         let _running = InstanceLock::acquire(&dir.0).unwrap().expect("first");
         let start = std::time::Instant::now();
         assert_eq!(
@@ -599,11 +596,11 @@ mod tests {
 
     #[test]
     fn a_lock_failure_is_not_reported_as_another_instance() {
-        let dir = TestDir::new("erreur");
+        let dir = TestDir::new("error");
         std::fs::create_dir(dir.0.join(hyphen_core::instance::INSTANCE_LOCK_FILE)).unwrap();
         let message = claim_data_folder(&dir.0).unwrap_err();
         assert!(
-            message.starts_with("Démarrage impossible : verrou d'instance indisponible ("),
+            message.starts_with("Could not start: instance lock unavailable ("),
             "{message}"
         );
     }

@@ -10,11 +10,11 @@ use hyphen_app::app_core::{
     AppCore, AppOptions, Rotated, RotationOutcome, RotationQuestion, Toggled,
 };
 use hyphen_app::messages::{
-    approve_confirm_text, rotation_not_retired_text, rotation_reachable_text,
-    rotation_retired_text, rotation_unreachable_text, strict_not_applied_text, CONFIG_PAUSED,
-    GROUP_FILE_CORRUPT, GROUP_NOT_SAVED, GROUP_OVERFULL, IDENTITY_CREATED, LOG_FULL, NEARBY_GONE,
-    ROTATION_DONE_PAIR_AGAIN, ROTATION_NOT_A_MEMBER, ROTATION_NOT_IN_GROUP, SELF_REVOKED,
-    STORAGE_FAILED, UNKNOWN_MACHINE,
+    approve_confirm_text, config_paused, group_file_corrupt, group_not_saved, group_overfull,
+    identity_created, log_full, nearby_gone, rotation_done_pair_again, rotation_not_a_member,
+    rotation_not_in_group, rotation_not_retired_text, rotation_reachable_text,
+    rotation_retired_text, rotation_unreachable_text, self_revoked, storage_failed,
+    strict_not_applied_text, unknown_machine,
 };
 use hyphen_app::settings::{ApproveView, JoinTarget, MemberView, SettingsForm};
 use hyphen_app::shell::notify::{self, Followed, Notifier};
@@ -27,7 +27,14 @@ use hyphen_core::store::PlainProtector;
 use hyphen_core::transport::TransportError;
 use tokio::sync::broadcast::error::TryRecvError;
 
+/// These tests prove the French texts: set before anything is worded, never to
+/// another language (the language is the process's).
+fn in_french() {
+    hyphen_app::i18n::set_language("fr");
+}
+
 async fn start_in(dir: &Path) -> (AppCore, Arc<FakeClipboard>) {
+    in_french();
     let clipboard = FakeClipboard::new();
     let core = AppCore::start(AppOptions {
         data_dir: dir.to_path_buf(),
@@ -98,7 +105,7 @@ async fn unreadable_config_starts_paused_with_a_notice() {
     std::fs::write(dir.path().join("config.toml"), "port = \"abc\"").unwrap();
     let (a, _ca) = start_in(dir.path()).await;
     assert!(a.status().await.paused);
-    assert_eq!(a.startup_notice().await, Some(CONFIG_PAUSED));
+    assert_eq!(a.startup_notice().await, Some(config_paused()));
     let fresh = tempfile::tempdir().unwrap();
     let (b, _cb) = start_in(fresh.path()).await;
     assert!(!b.status().await.paused);
@@ -139,7 +146,7 @@ async fn resuming_reads_the_repaired_config() {
     let (a, _ca) = start_in(dir.path()).await;
     assert_eq!(
         a.toggle_pause().await,
-        Err(hyphen_app::messages::CONFIG_STILL_PAUSED.to_string())
+        Err(hyphen_app::messages::config_still_paused())
     );
     assert!(a.status().await.paused);
     std::fs::write(&path, "text_only = true\n").unwrap();
@@ -166,7 +173,7 @@ async fn resuming_reads_the_repaired_config() {
         Ok(Toggled {
             paused: false,
             settings_reloaded: true,
-            restart: Some(hyphen_app::messages::RESTART_FOR_PORT)
+            restart: Some(hyphen_app::messages::restart_for_port())
         })
     );
 }
@@ -277,7 +284,7 @@ async fn pairing_and_join_through_app_core() {
             "123456"
         )
         .await,
-        Err(NEARBY_GONE.to_string())
+        Err(nearby_gone())
     );
 
     for core in [a, b, c] {
@@ -430,6 +437,7 @@ async fn sharing_toggle_and_revoke() {
 /// failure must reach the shell as "address in use" (it then names the port).
 #[tokio::test(flavor = "multi_thread")]
 async fn port_taken_by_another_socket_is_reported_as_in_use() {
+    in_french();
     let taken = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let started = AppCore::start(AppOptions {
@@ -571,16 +579,10 @@ async fn a_pending_removal_pauses_its_target_until_approved() {
 
     // Errors of an approval, in French; nothing changes.
     for unknown in ["zz".to_string(), "ab".repeat(32)] {
-        assert_eq!(
-            b.approve_signer(&unknown).await,
-            Err(UNKNOWN_MACHINE.to_string())
-        );
+        assert_eq!(b.approve_signer(&unknown).await, Err(unknown_machine()));
     }
     b.node().fail_next_saves(1).await;
-    assert_eq!(
-        b.approve_signer(&c_id).await,
-        Err(GROUP_NOT_SAVED.to_string())
-    );
+    assert_eq!(b.approve_signer(&c_id).await, Err(group_not_saved()));
     assert_eq!(b.group_view().await.pending.len(), 1);
 
     b.approve_signer(&c_id).await.unwrap();
@@ -635,7 +637,7 @@ async fn removed_elsewhere_names_the_machine_to_approve_until_approved() {
 
     b.approve_signer(&hex_of(&c)).await.unwrap();
     // The removal applies: said until this machine leaves the group.
-    assert_eq!(banner_texts(&b).await, [SELF_REVOKED]);
+    assert_eq!(banner_texts(&b).await, [self_revoked()]);
     assert_eq!(b.group_view().await.pending, []);
     b.leave_group().await.unwrap();
     assert_eq!(banner_texts(&b).await, Vec::<String>::new());
@@ -698,8 +700,8 @@ async fn the_storage_failure_banner_ends_with_the_next_save() {
     let mut form = form_of(&a.settings(false).await);
     form.require_direct_pairing = true;
     let result = a.save_settings(form).await;
-    assert!(result.message.unwrap().contains(STORAGE_FAILED));
-    assert_eq!(banner_texts(&a).await, [STORAGE_FAILED]);
+    assert!(result.message.unwrap().contains(&storage_failed()));
+    assert_eq!(banner_texts(&a).await, [storage_failed()]);
     a.node().retry_save_now().await;
     assert_eq!(banner_texts(&a).await, Vec::<String>::new());
     a.shutdown().await;
@@ -725,7 +727,7 @@ async fn the_unapplied_direct_pairing_banner_holds_until_saved_off() {
     let dir = tempfile::tempdir().unwrap();
     full_solo_group(dir.path());
     let a = start_strict("pc-a", dir.path()).await;
-    let sentence = strict_not_applied_text(LOG_FULL);
+    let sentence = strict_not_applied_text(&log_full());
     assert_eq!(banner_texts(&a).await, std::slice::from_ref(&sentence));
     // Asked again from the settings: refused, still shown.
     let mut form = form_of(&a.settings(false).await);
@@ -892,7 +894,7 @@ async fn a_flood_of_members_stays_bounded() {
     // Three joins one by one, and the once-per-episode state they cause.
     assert_eq!(bodies.len(), 4, "{} notifications", bodies.len());
     assert_eq!(bodies.iter().filter(|b| b.contains("a rejoint")).count(), 3);
-    assert!(bodies.iter().any(|b| b == GROUP_OVERFULL), "{bodies:?}");
+    assert!(bodies.iter().any(|b| *b == group_overfull()), "{bodies:?}");
     host.shutdown().await;
 
     // pc-a removes pc-c without having seen its additions: they all go too.
@@ -944,7 +946,7 @@ async fn the_damaged_group_file_banner_ends_with_a_new_group() {
     start("pc-a", dir.path()).await.shutdown().await;
     std::fs::write(dir.path().join("group.pb"), b"damaged").unwrap();
     let (a, _ca) = start_in(dir.path()).await;
-    assert_eq!(banner_texts(&a).await, [GROUP_FILE_CORRUPT]);
+    assert_eq!(banner_texts(&a).await, [group_file_corrupt()]);
     a.open_pairing().await.unwrap();
     assert_eq!(banner_texts(&a).await, Vec::<String>::new());
     a.shutdown().await;
@@ -978,7 +980,7 @@ async fn rotation_info_counts_reachable_members() {
     assert_eq!(
         b.rotation_question().await,
         RotationQuestion {
-            confirm: ROTATION_NOT_IN_GROUP.to_string(),
+            confirm: rotation_not_in_group(),
             retire: false,
             group: None,
         }
@@ -1032,7 +1034,7 @@ async fn rotation_info_counts_reachable_members() {
     assert_eq!(question.group, None);
     let rotated = done(d.rotate_identity(false, None).await.unwrap());
     assert!(!rotated.unconfirmed);
-    assert_eq!(rotated.banner, IDENTITY_CREATED);
+    assert_eq!(rotated.banner, identity_created());
     for core in [a, b, d] {
         core.shutdown().await;
     }
@@ -1085,7 +1087,7 @@ async fn a_rotation_asks_again_when_its_retirement_is_no_longer_possible() {
     assert!(b.rotation_info().await.in_group, "nothing was done");
     // C, revoked by A, has nothing to retire.
     let question = c.rotation_question().await;
-    assert_eq!(question.confirm, ROTATION_NOT_A_MEMBER);
+    assert_eq!(question.confirm, rotation_not_a_member());
     assert!(!question.retire);
     let rotated = done(
         c.rotate_identity(false, question.group.as_deref())
@@ -1107,9 +1109,9 @@ async fn a_rotation_asks_again_when_its_retirement_is_no_longer_possible() {
     // A malformed group from the window: refused.
     assert_eq!(
         e.rotate_identity(false, Some("zz")).await.unwrap_err(),
-        hyphen_app::messages::BAD_REQUEST
+        hyphen_app::messages::bad_request()
     );
-    assert_eq!(rotated.banner, ROTATION_DONE_PAIR_AGAIN);
+    assert_eq!(rotated.banner, rotation_done_pair_again());
     assert!(!rotated.unconfirmed);
     for core in [b, c, e] {
         core.shutdown().await;

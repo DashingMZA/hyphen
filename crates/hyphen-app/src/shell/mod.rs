@@ -28,14 +28,17 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
 use crate::app_core::{AppCore, AppOptions};
 use crate::autostart::{reconcile, RunKey};
-use crate::messages::{describe_error, AUTOSTART_NOT_CHANGED};
+use crate::i18n;
+use crate::messages::{autostart_not_changed, describe_error};
+use crate::tr;
 use notify::{names_may_change, Followed, Names, Notifier};
 use window::{open_page, Page};
 
 /// Shown when this user's lock on the data folder is held: Hyphen runs in this
 /// Windows session or in another one of theirs (whose icon is not visible here).
-pub const ALREADY_RUNNING: &str = "Hyphen est déjà lancé pour votre compte Windows : son \
-     icône est dans la zone de notification (ou dans une autre de vos sessions Windows).";
+pub fn already_running() -> String {
+    tr!("already-running")
+}
 
 /// Daily log files kept in `<data_dir>\journaux`.
 const LOG_FILES_KEPT: usize = 7;
@@ -153,19 +156,10 @@ pub fn message_box(text: &str, error: bool) {
     }
 }
 
-fn fail(reason: &str) -> ExitCode {
-    fail_with(&start_failed(reason))
-}
-
-/// Start-up failure text for a short `reason` (lower case, ends with a period).
-fn start_failed(reason: &str) -> String {
-    format!("Hyphen n'a pas pu démarrer : {reason}")
-}
-
 /// Start-up failure text for a node error, in the window's words
 /// ([`describe_error`]: complete sentences).
 fn start_failed_node(message: &str) -> String {
-    format!("Hyphen n'a pas pu démarrer.\n\n{message}")
+    format!("{}\n\n{message}", tr!("start-failed"))
 }
 
 /// Start-up failure text: a bind failure with `AddrInUse` or `PermissionDenied`
@@ -193,13 +187,11 @@ pub fn port_in_use(port: u16, data_dir: &Path) -> String {
         .join("config.toml");
     // The example is never the taken port.
     let other: u16 = if port == 47_601 { 47_602 } else { 47_601 };
-    format!(
-        "Le port UDP {port} est déjà utilisé sur cette machine, peut-être par Hyphen ouvert \
-         par un autre utilisateur Windows, ou par une autre application. Fermez l'autre \
-         instance, ou choisissez un autre port : ajoutez ou modifiez la ligne \
-         « port = {other} » dans {} (créez le fichier s'il n'existe pas), puis relancez \
-         Hyphen.",
-        config.display()
+    tr!(
+        "port-in-use",
+        port = port,
+        other = other,
+        path = config.display().to_string()
     )
 }
 
@@ -232,7 +224,7 @@ pub async fn restart(app: &AppHandle, core: &AppCore) {
 }
 
 fn restart_failed_text(error: &io::Error) -> String {
-    format!("Hyphen n'a pas pu redémarrer ({error}). Relancez-le depuis le menu Démarrer.")
+    tr!("restart-failed", error = error.to_string())
 }
 
 /// Whether this process owns the per-user Run value: not a test instance on
@@ -252,7 +244,7 @@ pub fn apply_autostart(app: &AppHandle, wanted: bool) -> Result<(), String> {
         .map(|()| tracing::info!(wanted, "autostart reconciled"))
         .map_err(|e| {
             tracing::warn!(kind = ?e.kind(), wanted, "autostart not changed");
-            AUTOSTART_NOT_CHANGED.to_string()
+            autostart_not_changed()
         })
 }
 
@@ -347,24 +339,31 @@ fn lock_then_open_logs(
 }
 
 pub fn run(args: Args) -> ExitCode {
+    // The Windows language until the configuration is read.
+    i18n::apply("");
     let data_dir = match args.data_dir.clone().map_or_else(default_data_dir, Ok) {
         Ok(d) => d,
-        Err(e) => return fail(&format!("dossier des données introuvable ({e}).")),
+        Err(e) => return fail_with(&tr!("start-failed-data-dir", error = e.to_string())),
     };
+    // Read only (the node loads it again): even the first message box is in the
+    // chosen language.
+    i18n::apply(&Config::load(&data_dir).language);
     // Blocking (sleeps between tries): taken here, before any async runtime.
     let claimed = lock_then_open_logs(&data_dir, args.apres_redemarrage, |dir, max_files| {
         if let Err(e) = init_logs(dir, max_files) {
             // Still usable without logs.
-            eprintln!("journaux indisponibles : {e}");
+            eprintln!("logs unavailable: {e}");
         }
     });
     let _instance = match claimed {
         Ok(lock) => lock,
         Err(Refused::AlreadyRunning) => {
-            message_box(ALREADY_RUNNING, false);
+            message_box(&already_running(), false);
             return ExitCode::SUCCESS;
         }
-        Err(Refused::Lock(e)) => return fail(&format!("verrou d'instance indisponible ({e}).")),
+        Err(Refused::Lock(e)) => {
+            return fail_with(&tr!("start-failed-lock", error = e.to_string()))
+        }
     };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -397,7 +396,7 @@ pub fn run(args: Args) -> ExitCode {
         .build(tauri::generate_context!());
     let app = match app {
         Ok(app) => app,
-        Err(e) => return fail(&format!("{e}.")),
+        Err(e) => return fail_with(&tr!("start-failed-other", error = e.to_string())),
     };
 
     let code = app.run_return(|app, event| match event {
@@ -427,7 +426,7 @@ fn setup(
 ) -> Result<(), String> {
     // `Err`: the complete text of the failure message.
     let clipboard = WindowsClipboard::start()
-        .map_err(|e| start_failed(&format!("presse-papiers Windows inaccessible ({e}).")))?;
+        .map_err(|e| tr!("start-failed-clipboard", error = e.to_string()))?;
     let core = tauri::async_runtime::block_on(AppCore::start(AppOptions {
         data_dir: data_dir.clone(),
         mdns: true,
@@ -448,7 +447,7 @@ fn setup(
     // Never fatal: a failure is logged.
     let _ = apply_autostart(app, autostart);
     tray::build_tray(app, core.clone())
-        .map_err(|e| start_failed(&format!("icône indisponible ({e}).")))?;
+        .map_err(|e| tr!("start-failed-icon", error = e.to_string()))?;
     let in_group = tauri::async_runtime::block_on(core.status()).in_group;
     // Never contacts anything in a build without an update source.
     updater::spawn(app.clone(), core.clone());
@@ -573,10 +572,10 @@ mod tests {
 
     #[test]
     fn already_running_names_both_cases() {
-        assert!(ALREADY_RUNNING.contains("déjà lancé"));
+        assert!(already_running().contains("déjà lancé"));
         // The lock is per user: the icon is this user's, in this or another session.
-        assert!(ALREADY_RUNNING.contains("votre compte Windows"));
-        assert!(ALREADY_RUNNING.contains("zone de notification"));
+        assert!(already_running().contains("votre compte Windows"));
+        assert!(already_running().contains("zone de notification"));
     }
 
     fn bind_failure(kind: io::ErrorKind) -> NodeError {
