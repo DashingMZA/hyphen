@@ -1,6 +1,7 @@
 //! The node as the application drives it: start-up from the data folder, a status
 //! snapshot for the tray, pause toggling, the settings, machines, pairing and group
-//! (state banners, pending changes) views and actions of the window, and shutdown.
+//! (state banners, pending changes) views and actions of the window, the identity
+//! rotation (« Nouvelle identité »: the old identity retired first), and shutdown.
 //! Free of any UI library.
 
 use std::net::{IpAddr, SocketAddr};
@@ -11,14 +12,19 @@ use hyphen_core::clipboard::Clipboard;
 use hyphen_core::config::Config;
 use hyphen_core::identity::DeviceId;
 use hyphen_core::membership::{EntryId, Membership, MembershipError};
-use hyphen_core::node::{MemberStatus, Node, NodeError, NodeHandle, NodeOptions};
+use hyphen_core::node::{
+    MemberStatus, Node, NodeError, NodeHandle, NodeOptions, Rotation, RotationInfo,
+};
 use hyphen_core::pairing::CODE_TTL;
 use hyphen_core::store::Protector;
 use tokio::sync::Mutex;
 
 use crate::messages::{
-    describe_error, BAD_ADDRESS, CONFIG_PAUSED, NEARBY_GONE, RENAME_IN_GROUP, RESTART_FOR_NAME,
-    RESTART_FOR_PORT, UNKNOWN_HOST, UNKNOWN_MACHINE,
+    describe_error, rotation_not_retired_text, rotation_reachable_text,
+    rotation_removed_elsewhere_notice, rotation_removed_elsewhere_text, rotation_retired_text,
+    rotation_unreachable_text, BAD_ADDRESS, CONFIG_PAUSED, IDENTITY_CREATED, NEARBY_GONE,
+    RENAME_IN_GROUP, RESTART_FOR_NAME, RESTART_FOR_PORT, ROTATION_NOT_IN_GROUP, UNKNOWN_HOST,
+    UNKNOWN_MACHINE,
 };
 use crate::settings::{
     apply_form, display_name, group_view, member_views, parse_address, settings_view, spaced_code,
@@ -69,6 +75,16 @@ struct Shared {
     toggling: Mutex<()>,
     /// `config.port` at start: a different saved port waits for a restart.
     start_port: u16,
+}
+
+/// Outcome of [`AppCore::rotate_identity`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rotated {
+    /// What the window shows (French).
+    pub banner: String,
+    /// In a group, the old identity's retirement was not confirmed: the user must
+    /// read `banner` (it says what to check) before the restart closes the window.
+    pub unconfirmed: bool,
 }
 
 /// Cheap to clone (one `Arc` inside).
@@ -387,7 +403,8 @@ impl AppCore {
             .map_err(|e| describe_error(&e))
     }
 
-    /// A new identity on disk; the shell then restarts the application.
+    /// A new identity on disk without retiring the old one; the shell then
+    /// restarts the application. The window uses [`AppCore::rotate_identity`].
     pub async fn reset_identity(&self) -> Result<(), String> {
         self.shared
             .node
@@ -395,6 +412,76 @@ impl AppCore {
             .await
             .map(|_| ())
             .map_err(|e| describe_error(&e))
+    }
+
+    /// What « Nouvelle identité » would do now.
+    pub async fn rotation_info(&self) -> RotationInfo {
+        self.shared.node.rotation_info().await
+    }
+
+    /// The confirmation « Nouvelle identité » asks, worded from
+    /// [`AppCore::rotation_info`].
+    pub async fn rotation_confirm(&self) -> String {
+        let info = self.rotation_info().await;
+        if !info.in_group {
+            return ROTATION_NOT_IN_GROUP.to_string();
+        }
+        if info.removed_elsewhere {
+            if let Some(removed) = self.shared.node.group_status().await.removed_elsewhere {
+                return rotation_removed_elsewhere_notice(&removed);
+            }
+            return rotation_removed_elsewhere_text(&[], &[]);
+        }
+        match info.reachable {
+            0 => rotation_unreachable_text(&self.own_name().await),
+            n => rotation_reachable_text(n),
+        }
+    }
+
+    /// A new identity whose old one is retired first when a member can acknowledge
+    /// it (`NodeHandle::rotate_identity`); the shell then restarts the
+    /// application. `Ok`: what to tell the user.
+    pub async fn rotate_identity(&self) -> Result<Rotated, String> {
+        let in_group = self.rotation_info().await.in_group;
+        // Names as the group knew them, before the group is left.
+        let members = self.shared.node.members().await;
+        let own = self.own_name().await;
+        let rotation = self
+            .shared
+            .node
+            .rotate_identity()
+            .await
+            .map_err(|e| describe_error(&e))?;
+        let done = |banner: String, unconfirmed: bool| Rotated {
+            banner,
+            unconfirmed,
+        };
+        Ok(match rotation {
+            Rotation::Retired { acked_by, .. } => {
+                let name = members
+                    .iter()
+                    .find(|m| m.info.id == acked_by)
+                    .map_or(String::new(), |m| m.info.name.clone());
+                done(
+                    rotation_retired_text(&display_name(&name, &acked_by.short())),
+                    false,
+                )
+            }
+            Rotation::NotRetired { .. } if in_group => done(rotation_not_retired_text(&own), true),
+            Rotation::NotRetired { .. } => done(IDENTITY_CREATED.to_string(), false),
+        })
+    }
+
+    /// This machine's name as the group shows it (its own entry in the log), else
+    /// the configured one.
+    async fn own_name(&self) -> String {
+        let me = self.shared.node.device_id();
+        let members = self.shared.node.members().await;
+        let raw = match members.iter().find(|m| m.info.id == me) {
+            Some(m) => m.info.name.clone(),
+            None => self.shared.node.config().await.device_name,
+        };
+        display_name(&raw, &me.short())
     }
 
     /// Stops the node and waits for it (bounded). Other clones then see a stopped

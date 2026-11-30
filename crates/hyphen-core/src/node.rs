@@ -61,6 +61,12 @@
 //! group, the state and the episode), a join replaces it; a retry adopts it only
 //! in the group (`group_gen`) it was built in.
 //!
+//! Identity rotation (`node/rotation.rs`, the design there): the retirement is
+//! signed on a copy and saved before it is adopted and sent; a failed save sends
+//! nothing and keeps nothing pending (unlike `commit_local`). While a rotation
+//! waits for a member's acknowledgement, nothing is shared; the first member log
+//! holding the retirement ends it (read in `on_membership` before any merge).
+//!
 //! «Exiger un appairage direct» from `config.toml` (settings, a repaired file,
 //! the start) that cannot apply for another reason (`LogFull`) leaves the option
 //! as stored: the setting in use goes back to it (and the file too, for a
@@ -187,6 +193,9 @@ use crate::transport::{
     CLOSE_SLOW,
 };
 use crate::wire::read_checked_frame;
+
+mod rotation;
+pub use rotation::{Rotation, RotationInfo, RETIRE_WAIT};
 
 /// First wait between two dial attempts to the same target.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -975,6 +984,7 @@ impl Node {
             reported_pending: HashSet::new(),
             strict_not_applied: None,
             group_file_corrupt,
+            retiring: None,
             crashed: false,
             received: VecDeque::new(),
             last_placed: None,
@@ -1213,6 +1223,39 @@ impl NodeHandle {
             .unwrap_or_else(|| Err(stopped()))
     }
 
+    /// What [`NodeHandle::rotate_identity`] would do now.
+    pub async fn rotation_info(&self) -> RotationInfo {
+        self.request(Cmd::RotationInfo).await.unwrap_or_default()
+    }
+
+    /// A new identity whose old key is retired first (plan decision 10; see
+    /// `node/rotation.rs`). In a group with reachable members and a log that is
+    /// not saturated: `retire`, save, send the log to every connected member, wait
+    /// up to [`RETIRE_WAIT`] for a `MembershipSync` from a member whose entries
+    /// contain the retirement, then reset the identity as `reset_identity` does
+    /// (the old group log set aside; restart required): `Retired`. A member stores
+    /// only valid entries, revokes the subject of every stored self-revocation and
+    /// sends only saved states, so that member has applied and saved it (also in
+    /// strict mode, also without approving the old key), and it spreads from
+    /// there. The retirement is saved before it is sent: a failed save sends
+    /// nothing (`NotRetired`). Without a reachable member, when removed elsewhere,
+    /// or with `LogFull`: nothing is signed (it would be lost with the log), reset
+    /// at once (`NotRetired`). An unsaved membership state that still cannot be
+    /// saved refuses the rotation (nothing changes).
+    pub async fn rotate_identity(&self) -> Result<Rotation, NodeError> {
+        self.request(Cmd::RotateIdentity)
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Test helper: while `blocked`, every connection with `peer` is closed at
+    /// once (the link between the two machines is cut).
+    #[cfg(feature = "test-util")]
+    pub async fn block_peer(&self, peer: DeviceId, blocked: bool) {
+        self.request(|reply| Cmd::BlockPeer(peer, blocked, reply))
+            .await;
+    }
+
     /// Pauses or resumes sharing. Resuming a node whose `config.toml` was invalid
     /// at start (`Config::invalid_on_disk`) first reads the file again: repaired (or
     /// deleted), it is put in use like a settings change, then sharing resumes, and
@@ -1366,6 +1409,10 @@ enum Cmd {
     Revoke(DeviceId, oneshot::Sender<Result<(), NodeError>>),
     Leave(oneshot::Sender<Result<(), NodeError>>),
     ResetIdentity(oneshot::Sender<Result<DeviceId, NodeError>>),
+    RotationInfo(oneshot::Sender<RotationInfo>),
+    RotateIdentity(oneshot::Sender<Result<Rotation, NodeError>>),
+    #[cfg(feature = "test-util")]
+    BlockPeer(DeviceId, bool, oneshot::Sender<()>),
     SetPaused(bool, oneshot::Sender<Result<Option<Applied>, NodeError>>),
     IsPaused(oneshot::Sender<bool>),
     Config(oneshot::Sender<Config>),
@@ -1476,6 +1523,8 @@ enum Msg {
     },
     /// Time to retry saving the unsaved membership state (`StorageFailed`).
     RetrySave,
+    /// A rotation's `RETIRE_WAIT` is over (see `node/rotation.rs`).
+    RetireTimeout,
     /// A fetch stream of connection `gen` sent its request: answered with what to
     /// stream (and the guard holding its serve slot), or a refusal status.
     FetchRequest {
@@ -1854,6 +1903,9 @@ struct State {
     strict_not_applied: Option<MembershipError>,
     /// `group.pb` was damaged at start (until a group is created or joined).
     group_file_corrupt: bool,
+    /// A rotation waits for its retirement to be acknowledged (`node/rotation.rs`):
+    /// nothing is shared meanwhile.
+    retiring: Option<rotation::Retiring>,
     /// Test hook `crash_at` fired: the run loop ends at once.
     crashed: bool,
     /// Remote writes sent to the clipboard worker and not yet reported, with their
@@ -1965,6 +2017,8 @@ const SAVE_RETRY: Duration = Duration::from_secs(10);
 struct TestHooks {
     fail_saves: usize,
     crash_at: Option<CrashPoint>,
+    /// `block_peer`: no connection with these peers is kept.
+    cut: HashSet<DeviceId>,
 }
 
 /// Where an adopted membership change is relayed (the log, to established peers).
@@ -2286,6 +2340,7 @@ impl State {
                 self.retry_scheduled = false;
                 self.retry_unsaved();
             }
+            Msg::RetireTimeout => self.on_retire_timeout(),
             Msg::FetchRequest {
                 peer,
                 gen,
@@ -2349,7 +2404,21 @@ impl State {
                 let _ = reply.send(self.leave());
             }
             Cmd::ResetIdentity(reply) => {
-                let _ = reply.send(self.reset_identity());
+                // A rotation under way resets the identity itself.
+                let result = match self.retiring {
+                    Some(_) => Err(NodeError::Io(io::Error::other(IdentityReset))),
+                    None => self.reset_identity(),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::RotationInfo(reply) => {
+                let _ = reply.send(self.rotation_info());
+            }
+            Cmd::RotateIdentity(reply) => self.rotate_identity(reply),
+            #[cfg(feature = "test-util")]
+            Cmd::BlockPeer(peer, blocked, reply) => {
+                self.block_peer(peer, blocked);
+                let _ = reply.send(());
             }
             Cmd::IsPaused(reply) => {
                 let _ = reply.send(self.paused);
@@ -3927,6 +3996,10 @@ impl State {
     /// adopted (`commit`). Task 11 moves the merge itself off this task and calls
     /// `commit` with its result.
     fn on_membership(&mut self, from: DeviceId, entries: Vec<SignedEntry>) {
+        // A rotation's acknowledgement ends it (the group is left): nothing more.
+        if self.note_retire_ack(from, &entries) {
+            return;
+        }
         let (mut candidate, had_unsaved) = match self.unsaved.take() {
             Some(u) if u.group_gen == self.group_gen => (u.candidate, true),
             _ => (self.membership.clone(), false),
@@ -4324,9 +4397,13 @@ impl State {
     }
 
     /// Nothing is shared with anybody: the log is saturated, the group overfull,
-    /// or a membership state is not saved (`StorageFailed`).
+    /// a membership state is not saved (`StorageFailed`), or this machine retires
+    /// (a rotation waits for its acknowledgement).
     fn sharing_stopped(&self) -> bool {
-        self.unsaved.is_some() || self.membership.is_overfull() || self.membership.is_saturated()
+        self.unsaved.is_some()
+            || self.membership.is_overfull()
+            || self.membership.is_saturated()
+            || self.retiring.is_some()
     }
 
     /// Sharing with `peer` is allowed now: an active member, not blocked, and the
@@ -4546,6 +4623,11 @@ impl State {
         initiator: DeviceId,
         dial: Option<DialTarget>,
     ) {
+        #[cfg(feature = "test-util")]
+        if self.test_hooks.cut.contains(&peer) {
+            conn.close(0u32.into(), b"cut");
+            return;
+        }
         let authorized = self.membership.is_active(&peer);
         // Incoming connections of unknown peers cost a verification each: bounded,
         // one per identity so a single stranger cannot take every slot. (Our own

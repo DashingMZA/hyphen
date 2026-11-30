@@ -2,7 +2,7 @@
 
 use hyphen_core::identity::{is_unreadable_identity, DeviceId};
 use hyphen_core::membership::{PendingChange, PendingKind};
-use hyphen_core::node::{GroupStopped, MemberStatus, NamedDevice, NodeError, NodeEvent};
+use hyphen_core::node::{GroupStopped, MemberStatus, NamedDevice, NodeError, NodeEvent, Rotation};
 use hyphen_core::pairing::PairError;
 use hyphen_core::sync::SkipReason;
 use hyphen_core::transfer::FetchFailure;
@@ -261,6 +261,31 @@ pub const RESET_WARNING: &str = "\
 Attention : cette machine va quitter son groupe et recevoir une nouvelle identité.
 Les autres machines ne la reconnaîtront plus : il faudra l'appairer de nouveau.
 Tapez `oui` pour confirmer (toute autre réponse annule) :";
+
+/// What `reset-identity` did (the node retires the old identity first when a
+/// connected member can confirm it). `in_group`: a group was stored before;
+/// `machine`: the name of the machine that confirmed, `nom`: this machine's name
+/// (both shown as given, cleaned).
+pub fn rotation_result(rotation: &Rotation, in_group: bool, machine: &str, nom: &str) -> String {
+    const NEXT: &str = "Relancez hyphen, puis appairez cette machine avec `add` ou `join`.";
+    match rotation {
+        Rotation::Retired { new_id, .. } => format!(
+            "Ancienne identité retirée (confirmé par « {} »). Nouvelle identité créée ({}). {NEXT}",
+            safe_name(machine),
+            new_id.short()
+        ),
+        Rotation::NotRetired { new_id } if in_group => format!(
+            "Nouvelle identité créée ({}), mais le retrait de l'ancienne n'a pas été confirmé : \
+             vérifiez depuis une autre machine du groupe que « {} » n'y figure plus, sinon \
+             retirez-la. {NEXT}",
+            new_id.short(),
+            safe_name(nom)
+        ),
+        Rotation::NotRetired { new_id } => {
+            format!("Nouvelle identité créée ({}). {NEXT}", new_id.short())
+        }
+    }
+}
 
 /// A device name as shown: without control or bidi format characters (the node
 /// already strips them; this is a second line of defense for the terminal).
@@ -579,6 +604,39 @@ pub fn format_peers(members: &[MemberStatus]) -> String {
 mod tests {
     use super::*;
     use hyphen_core::membership::MemberInfo;
+
+    /// Task 13: what `reset-identity` says, with the app's sentences.
+    #[test]
+    fn rotation_results_are_exact() {
+        let (old, new) = (DeviceId([1; 32]), DeviceId([2; 32]));
+        let next = "Relancez hyphen, puis appairez cette machine avec `add` ou `join`.";
+        let retired = Rotation::Retired {
+            acked_by: old,
+            new_id: new,
+        };
+        assert_eq!(
+            rotation_result(&retired, true, "Bureau\u{202e}", "Portable"),
+            format!(
+                "Ancienne identité retirée (confirmé par « Bureau »). Nouvelle identité créée \
+                 ({}). {next}",
+                new.short()
+            )
+        );
+        let not = Rotation::NotRetired { new_id: new };
+        assert_eq!(
+            rotation_result(&not, true, "", "Portable"),
+            format!(
+                "Nouvelle identité créée ({}), mais le retrait de l'ancienne n'a pas été confirmé \
+                 : vérifiez depuis une autre machine du groupe que « Portable » n'y figure plus, \
+                 sinon retirez-la. {next}",
+                new.short()
+            )
+        );
+        assert_eq!(
+            rotation_result(&not, false, "", "Portable"),
+            format!("Nouvelle identité créée ({}). {next}", new.short())
+        );
+    }
 
     #[test]
     fn restart_notice_leaves_out_a_port_given_with_the_option() {

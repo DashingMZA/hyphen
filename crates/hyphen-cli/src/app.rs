@@ -14,7 +14,7 @@ use hyphen_core::config::Config;
 use hyphen_core::discovery::DiscoveredPeer;
 use hyphen_core::identity::DeviceId;
 use hyphen_core::instance::{InstanceLock, START_LOCK_WAIT};
-use hyphen_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions};
+use hyphen_core::node::{Node, NodeError, NodeEvent, NodeHandle, NodeOptions, Rotation};
 use hyphen_core::store::{default_data_dir, DpapiProtector};
 use hyphen_core::transport::TransportError;
 use tokio::sync::broadcast;
@@ -26,8 +26,9 @@ use crate::command::{
 };
 use crate::display::{
     connect_message, describe_error, describe_event_for, format_code, format_peers, is_silent,
-    join_hint, nearby_empty_message, port_in_use, restart_for_config, safe_name, stdin_error,
-    ALREADY_RUNNING, CONFIG_RELOADED, HELP, INVALID_CONFIG, OLD_GROUP_NOTICE, RESET_WARNING,
+    join_hint, nearby_empty_message, port_in_use, restart_for_config, rotation_result, safe_name,
+    stdin_error, ALREADY_RUNNING, CONFIG_RELOADED, HELP, INVALID_CONFIG, OLD_GROUP_NOTICE,
+    RESET_WARNING,
 };
 use crate::input::ZeroizingLines;
 
@@ -290,13 +291,24 @@ impl Session {
                 println!("Réinitialisation annulée.");
                 return true;
             }
-            return match self.node.reset_identity().await {
-                Ok(id) => {
-                    println!(
-                        "Nouvelle identité créée ({}). Relancez hyphen, puis appairez cette machine \
-                         avec `add` ou `join`.",
-                        id.short()
-                    );
+            // The old identity is retired first when a connected member can confirm
+            // it (up to RETIRE_WAIT); names as the group knew them, before leaving it.
+            let in_group = self.node.rotation_info().await.in_group;
+            let members = self.node.members().await;
+            let name_of = |id: DeviceId| {
+                members
+                    .iter()
+                    .find(|m| m.info.id == id)
+                    .map_or_else(|| id.short(), |m| m.info.name.clone())
+            };
+            let own = name_of(self.node.device_id());
+            return match self.node.rotate_identity().await {
+                Ok(rotation) => {
+                    let machine = match &rotation {
+                        Rotation::Retired { acked_by, .. } => name_of(*acked_by),
+                        Rotation::NotRetired { .. } => String::new(),
+                    };
+                    println!("{}", rotation_result(&rotation, in_group, &machine, &own));
                     false
                 }
                 Err(e) => {

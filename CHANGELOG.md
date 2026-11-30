@@ -59,6 +59,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   machine any of them waits for.
 - « Removed elsewhere » names who removed this machine and, when different, which machine to
   approve; no message can quote an empty list of names any more.
+- « Nouvelle identité » ("New identity", and the command-line `reset-identity`) first retires
+  the old identity: in a group, the old key signs its own permanent removal, sends it to the
+  connected machines and waits up to 10 s for one of them to confirm that it applied and saved
+  it, also a machine with « Exiger un appairage direct » that never approved this one. A copy
+  of the old key is then refused by that group for good. The confirmation says beforehand
+  whether this is possible; when no machine is connected (or this machine is already removed
+  elsewhere), the old key stays accepted and Hyphen says which machine to remove from another
+  one, before and after (a message that stays until you close it). While it waits, nothing is
+  shared. The old group log is kept aside (`group.pb.corrupt-…`) with the old identity.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

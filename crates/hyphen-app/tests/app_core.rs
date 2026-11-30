@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use hyphen_app::app_core::{AppCore, AppOptions, Toggled};
 use hyphen_app::messages::{
-    approve_confirm_text, strict_not_applied_text, CONFIG_PAUSED, GROUP_FILE_CORRUPT,
-    GROUP_NOT_SAVED, LOG_FULL, NEARBY_GONE, STORAGE_FAILED, UNKNOWN_MACHINE,
+    approve_confirm_text, rotation_not_retired_text, rotation_reachable_text,
+    rotation_retired_text, rotation_unreachable_text, strict_not_applied_text, CONFIG_PAUSED,
+    GROUP_FILE_CORRUPT, GROUP_NOT_SAVED, IDENTITY_CREATED, LOG_FULL, NEARBY_GONE,
+    ROTATION_NOT_IN_GROUP, STORAGE_FAILED, UNKNOWN_MACHINE,
 };
 use hyphen_app::settings::{ApproveView, JoinTarget, MemberView, SettingsForm};
 use hyphen_app::shell::notify::{self, Followed, Notifier};
@@ -17,7 +19,7 @@ use hyphen_core::clipboard::fake::FakeClipboard;
 use hyphen_core::config::Config;
 use hyphen_core::identity::Identity;
 use hyphen_core::membership::{LoadOutcome, Membership, MAX_ENTRIES};
-use hyphen_core::node::NodeError;
+use hyphen_core::node::{NodeError, RETIRE_WAIT};
 use hyphen_core::store::PlainProtector;
 use hyphen_core::transport::TransportError;
 
@@ -758,4 +760,66 @@ async fn the_damaged_group_file_banner_ends_with_a_new_group() {
     a.open_pairing().await.unwrap();
     assert_eq!(banner_texts(&a).await, Vec::<String>::new());
     a.shutdown().await;
+}
+
+// --- Task 13: « Nouvelle identité » retires the old identity first ---
+
+/// The confirmation counts the connected members; the rotation's banner names the
+/// machine that confirmed the retirement.
+#[tokio::test(flavor = "multi_thread")]
+async fn rotation_info_counts_reachable_members() {
+    let (da, db, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let a = start("pc-a", da.path()).await;
+    let b = start("pc-b", db.path()).await;
+    let c = start("pc-c", dc.path()).await;
+    // Outside any group.
+    let alone = b.rotation_info().await;
+    assert!(!alone.in_group && alone.reachable == 0 && !alone.removed_elsewhere);
+    assert_eq!(b.rotation_confirm().await, ROTATION_NOT_IN_GROUP);
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    b.node().add_manual_peer(c.node().local_addr()).await;
+
+    eventually(secs(5), || async {
+        sees_connected(&b, &a).await && sees_connected(&b, &c).await
+    })
+    .await;
+    let info = b.rotation_info().await;
+    assert!(info.in_group && !info.removed_elsewhere);
+    assert_eq!(info.reachable, 2);
+    assert_eq!(b.rotation_confirm().await, rotation_reachable_text(2));
+    let rotated = tokio::time::timeout(secs(RETIRE_WAIT.as_secs() + 2), b.rotate_identity())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!rotated.unconfirmed);
+    assert!(
+        [rotation_retired_text("pc-a"), rotation_retired_text("pc-c")].contains(&rotated.banner),
+        "{}",
+        rotated.banner
+    );
+    // A machine of the group with nobody connected: the old identity stays
+    // accepted, and the user is told how to remove it.
+    c.shutdown().await;
+    eventually(secs(5), || async { a.rotation_info().await.reachable == 0 }).await;
+    assert_eq!(
+        a.rotation_confirm().await,
+        rotation_unreachable_text("pc-a")
+    );
+    let rotated = a.rotate_identity().await.unwrap();
+    assert!(rotated.unconfirmed);
+    assert_eq!(rotated.banner, rotation_not_retired_text("pc-a"));
+    // A fresh machine: no group, nothing to retire.
+    let dd = tempfile::tempdir().unwrap();
+    let d = start("pc-d", dd.path()).await;
+    let rotated = d.rotate_identity().await.unwrap();
+    assert!(!rotated.unconfirmed);
+    assert_eq!(rotated.banner, IDENTITY_CREATED);
+    for core in [a, b, d] {
+        core.shutdown().await;
+    }
 }

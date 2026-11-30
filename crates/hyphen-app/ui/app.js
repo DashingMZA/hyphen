@@ -24,6 +24,9 @@
     // target: { kind: "nearby", index, id } | { kind: "address", text }
     join: (target, code) => invoke("join", { target, code }),
     leaveGroup: () => invoke("leave_group"),
+    // The confirmation of « Nouvelle identité » (Hyphen words it for the group).
+    identityRotationInfo: () => invoke("identity_rotation_info"),
+    // Retires the old identity first when it can; answers the banner text.
     resetIdentity: () => invoke("reset_identity"),
     oldGroupClosed: () => invoke("old_group_closed"),
     appInfo: () => invoke("app_info"),
@@ -489,13 +492,27 @@
     refreshStates();
   }
 
+  // The old identity is retired first: this can take a few seconds (Hyphen waits
+  // for another machine to confirm), and runs once at a time.
+  let rotating = false;
+
   async function resetIdentity() {
-    if (!window.confirm("Créer une nouvelle identité ? Cette machine quittera le groupe, les autres ne la reconnaîtront plus et Hyphen redémarrera.")) return;
+    if (rotating) return;
+    rotating = true;
+    const button = $("nouvelle-identite");
+    button.disabled = true;
     try {
-      await api.resetIdentity();
-      banner("machines-banniere", "Nouvelle identité créée : Hyphen redémarre.", "ok");
+      // Read at the click: whether the old identity can be retired now, and how.
+      const question = await api.identityRotationInfo();
+      if (!window.confirm(question)) return;
+      banner("machines-banniere", "Nouvelle identité en cours de création…", "info");
+      const text = await api.resetIdentity();
+      banner("machines-banniere", text, "ok");
     } catch (e) {
       banner("machines-banniere", errorText(e), "erreur");
+    } finally {
+      rotating = false;
+      button.disabled = false;
     }
   }
 

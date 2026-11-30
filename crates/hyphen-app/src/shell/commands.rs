@@ -29,6 +29,7 @@ pub const COMMANDS: &[&str] = &[
     "nearby",
     "join",
     "leave_group",
+    "identity_rotation_info",
     "reset_identity",
     "old_group_closed",
     "app_info",
@@ -220,13 +221,49 @@ pub async fn leave_group(app: AppHandle, core: State<'_, AppCore>) -> Result<(),
     Ok(())
 }
 
+/// The confirmation « Nouvelle identité » asks now (whether the old identity can
+/// be retired, and how).
 #[tauri::command]
-pub async fn reset_identity(app: AppHandle, core: State<'_, AppCore>) -> Result<(), String> {
+pub async fn identity_rotation_info(core: State<'_, AppCore>) -> Result<String, String> {
+    Ok(core.rotation_confirm().await)
+}
+
+/// « Nouvelle identité »: the old identity is retired first when a member can
+/// acknowledge it (up to `RETIRE_WAIT`), then the application restarts. `Ok`: the
+/// banner to show.
+#[tauri::command]
+pub async fn reset_identity(app: AppHandle, core: State<'_, AppCore>) -> Result<String, String> {
     refuse_if_restarting(&app)?;
-    core.reset_identity().await?;
-    tracing::info!("identity reset from the window: restarting");
-    restart_soon(&app, &core);
-    Ok(())
+    let rotated = core.rotate_identity().await?;
+    tracing::info!(
+        unconfirmed = rotated.unconfirmed,
+        "identity rotated from the window: restarting"
+    );
+    if rotated.unconfirmed {
+        // What to check from another machine must not vanish with the window.
+        restart_after_notice(&app, &core, rotated.banner.clone());
+    } else {
+        restart_soon(&app, &core);
+    }
+    Ok(rotated.banner)
+}
+
+/// Like [`restart_soon`], once the user has closed a message box showing `text`.
+fn restart_after_notice(app: &AppHandle, core: &AppCore, text: String) {
+    if let Some(guard) = app.try_state::<RestartGuard>() {
+        if !guard.claim() {
+            return;
+        }
+    }
+    let (app, core) = (app.clone(), core.clone());
+    tauri::async_runtime::spawn(async move {
+        let shown =
+            tauri::async_runtime::spawn_blocking(move || crate::shell::message_box(&text, false));
+        if shown.await.is_err() {
+            tracing::warn!("rotation notice not shown");
+        }
+        crate::shell::restart(&app, &core).await;
+    });
 }
 
 /// A Hyphen 0.1.x group was set aside and no group exists yet: the window shows its
@@ -265,6 +302,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         nearby,
         join,
         leave_group,
+        identity_rotation_info,
         reset_identity,
         old_group_closed,
         app_info,

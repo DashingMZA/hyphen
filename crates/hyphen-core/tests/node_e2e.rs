@@ -5892,3 +5892,420 @@ async fn strict_not_applied_is_reported_while_it_holds() {
     b.open_pairing().await.unwrap();
     assert_eq!(b.group_status().await.strict_not_applied, None);
 }
+
+// --- Identity rotation (Task 13): the old key retires itself ---
+
+use hyphen_core::node::{Rotation, RotationInfo, RETIRE_WAIT};
+
+/// The self-revocations (`Revoke` whose subject is its signer) of `who` in `log`.
+fn retirements_by(log: &[SignedEntry], who: DeviceId) -> Vec<SignedEntry> {
+    log.iter()
+        .filter(|e| {
+            signer_of(e) == who
+                && matches!(
+                    decoded(e).kind,
+                    Some(hyphen_proto::v1::entry::Kind::Revoke(ref r)) if r.subject == who.0
+                )
+        })
+        .cloned()
+        .collect()
+}
+
+/// The group log a rotation set aside in `dir` (`group.pb.corrupt-*`), evaluated
+/// for `me`; `None` if there is none.
+fn set_aside_log(dir: &Path, me: DeviceId) -> Option<Membership> {
+    let file = std::fs::read_dir(dir).unwrap().flatten().find(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("group.pb.corrupt-")
+    })?;
+    let copy = tempfile::tempdir().unwrap();
+    std::fs::copy(file.path(), copy.path().join("group.pb")).unwrap();
+    Some(load_log(copy.path(), me))
+}
+
+/// Rotates `node`'s identity within the retirement wait plus `extra` s (scaled).
+async fn rotate_within(node: &NodeHandle, extra: u64) -> Rotation {
+    tokio::time::timeout(
+        RETIRE_WAIT * time_scale() + secs(extra),
+        node.rotate_identity(),
+    )
+    .await
+    .expect("rotation did not end")
+    .expect("rotation failed")
+}
+
+#[tokio::test]
+async fn rotation_retires_the_old_identity() {
+    let [(a, _ca, da), (b, _cb, db), (c, _cc, dc)] = three_connected().await;
+    let (a_id, b_old, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    assert_eq!(
+        b.rotation_info().await,
+        RotationInfo {
+            in_group: true,
+            reachable: 2,
+            removed_elsewhere: false,
+        }
+    );
+    let rotation = rotate_within(&b, 2).await;
+    let Rotation::Retired { acked_by, new_id } = rotation else {
+        panic!("not retired: {rotation:?}");
+    };
+    assert!(acked_by == a_id || acked_by == c_id, "{acked_by:?}");
+    assert_ne!(new_id, b_old);
+    // The stored identity is the new one; the old group log is set aside.
+    assert_eq!(identity_of(db.path(), "b").device_id(), new_id);
+    assert!(!Membership::is_stored(db.path()));
+    let old = set_aside_log(db.path(), b_old).expect("old log set aside");
+    assert_eq!(retirements_by(&old.entries(), b_old).len(), 1);
+    for (node, dir, id) in [(&a, &da, a_id), (&c, &dc, c_id)] {
+        eventually(secs(5), || async {
+            load_log(dir.path(), id).revoked().contains(&b_old)
+                && !node.members().await.iter().any(|m| m.info.id == b_old)
+        })
+        .await;
+        assert!(!load_log(dir.path(), id).is_active(&b_old));
+    }
+    // The other two still share.
+    eventually(secs(3), || connected_to(&a, c_id)).await;
+}
+
+#[tokio::test]
+async fn rotation_in_a_group_of_two_is_honoured() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    let (a_id, b_old) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&b, a_id)).await;
+    assert_eq!(b.rotation_info().await.reachable, 1);
+    let mut events = a.events();
+    let rotation = rotate_within(&b, 2).await;
+    assert!(
+        matches!(rotation, Rotation::Retired { acked_by, .. } if acked_by == a_id),
+        "{rotation:?}"
+    );
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(b_old)
+    })
+    .await;
+    // No last-peer rule: A is alone in its group.
+    let members = a.members().await;
+    assert_eq!(members.len(), 1);
+    assert!(members[0].is_self);
+    assert!(load_log(da.path(), a_id).revoked().contains(&b_old));
+}
+
+#[tokio::test]
+async fn rotation_without_reachable_member_does_not_wait() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let b_old = b.device_id();
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&b, a.device_id())).await;
+    a.shutdown().await;
+    eventually(secs(5), || async { b.rotation_info().await.reachable == 0 }).await;
+    assert!(b.rotation_info().await.in_group);
+    let started = Instant::now();
+    let rotation = b.rotate_identity().await.unwrap();
+    assert!(started.elapsed() < secs(2), "{:?}", started.elapsed());
+    let Rotation::NotRetired { new_id } = rotation else {
+        panic!("retired without a member: {rotation:?}");
+    };
+    assert_ne!(new_id, b_old);
+    let old = set_aside_log(db.path(), b_old).expect("old log set aside");
+    assert!(retirements_by(&old.entries(), b_old).is_empty());
+    assert!(old.is_active(&b_old));
+}
+
+/// Membership `retire_when_removed_elsewhere_is_refused`, node level: Task 10b's
+/// fixture, where A (approved) removes B on top of C's join pin, which B (strict)
+/// has not approved.
+#[tokio::test]
+async fn rotation_when_removed_elsewhere_signs_nothing() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn_with("b", strict("b")).await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let (a_id, b_old, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_old)).await;
+    pair(&a, &c).await;
+    eventually(secs(5), || {
+        let held = !checkpoints_by(&load_log(da.path(), a_id).entries(), c_id).is_empty();
+        async move { held }
+    })
+    .await;
+    a.revoke(b_old).await.unwrap();
+    eventually(secs(5), || async {
+        b.rotation_info().await.removed_elsewhere
+    })
+    .await;
+    let rotation = rotate_within(&b, 2).await;
+    assert!(
+        matches!(rotation, Rotation::NotRetired { new_id } if new_id != b_old),
+        "{rotation:?}"
+    );
+    let old = set_aside_log(db.path(), b_old).expect("old log set aside");
+    assert!(retirements_by(&old.entries(), b_old).is_empty());
+    assert!(retirements_by(&load_log(da.path(), a_id).entries(), b_old).is_empty());
+}
+
+/// The retiring node saves its retirement before sending it: a failed save sends
+/// nothing (`NotRetired`, at once) and leaves no retirement pending.
+#[tokio::test]
+async fn rotation_whose_retirement_cannot_be_saved_sends_nothing() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (a_id, b_old) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&b, a_id)).await;
+    let mut events = b.events();
+    b.fail_next_saves(1).await;
+    let started = Instant::now();
+    let rotation = b.rotate_identity().await.unwrap();
+    assert!(started.elapsed() < secs(2), "{:?}", started.elapsed());
+    assert!(
+        matches!(rotation, Rotation::NotRetired { new_id } if new_id != b_old),
+        "{rotation:?}"
+    );
+    assert!(
+        !drained(&mut events).contains(&NodeEvent::StorageFailed),
+        "the retirement was left pending"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let at_a = load_log(da.path(), a_id);
+    assert!(retirements_by(&at_a.entries(), b_old).is_empty());
+    assert!(at_a.is_active(&b_old));
+    let old = set_aside_log(db.path(), b_old).expect("old log set aside");
+    assert!(retirements_by(&old.entries(), b_old).is_empty());
+}
+
+/// A member that cannot save the retirement sends no log holding it: the rotation
+/// is not acknowledged (`NotRetired` after `RETIRE_WAIT`); the member applies it
+/// once its save succeeds.
+#[tokio::test]
+async fn an_unsaved_retirement_is_not_an_acknowledgement() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    let (a_id, b_old) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&b, a_id)).await;
+    let mut events = a.events();
+    a.fail_next_saves(usize::MAX).await;
+    let started = Instant::now();
+    let rotation = rotate_within(&b, 3).await;
+    assert!(started.elapsed() >= RETIRE_WAIT, "{:?}", started.elapsed());
+    assert!(
+        matches!(rotation, Rotation::NotRetired { new_id } if new_id != b_old),
+        "{rotation:?}"
+    );
+    expect_event(&mut events, secs(3), |e| *e == NodeEvent::StorageFailed).await;
+    a.fail_next_saves(0).await;
+    a.retry_save_now().await;
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(b_old)
+    })
+    .await;
+    assert!(load_log(da.path(), a_id).revoked().contains(&b_old));
+}
+
+/// A rotation stopped while it waits for its acknowledgement (here the node shuts
+/// down) leaves the retirement saved and the old identity in place; the next
+/// rotation finds no reachable member and resets at once.
+#[tokio::test]
+async fn a_rotation_interrupted_while_waiting_is_recoverable() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (a_id, b_old) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&b, a_id)).await;
+    // A cannot acknowledge (its saves fail).
+    a.fail_next_saves(usize::MAX).await;
+    let rotating = tokio::spawn({
+        let b = b.clone();
+        async move { b.rotate_identity().await }
+    });
+    eventually(secs(3), || {
+        let signed = !retirements_by(&load_log(db.path(), b_old).entries(), b_old).is_empty();
+        async move { signed }
+    })
+    .await;
+    b.shutdown().await;
+    let result = rotating.await.unwrap();
+    assert!(
+        result.as_ref().is_err_and(NodeError::is_stopped),
+        "{result:?}"
+    );
+    // Restart: the old identity and the saved retirement.
+    let (b, _cb) = start_at("b", db.path(), localhost(), config("b")).await;
+    assert_eq!(b.device_id(), b_old);
+    assert_eq!(
+        b.rotation_info().await,
+        RotationInfo {
+            in_group: true,
+            reachable: 0,
+            removed_elsewhere: false,
+        }
+    );
+    let started = Instant::now();
+    let rotation = b.rotate_identity().await.unwrap();
+    assert!(started.elapsed() < secs(2));
+    assert!(
+        matches!(rotation, Rotation::NotRetired { new_id } if new_id != b_old),
+        "{rotation:?}"
+    );
+    let old = set_aside_log(db.path(), b_old).expect("old log set aside");
+    assert_eq!(retirements_by(&old.entries(), b_old).len(), 1);
+}
+
+/// Codex #9: B's retirement, acknowledged by A, and C's revocation of A signed
+/// without it (C cut off). C's revocation then waits unsaved while C receives A's
+/// log, so that C ends up holding both: at A, at C and in the union, B's old key
+/// is revoked for good and never active, and A is revoked by C.
+#[tokio::test]
+async fn retire_cannot_be_undone_by_a_concurrent_revocation() {
+    let [(a, _ca, da), (b, _cb, _db), (c, _cc, dc)] = three_connected().await;
+    let (a_id, b_old, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    c.block_peer(a_id, true).await;
+    c.block_peer(b_old, true).await;
+    eventually(secs(5), || async {
+        !connected_to(&c, a_id).await
+            && !connected_to(&c, b_old).await
+            && !connected_to(&a, c_id).await
+            && !connected_to(&b, c_id).await
+    })
+    .await;
+    let rotation = rotate_within(&b, 2).await;
+    assert!(
+        matches!(rotation, Rotation::Retired { acked_by, .. } if acked_by == a_id),
+        "{rotation:?}"
+    );
+    let retire = retirements_by(&load_log(da.path(), a_id).entries(), b_old);
+    assert_eq!(retire.len(), 1);
+    assert!(load_log(dc.path(), c_id).is_active(&b_old), "C knows it");
+    // C revokes A without the retirement in its past; the save fails, so the
+    // revocation waits unsaved (nothing of it is sent) while A's log comes in.
+    c.fail_next_saves(usize::MAX).await;
+    let err = c.revoke(a_id).await.unwrap_err();
+    assert!(err.group_stopped().is_some(), "{err:?}");
+    c.block_peer(a_id, false).await;
+    c.block_peer(b_old, false).await;
+    c.add_manual_peer(a.local_addr()).await;
+    // Established: A's log (its first frame) was merged into C's unsaved state.
+    eventually(secs(10), || connected_to(&c, a_id)).await;
+    c.fail_next_saves(0).await;
+    c.retry_save_now().await;
+    for (dir, id) in [(&dc, c_id), (&da, a_id)] {
+        eventually(secs(5), || {
+            let log = load_log(dir.path(), id);
+            let done = log.revoked().contains(&b_old) && log.revoked().contains(&a_id);
+            async move { done }
+        })
+        .await;
+        let log = load_log(dir.path(), id);
+        assert!(!log.is_active(&b_old));
+        assert!(log.entries().contains(&retire[0]));
+    }
+    let mut union = load_log(da.path(), a_id).entries();
+    union.extend(load_log(dc.path(), c_id).entries());
+    let union = Membership::from_entries(union);
+    assert!(union.revoked().contains(&b_old));
+    assert!(union.revoked().contains(&a_id));
+    assert!(!union.is_active(&b_old));
+    assert!(!union.is_active(&a_id));
+    assert!(union.is_active(&c_id));
+}
+
+/// Codex N8: C, strict, has not approved B; B's retirement still applies in full at
+/// C, which therefore acknowledges it (A is cut off from B).
+#[tokio::test]
+async fn retirement_is_applied_by_a_strict_member_that_did_not_approve_it() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn("b").await;
+    let (c, _cc, dc) = spawn_with("c", strict("c")).await;
+    let (a_id, b_old, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_old)).await;
+    pair(&a, &c).await;
+    c.add_manual_peer(b.local_addr()).await;
+    eventually(secs(5), || async {
+        connected_to(&c, b_old).await && connected_to(&b, c_id).await
+    })
+    .await;
+    assert!(!load_log(dc.path(), c_id).trust().approved.contains(&b_old));
+    a.block_peer(b_old, true).await;
+    eventually(secs(5), || async {
+        !connected_to(&b, a_id).await && b.rotation_info().await.reachable == 1
+    })
+    .await;
+    let mut events = c.events();
+    let rotation = rotate_within(&b, 2).await;
+    assert!(
+        matches!(rotation, Rotation::Retired { acked_by, .. } if acked_by == c_id),
+        "{rotation:?}"
+    );
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(b_old)
+    })
+    .await;
+    let at_c = load_log(dc.path(), c_id);
+    assert!(at_c.revoked().contains(&b_old));
+    assert!(!at_c.is_active(&b_old));
+    assert!(!at_c.trust().approved.contains(&b_old));
+    eventually(secs(3), || async { c.connection_count(b_old).await == 0 }).await;
+}
+
+/// While a rotation waits, nothing is shared; a member log without the retirement
+/// acknowledges nothing; the first one holding it ends the wait (raw member R).
+#[tokio::test]
+async fn only_a_log_holding_the_retirement_acknowledges_it() {
+    let db = tempfile::tempdir().unwrap();
+    let b_identity = identity_of(db.path(), "b");
+    let b_old = b_identity.device_id();
+    let r = Identity::generate("r");
+    let mut log = Membership::create_group(&b_identity, "b", 1);
+    log.add(&b_identity, r.device_id(), "r", 2).unwrap();
+    log.save(db.path()).unwrap();
+    let before = log.entries();
+    let (b, cb) = start_at("b", db.path(), localhost(), config("b")).await;
+    let mut raw = RawPeer::connect(&r, &b, &[hello_now()]).await;
+    eventually(secs(3), || connected_to(&b, r.device_id())).await;
+    let rotating = tokio::spawn({
+        let b = b.clone();
+        async move { b.rotate_identity().await }
+    });
+    // B sends its log holding the retirement.
+    let retired = tokio::time::timeout(secs(3), async {
+        loop {
+            let env = raw.frames.recv().await.expect("connection closed");
+            if let Some(Body::Membership(m)) = env.body {
+                if !retirements_by(&m.entries, b_old).is_empty() {
+                    return m.entries;
+                }
+            }
+        }
+    })
+    .await
+    .expect("no log holding the retirement");
+    // Nothing is shared meanwhile.
+    cb.copy_text("pendant le retrait");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(raw.offered_texts().is_empty(), "shared while retiring");
+    // A log without the retirement is no acknowledgement.
+    raw.send(&sync_env(before)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !rotating.is_finished(),
+        "acknowledged without the retirement"
+    );
+    // The log holding it is.
+    raw.send(&sync_env(retired)).await;
+    let rotation = tokio::time::timeout(secs(3), rotating)
+        .await
+        .expect("not acknowledged")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(rotation, Rotation::Retired { acked_by, new_id } if acked_by == r.device_id() && new_id != b_old),
+        "{rotation:?}"
+    );
+}

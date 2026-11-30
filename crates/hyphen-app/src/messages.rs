@@ -213,6 +213,82 @@ pub fn approve_confirm_text(nom: &str) -> String {
     )
 }
 
+/// Confirmation of « Nouvelle identité » outside any group.
+pub const ROTATION_NOT_IN_GROUP: &str = "Créer une nouvelle identité ? Les machines qui \
+     connaissaient l'ancienne ne la reconnaîtront plus. Hyphen redémarrera.";
+/// After « Nouvelle identité » outside any group.
+pub const IDENTITY_CREATED: &str = "Nouvelle identité créée : Hyphen redémarre.";
+
+/// Confirmation of « Nouvelle identité » in a group with `n` connected members:
+/// the old identity is retired first.
+pub fn rotation_reachable_text(n: usize) -> String {
+    format!(
+        "Créer une nouvelle identité ? Hyphen retirera d'abord l'ancienne identité de cette \
+         machine auprès de {n} machine(s) connectée(s) du groupe : même copiée, l'ancienne clé \
+         ne sera alors plus jamais acceptée dans ce groupe. Cette machine quittera le groupe ; \
+         il faudra l'y rajouter (Ajouter une machine). Hyphen redémarrera."
+    )
+}
+
+/// Confirmation of « Nouvelle identité » in a group with no connected member: the
+/// old identity cannot be retired. `nom`: this machine's name, already cleaned.
+pub fn rotation_unreachable_text(nom: &str) -> String {
+    format!(
+        "Aucune autre machine du groupe n'est connectée : l'ancienne identité ne peut pas être \
+         retirée maintenant et restera acceptée par les autres machines. Après l'opération, \
+         retirez « {nom} » depuis une autre machine (page Machines, « Révoquer »). Créer quand \
+         même une nouvelle identité ?"
+    )
+}
+
+/// Confirmation of « Nouvelle identité » while this machine is removed elsewhere
+/// (it cannot sign its retirement). `auteurs`, `attente`: as for
+/// [`removed_elsewhere_text`]; an empty list is never quoted.
+pub fn rotation_removed_elsewhere_text(auteurs: &[String], attente: &[String]) -> String {
+    let removed = match auteurs.is_empty() {
+        true => "Une autre machine a retiré celle-ci du groupe".to_string(),
+        false => format!(
+            "Cette machine a été retirée du groupe par « {} »",
+            names(auteurs)
+        ),
+    };
+    let waits = match attente.is_empty() || auteurs == attente {
+        true => "retrait en attente de votre approbation ici".to_string(),
+        false => format!(
+            "retrait qui attend ici votre approbation de « {} »",
+            names(attente)
+        ),
+    };
+    format!(
+        "{removed} ({waits}) : l'ancienne identité ne peut pas être retirée par cette machine. \
+         Créer quand même une nouvelle identité ?"
+    )
+}
+
+/// [`rotation_removed_elsewhere_text`] for what the node found.
+pub fn rotation_removed_elsewhere_notice(removed: &RemovedElsewhereBy) -> String {
+    let shown = |list: &[NamedDevice]| list.iter().map(shown_name).collect::<Vec<_>>();
+    rotation_removed_elsewhere_text(&shown(&removed.authors), &shown(&removed.waits_for))
+}
+
+/// After a rotation whose retirement `machine` (already cleaned) acknowledged.
+pub fn rotation_retired_text(machine: &str) -> String {
+    format!(
+        "Ancienne identité retirée (confirmé par « {machine} »). Nouvelle identité créée : \
+         Hyphen redémarre."
+    )
+}
+
+/// After a rotation in a group whose retirement nobody acknowledged. `nom`: this
+/// machine's name, already cleaned.
+pub fn rotation_not_retired_text(nom: &str) -> String {
+    format!(
+        "Nouvelle identité créée, mais le retrait de l'ancienne n'a pas été confirmé : vérifiez \
+         depuis une autre machine du groupe que « {nom} » n'y figure plus, sinon retirez-la. \
+         Hyphen redémarre."
+    )
+}
+
 /// The kinds of pending change texts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PendingText {
@@ -1241,6 +1317,84 @@ mod tests {
             "Approuver « Portable » ? Les changements que cette machine a signés dans le groupe, \
              retraits compris, s'appliqueront ici. Cette approbation ne peut pas être annulée tant \
              que vous restez dans ce groupe."
+        );
+    }
+
+    /// Task 13: the confirmations and banners of « Nouvelle identité », exact.
+    #[test]
+    fn rotation_texts_are_exact() {
+        assert_eq!(
+            rotation_reachable_text(2),
+            "Créer une nouvelle identité ? Hyphen retirera d'abord l'ancienne identité de cette \
+             machine auprès de 2 machine(s) connectée(s) du groupe : même copiée, l'ancienne clé \
+             ne sera alors plus jamais acceptée dans ce groupe. Cette machine quittera le groupe ; \
+             il faudra l'y rajouter (Ajouter une machine). Hyphen redémarrera."
+        );
+        assert_eq!(
+            rotation_unreachable_text("Portable"),
+            "Aucune autre machine du groupe n'est connectée : l'ancienne identité ne peut pas être \
+             retirée maintenant et restera acceptée par les autres machines. Après l'opération, \
+             retirez « Portable » depuis une autre machine (page Machines, « Révoquer »). Créer \
+             quand même une nouvelle identité ?"
+        );
+        let tail =
+            " : l'ancienne identité ne peut pas être retirée par cette machine. Créer quand \
+                    même une nouvelle identité ?";
+        // The plan's text when nobody can be named.
+        assert_eq!(
+            rotation_removed_elsewhere_text(&[], &[]),
+            format!(
+                "Une autre machine a retiré celle-ci du groupe (retrait en attente de votre \
+                 approbation ici){tail}"
+            )
+        );
+        assert_eq!(
+            rotation_removed_elsewhere_text(&names_of(&["A", "B"]), &names_of(&["A", "B"])),
+            format!(
+                "Cette machine a été retirée du groupe par « A, B » (retrait en attente de votre \
+                 approbation ici){tail}"
+            )
+        );
+        let differ = format!(
+            "Cette machine a été retirée du groupe par « A » (retrait qui attend ici votre \
+             approbation de « C »){tail}"
+        );
+        assert_eq!(
+            rotation_removed_elsewhere_text(&names_of(&["A"]), &names_of(&["C"])),
+            differ
+        );
+        assert_eq!(
+            rotation_removed_elsewhere_text(&[], &names_of(&["C"])),
+            format!(
+                "Une autre machine a retiré celle-ci du groupe (retrait qui attend ici votre \
+                 approbation de « C »){tail}"
+            )
+        );
+        // From the node's lists (names cleaned).
+        let removed = hyphen_core::node::RemovedElsewhereBy {
+            authors: vec![(id(1), "A\u{202e}".to_string())],
+            waits_for: vec![(id(3), "C".to_string())],
+        };
+        assert_eq!(rotation_removed_elsewhere_notice(&removed), differ);
+        assert_eq!(
+            ROTATION_NOT_IN_GROUP,
+            "Créer une nouvelle identité ? Les machines qui connaissaient l'ancienne ne la \
+             reconnaîtront plus. Hyphen redémarrera."
+        );
+        assert_eq!(
+            rotation_retired_text("Bureau"),
+            "Ancienne identité retirée (confirmé par « Bureau »). Nouvelle identité créée : \
+             Hyphen redémarre."
+        );
+        assert_eq!(
+            rotation_not_retired_text("Portable"),
+            "Nouvelle identité créée, mais le retrait de l'ancienne n'a pas été confirmé : \
+             vérifiez depuis une autre machine du groupe que « Portable » n'y figure plus, sinon \
+             retirez-la. Hyphen redémarre."
+        );
+        assert_eq!(
+            IDENTITY_CREATED,
+            "Nouvelle identité créée : Hyphen redémarre."
         );
     }
 

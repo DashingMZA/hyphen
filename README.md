@@ -121,9 +121,11 @@ Launch options: `hyphen [--data-dir <folder>] [--port <n>] [--no-mdns] [--verbos
 
 A machine excluded with `revoke` can never come back into the group with the same identity: a new pairing is refused with the message "Cette machine a été révoquée de ce groupe…" ("This machine has been revoked from this group…"). To add it back anyway:
 
-1. on the revoked machine, type `reset-identity`, then `oui` to confirm: it leaves its group, its old identity is set aside (`identity.*.corrupt-…` files in the data folder) and a new one is created;
+1. on the revoked machine, type `reset-identity`, then `oui` to confirm: it leaves its group, its old identity is set aside (`identity.*.corrupt-…` files in the data folder, with the old group log as `group.pb.corrupt-…`) and a new one is created;
 2. restart `hyphen` (the program exits after the reset);
 3. pair it again (`add` on a machine in the group, `join` on this one).
+
+A new identity is also how to replace a key you think was copied. On a machine that is still a member, `reset-identity` (and **Nouvelle identité** in the window) first retires the old identity: the old key signs its own permanent removal, sends it to the connected members and waits up to 10 seconds for one of them to confirm it has applied and saved it (also a member with « Exiger un appairage direct » that never approved this machine). From then on no machine of the group accepts the old key again, even a copy of it. If no member is connected, or none confirms in time, nothing proves the retirement: Hyphen says so, and you should remove this machine's old entry from another machine of the group (**Machines**, « Révoquer »). Either way, this machine then has to be paired again.
 
 ## Where the data lives
 
