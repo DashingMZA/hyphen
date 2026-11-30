@@ -3,12 +3,14 @@
 //! not changed since the copy. Windows only.
 //!
 //! What the scan reads is set by its [`ScanLimits`], on the total size of the
-//! files once the whole walk is done (the walk itself is bounded by
-//! `MAX_ENTRIES` only, and the total must fit a `u64`). Up to `hash_up_to`
-//! bytes, every file is hashed. Over it, a large copy (`large_allowed`) is
-//! listed without reading any file: size, time and identity are recorded from
-//! each opened handle, as when hashing, and the manifest carries no hash.
-//! Otherwise the copy is refused (`TooLarge`) without reading anything.
+//! files once the whole walk is done. Up to `hash_up_to` bytes, every file is
+//! hashed. Over it, a large copy (`large_allowed`) is listed without reading
+//! any file: size, time and identity are recorded from each opened handle, as
+//! when hashing, and the manifest carries no hash. Otherwise the copy is
+//! refused (`TooLarge`) without reading anything. The walk is bounded by
+//! `MAX_ENTRIES`; unless large copies are allowed, it also stops as soon as
+//! the listed sizes pass `MAX_TRANSFER_BYTES` (else their sum only has to fit
+//! a `u64`).
 //!
 //! Handle-relative: the parent folder of each copied item (its *anchor*) is
 //! opened by path (following a redirected folder is fine: its identity is
@@ -163,10 +165,11 @@ impl fmt::Debug for LocalFiles {
 /// the folder holding a dropped item may be reached through one). Folders
 /// are walked depth-first, entries sorted by name. Every entry is counted,
 /// and every file size added, as soon as it is listed, across the whole
-/// walk: it stops with `TooLarge` the moment there are more than
-/// `MAX_ENTRIES` entries (or the sizes overflow `u64`), during the
-/// enumeration. The total chooses what happens next, before any file is read.
-/// Empty folders, hidden and system files are kept, as Explorer copies them.
+/// walk: it stops with `TooLarge` the moment a bound is passed
+/// (`MAX_ENTRIES`; `MAX_TRANSFER_BYTES` unless large copies are allowed, else
+/// `u64`), during the enumeration. The total then chooses what happens next,
+/// before any file is read. Empty folders, hidden and system files are kept,
+/// as Explorer copies them.
 pub fn scan(paths: &[PathBuf], limits: ScanLimits) -> Result<LocalFiles, FilesRefusal> {
     scan_cancellable(paths, limits, &AtomicBool::new(false))
         .expect("a scan without a set cancel flag always ends")
@@ -306,6 +309,11 @@ fn scan_with(
         files: Vec::new(),
         listed: 0,
         total: 0,
+        max_total: if limits.large_allowed {
+            u64::MAX
+        } else {
+            MAX_TRANSFER_BYTES
+        },
     };
     let mut top_names = HashSet::with_capacity(paths.len());
     // Dropped items usually share their folder: each anchor is opened once.
@@ -558,11 +566,13 @@ struct Walk<'c> {
     files: Vec<Pending>,
     listed: usize,
     total: u64,
+    /// The walk stops once `total` passes this: `MAX_TRANSFER_BYTES`, or no
+    /// bound but `u64` when large copies are allowed.
+    max_total: u64,
 }
 
 impl Walk<'_> {
-    /// Counts one listed entry against `MAX_ENTRIES`, and adds its size for a
-    /// file (the total chooses the mode once the walk is done).
+    /// Counts one listed entry (and its size for a file) against the caps.
     fn admit(&mut self, info: &Info) -> Result<(), FilesRefusal> {
         self.listed += 1;
         if self.listed > MAX_ENTRIES {
@@ -572,6 +582,7 @@ impl Walk<'_> {
             self.total = self
                 .total
                 .checked_add(info.size)
+                .filter(|&t| t <= self.max_total)
                 .ok_or(FilesRefusal::TooLarge)?;
         }
         Ok(())
@@ -1121,8 +1132,11 @@ mod tests {
             File::create(&f).unwrap();
             files.push(f);
         }
+        // One byte over the hashed size: a large copy, not an empty v1 one.
+        fs::write(&files[0], b"x").unwrap();
         assert_eq!(scan(&files, limits(0, true)), Err(FilesRefusal::TooLarge));
-        assert!(scan(&files[..MAX_ENTRIES], limits(0, true)).is_ok());
+        let got = scan(&files[..MAX_ENTRIES], limits(0, true)).unwrap();
+        assert!(got.manifest.is_large());
     }
 
     #[test]
@@ -1153,6 +1167,7 @@ mod tests {
             files: Vec::new(),
             listed: 0,
             total: u64::MAX - 1,
+            max_total: u64::MAX,
         };
         let file = |size| Info {
             attributes: 0,
@@ -1331,9 +1346,8 @@ mod tests {
         // The root is counted before any listing.
         assert_eq!(listed, MAX_ENTRIES);
 
-        // The sizes are summed walk-wide too, across folders and dropped
-        // paths: one byte over, though no listing or path is over alone. They
-        // do not stop the walk: the total chooses the mode once it is done.
+        // A big sibling file is seen when its folder is listed, before the
+        // walk descends into the folder listed next to it.
         let top = tmp.path().join("top");
         fs::create_dir_all(top.join("a").join("inner")).unwrap();
         fs::File::create(top.join("a").join("x")).unwrap();
@@ -1341,16 +1355,25 @@ mod tests {
             .unwrap()
             .set_len(MAX_TRANSFER_BYTES)
             .unwrap();
-        fs::File::create(top.join("a").join("inner").join("y.bin"))
+        fs::File::create(top.join("y.bin"))
             .unwrap()
             .set_len(1)
             .unwrap();
-        let apart = [top.join("a"), top.join("z.bin")];
-        for (paths, entries) in [(std::slice::from_ref(&top), 5), (&apart[..], 3)] {
-            let (r, listed) = listed_by(paths);
-            assert_eq!(r, Err(FilesRefusal::TooLarge));
-            assert_eq!(listed, entries, "the walk went to its end");
+        let (r, listed) = listed_by(std::slice::from_ref(&top));
+        assert_eq!(r, Err(FilesRefusal::TooLarge));
+        assert_eq!(listed, 3, "only `top` was listed");
+
+        // The same across dropped paths: all are counted before any is walked.
+        let apart = [top.join("a"), top.join("z.bin"), top.join("y.bin")];
+        let (r, listed) = listed_by(&apart);
+        assert_eq!(r, Err(FilesRefusal::TooLarge));
+        assert_eq!(listed, 0);
+
+        // With large copies allowed, the sizes do not stop the walk: they are
+        // summed walk-wide, and the total chooses the mode once it is done.
+        for paths in [std::slice::from_ref(&top), &apart[..]] {
             let large = scan(paths, limits(MAX_TRANSFER_BYTES, true)).unwrap();
+            assert!(large.manifest.is_large());
             assert_eq!(large.manifest.total_bytes(), MAX_TRANSFER_BYTES + 1);
         }
     }
@@ -1829,5 +1852,26 @@ mod tests {
         assert!(result.is_none());
         let lag = stopped.saturating_duration_since(set_at);
         assert!(lag < Duration::from_millis(300), "{lag:?}");
+    }
+
+    #[test]
+    fn a_large_scan_cancelled_after_the_walk_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("f.txt");
+        fs::write(&file, b"f").unwrap();
+        // Walked last and empty: once it is listed, the walk checks the cancel
+        // flag no more. Only opening the files of the large copy is left.
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let hook = {
+            let flag = flag.clone();
+            move |_: &[String]| flag.store(true, Ordering::SeqCst)
+        };
+        let result = with_after_list(hook, || {
+            scan_cancellable(&[file, empty], limits(0, true), &flag)
+        });
+        assert!(flag.load(Ordering::SeqCst), "the hook ran");
+        assert!(result.is_none(), "{result:?}");
     }
 }
