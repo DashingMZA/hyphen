@@ -36,7 +36,8 @@ fuzz_target!(|data: &[u8]| {
     );
     if let Some(Body::Offer(offer)) = env.body {
         let me = DeviceId([0xAA; 32]);
-        let mut engine = SyncEngine::new(SyncConfig::from_config(me, &Config::default()));
+        // Large files not blocked by policy: large offers are reached too.
+        let mut engine = SyncEngine::new(SyncConfig::from_config(me, &Config::default(), false));
         let from = DeviceId([1; 32]);
         let _ = engine.handle(
             SyncInput::Remote { from, offer },

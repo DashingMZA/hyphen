@@ -79,6 +79,7 @@ async fn start_with_clipboard(
             config: config.clone(),
             bind,
             port_overridden: false,
+            large_files_blocked: false,
             mdns: false,
             protector: Arc::new(PlainProtector),
             clipboard: clipboard.clone(),
@@ -1504,6 +1505,7 @@ async fn unreadable_identity_of_a_group_member_fails_start() {
         config: config("a"),
         bind: localhost(),
         port_overridden: false,
+        large_files_blocked: false,
         mdns: false,
         protector: Arc::new(BrokenProtector),
         clipboard: FakeClipboard::new(),
@@ -1554,6 +1556,7 @@ async fn deleted_identity_of_a_group_member_fails_start() {
         config: config("a"),
         bind: localhost(),
         port_overridden: false,
+        large_files_blocked: false,
         mdns: false,
         protector: Arc::new(PlainProtector),
         clipboard: FakeClipboard::new(),
@@ -2280,14 +2283,16 @@ async fn the_folder_of_a_failed_write_goes_with_the_next_placement() {
     .await;
 }
 
-/// The scan follows the user's cap, at start and after a settings change: a copy
-/// over it is refused, and shared once the cap is raised over it.
+/// The scan follows the user's cap, at start and after a settings change: with
+/// large files off, a copy over it is refused, and shared once the cap is raised
+/// over it.
 #[tokio::test]
 async fn a_raised_file_cap_applies_to_the_next_copy() {
     let (a, ca, _da) = spawn_with(
         "a",
         Config {
             file_cap_mib: 1,
+            large_files: false,
             ..config("a")
         },
     )
@@ -2628,7 +2633,21 @@ async fn raw_member_with(
     (Transport, quinn::Connection, Identity),
     tokio::sync::mpsc::UnboundedReceiver<Offer>,
 ) {
-    let (a, ca, da) = spawn("a").await;
+    raw_member_of(config("a"), minor, clock, disabled).await
+}
+
+/// Like `raw_member_with`, `a` started with `a_config`.
+async fn raw_member_of(
+    a_config: Config,
+    minor: u32,
+    clock: u64,
+    disabled: bool,
+) -> (
+    Spawned,
+    (Transport, quinn::Connection, Identity),
+    tokio::sync::mpsc::UnboundedReceiver<Offer>,
+) {
+    let (a, ca, da) = spawn_with("a", a_config).await;
     let (c, _cc, dc) = spawn("c").await;
     pair(&a, &c).await;
     let c_id = c.device_id();
@@ -2685,11 +2704,21 @@ fn fetch_env(offer_id: &[u8], item: Item) -> Envelope {
 /// Opens a fetch stream, sends the request, returns the status and the byte
 /// count after it.
 async fn raw_fetch(conn: &quinn::Connection, offer_id: &[u8], item: Item) -> (u32, usize) {
-    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    fetch_answer(open_fetch(conn, offer_id, item).await).await
+}
+
+/// Opens a fetch stream and sends the request, without waiting for the answer.
+async fn open_fetch(conn: &quinn::Connection, offer_id: &[u8], item: Item) -> quinn::RecvStream {
+    let (mut send, recv) = conn.open_bi().await.unwrap();
     hyphen_proto::write_frame(&mut send, &fetch_env(offer_id, item))
         .await
         .unwrap();
     send.finish().unwrap();
+    recv
+}
+
+/// The status of a fetch stream's answer and the byte count after it.
+async fn fetch_answer(mut recv: quinn::RecvStream) -> (u32, usize) {
     let status = tokio::time::timeout(
         Duration::from_secs(5),
         hyphen_proto::read_frame_max(&mut recv, MAX_REQUEST_FRAME),
@@ -3093,6 +3122,221 @@ async fn revoking_a_peer_stops_its_running_transfer() {
         .unwrap();
     assert!(got.is_err(), "a revoked peer got the files: {got:?}");
     assert!(revoked.elapsed() < Duration::from_secs(3));
+}
+
+// --- Large file offers ---
+
+/// `config(name)` with the smallest user cap: a copy over 1 MiB is a large one.
+fn small_cap(name: &str) -> Config {
+    Config {
+        file_cap_mib: 1,
+        ..config(name)
+    }
+}
+
+/// `dir/big.bin`, 2 MiB of noise.
+fn big_file(dir: &Path) -> PathBuf {
+    let big = dir.join("big.bin");
+    std::fs::write(&big, noise_bytes(B_BIN_LEN, 5)).unwrap();
+    big
+}
+
+async fn next_offer(offers: &mut tokio::sync::mpsc::UnboundedReceiver<Offer>) -> Offer {
+    tokio::time::timeout(secs(5), offers.recv())
+        .await
+        .expect("no offer")
+        .unwrap()
+}
+
+/// Asks twice for file 0 of `offer` while `a` holds its serves, and waits until
+/// both are granted (`granted`: the serves `a` has granted in all, then).
+async fn two_held_serves(
+    a: &NodeHandle,
+    conn: &quinn::Connection,
+    offer: &Offer,
+    granted: usize,
+) -> [quinn::RecvStream; 2] {
+    let first = open_fetch(conn, &offer.id, Item::FileIndex(0)).await;
+    let second = open_fetch(conn, &offer.id, Item::FileIndex(0)).await;
+    eventually(secs(3), || async { a.serves_started().await == granted }).await;
+    [first, second]
+}
+
+/// Both answers: served whole, `len` bytes each (read together).
+async fn served_whole([first, second]: [quinn::RecvStream; 2], len: usize) {
+    let got = tokio::join!(fetch_answer(first), fetch_answer(second));
+    assert_eq!(got, ((0, len), (0, len)));
+}
+
+/// A granted serve of a large offer's file takes a slot of the large quota and
+/// gives that one back when it ends: it neither takes nor frees a v1 slot.
+#[tokio::test]
+async fn large_serves_take_and_free_slots_of_their_own_quota() {
+    use hyphen_core::transfer::{MAX_LARGE_SERVES_PER_PEER, MAX_SERVES_PER_PEER};
+    const _: () = assert!(MAX_LARGE_SERVES_PER_PEER == 2 && MAX_SERVES_PER_PEER == 2);
+    const BUSY: (u32, usize) = (3, 0);
+    // The cap is there from the start: the first scan already lists the copy as
+    // a large one.
+    let ((a, ca, _da), (_raw, conn, identity), mut offers) =
+        raw_member_of(small_cap("a"), 3, 0, false).await;
+    let c_id = identity.device_id();
+    let src = tempfile::tempdir().unwrap();
+    ca.copy_files(vec![big_file(src.path())]);
+    let large = next_offer(&mut offers).await;
+    let list = large.files.as_ref().expect("files");
+    assert!(list.entries.iter().all(|f| f.blake3.is_empty()));
+    // The whole of it is never served.
+    assert_eq!(
+        raw_fetch(&conn, &large.id, Item::AllFiles(true)).await,
+        (4, 0)
+    );
+
+    // Two large serves held: a third is Busy. They end: their slots come back.
+    a.hold_serves(true).await;
+    let held = two_held_serves(&a, &conn, &large, 2).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(0)).await, BUSY);
+    a.hold_serves(false).await;
+    served_whole(held, B_BIN_LEN).await;
+    eventually(secs(3), || async { a.serving(c_id).await == 0 }).await;
+    a.hold_serves(true).await;
+    let held_large = two_held_serves(&a, &conn, &large, 4).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(0)).await, BUSY);
+
+    // With both large slots taken (by serves that outlive their offer), the v1
+    // quota is untouched.
+    let note = src.path().join("note.txt");
+    std::fs::write(&note, NOTE).unwrap();
+    ca.copy_files(vec![note]);
+    let v1 = next_offer(&mut offers).await;
+    let held_v1 = two_held_serves(&a, &conn, &v1, 6).await;
+    assert_eq!(raw_fetch(&conn, &v1.id, Item::FileIndex(0)).await, BUSY);
+    assert_eq!(a.serving(c_id).await, 4);
+    a.hold_serves(false).await;
+    served_whole(held_large, B_BIN_LEN).await;
+    served_whole(held_v1, NOTE.len()).await;
+    eventually(secs(3), || async { a.serving(c_id).await == 0 }).await;
+    // The v1 slots came back too.
+    a.hold_serves(true).await;
+    let held = two_held_serves(&a, &conn, &v1, 8).await;
+    a.hold_serves(false).await;
+    served_whole(held, NOTE.len()).await;
+}
+
+/// Large offers are not placed on the receiving side yet: one is reported not
+/// written, nothing of it is placed or downloaded by the version 1 paths (which
+/// need hashes), and the node goes on. With large files off it is ignored, as
+/// over the cap.
+#[tokio::test]
+async fn a_received_large_offer_is_not_placed_yet() {
+    let [(a, ca, _da), (b, cb, db), (c, _cc, _dc)] = three_connected().await;
+    let a_config = Config {
+        file_cap_mib: 1,
+        ..a.config().await
+    };
+    a.apply_config(a_config).await.unwrap();
+    let c_config = Config {
+        large_files: false,
+        ..c.config().await
+    };
+    c.apply_config(c_config).await.unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let big = big_file(src.path());
+    let mut b_events = b.events();
+    let mut c_events = c.events();
+    for file_transfer in [FileTransfer::Differe, FileTransfer::Immediat] {
+        let b_config = Config {
+            file_transfer,
+            ..b.config().await
+        };
+        b.apply_config(b_config).await.unwrap();
+        let writes = cb.remote_writes();
+        ca.copy_files(vec![big.clone()]);
+        // c ignores it; a has then sent it to b too, ahead of the text below.
+        expect_event(&mut c_events, secs(5), |e| {
+            *e == NodeEvent::Skipped(SkipReason::OverUserCap)
+        })
+        .await;
+        let text = format!("after {file_transfer:?}");
+        ca.copy_text(&text);
+        eventually(secs(5), || async {
+            cb.current_text().as_deref() == Some(text.as_str())
+        })
+        .await;
+        assert_eq!(cb.remote_writes(), writes + 1, "{file_transfer:?}");
+        assert_eq!(a.serves_started().await, 0, "{file_transfer:?}");
+        assert_eq!(offer_folders(&db), 0, "{file_transfer:?}");
+    }
+    while let Ok(event) = b_events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                NodeEvent::Skipped(_)
+                    | NodeEvent::TransferFailed(_)
+                    | NodeEvent::ReceptionFailed { .. }
+            ),
+            "{event:?}"
+        );
+    }
+}
+
+/// A node whose organization's policy switches large files off.
+async fn spawn_large_files_blocked(config: Config) -> Spawned {
+    let dir = tempfile::tempdir().unwrap();
+    let clipboard = FakeClipboard::new();
+    let node = Node::start(NodeOptions {
+        data_dir: dir.path().to_path_buf(),
+        config,
+        bind: localhost(),
+        port_overridden: false,
+        large_files_blocked: true,
+        mdns: false,
+        protector: Arc::new(PlainProtector),
+        clipboard: clipboard.clone(),
+    })
+    .await
+    .unwrap();
+    (node, clipboard, dir)
+}
+
+/// The organization's policy switches large files off on both sides whatever the
+/// settings say, also after they change; so does the user's setting, from the
+/// moment it is saved.
+#[tokio::test]
+async fn large_files_off_by_policy_or_setting_keeps_the_v1_rules() {
+    let (a, ca, _da) = spawn_with("a", small_cap("a")).await;
+    let (b, cb, _db) = spawn_large_files_blocked(small_cap("b")).await;
+    pair(&a, &b).await;
+    eventually(secs(3), || async {
+        connected_to(&a, b.device_id()).await && connected_to(&b, a.device_id()).await
+    })
+    .await;
+    let src = tempfile::tempdir().unwrap();
+    let big = big_file(src.path());
+    let mut a_events = a.events();
+    let mut b_events = b.events();
+    let refused_here = |e: &NodeEvent| *e == NodeEvent::Skipped(SkipReason::FilesTooLarge);
+    let refused_there = |e: &NodeEvent| *e == NodeEvent::Skipped(SkipReason::OverUserCap);
+    for round in 0..2 {
+        // a's large offer is refused by b, which shares none of its own.
+        ca.copy_files(vec![big.clone()]);
+        expect_event(&mut b_events, secs(5), refused_there).await;
+        cb.copy_files(vec![big.clone()]);
+        expect_event(&mut b_events, secs(5), refused_here).await;
+        // A settings change, the user's switch on: the policy still holds.
+        let changed = Config {
+            large_files: true,
+            notify_received: round == 0,
+            ..b.config().await
+        };
+        b.apply_config(changed).await.unwrap();
+    }
+    let off = Config {
+        large_files: false,
+        ..a.config().await
+    };
+    a.apply_config(off).await.unwrap();
+    ca.copy_files(vec![big]);
+    expect_event(&mut a_events, secs(5), refused_here).await;
 }
 
 /// Received offer folders in `dir`'s receive folder.
@@ -4138,6 +4382,7 @@ async fn an_overridden_port_never_requires_a_restart() {
         },
         bind: localhost(),
         port_overridden: true,
+        large_files_blocked: false,
         mdns: false,
         protector: Arc::new(PlainProtector),
         clipboard: FakeClipboard::new(),

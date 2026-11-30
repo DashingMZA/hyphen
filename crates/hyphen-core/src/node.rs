@@ -229,22 +229,24 @@
 //! Files and large images (on demand): after its control stream, a peer may open
 //! fetch streams on the same connection. Each is served only for our own current
 //! offer, to the live connection of an active member, for an item we captured
-//! (else `Gone`; the whole of a large offer, which has no hashes, is a
-//! `BadRequest`: it is pulled file by file). The central task also picks the
-//! serve's limit (`fetch::ServeLimit`): a file of a large offer runs under
-//! `LARGE_IDLE_TIMEOUT` between steps and no total deadline, and counts within
-//! `MAX_LARGE_SERVES` / `MAX_LARGE_SERVES_PER_PEER`; every other serve runs under
-//! `IMMEDIATE_DEADLINE` and counts within `MAX_SERVES` / `MAX_SERVES_PER_PEER`
-//! (past its caps: `Busy`). The two quotas are apart, so long pastes never make a
-//! v1 serve `Busy`. A serve is aborted when its connection closes or its peer is
-//! revoked or blocked. Its slot (`ServeGuard`) is held by the serve
-//! and by each blocking job it starts (`fetch::ServeSlot`), so it is freed only once
-//! the serve is over and its file checks or reads have really returned: a source
-//! file on a share that stopped answering keeps the slot of a cancelled serve, and
-//! a member reconnecting and asking again is answered `Busy` instead of piling up
-//! detached jobs on the blocking pool (C3). Received on-demand parts are downloaded into one receive
-//! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
-//! render callback (`differe`), or at once (`immediat`).
+//! (else `Gone`; the whole of a manifest without hashes is a `BadRequest`: it is
+//! pulled file by file). The central task also picks the serve's limit
+//! (`fetch::ServeLimit`): a file of an offer served as large (`Served::large`)
+//! runs under `LARGE_IDLE_TIMEOUT` between steps and no total deadline, and
+//! counts within `MAX_LARGE_SERVES` / `MAX_LARGE_SERVES_PER_PEER`; every other
+//! serve (the whole of a hashed large offer included, for a receiver whose cap
+//! allows it) runs under `IMMEDIATE_DEADLINE` and counts within `MAX_SERVES` /
+//! `MAX_SERVES_PER_PEER` (past its caps: `Busy`). The two quotas are apart, so
+//! long pastes never make a v1 serve `Busy`. A serve is aborted when its
+//! connection closes or its peer is revoked or blocked. Its slot (`ServeGuard`)
+//! is held by the serve and by each blocking job it starts (`fetch::ServeSlot`),
+//! so it is freed only once the serve is over and its file checks or reads have
+//! really returned: a source file on a share that stopped answering keeps the
+//! slot of a cancelled serve, and a member reconnecting and asking again is
+//! answered `Busy` instead of piling up detached jobs on the blocking pool (C3).
+//! Received on-demand parts are downloaded into one receive folder
+//! (`<data_dir>\recus`, computed once): on paste through the clipboard's render
+//! callback (`differe`), or at once (`immediat`).
 //!
 //! Blocking-pool work a peer can cause, and its bound: serves (above, at most
 //! `MAX_SERVES` + `MAX_LARGE_SERVES` jobs, `MAX_SERVES_PER_PEER` +
@@ -261,7 +263,15 @@
 //! preparations are bounded by `MAX_PREPARATIONS`; clipboard calls run one at a time.
 //! A local file copy is scanned under the `ScanLimits` in force when its
 //! preparation starts (a `watch` channel `use_config` updates): files are hashed
-//! up to the user's cap, and a copy over it is refused without being read.
+//! up to the user's cap; a copy over it is listed without being read when large
+//! files are on, and refused without being read when they are off.
+//!
+//! Large files are on when `config.large_files` is, unless the organization's
+//! policy (`NodeOptions::large_files_blocked`, fixed for the run) switches them
+//! off: `State::large_files`, which the scan limits and the engine's settings
+//! follow. What is then a large offer, on each side, is the engine's rule
+//! (`sync.rs`). A received large offer is not placed yet: it is reported not
+//! written, and nothing of it is fetched.
 //!
 //! Offer ids are chosen by peers, and a member may reuse the id of an offer it
 //! received (with a higher clock). So nothing a task reports about a received
@@ -445,6 +455,10 @@ pub struct NodeOptions {
     /// from `config.port`: a restart keeps it, so a port change in the settings
     /// never makes `restart_required`.
     pub port_overridden: bool,
+    /// The organization's policy switches large files off (`DisableLargeFiles`,
+    /// read by the front end at start): `config.large_files` then has no effect
+    /// for this run, whatever the settings become.
+    pub large_files_blocked: bool,
     pub mdns: bool,
     pub protector: Arc<dyn Protector>,
     pub clipboard: Arc<dyn Clipboard>,
@@ -1075,6 +1089,7 @@ impl Node {
             config,
             bind,
             port_overridden,
+            large_files_blocked,
             mdns,
             protector,
             clipboard,
@@ -1188,7 +1203,7 @@ impl Node {
         // Kept for `events_since_start`: the events of the start (a damaged group
         // file, a saturated or overfull group) are emitted before anyone subscribes.
         let (events, first_events) = broadcast::channel(EVENT_CAPACITY);
-        let mut engine = SyncEngine::new(SyncConfig::from_config(me, &config));
+        let mut engine = SyncEngine::new(SyncConfig::from_config(me, &config, large_files_blocked));
         if paused {
             // Nothing is served or offered yet: no effect to carry out.
             let _ = engine.handle(SyncInput::SetPaused(true), Instant::now(), now_ms());
@@ -1197,7 +1212,8 @@ impl Node {
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
         let delivering = Arc::new(AtomicUsize::new(0));
-        let scan_limits = watch::channel(scan_limits_of(&config)).0;
+        let large_files = config.large_files_on(large_files_blocked);
+        let scan_limits = watch::channel(scan_limits_of(&config, large_files)).0;
         tasks.spawn(forward_clipboard(
             snapshots,
             msg_tx.clone(),
@@ -1265,6 +1281,7 @@ impl Node {
             blocked: config.disabled_peer_ids(),
             blocked_besides_stop: config.disabled_peer_ids(),
             scan_limits,
+            large_files_blocked,
             config,
             paused,
             joining: false,
@@ -2621,7 +2638,9 @@ struct State {
     /// Settings in use (saved in `config.toml`); `manual_peers`, `disabled_peers`,
     /// `deskflow_reminder_shown` and `invalid_on_disk` are owned here (F3).
     config: Config,
-    /// `scan_limits_of(&config)`, read by `forward_clipboard` as each
+    /// See [`NodeOptions::large_files_blocked`].
+    large_files_blocked: bool,
+    /// `scan_limits_of` the settings in use, read by `forward_clipboard` as each
     /// preparation starts.
     scan_limits: watch::Sender<ScanLimits>,
     /// Device name at start (Hello, pairing): a renamed one is used after a restart.
@@ -3908,13 +3927,20 @@ impl State {
         self.config = new;
         self.disabled = self.config.disabled_peer_ids();
         // Before the engine is reconfigured: scans started from here on follow.
-        self.scan_limits.send_replace(scan_limits_of(&self.config));
+        self.scan_limits
+            .send_replace(scan_limits_of(&self.config, self.large_files()));
         self.refresh_blocked(true);
+    }
+
+    /// Large files are on: the user's setting, unless the organization's policy
+    /// switches them off.
+    fn large_files(&self) -> bool {
+        self.config.large_files_on(self.large_files_blocked)
     }
 
     /// The sync engine's settings: `config`'s, with the blocked peers disabled.
     fn sync_config(&self) -> SyncConfig {
-        let mut c = SyncConfig::from_config(self.me, &self.config);
+        let mut c = SyncConfig::from_config(self.me, &self.config, self.large_files_blocked);
         c.disabled_peers = self.blocked.clone();
         c
     }
@@ -4089,7 +4115,9 @@ impl State {
                     tracing::debug!(?served, "serving our offer on demand");
                     self.served = Some(Arc::new(served));
                 }
-                SyncEffect::StopServing => self.served = None,
+                // Replaced or stopped alike: no new request is served, while
+                // the serves running go on (what cuts them is `refresh_blocked`).
+                SyncEffect::StopServing { retire: _ } => self.served = None,
                 SyncEffect::WriteOnDemand {
                     offer,
                     from,
@@ -4386,6 +4414,18 @@ impl State {
             // `next_folders` is left as it is (nothing was named in it): the next
             // placement shares that list with this batch's purge, which then
             // only keeps more, never less.
+            self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            });
+            return;
+        }
+        // A large offer is not placed yet: the paths below download its files in
+        // one checked stream, which needs hashes and the user cap. Reported not
+        // written, outcome known (`next_folders` left as above); never kept as
+        // `remote`, so nothing of it can be rendered or fetched.
+        if parts.large {
+            tracing::debug!("large file offer received: not placed");
             self.feed(SyncInput::WriteFailed {
                 offer,
                 outcome_unknown: false,
@@ -6991,12 +7031,12 @@ impl Notice {
 }
 
 /// What the scan of a local copy takes under `config`: files are hashed up to the
-/// user's cap, and large copies are not allowed, so a copy over it is refused
-/// without being read.
-fn scan_limits_of(config: &Config) -> ScanLimits {
+/// user's cap; over it, a copy is listed without being read with `large_files`
+/// (in force: setting and policy), else refused without being read.
+fn scan_limits_of(config: &Config, large_files: bool) -> ScanLimits {
     ScanLimits {
         hash_up_to: config.file_cap_bytes(),
-        large_allowed: false,
+        large_allowed: large_files,
     }
 }
 
@@ -7343,8 +7383,8 @@ fn received_folder_of(root: &Path, path: &Path) -> Option<String> {
 /// request, a file index out of range, or the whole of a manifest without
 /// hashes: no honest client asks it, and it would be a serve without bound).
 ///
-/// With its limit: a file of a large offer is served under
-/// `Idle(LARGE_IDLE_TIMEOUT)` within `MAX_LARGE_SERVES` /
+/// With its limit: a file of an offer served as large (`Served::large`) is served
+/// under `Idle(LARGE_IDLE_TIMEOUT)` within `MAX_LARGE_SERVES` /
 /// `MAX_LARGE_SERVES_PER_PEER`; anything else under `Total(IMMEDIATE_DEADLINE)`
 /// within `MAX_SERVES` / `MAX_SERVES_PER_PEER`. Each kind is checked against its
 /// own caps only (`load`), else `Busy`.
@@ -7375,7 +7415,7 @@ fn decide_fetch(
             if i >= files.sources.len() {
                 return Err(FetchStatus::BadRequest);
             }
-            let limit = if files.manifest.is_large() {
+            let limit = if served.large {
                 ServeLimit::Idle(LARGE_IDLE_TIMEOUT)
             } else {
                 total
@@ -8830,6 +8870,7 @@ mod tests {
             },
             bind: "127.0.0.1:0".parse().unwrap(),
             port_overridden: false,
+            large_files_blocked: false,
             mdns: false,
             protector: Arc::new(crate::store::PlainProtector),
             clipboard: clipboard.clone(),
@@ -9330,6 +9371,7 @@ mod tests {
         let offer = OfferId([7; 16]);
         let served = Served {
             offer,
+            large: false,
             files: Some(files),
             png: None,
             image: None,
@@ -9417,6 +9459,7 @@ mod tests {
         // An image we serve.
         let image = Served {
             offer,
+            large: false,
             files: None,
             png: Some(bytes::Bytes::from_static(b"png")),
             image: None,
@@ -9447,6 +9490,7 @@ mod tests {
         assert_eq!(files.manifest.is_large(), large);
         Served {
             offer,
+            large,
             files: Some(files),
             png: None,
             image: None,
@@ -9507,8 +9551,42 @@ mod tests {
         assert_eq!(limit(&large, two_of_other), idle);
     }
 
+    /// A manifest hashed under an older, higher cap and served as a large offer:
+    /// its files are idle-bounded within the large quota, while a receiver whose
+    /// cap allows the version 1 way still pulls it whole, under the total
+    /// deadline and within the v1 quota.
+    #[test]
+    fn the_limit_follows_the_served_offer_not_its_hashes() {
+        use hyphen_proto::v1::fetch_request::Item;
+        let tmp = tempfile::tempdir().unwrap();
+        let offer = OfferId([7; 16]);
+        let served = Served {
+            large: true,
+            ..one_file_offer(tmp.path(), offer, false)
+        };
+        let ask = |item, load| {
+            let request = FetchRequest {
+                offer_id: offer.0.to_vec(),
+                item: Some(item),
+            };
+            decide_fetch(true, Some(&served), &request, load).map(|(_, limit)| limit)
+        };
+        let none = ServeLoad::default();
+        let idle = Ok(ServeLimit::Idle(LARGE_IDLE_TIMEOUT));
+        let total = Ok(ServeLimit::Total(IMMEDIATE_DEADLINE));
+        assert_eq!(ask(Item::FileIndex(0), none), idle);
+        assert_eq!(ask(Item::AllFiles(true), none), total);
+        let v1_full = ServeLoad {
+            total: MAX_SERVES,
+            ..none
+        };
+        assert_eq!(ask(Item::FileIndex(0), v1_full), idle);
+        assert_eq!(ask(Item::AllFiles(true), v1_full), Err(FetchStatus::Busy));
+    }
+
     /// The one-stream download of a whole offer is only for hashed manifests:
-    /// asked of a large one, it is a bad request (and would be an unbounded serve).
+    /// asked of one without hashes, it is a bad request (and would be an unbounded
+    /// serve).
     #[test]
     fn all_files_of_an_unhashed_manifest_is_refused() {
         use hyphen_proto::v1::fetch_request::Item;
@@ -9558,6 +9636,7 @@ mod tests {
             parts: RemoteParts {
                 files: None,
                 image: None,
+                large: false,
             },
             immediate: false,
             content: None,

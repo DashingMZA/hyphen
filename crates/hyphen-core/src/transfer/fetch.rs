@@ -12,8 +12,8 @@
 //! header). Nothing here logs a name, a path or content.
 //!
 //! A serve runs under a [`ServeLimit`] the node picks: a total deadline
-//! (`Total`: images, whole offers, files of hashed offers), or, for a file of a
-//! large offer, streamed for as long as a paste takes, an idle bound on each
+//! (`Total`: images, whole offers, files of version 1 offers), or, for a file of
+//! a large offer, streamed for as long as a paste takes, an idle bound on each
 //! step that can wait (`Idle`: open, read, write, close, ...) and no total one.
 //! Every file served is checked once more after its bytes went out: its open
 //! handle must still give the recorded size and time, else the stream is reset
@@ -298,8 +298,8 @@ pub enum ServeLimit {
 /// (a change since the pre-check -> Err) and at most its recorded size is read.
 /// Once its bytes are sent, and before it is closed, its open handle must still
 /// give the recorded size and time, else Err: a file written while it was
-/// streamed never ends cleanly (for a large file, which has no hash, this is
-/// what tells the receiver). A `File` index out of range -> `BadRequest`. The
+/// streamed never ends cleanly (for a file without a hash, this is what tells
+/// the receiver). A `File` index out of range -> `BadRequest`. The
 /// file checks and reads run on the blocking pool, each job holding a clone of
 /// `slot` until it returns (see the module doc).
 ///

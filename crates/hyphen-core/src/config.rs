@@ -1,4 +1,5 @@
-//! User configuration, stored as `config.toml`.
+//! User configuration, stored as `config.toml`. Fields missing from the file
+//! take their defaults, so a file written by an older version still loads.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -68,6 +69,11 @@ pub struct Config {
     pub file_cap_mib: u32,
     /// Share text only (no images or files).
     pub text_only: bool,
+    /// Large files: file copies over `file_cap_mib` are offered, and received
+    /// ones accepted, for pasting in Explorer. Off: they are refused on both
+    /// sides. The organization's policy can switch it off whatever this says
+    /// ([`Config::large_files_on`]).
+    pub large_files: bool,
     /// «Exiger un appairage direct»: the user's setting. The node applies it to the
     /// trust stored with the group (`group.pb`, where the approvals live, never
     /// here): changes of machines not approved wait, and sharing is off with them.
@@ -117,6 +123,7 @@ impl Default for Config {
             autostart: true,
             file_cap_mib: MAX_FILE_CAP_MIB,
             text_only: false,
+            large_files: true,
             require_direct_pairing: false,
             disabled_peers: Vec::new(),
             notify_received: false,
@@ -196,6 +203,12 @@ impl Config {
     /// `file_cap_mib` MiB in bytes, never above [`MAX_TRANSFER_BYTES`].
     pub fn file_cap_bytes(&self) -> u64 {
         (u64::from(self.file_cap_mib) * 1024 * 1024).min(MAX_TRANSFER_BYTES)
+    }
+
+    /// Whether large files are on: the setting, unless the organization's policy
+    /// switches them off (`blocked`).
+    pub fn large_files_on(&self, blocked: bool) -> bool {
+        self.large_files && !blocked
     }
 
     /// Whether sharing with `id` is switched off.
@@ -408,6 +421,24 @@ mod tests {
         assert!(c.invalid_on_disk);
         assert_eq!(c.file_transfer, FileTransfer::Differe);
         assert_eq!(c.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn large_files_defaults_to_true_and_loads_false() {
+        assert!(Config::default().large_files);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "port = 5000").unwrap();
+        assert!(Config::load(dir.path()).large_files, "absent: on");
+        std::fs::write(dir.path().join("config.toml"), "large_files = false").unwrap();
+        let c = Config::load(dir.path());
+        assert!(!c.large_files && !c.invalid_on_disk);
+        // Saved as written.
+        c.save(dir.path()).unwrap();
+        assert!(!Config::load(dir.path()).large_files);
+        // The organization's policy wins over the setting.
+        assert!(!c.large_files_on(false) && !c.large_files_on(true));
+        let on = Config::default();
+        assert!(on.large_files_on(false) && !on.large_files_on(true));
     }
 
     fn id(b: u8) -> DeviceId {

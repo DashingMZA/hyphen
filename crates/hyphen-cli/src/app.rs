@@ -144,6 +144,7 @@ async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
         config,
         bind,
         port_overridden,
+        large_files_blocked: false,
         mdns,
         protector: Arc::new(DpapiProtector),
         clipboard: Arc::clone(&clipboard) as Arc<dyn Clipboard>,

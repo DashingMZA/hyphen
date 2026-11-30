@@ -23,6 +23,7 @@ message Offer { bytes id = 1; uint64 clock = 2; optional string text = 3;
                 optional FileList files = 7; optional ImageRef image = 8; }
 // Path components from the copied root, e.g. ["Photos", "2026", "a.jpg"]; entries in pre-order
 // (a folder before its content). Folders: dir = true, size 0, no hash.
+// On a file, an empty `blake3` means no hash (a large offer), and then no file of the manifest has one.
 message FileEntry { repeated string path = 1; bool dir = 2; uint64 size = 3; bytes blake3 = 4; }
 message FileList { repeated FileEntry entries = 1; }
 message ImageRef { uint64 size = 1; uint32 width = 2; uint32 height = 3; bytes blake3 = 4; }

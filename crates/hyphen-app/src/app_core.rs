@@ -139,6 +139,7 @@ impl AppCore {
             // `port_override` is a test hook (an ephemeral port): the application
             // itself always binds `config.port`, whose changes need a restart.
             port_overridden: false,
+            large_files_blocked: false,
             mdns,
             protector,
             clipboard,

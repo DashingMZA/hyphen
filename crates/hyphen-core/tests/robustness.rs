@@ -481,14 +481,20 @@ fn bounded<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 's
 const CASE_BOUND: Duration = Duration::from_secs(5);
 
 /// A fresh engine with text expiry on; only the varied fields are named.
-fn engine(immediate_transfers: bool, text_only: bool, max_transfer_bytes: u64) -> SyncEngine {
+fn engine(
+    immediate_transfers: bool,
+    text_only: bool,
+    max_transfer_bytes: u64,
+    large_files: bool,
+) -> SyncEngine {
     let me = DeviceId([0xAA; 32]);
     SyncEngine::new(SyncConfig {
         text_expiry: Some(Duration::from_secs(60)),
         immediate_transfers,
         text_only,
         max_transfer_bytes,
-        ..SyncConfig::from_config(me, &hyphen_core::config::Config::default())
+        large_files,
+        ..SyncConfig::from_config(me, &hyphen_core::config::Config::default(), false)
     })
 }
 
@@ -839,16 +845,19 @@ proptest! {
         })?;
     }
 
-    /// 3. Whatever a remote offer holds, every write respects the caps.
+    /// 3. Whatever a remote offer holds, every write respects the caps: files over
+    /// the user cap or without hashes only ever as a large offer, with large
+    /// files on.
     #[test]
     fn remote_offers_only_write_what_is_within_caps(
         offers in prop::collection::vec(any_offer(), 1..=3),
         immediate in any::<bool>(),
         text_only in prop::bool::weighted(0.2),
+        large_files in any::<bool>(),
         cap in prop_oneof![3 => Just(MAX_TRANSFER_BYTES), 1 => Just(1024 * 1024u64)],
     ) {
         bounded(CASE_BOUND, move || -> Result<(), TestCaseError> {
-            let mut engine = engine(immediate, text_only, cap);
+            let mut engine = engine(immediate, text_only, cap, large_files);
             let now = Instant::now();
             for (i, offer) in offers.into_iter().enumerate() {
                 let from = DeviceId([i as u8 + 1; 32]);
@@ -877,9 +886,14 @@ proptest! {
                     }
                     let Some(parts) = parts else { continue };
                     prop_assert!(parts.files.is_some() || parts.image.is_some());
+                    prop_assert!(large_files || !parts.large, "large files are off");
+                    prop_assert!(parts.files.is_some() || !parts.large, "only files are large");
                     if let Some(m) = &parts.files {
                         prop_assert!(content.is_empty(), "files carry nothing else");
-                        prop_assert!(!m.is_large(), "only checked files are placed");
+                        // The version 1 way is for hashed files within the cap,
+                        // and for them alone.
+                        prop_assert_eq!(parts.large, m.is_large() || m.total_bytes() > cap);
+                        prop_assert!(m.is_large() || m.total_bytes() <= MAX_TRANSFER_BYTES);
                         prop_assert!(!m.entries().is_empty() && m.entries().len() <= MAX_ENTRIES);
                         for e in m.entries() {
                             prop_assert!(!e.path.is_empty() && e.path.len() <= MAX_DEPTH);
@@ -887,7 +901,6 @@ proptest! {
                         }
                         let sum: u64 = m.files().map(|(_, size, _)| size).sum();
                         prop_assert_eq!(sum, m.total_bytes());
-                        prop_assert!(m.total_bytes() <= cap);
                     }
                     if let Some(img) = &parts.image {
                         prop_assert!(dimensions_allowed(img.width, img.height));
@@ -1119,7 +1132,7 @@ fn generators_reach_the_accepting_paths() {
     });
     let writes = rate("offer written", 200, &mut |r| {
         let o = any_offer().new_tree(r).unwrap().current();
-        let mut e = engine(false, false, MAX_TRANSFER_BYTES);
+        let mut e = engine(false, false, MAX_TRANSFER_BYTES, true);
         e.handle(
             SyncInput::Remote {
                 from: DeviceId([1; 32]),
@@ -1138,7 +1151,7 @@ fn generators_reach_the_accepting_paths() {
     });
     let on_demand = rate("offer on demand", 200, &mut |r| {
         let o = any_offer().new_tree(r).unwrap().current();
-        let mut e = engine(false, false, MAX_TRANSFER_BYTES);
+        let mut e = engine(false, false, MAX_TRANSFER_BYTES, true);
         e.handle(
             SyncInput::Remote {
                 from: DeviceId([1; 32]),
@@ -1180,8 +1193,34 @@ fn generators_reach_the_accepting_paths() {
     let code = rate("pairing code some", 200, &mut |r| {
         PairingCode::parse(&typed_code().new_tree(r).unwrap().current()).is_some()
     });
+    // Last, so that the draws of the rates above stay as they were.
+    let large_placed = rate("large offer placed", 400, &mut |r| {
+        let files = any_files().new_tree(r).unwrap().current();
+        let offer = Offer {
+            id: vec![1; 16],
+            clock: 1,
+            files: Some(files),
+            ..Default::default()
+        };
+        let from = DeviceId([1; 32]);
+        engine(false, false, 1024 * 1024, true)
+            .handle(SyncInput::Remote { from, offer }, Instant::now(), WALL_MS)
+            .iter()
+            .any(|x| matches!(x, SyncEffect::WriteOnDemand { parts, .. } if parts.large))
+    });
     for hits in [
-        files, large, writes, on_demand, env, html, png, dib, image, peer, code,
+        files,
+        large,
+        writes,
+        on_demand,
+        env,
+        html,
+        png,
+        dib,
+        image,
+        peer,
+        code,
+        large_placed,
     ] {
         assert!(hits >= 10, "{hits}");
     }

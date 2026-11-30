@@ -51,7 +51,7 @@ pub const PULL_GRACE: Duration = Duration::from_secs(30);
 /// How often old received folders are swept.
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Most serves under a total deadline (`fetch::ServeLimit::Total`: images, whole
-/// offers, files of hashed offers) running at once on a source. A cancelled
+/// offers, files of version 1 offers) running at once on a source. A cancelled
 /// serve counts until its blocking file work has returned (see
 /// `fetch::ServeSlot`). Large file serves are not counted here.
 pub const MAX_SERVES: usize = 4;
