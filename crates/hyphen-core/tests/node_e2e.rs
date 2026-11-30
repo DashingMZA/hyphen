@@ -616,7 +616,17 @@ async fn raw_client(
     identity: &Identity,
     alpns: &[&[u8]],
 ) -> (quinn::Endpoint, Result<quinn::Connection, ConnectionError>) {
-    let mut endpoint = quinn::Endpoint::client(localhost()).unwrap();
+    raw_client_from(localhost(), addr, identity, alpns).await
+}
+
+/// [`raw_client`] bound to `bind` (another loopback address plays another machine).
+async fn raw_client_from(
+    bind: SocketAddr,
+    addr: SocketAddr,
+    identity: &Identity,
+    alpns: &[&[u8]],
+) -> (quinn::Endpoint, Result<quinn::Connection, ConnectionError>) {
+    let mut endpoint = quinn::Endpoint::client(bind).unwrap();
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(raw::client_config(
         identity, alpns,
     ))));
@@ -640,7 +650,7 @@ async fn any_stream_opened(conn: quinn::Connection) -> bool {
 #[tokio::test]
 async fn old_version_joiner_is_refused_and_reported() {
     use hyphen_core::pairing::MAX_ATTEMPTS;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (a, _ca, _da) = spawn("a").await;
     let mut events = a.events();
     let code = a.open_pairing().await.unwrap();
@@ -673,27 +683,44 @@ async fn old_version_joiner_is_refused_and_reported() {
     // No attempt was consumed.
     assert_eq!(a.pairing_attempts_left().await, Some(MAX_ATTEMPTS));
     // A real joiner pairs with the same code while 20 old clients reconnect.
+    // They come from another machine (127.0.0.2), as real 0.1.x machines would:
+    // from the joiner's own address they would fill its per-address handshake
+    // quota (transport.rs) and get the joiner itself refused.
     let stop = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(AtomicUsize::new(0));
     let addr = a.local_addr();
+    let other_machine: SocketAddr = "127.0.0.2:0".parse().unwrap();
     let mut noise = tokio::task::JoinSet::new();
     for _ in 0..20 {
-        let stop = stop.clone();
+        let (stop, refused) = (stop.clone(), refused.clone());
         let old = Identity::generate("old");
         noise.spawn(async move {
             while !stop.load(Ordering::SeqCst) {
-                let (_ep, conn) = raw_client(addr, &old, &[ALPN_PAIR_V1]).await;
+                let (_ep, conn) = raw_client_from(other_machine, addr, &old, &[ALPN_PAIR_V1]).await;
                 if let Ok(conn) = conn {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                    let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                    if closed.is_ok_and(|e| close_code(e) == CLOSE_INCOMPATIBLE) {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
         });
     }
+    // The old clients are being turned away when the joiner starts.
+    eventually(Duration::from_secs(3), || async {
+        refused.load(Ordering::SeqCst) >= 20
+    })
+    .await;
     let (b, _cb, _db) = spawn("b").await;
     let joined = b.join(a.local_addr(), code.as_str()).await;
     stop.store(true, Ordering::SeqCst);
     while noise.join_next().await.is_some() {}
     joined.unwrap();
     assert!(a.members().await.iter().any(|m| m.info.id == b.device_id()));
+    // Still a single notice for the window, the reconnecting clients included.
+    while let Ok(ev) = events.try_recv() {
+        assert_ne!(ev, NodeEvent::OutdatedPairingAttempt, "a second notice");
+    }
 }
 
 #[tokio::test]
