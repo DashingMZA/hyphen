@@ -764,7 +764,7 @@ pub async fn fetch_image(
     fetch_image_on(send, recv, offer, image).await
 }
 
-async fn open(
+pub(crate) async fn open(
     conn: &quinn::Connection,
 ) -> Result<(quinn::SendStream, quinn::RecvStream), FetchFailure> {
     let (send, recv) = conn.open_bi().await.map_err(|_| FetchFailure::SourceGone)?;
@@ -774,7 +774,7 @@ async fn open(
 
 /// Sends the request, finishes the send side, reads the status. Any failure
 /// up to the status -> `SourceGone` (or the status's own failure).
-async fn start<W, R>(
+pub(crate) async fn start<W, R>(
     mut send: W,
     recv: &mut Tracked<R>,
     offer: OfferId,
@@ -822,13 +822,13 @@ async fn expect_end<R: AsyncRead + Unpin>(recv: &mut R) -> Result<(), FetchFailu
 
 /// Remembers whether the stream itself failed (reset, connection lost), so a
 /// failed `write_next` is told apart: the stream -> `Corrupt`, the disk -> `Io`.
-struct Tracked<R> {
+pub(crate) struct Tracked<R> {
     inner: R,
     failed: bool,
 }
 
 impl<R> Tracked<R> {
-    fn new(inner: R) -> Tracked<R> {
+    pub(crate) fn new(inner: R) -> Tracked<R> {
         Tracked {
             inner,
             failed: false,

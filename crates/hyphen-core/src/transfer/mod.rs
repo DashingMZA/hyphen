@@ -9,6 +9,7 @@ pub(crate) mod handle;
 pub mod manifest;
 pub mod receive;
 pub mod source;
+pub mod stream;
 
 use std::fmt;
 use std::time::Duration;
