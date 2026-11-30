@@ -610,6 +610,9 @@ pub fn format_peers(members: &[MemberStatus]) -> String {
         if m.info.introducer_revoked {
             out.push_str(" — introduit par une machine révoquée");
         }
+        if m.unapproved {
+            out.push_str(" — partage désactivé : machine non approuvée (appairage direct exigé)");
+        }
     }
     out
 }
@@ -637,7 +640,18 @@ mod tests {
             connected,
             is_self,
             paused: false,
+            unapproved: false,
         }
+    }
+
+    #[test]
+    fn an_unapproved_member_is_listed_with_sharing_off() {
+        let mut v = status(2, "pc-v", true, false, false);
+        v.unapproved = true;
+        let text = format_peers(&[status(1, "pc-a", false, true, false), v]);
+        assert!(text.contains(
+            "pc-v  (connecté) — partage désactivé : machine non approuvée (appairage direct exigé)"
+        ));
     }
 
     #[test]
