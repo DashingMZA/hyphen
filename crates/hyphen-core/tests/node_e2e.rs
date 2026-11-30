@@ -865,7 +865,10 @@ async fn an_old_file_next_to_a_group_keeps_disabled_peers() {
     let (b, _cb) = start_at("b", db.path(), localhost(), Config::load(db.path())).await;
     assert_eq!(b.members().await.len(), 1, "the 0.2.0 group is kept");
     assert!(!b.old_group_closed().await);
-    assert!(!db.path().join("membership.pb").exists(), "not set aside");
+    assert!(
+        !db.path().join("membership.pb").exists(),
+        "the 0.1.x file was left in place instead of being set aside"
+    );
     assert_eq!(b.config().await.disabled_peers, off);
     assert_eq!(Config::load(db.path()).disabled_peers, off);
 }
@@ -4384,10 +4387,10 @@ async fn pending_revocation_pause_survives_reenable_and_restart() {
     let err = f.b.set_peer_sharing(a_id, true).await.unwrap_err();
     let paused = err.peer_paused().expect("not reported as paused");
     assert!(paused.named);
-    assert_eq!(
-        paused.by.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
-        vec![c_id]
-    );
+    // C, unapproved, asked for the removal itself.
+    for list in [&paused.authors, &paused.waits_for] {
+        assert_eq!(list.iter().map(|(d, _)| *d).collect::<Vec<_>>(), vec![c_id]);
+    }
     // Still nothing offered, accepted or fetched.
     f.raw_a.drain();
     let fetches = f.raw_a.fetches.load(Ordering::SeqCst);
@@ -5360,7 +5363,9 @@ async fn admission_lost_is_handled_like_a_revocation() {
     raw_h.send(&sync_env(lr.entries())).await;
     let z_id = z.device_id();
     expect_event(&mut events, secs(3), |e| {
-        *e == NodeEvent::AdmissionLost { introducer: z_id }
+        *e == NodeEvent::AdmissionLost {
+            introducer: Some(z_id),
+        }
     })
     .await;
     assert!(!drained(&mut events).contains(&NodeEvent::SelfRevoked));
@@ -5370,7 +5375,39 @@ async fn admission_lost_is_handled_like_a_revocation() {
     assert_eq!(close_code(err), CLOSE_REVOKED);
     let saved = load_log(dx.path(), x_id);
     assert!(!saved.is_active(&x_id) && !saved.revoked().contains(&x_id));
+    // Shown from the state, long after the event: also after a restart (no
+    // event then), until the group is left.
+    let lost = Some(Exclusion::AdmissionLost {
+        introducer: Some((z_id, "z".to_string())),
+    });
+    assert_eq!(x.group_status().await.excluded, lost);
+    x.shutdown().await;
+    let (x, _cx) = start_at("x", dx.path(), localhost(), config("x")).await;
+    assert_eq!(x.group_status().await.excluded, lost);
+    x.leave_group().await.unwrap();
+    assert_eq!(x.group_status().await.excluded, None);
 }
+
+/// A stored group that never names this machine (a `group.pb` copied from
+/// elsewhere): it is out of it, and nobody added it, least of all itself.
+#[tokio::test]
+async fn a_group_that_never_added_this_machine_names_no_introducer() {
+    let dx = tempfile::tempdir().unwrap();
+    identity_of(dx.path(), "x");
+    let h = Identity::generate("h");
+    let mut log = Membership::create_group(&h, "h", 1);
+    let z = Identity::generate("z").device_id();
+    log.add(&h, z, "z", 2).unwrap();
+    log.save(dx.path()).unwrap();
+    let (x, _cx) = start_at("x", dx.path(), localhost(), config("x")).await;
+    let excluded = x.group_status().await.excluded;
+    assert_eq!(
+        excluded,
+        Some(Exclusion::AdmissionLost { introducer: None })
+    );
+}
+
+use hyphen_core::node::Exclusion;
 
 // --- Review fixes of Task 10 (I1–I3, M1) ---
 
@@ -5706,9 +5743,11 @@ async fn removed_elsewhere_names_the_authors_and_whom_to_approve() {
     assert_eq!(err.removed_elsewhere_by(), Some(&removed));
     // Approving what the change waits for applies the removal: the state ends.
     let mut events = b.events();
+    assert_eq!(b.group_status().await.excluded, None);
     b.approve_signer(c_id).await.unwrap();
     expect_event(&mut events, secs(3), |e| *e == NodeEvent::SelfRevoked).await;
     assert_eq!(b.group_status().await.removed_elsewhere, None);
+    assert_eq!(b.group_status().await.excluded, Some(Exclusion::Revoked));
 }
 
 /// Task 10b: while a removal of this machine is only in the unsaved state
@@ -6493,4 +6532,314 @@ async fn a_trust_change_during_a_presentation_check_is_kept() {
     eventually(secs(5), || connected_to(&a, d.device_id())).await;
     assert!(load_log(da.path(), a_id).trust().approved.contains(&c_id));
     assert!(load_log(da.path(), a_id).is_active(&d.device_id()));
+}
+
+// --- Codex intermediate review: who gets what (G1–G3) ---
+
+/// G3: a download from a source that stops being shareable (here revoked by this
+/// machine while the source holds its serve) is cancelled at once, and its late
+/// result never reaches the clipboard (`immediat`).
+#[tokio::test]
+async fn a_revocation_cancels_downloads_from_the_revoked_source() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, cb, _db) = spawn_with("b", immediat("b")).await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    pair(&a, &c).await;
+    eventually(secs(3), || async {
+        b.members().await.iter().any(|m| m.info.id == c.device_id())
+    })
+    .await;
+    // B fetches at reception; the download ends, its result is held at B.
+    b.hold_downloads(true).await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("small.txt");
+    std::fs::write(&file, b"small").unwrap();
+    ca.copy_files(vec![file]);
+    eventually(secs(3), || async {
+        a.serves_started().await == 1 && a.serving(b_id).await == 0
+    })
+    .await;
+    let writes = cb.remote_writes();
+    b.revoke(a_id).await.unwrap();
+    // The finished download reports after the revocation.
+    b.hold_downloads(false).await;
+    tokio::time::sleep(secs(1)).await;
+    assert_eq!(
+        cb.remote_writes(),
+        writes,
+        "files of a revoked machine were written"
+    );
+    assert_eq!(cb.on_demand_kind(), None);
+}
+
+/// G1 fixture: `g=H:Genesis`, `aV=H:+V[g]`, `pV=V:CP[aV]`, `aX=H:+X[pV]`,
+/// `pX=X:PIN[aX]`; X strict, approving H only (V active, not approved), saved in
+/// `group.pb`; `config.toml` never switched V off (a crash between the two
+/// writes, or a failed second write). Returns X's folder, H and V.
+fn unapproved_v_fixture() -> (TempDir, Identity, Identity) {
+    let dx = tempfile::tempdir().unwrap();
+    let x_identity = identity_of(dx.path(), "x");
+    let x_id = x_identity.device_id();
+    let (h, v) = (Identity::generate("h"), Identity::generate("v"));
+    let mut lh = Membership::create_group(&h, "h", 1);
+    lh.add(&h, v.device_id(), "v", 2).unwrap();
+    let mut lv = Membership::from_entries(lh.entries());
+    assert!(lv.set_me(v.device_id()));
+    lv.join_pin(&v, h.device_id(), false, 3).unwrap();
+    lh.merge(lv.entries());
+    lh.add(&h, x_id, "x", 4).unwrap();
+    let mut lx = Membership::from_entries(lh.entries());
+    assert!(lx.set_me(x_id));
+    lx.join_pin(&x_identity, h.device_id(), true, 5).unwrap();
+    assert!(lx.is_active(&v.device_id()));
+    lx.save(dx.path()).unwrap();
+    (dx, h, v)
+}
+
+/// G1: while the stored trust is strict, a member that is not approved is never
+/// shared with, whatever `config.toml` says; approving it (`approve_signer`)
+/// lifts that part only, switching sharing on lifts both.
+#[tokio::test]
+async fn the_strict_gate_comes_from_the_stored_trust() {
+    let (dx, h, v) = unapproved_v_fixture();
+    let v_id = v.device_id();
+    let unapproved = |x: NodeHandle, id: DeviceId| async move {
+        x.members()
+            .await
+            .into_iter()
+            .find(|m| m.info.id == id)
+            .expect("not a member")
+            .unapproved
+    };
+    // With an unreadable config.toml too: the gate is in group.pb.
+    let path = dx.path().join("config.toml");
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let invalid = Config {
+        device_name: "x".into(),
+        ..Config::load(dx.path())
+    };
+    let (x, _cx) = start_at("x", dx.path(), localhost(), invalid).await;
+    assert!(unapproved(x.clone(), v_id).await);
+    assert!(!unapproved(x.clone(), h.device_id()).await);
+    x.shutdown().await;
+    std::fs::remove_file(&path).unwrap();
+    let (x, cx) = start_at("x", dx.path(), localhost(), strict("x")).await;
+    assert!(!x.config().await.sharing_disabled(&v_id));
+    assert!(unapproved(x.clone(), v_id).await);
+    let mut raw_h = RawPeer::connect(&h, &x, &[hello_now()]).await;
+    let mut raw_v = RawPeer::connect(&v, &x, &[hello_now()]).await;
+    eventually(secs(3), || async {
+        connected_to(&x, h.device_id()).await && connected_to(&x, v_id).await
+    })
+    .await;
+    // Nothing to V, nothing from V.
+    cx.copy_text("to h only");
+    eventually(secs(3), || {
+        let got = raw_h.offered_texts().contains(&"to h only".to_string());
+        async move { got }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        raw_v.offered_texts().is_empty(),
+        "an unapproved member got the copy"
+    );
+    raw_v.send(&text_offer(4, "from v")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(cx.current_text().as_deref(), Some("from v"));
+    // The user's switch stays on top of an approval.
+    x.set_peer_sharing(v_id, false).await.unwrap();
+    x.approve_signer(v_id).await.unwrap();
+    assert!(!unapproved(x.clone(), v_id).await);
+    assert!(x.config().await.sharing_disabled(&v_id));
+    cx.copy_text("still not to v");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(raw_v.offered_texts().is_empty());
+    // Switching sharing on lifts it.
+    x.set_peer_sharing(v_id, true).await.unwrap();
+    cx.copy_text("now to v");
+    eventually(secs(3), || {
+        let got = raw_v.offered_texts().contains(&"now to v".to_string());
+        async move { got }
+    })
+    .await;
+}
+
+/// G2: an offer whose writing has started when its peer becomes paused is cut
+/// off: the bytes not yet written never reach the peer (the writer stops
+/// mid-frame and closes the connection; a stalled writer stands for a slow
+/// reader).
+#[tokio::test]
+async fn an_offer_being_written_stops_when_its_peer_is_paused() {
+    // X strict approving H; Z (introduced, not approved) revokes H: H paused at X.
+    let dx = tempfile::tempdir().unwrap();
+    let x_identity = identity_of(dx.path(), "x");
+    let x_id = x_identity.device_id();
+    let (h, z) = (Identity::generate("h"), Identity::generate("z"));
+    let h_id = h.device_id();
+    let mut lh = Membership::create_group(&h, "h", 1);
+    lh.add(&h, x_id, "x", 2).unwrap();
+    let mut lx = Membership::from_entries(lh.entries());
+    assert!(lx.set_me(x_id));
+    lx.join_pin(&x_identity, h_id, true, 3).unwrap();
+    lh.merge(lx.entries());
+    lh.add(&h, z.device_id(), "z", 4).unwrap();
+    let mut lr = Membership::from_entries(lh.entries());
+    lr.revoke(&z, h_id, 5).unwrap();
+    lx.merge(lh.entries());
+    lx.save(dx.path()).unwrap();
+    let (x, cx) = start_at("x", dx.path(), localhost(), strict("x")).await;
+    let mut raw_z = RawPeer::connect(&z, &x, &[hello_now()]).await;
+    // H reads every byte X sends, as it arrives.
+    let raw = Transport::bind(&h, localhost()).unwrap();
+    let (conn, _) = raw
+        .connect(x.local_addr(), Alpn::Sync, Some(x_id))
+        .await
+        .unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    hyphen_proto::write_frame(&mut send, &hello_now())
+        .await
+        .unwrap();
+    let received = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let sink = Arc::clone(&received);
+    let reader = conn.clone();
+    tokio::spawn(async move {
+        let Ok((_s, mut recv)) = reader.accept_bi().await else {
+            return;
+        };
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(Some(n)) = recv.read(&mut buf).await {
+            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    eventually(secs(3), || async {
+        connected_to(&x, h_id).await && connected_to(&x, z.device_id()).await
+    })
+    .await;
+    // A large text whose writing stops after its first chunk.
+    x.stall_mid_offer(h_id, true).await;
+    let big = "q".repeat(1_500_000);
+    cx.copy_text(&big);
+    let count = |b: &[u8]| b.iter().filter(|c| **c == b'q').count();
+    eventually(secs(3), || {
+        let n = count(&received.lock().unwrap());
+        async move { n > 0 }
+    })
+    .await;
+    // H becomes paused at X while the offer is being written.
+    raw_z.send(&sync_env(lr.entries())).await;
+    eventually(secs(3), || async {
+        x.members()
+            .await
+            .iter()
+            .any(|m| m.info.id == h_id && m.paused)
+    })
+    .await;
+    x.stall_mid_offer(h_id, false).await;
+    tokio::time::timeout(secs(3), conn.closed())
+        .await
+        .expect("the connection carrying a cut-off offer was kept");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let n = count(&received.lock().unwrap());
+    assert!(
+        n < big.len(),
+        "the rest of the offer reached the paused peer ({n} bytes)"
+    );
+    drop((raw, send));
+}
+
+/// G1: turning « Exiger un appairage direct » off keeps switched off the members
+/// it kept off (unchanged behaviour), also when `config.toml` had lagged behind.
+#[tokio::test]
+async fn turning_strict_off_keeps_unapproved_members_switched_off() {
+    let (dx, h, v) = unapproved_v_fixture();
+    let v_id = v.device_id();
+    let (x, cx) = start_at("x", dx.path(), localhost(), strict("x")).await;
+    assert!(!x.config().await.sharing_disabled(&v_id));
+    x.apply_config(Config {
+        require_direct_pairing: false,
+        ..x.config().await
+    })
+    .await
+    .unwrap();
+    assert!(x.config().await.sharing_disabled(&v_id));
+    assert!(Config::load(dx.path()).sharing_disabled(&v_id));
+    let mut raw_v = RawPeer::connect(&v, &x, &[hello_now()]).await;
+    let mut raw_h = RawPeer::connect(&h, &x, &[hello_now()]).await;
+    eventually(secs(3), || async {
+        connected_to(&x, v_id).await && connected_to(&x, h.device_id()).await
+    })
+    .await;
+    cx.copy_text("after strict off");
+    eventually(secs(3), || {
+        let got = raw_h
+            .offered_texts()
+            .contains(&"after strict off".to_string());
+        async move { got }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(raw_v.offered_texts().is_empty());
+}
+
+// --- Inbound budgets under the gates of the Codex review (merge of Task 11) ---
+
+/// The global inbound budget (`budget::GLOBAL_INBOUND_BYTES`).
+const GLOBAL_INBOUND: usize = 32 * 1024 * 1024;
+
+/// An offer whose writing is cut off by the sender (its receiver became blocked
+/// there) and a download cancelled because its source became blocked leave no
+/// inbound budget held and no merge work queued at the receiver.
+#[tokio::test]
+async fn cancelled_offers_and_downloads_release_the_inbound_budget() {
+    let (a, ca, _da) = spawn("a").await;
+    let (b, _cb, _db) = spawn_with("b", immediat("b")).await;
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    assert_eq!(b.inbound_budget_free().await, GLOBAL_INBOUND);
+    // A large offer whose writing stops after its first chunk: B's reader holds
+    // its budget while waiting for the rest of the body.
+    a.stall_mid_offer(b_id, true).await;
+    ca.copy_text(&"q".repeat(1_500_000));
+    eventually(secs(3), || async {
+        b.inbound_budget_free().await < GLOBAL_INBOUND
+    })
+    .await;
+    // A switches B off: the write is cut off and the connection closed; B's
+    // permit goes with its reader, at once (well before its body deadline,
+    // 2 s × scale, which would release it too).
+    a.set_peer_sharing(b_id, false).await.unwrap();
+    eventually(secs(1), || async {
+        b.inbound_budget_free().await == GLOBAL_INBOUND
+    })
+    .await;
+    a.stall_mid_offer(b_id, false).await;
+    a.set_peer_sharing(b_id, true).await.unwrap();
+    eventually(secs(10), || async {
+        connected_to(&a, b_id).await && connected_to(&b, a_id).await
+    })
+    .await;
+    // A download at reception, held once finished, cancelled by switching its
+    // source off at B.
+    b.hold_downloads(true).await;
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("small.txt");
+    std::fs::write(&file, b"small").unwrap();
+    ca.copy_files(vec![file]);
+    eventually(secs(5), || async { a.serves_started().await >= 1 }).await;
+    b.set_peer_sharing(a_id, false).await.unwrap();
+    b.hold_downloads(false).await;
+    eventually(secs(5), || async {
+        let q = b.merge_queue().await;
+        b.inbound_budget_free().await == GLOBAL_INBOUND
+            && !q.running
+            && q.logs.is_empty()
+            && q.live_presentations == 0
+            && q.log_bytes == 0
+    })
+    .await;
 }

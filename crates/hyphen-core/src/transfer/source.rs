@@ -15,13 +15,21 @@
 //! from relative opens, so there the guarantee rests on the identity checks
 //! (folders and files) and, in the end, on the receiver's BLAKE3 check.
 //!
-//! Open handles: during a scan, each folder holding files stays open until
-//! its last file is hashed (at most one handle per folder, `MAX_ENTRIES` in
-//! all, only for the time of the scan). Handles share delete, so the folder
-//! can still be renamed or deleted meanwhile, but depending on the file system
-//! and Windows version a deleted folder may linger as a pending deletion (its
-//! name not reusable) until the scan closes its handle. Nothing stays open
-//! between the scan and the serve, nor after a serve.
+//! Open handles: during a scan, the anchor of each copied item, the handle a
+//! copied file was inspected through, every folder on the walk's current path
+//! and each folder holding files stay open, the last until its last file is
+//! hashed (at most one handle per folder or copied item, `MAX_ENTRIES` in
+//! all, only for the time of the scan); the file being hashed is open too.
+//! Handles share read, write and delete, so a held folder or file can itself
+//! still be renamed or deleted meanwhile (depending on the file system and
+//! Windows version a deleted one may linger as a pending deletion, its name
+//! not reusable, until the scan closes its handle). But Windows refuses to
+//! rename any folder above an open handle: while a scan runs, the copied
+//! items' folders and every folder above them (up to the volume root) cannot
+//! be renamed or moved (`handle` test
+//! `a_held_handle_blocks_renaming_its_ancestors_only`). Nothing stays open
+//! between the scan and the serve, nor after a serve; a serve holds only the
+//! file it streams (the folders on its way are closed once it is open).
 #![cfg(windows)]
 
 #[cfg(test)]
@@ -38,13 +46,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use ::windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE};
+use ::windows::Win32::Foundation::HANDLE;
 use ::windows::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_INFO_BY_HANDLE_CLASS,
 };
 
-use super::handle::{win_error, Dir, Listed};
+pub use super::handle::FileIdentity;
+use super::handle::{identity, win_error, Dir, Listed};
 use super::manifest::{name_allowed, EntryKind, FileEntry, FileManifest, ManifestError};
 use super::{MAX_DEPTH, MAX_ENTRIES, MAX_REL_PATH_UNITS, MAX_TRANSFER_BYTES};
 
@@ -58,24 +67,6 @@ pub enum FilesRefusal {
     /// A link or junction, a bad name, a cloud-only file, an unreadable or
     /// changing file: anything that cannot be shared as it is.
     Unsupported,
-}
-
-/// Which file on which volume (volume serial number and file id): a
-/// different file renamed into place is a different identity.
-///
-/// Best-effort off NTFS and ReFS: on FAT and exFAT the index can be reused
-/// by a new file and times are coarse (2 s for FAT), so a swap there can go
-/// unseen. Integrity then rests on the receiver's BLAKE3 check of every file.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct FileIdentity {
-    volume: u64,
-    id: [u8; 16],
-}
-
-impl fmt::Debug for FileIdentity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FileIdentity(..)")
-    }
 }
 
 /// The folder that holds a copied (top-level) item, as opened at copy time:
@@ -875,45 +866,6 @@ fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     unsafe { query(file, FileAttributeTagInfo) }
 }
 
-/// Volume serial number and 128-bit id of the opened handle.
-fn file_id_info(file: &File) -> io::Result<FILE_ID_INFO> {
-    // SAFETY: `FILE_ID_INFO` is the structure of `FileIdInfo`.
-    unsafe { query(file, FileIdInfo) }
-}
-
-/// The file system does not support the `FileIdInfo` class.
-fn class_unsupported(code: i32) -> bool {
-    code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32
-}
-
-/// Volume serial number and 128-bit file id (`FileIdInfo`). A file system
-/// that does not support that class (FAT, exFAT: `ERROR_INVALID_PARAMETER`
-/// or `ERROR_NOT_SUPPORTED`) falls back to the 64-bit index of
-/// `GetFileInformationByHandle`; any other error is returned.
-fn identity(file: &File) -> io::Result<FileIdentity> {
-    match file_id_info(file) {
-        Ok(info) => {
-            return Ok(FileIdentity {
-                volume: info.VolumeSerialNumber,
-                id: info.FileId.Identifier,
-            })
-        }
-        Err(e) if e.raw_os_error().is_some_and(class_unsupported) => {}
-        Err(e) => return Err(e),
-    }
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle is open for the lifetime of `file`; `info` is writable.
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-        .map_err(win_error)?;
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    let mut id = [0u8; 16];
-    id[..8].copy_from_slice(&index.to_le_bytes());
-    Ok(FileIdentity {
-        volume: u64::from(info.dwVolumeSerialNumber),
-        id,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,32 +1365,6 @@ mod tests {
         let (hash, opened) = hash_file(&dir, "grown.bin", None, 10, &mut buf, &go).unwrap();
         assert_eq!(&hash, blake3::hash(&[7u8; 10]).as_bytes());
         assert_eq!(opened.size, 10);
-    }
-
-    #[test]
-    fn identity_fallback_is_narrow() {
-        use ::windows::core::{Error, HRESULT};
-        let not_found = win_error(Error::from(HRESULT::from_win32(2)));
-        assert_eq!(not_found.kind(), io::ErrorKind::NotFound);
-        assert_eq!(not_found.raw_os_error(), Some(2));
-        for code in [87, 50] {
-            let e = win_error(Error::from(HRESULT::from_win32(code)));
-            assert!(e.raw_os_error().is_some_and(class_unsupported));
-        }
-        // Access denied, sharing violation, not found: not a reason to fall back.
-        for code in [5, 32, 2] {
-            let e = win_error(Error::from(HRESULT::from_win32(code)));
-            assert!(!e.raw_os_error().is_some_and(class_unsupported));
-        }
-        // On NTFS the 128-bit id is used and differs between two files.
-        let tmp = tempfile::tempdir().unwrap();
-        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
-        fs::write(&a, "a").unwrap();
-        fs::write(&b, "b").unwrap();
-        let ia = identity(&File::open(&a).unwrap()).unwrap();
-        let ib = identity(&File::open(&b).unwrap()).unwrap();
-        assert_ne!(ia, ib);
-        assert_eq!(ia, identity(&File::open(&a).unwrap()).unwrap());
     }
 
     #[test]

@@ -30,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinSet;
 
 use super::manifest::FileManifest;
-use super::receive::OfferDir;
+use super::receive::{Finished, OfferDir};
 use super::source::{all_unchanged, open_unchanged, LocalFiles};
 use super::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
 use crate::clipboard::image::{dimensions_allowed, png_dimensions};
@@ -355,13 +355,17 @@ where
     }
     .await;
     match received {
-        // Every file of the manifest was written: `finish` fails only when a
-        // folder or file was replaced meanwhile (`Io`). It consumes `dir`, so no
+        // Every file of the manifest was written: the check fails only when a
+        // folder or file changed meanwhile (`Io`). It consumes `dir`, so no
         // `discard` can follow; when it fails, its drop removes the folder. It
-        // walks the whole tree again: on the blocking pool.
-        Ok(()) => tokio::task::spawn_blocking(move || dir.finish())
+        // walks the whole tree again: on the blocking pool. The folder is handed
+        // over only here: if this future is dropped while the check runs, the
+        // `Finished` it returns is dropped with the task's output and removes the
+        // folder too.
+        Ok(()) => tokio::task::spawn_blocking(move || dir.finish_held())
             .await
-            .unwrap_or(Err(FetchFailure::Io)),
+            .unwrap_or(Err(FetchFailure::Io))
+            .map(Finished::into_paths),
         Err(e) => {
             dir.discard().await;
             Err(e)

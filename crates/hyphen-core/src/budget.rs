@@ -161,8 +161,8 @@ impl InboundBudget {
     }
 
     /// Bytes of the global budget free now (tests).
-    #[cfg(test)]
-    fn available(&self) -> usize {
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn available(&self) -> usize {
         self.global.available_permits()
     }
 }

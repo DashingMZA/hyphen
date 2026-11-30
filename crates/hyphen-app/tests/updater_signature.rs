@@ -306,6 +306,21 @@ async fn network_error_detail_has_no_url() {
     assert_eq!(error_detail(&e), "invalid url");
 }
 
+/// A manifest that does not parse is logged by its error class and position
+/// only: serde's own text quotes the manifest (an unexpected value, a field).
+#[test]
+fn manifest_parse_error_detail_quotes_no_manifest_text() {
+    let parse = serde_json::from_slice::<u8>(br#"  "manifest-secret""#).unwrap_err();
+    assert!(parse.to_string().contains("manifest-secret"));
+    let e = Error::from(parse);
+    assert_eq!(error_kind(&e), "manifest");
+    let detail = error_detail(&e);
+    assert!(!detail.contains("manifest-secret"), "{detail}");
+    assert_eq!(detail, "invalid json (data) at line 1, column 19");
+    let e = Error::from(serde_json::from_slice::<serde_json::Value>(b"{").unwrap_err());
+    assert_eq!(error_detail(&e), "invalid json (eof) at line 1, column 1");
+}
+
 // The bounded download of the installer.
 
 /// A wall-clock bound, scaled by `HYPHEN_TEST_TIME_SCALE` (slow CI machines).
@@ -1014,11 +1029,15 @@ fn time_limits() {
     assert_eq!(
         Timeouts::MANIFEST,
         Timeouts {
-            connect: secs(30),
-            idle: secs(60),
+            connect: secs(15),
+            idle: secs(20),
             total: secs(30),
         }
     );
+    // Every partial limit can act before the whole one.
+    for t in [Timeouts::MANIFEST, Timeouts::INSTALLER] {
+        assert!(t.idle < t.total && t.connect < t.total, "{t:?}");
+    }
     assert_eq!(
         Timeouts::INSTALLER,
         Timeouts {

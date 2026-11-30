@@ -35,6 +35,7 @@ use ::windows::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
     ERROR_NO_MORE_FILES, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
+use ::windows::Win32::Security::SECURITY_DESCRIPTOR;
 use ::windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
     FileFullDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandle,
@@ -43,8 +44,9 @@ use ::windows::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
     FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC,
 };
 use ::windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -160,6 +162,56 @@ impl Dir {
             FILE_OPEN_REPARSE_POINT.0
         };
         self.open_relative(name, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN, options)
+    }
+
+    /// [`Dir::create_dir`] with the security descriptor `security` given in
+    /// the create call itself: the folder never exists with another DACL. It
+    /// must stay valid for the call. A volume without access rights (FAT,
+    /// exFAT) ignores it.
+    pub(crate) fn create_dir_secured(
+        &self,
+        name: &OsStr,
+        security: *const SECURITY_DESCRIPTOR,
+    ) -> io::Result<Dir> {
+        check_component(name, false)?;
+        let file = open_below_with(
+            &self.file,
+            name,
+            dir_access(),
+            SHARE_ALL,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE.0,
+            security,
+        )?;
+        Ok(Dir { file })
+    }
+
+    /// Opens the folder `name` below this one, without following it, to read
+    /// and change its security descriptor (`READ_CONTROL`, `WRITE_DAC`; no
+    /// data access). See `transfer::acl`.
+    pub(crate) fn open_dir_security(&self, name: &OsStr) -> io::Result<File> {
+        self.open_relative(
+            name,
+            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE.0 | FILE_OPEN_REPARSE_POINT.0,
+        )
+    }
+
+    /// Opens `name` below this one, without following it, for its attributes
+    /// and identity only (`FILE_READ_ATTRIBUTES`, plus the `SYNCHRONIZE` that
+    /// a synchronous handle needs; no data access). Such an open is not
+    /// subject to share modes: it works while another process holds the file
+    /// without sharing, and never blocks anyone.
+    pub(crate) fn open_attributes(&self, name: &OsStr) -> io::Result<File> {
+        self.open_relative(
+            name,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT.0,
+        )
     }
 
     /// Creates the file `name` below this one for writing (it must not
@@ -287,23 +339,36 @@ impl Dir {
 }
 
 /// Which file on which volume (volume serial number and file id), as the
-/// file system reports it for an open handle.
+/// file system reports it for an open handle: a different file renamed into
+/// place is a different identity. The source side (`transfer::source`, which
+/// re-exports it) and the receive side both use it.
+///
+/// Best-effort off NTFS and ReFS: on FAT and exFAT the index can be reused
+/// by a new file and times are coarse (2 s for FAT), so a swap there can go
+/// unseen. Integrity then rests on the receiver's BLAKE3 check of every file.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Identity {
+pub struct FileIdentity {
     volume: u64,
     id: [u8; 16],
 }
 
-impl std::fmt::Debug for Identity {
+impl std::fmt::Debug for FileIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Identity(..)")
+        f.write_str("FileIdentity(..)")
     }
 }
 
-/// The identity of the open `file`: the 128-bit id of `FileIdInfo`, or, on a
-/// file system without that class (FAT, exFAT), the 64-bit index of
-/// `GetFileInformationByHandle` (best effort there: an index can be reused).
-pub(crate) fn identity(file: &File) -> io::Result<Identity> {
+/// The file system does not support the `FileIdInfo` class.
+fn class_unsupported(code: i32) -> bool {
+    code == ERROR_INVALID_PARAMETER.0 as i32 || code == ERROR_NOT_SUPPORTED.0 as i32
+}
+
+/// The identity of the open `file`: volume serial number and 128-bit file id
+/// (`FileIdInfo`). A file system that does not support that class (FAT,
+/// exFAT: `ERROR_INVALID_PARAMETER` or `ERROR_NOT_SUPPORTED`) falls back to
+/// the 64-bit index of `GetFileInformationByHandle` (best effort there: an
+/// index can be reused); any other error is returned.
+pub(crate) fn identity(file: &File) -> io::Result<FileIdentity> {
     let handle = HANDLE(file.as_raw_handle());
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the handle is open; `info` is writable for the size passed.
@@ -317,15 +382,12 @@ pub(crate) fn identity(file: &File) -> io::Result<Identity> {
     };
     match r.map_err(win_error) {
         Ok(()) => {
-            return Ok(Identity {
+            return Ok(FileIdentity {
                 volume: info.VolumeSerialNumber,
                 id: info.FileId.Identifier,
             })
         }
-        Err(e)
-            if e.raw_os_error().is_some_and(|c| {
-                c == ERROR_INVALID_PARAMETER.0 as i32 || c == ERROR_NOT_SUPPORTED.0 as i32
-            }) => {}
+        Err(e) if e.raw_os_error().is_some_and(class_unsupported) => {}
         Err(e) => return Err(e),
     }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -334,7 +396,7 @@ pub(crate) fn identity(file: &File) -> io::Result<Identity> {
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     let mut id = [0u8; 16];
     id[..8].copy_from_slice(&index.to_le_bytes());
-    Ok(Identity {
+    Ok(FileIdentity {
         volume: u64::from(info.dwVolumeSerialNumber),
         id,
     })
@@ -356,6 +418,26 @@ pub(crate) fn create_stream(file: &File, stream: &OsStr) -> io::Result<File> {
         FILE_GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE.0,
+    )
+}
+
+/// Opens the existing alternate data stream `stream` (leading ':' included)
+/// of the open file `file` for reading, relative to that file's handle (which
+/// may be an attribute-only one, [`Dir::open_attributes`]). Shares
+/// everything: a stream has its own share modes, so another process holding
+/// the file's data without sharing does not block it.
+pub(crate) fn open_stream(file: &File, stream: &OsStr) -> io::Result<File> {
+    check_component(stream, true)?;
+    if stream.encode_wide().next() != Some(b':' as u16) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    open_below(
+        file,
+        stream,
+        FILE_GENERIC_READ,
+        SHARE_ALL,
+        FILE_OPEN,
         FILE_NON_DIRECTORY_FILE.0,
     )
 }
@@ -407,6 +489,28 @@ fn open_below(
     disposition: NTCREATEFILE_CREATE_DISPOSITION,
     options: u32,
 ) -> io::Result<File> {
+    open_below_with(
+        root,
+        name,
+        access,
+        share,
+        disposition,
+        options,
+        std::ptr::null(),
+    )
+}
+
+/// [`open_below`] with the security descriptor `security` (null: the
+/// inherited one) for an entry it creates.
+fn open_below_with(
+    root: &File,
+    name: &OsStr,
+    access: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+    options: u32,
+    security: *const SECURITY_DESCRIPTOR,
+) -> io::Result<File> {
     let mut wide: Vec<u16> = name.encode_wide().collect();
     let len =
         u16::try_from(wide.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -420,6 +524,7 @@ fn open_below(
         RootDirectory: HANDLE(root.as_raw_handle()),
         ObjectName: &object_name,
         Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: security,
         ..Default::default()
     };
     let mut handle = HANDLE::default();
@@ -603,6 +708,70 @@ mod tests {
         let dir = Dir::open_path(tmp.path()).unwrap();
         let e = dir.create_file(OsStr::new("ff")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    /// What a held handle (shared read, write and delete, as every open here
+    /// but a created file) allows others, on NTFS: the held folder or file can
+    /// be renamed or deleted, but no folder above it can be renamed while it
+    /// is open (`transfer::source` relies on this description).
+    #[test]
+    fn a_held_handle_blocks_renaming_its_ancestors_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        fs::create_dir_all(a.join("b").join("c")).unwrap();
+        fs::write(a.join("b").join("f"), "f").unwrap();
+        let root = Dir::open_path(tmp.path()).unwrap();
+
+        // A held folder: renamed itself, its parent and grandparent stay put.
+        let b = root
+            .open_dir(OsStr::new("a"))
+            .unwrap()
+            .open_dir(OsStr::new("b"))
+            .unwrap();
+        fs::rename(a.join("b"), a.join("b2")).unwrap();
+        assert!(fs::rename(&a, tmp.path().join("a2")).is_err());
+        drop(b);
+        fs::rename(a.join("b2"), a.join("b")).unwrap();
+        fs::rename(&a, tmp.path().join("a2")).unwrap();
+        fs::rename(tmp.path().join("a2"), &a).unwrap();
+
+        // A held file: renamed or deleted itself, its folders stay put.
+        let f = Dir::open_path(&a.join("b"))
+            .unwrap()
+            .open_file(OsStr::new("f"), false)
+            .unwrap();
+        fs::rename(a.join("b").join("f"), a.join("b").join("g")).unwrap();
+        assert!(fs::rename(a.join("b"), a.join("b2")).is_err());
+        assert!(fs::rename(&a, tmp.path().join("a2")).is_err());
+        fs::remove_file(a.join("b").join("g")).unwrap();
+        drop(f);
+        fs::rename(&a, tmp.path().join("a2")).unwrap();
+    }
+
+    #[test]
+    fn identity_fallback_is_narrow() {
+        use ::windows::core::{Error, HRESULT};
+        let not_found = win_error(Error::from(HRESULT::from_win32(2)));
+        assert_eq!(not_found.kind(), io::ErrorKind::NotFound);
+        assert_eq!(not_found.raw_os_error(), Some(2));
+        for code in [87, 50] {
+            let e = win_error(Error::from(HRESULT::from_win32(code)));
+            assert!(e.raw_os_error().is_some_and(class_unsupported));
+        }
+        // Access denied, sharing violation, not found: not a reason to fall back.
+        for code in [5, 32, 2] {
+            let e = win_error(Error::from(HRESULT::from_win32(code)));
+            assert!(!e.raw_os_error().is_some_and(class_unsupported));
+        }
+        // On NTFS the 128-bit id is used and differs between two files.
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let ia = identity(&File::open(&a).unwrap()).unwrap();
+        let ib = identity(&File::open(&b).unwrap()).unwrap();
+        assert_ne!(ia, ib);
+        assert_eq!(ia, identity(&File::open(&a).unwrap()).unwrap());
     }
 
     #[test]

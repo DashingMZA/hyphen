@@ -1479,6 +1479,22 @@ impl Membership {
         })
     }
 
+    /// Who added `id` according to the stored log, member or not: the signer of
+    /// its stored Add with the smallest id, preferring a revoked signer (whose
+    /// retirement can have un-admitted `id`, local trust rule 13). `None` when no
+    /// other device's Add names `id` (never `id` itself).
+    pub fn introducer_of(&self, id: &DeviceId) -> Option<DeviceId> {
+        let signers = || {
+            self.entries.values().filter_map(|s| match &s.parsed {
+                Parsed::Add { subject, .. } if subject == id && s.signer != *id => Some(s.signer),
+                _ => None,
+            })
+        };
+        signers()
+            .find(|d| self.derived.revoked.contains(d))
+            .or_else(|| signers().next())
+    }
+
     /// `id` signed at least one stored entry (the Genesis included).
     pub fn signed_any(&self, id: &DeviceId) -> bool {
         self.entries.values().any(|s| s.signer == *id)
@@ -4639,6 +4655,37 @@ mod tests {
         assert_eq!(back.trust().me, Some(x.device_id()));
     }
 
+    /// Task 10b: who added a device, for the text of a lost admission: the signer
+    /// of its Add, preferring one that left the group (rule 13).
+    #[test]
+    fn introducer_of_names_who_added_a_device() {
+        let [h, z, x] = ["h", "z", "x"].map(Identity::generate);
+        let mut log = Membership::create_group(&h, "h", 1);
+        assert_eq!(log.introducer_of(&h.device_id()), None);
+        log.add(&h, z.device_id(), "z", 2).unwrap();
+        let mut retired = Membership::from_entries(log.entries());
+        retired.retire(&z, 3).unwrap();
+        log.add(&z, x.device_id(), "x", 4).unwrap();
+        assert_eq!(log.introducer_of(&x.device_id()), Some(z.device_id()));
+        // Z's retirement did not see that addition: X is not admitted any more,
+        // and Z is still who added it.
+        log.merge(retired.entries());
+        assert!(!log.is_active(&x.device_id()));
+        assert_eq!(log.introducer_of(&x.device_id()), Some(z.device_id()));
+        // An addition a device signed of itself never makes it its own
+        // introducer.
+        let mut own = Membership::create_group(&h, "h", 1);
+        let genesis = own.entries()[0].clone();
+        let of_itself = v2_add(&h, &own.group_id().unwrap(), 2, &h, &[&genesis]);
+        own.merge(vec![of_itself]);
+        assert_eq!(own.entries().len(), 2, "the entry is valid");
+        assert_eq!(own.introducer_of(&h.device_id()), None);
+        assert_eq!(
+            log.introducer_of(&Identity::generate("s").device_id()),
+            None
+        );
+    }
+
     /// Task 10's texts name machines that may no longer be members: the name the log
     /// gives a device (Genesis, else its Add with the smallest id), whether it signed
     /// an entry, and the signers of the suspended Revokes (« Retirée ailleurs »).
@@ -5388,6 +5435,31 @@ mod tests {
         const HONEST: usize = 6;
         const KEYS: usize = 8;
 
+        /// Who a script plays with.
+        #[derive(Clone, Copy)]
+        struct Cast {
+            /// Keys `0..honest` only ever add each other; the others are outsiders.
+            honest: usize,
+            keys: usize,
+            /// Keys `1..=founding` are members before the script, on every replica
+            /// (key `i` added by key `i / 2`).
+            founding: usize,
+        }
+
+        const SMALL: Cast = Cast {
+            honest: HONEST,
+            keys: KEYS,
+            founding: 0,
+        };
+
+        /// A group one place short of full, with more honest keys than places:
+        /// [`MAX_MEMBERS`] is out of reach of [`SMALL`].
+        const CROWDED: Cast = Cast {
+            honest: 16,
+            keys: 18,
+            founding: MAX_MEMBERS - 2,
+        };
+
         fn config() -> proptest::test_runner::Config {
             proptest::test_runner::Config {
                 cases: 64,
@@ -5474,13 +5546,56 @@ mod tests {
             coverage: Coverage,
         }
 
+        /// Scripts for [`CROWDED`]: mostly Adds, most of them of keys that did
+        /// not found the group, signed by members, and merges of concurrent ones.
+        fn crowded_script() -> impl Strategy<Value = Vec<Op>> {
+            const K: usize = CROWDED.keys;
+            // A signer pick below `K` names an active member (see `run_cast`).
+            let signer = || prop_oneof![5 => 0..K, 1 => K..2 * K];
+            let operation = || {
+                let newcomer = CROWDED.founding + 1..CROWDED.honest;
+                prop_oneof![
+                    5 => (Just(0u8), newcomer),
+                    1 => (Just(0u8), 0..K),
+                    2 => (Just(1u8), 0..K),
+                    1 => (Just(2u8), 0..K),
+                ]
+            };
+            let op = prop_oneof![
+                1 => (0..3usize, 0..3usize).prop_map(|(from, to)| Op::Fork { from, to }),
+                2 => (0..3usize, 0..3usize).prop_map(|(from, to)| Op::Sync { from, to }),
+                8 => (0..3usize, signer(), operation()).prop_map(
+                    |(replica, signer, (kind, subject))| Op::Sign { replica, signer, kind, subject }
+                ),
+                2 => (0..3usize, signer(), operation(), any::<usize>()).prop_map(
+                    |(replica, signer, (kind, subject), pick)| Op::Stale { replica, signer, kind, subject, pick }
+                ),
+            ];
+            prop::collection::vec(op, 1..30)
+        }
+
+        /// [`SMALL`] with `founding` members besides the founder: small scripts
+        /// seldom admit a third member by themselves.
+        fn founded_cast(founding: usize) -> Cast {
+            Cast { founding, ..SMALL }
+        }
+
         fn run(script: &[Op]) -> Run {
-            let keys: Vec<Identity> = (0..KEYS)
+            run_cast(script, SMALL)
+        }
+
+        fn run_cast(script: &[Op], cast: Cast) -> Run {
+            let keys: Vec<Identity> = (0..cast.keys)
                 .map(|i| Identity::generate(&format!("k{i}")))
                 .collect();
-            let founder = Membership::create_group(&keys[0], "k0", 1);
+            let mut founder = Membership::create_group(&keys[0], "k0", 1);
             let gid = founder.group_id().unwrap();
             let genesis = founder.entries().remove(0);
+            for i in 1..=cast.founding {
+                founder
+                    .add(&keys[i / 2], keys[i].device_id(), &format!("f{i}"), 1)
+                    .unwrap();
+            }
             let mut replicas = [founder.clone(), founder.clone(), founder];
             let mut signed = Vec::new();
             let mut archived: Vec<Vec<SignedEntry>> = Vec::new();
@@ -5489,15 +5604,16 @@ mod tests {
             // The entry without parents yet.
             let unsigned = |signer: usize, kind: u8, subject: usize, ms: u64| {
                 // Honest keys only ever add honest keys.
-                let subject = if signer < HONEST {
-                    subject % HONEST
+                let subject = if signer < cast.honest {
+                    subject % cast.honest
                 } else {
                     subject
                 };
                 let kind = match kind {
                     0 => Kind::Add(Add {
                         subject: keys[subject].device_id().0.to_vec(),
-                        subject_name: "n".into(),
+                        // One name per Add: members are compared by name too.
+                        subject_name: format!("n{ms}"),
                     }),
                     1 => Kind::Revoke(Revoke {
                         subject: keys[subject].device_id().0.to_vec(),
@@ -5515,10 +5631,10 @@ mod tests {
             // scripts build real branches; the others any key (revoked, never
             // admitted, or one of the two outsiders).
             let pick_signer = |replica: &Membership, pick: usize| {
-                if pick >= KEYS {
-                    return pick - KEYS;
+                if pick >= cast.keys {
+                    return pick - cast.keys;
                 }
-                let active: Vec<usize> = (0..KEYS)
+                let active: Vec<usize> = (0..cast.keys)
                     .filter(|&k| replica.is_active(&keys[k].device_id()))
                     .collect();
                 active.get(pick % active.len().max(1)).copied().unwrap_or(0)
@@ -5670,6 +5786,8 @@ mod tests {
             founder: DeviceId,
             genesis: EntryId,
             entries: BTreeMap<EntryId, (DeviceId, Vec<EntryId>, RefKind)>,
+            /// The name a Genesis or an Add gives (its founder's or its subject's).
+            names: BTreeMap<EntryId, String>,
             pasts: BTreeMap<EntryId, Option<BTreeSet<EntryId>>>,
             valid: BTreeMap<EntryId, bool>,
         }
@@ -5680,16 +5798,23 @@ mod tests {
             stored: BTreeSet<EntryId>,
             active: BTreeSet<DeviceId>,
             revoked: BTreeSet<DeviceId>,
+            members: BTreeMap<DeviceId, MemberInfo>,
         }
 
         impl Reference {
             fn new(genesis: &SignedEntry, all: &[SignedEntry]) -> Self {
                 let g = check(genesis).unwrap();
                 let mut entries = BTreeMap::new();
+                let mut names = BTreeMap::new();
                 for e in all {
                     let Some(c) = check(e) else { continue };
                     if c.group_id != g.group_id {
                         continue;
+                    }
+                    if let Parsed::Genesis { founder_name: name } | Parsed::Add { name, .. } =
+                        &c.stored.parsed
+                    {
+                        names.insert(c.id, name.clone());
                     }
                     let kind = match c.stored.parsed {
                         Parsed::Genesis { .. } => RefKind::Genesis,
@@ -5703,6 +5828,7 @@ mod tests {
                     founder: g.stored.signer,
                     genesis: g.id,
                     entries,
+                    names,
                     pasts: BTreeMap::new(),
                     valid: BTreeMap::new(),
                 }
@@ -5792,6 +5918,43 @@ mod tests {
                 admitted
             }
 
+            /// The `MemberInfo` of each member of `active(set)` (plan, Task 8 rule
+            /// 3): the name and introducer of the sound Add of `set` reaching it
+            /// with the smallest id among those whose signer is admitted (founder:
+            /// the Genesis name, no introducer); `introducer_revoked` = the
+            /// introducer is in `revoked(set)`.
+            fn members(&mut self, set: &BTreeSet<EntryId>) -> BTreeMap<DeviceId, MemberInfo> {
+                let (active, revoked) = self.active(set);
+                let admitted = self.admitted(set);
+                let mut members = BTreeMap::new();
+                for id in active {
+                    let (name, introduced_by) = if id == self.founder {
+                        (self.names[&self.genesis].clone(), None)
+                    } else {
+                        // `set` iterates in id order: the first match is the smallest.
+                        let (add, signer) = set
+                            .iter()
+                            .find_map(|a| {
+                                let (signer, _, kind) = self.entries[a].clone();
+                                (kind == RefKind::Add(id)
+                                    && admitted.contains(&signer)
+                                    && self.sound(a, set))
+                                .then_some((*a, signer))
+                            })
+                            .expect("an admitted device has a sound Add");
+                        (self.names[&add].clone(), Some(signer))
+                    };
+                    let info = MemberInfo {
+                        id,
+                        name,
+                        introduced_by,
+                        introducer_revoked: introduced_by.is_some_and(|s| revoked.contains(&s)),
+                    };
+                    members.insert(id, info);
+                }
+                members
+            }
+
             /// Task 9's local view, from its definition: the accepted history
             /// (pasts of `me`'s entries), the suspended entries, the clean set, the
             /// judging Revokes and `active(C ∪ SR(W))`.
@@ -5875,6 +6038,7 @@ mod tests {
                     judging,
                     active,
                     revoked,
+                    members: self.members(&counted),
                     pending,
                     paused,
                 }
@@ -5931,10 +6095,16 @@ mod tests {
                 } else {
                     self.active(&stored)
                 };
+                let members = if stored.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    self.members(&stored)
+                };
                 State {
                     stored,
                     active,
                     revoked,
+                    members,
                 }
             }
 
@@ -5955,7 +6125,15 @@ mod tests {
                 stored: m.entries().iter().map(entry_id).collect(),
                 active: active_set(m),
                 revoked: m.revoked(),
+                members: members_of(m),
             }
+        }
+
+        fn members_of(m: &Membership) -> BTreeMap<DeviceId, MemberInfo> {
+            m.active_members()
+                .into_iter()
+                .map(|info| (info.id, info))
+                .collect()
         }
 
         fn reference(run: &Run, entries: &[SignedEntry]) -> State {
@@ -5971,6 +6149,7 @@ mod tests {
             judging: BTreeSet<EntryId>,
             active: BTreeSet<DeviceId>,
             revoked: BTreeSet<DeviceId>,
+            members: BTreeMap<DeviceId, MemberInfo>,
             pending: Vec<PendingChange>,
             paused: BTreeSet<DeviceId>,
         }
@@ -5983,6 +6162,7 @@ mod tests {
                 judging: m.judging_ids(),
                 active: active_set(m),
                 revoked: m.revoked(),
+                members: members_of(m),
                 pending: m.pending(),
                 paused: m.paused(),
             }
@@ -6052,6 +6232,8 @@ mod tests {
                 signer: usize,
                 subject: Option<usize>,
             },
+            /// [`revoke_that_unadmits`].
+            Unadmit(usize),
         }
 
         fn step() -> impl Strategy<Value = Step> {
@@ -6066,6 +6248,7 @@ mod tests {
                     .prop_map(|(kind, subject)| Step::Mine { kind, subject }),
                 3 => (any::<usize>(), prop::option::weighted(0.25, 0..KEYS))
                     .prop_map(|(signer, subject)| Step::Hostile { signer, subject }),
+                2 => any::<usize>().prop_map(Step::Unadmit),
             ]
         }
 
@@ -6089,6 +6272,74 @@ mod tests {
             heads.truncate(parent_room(&entry).max(1));
             entry.parents = parent_bytes(&heads);
             v2_signed(signer, &entry)
+        }
+
+        /// A backdated hostile Revoke, when the stored log of `m` allows one: a
+        /// member other than `me` and not approved revokes the signer of a stored
+        /// Add `a` on `a`'s own parents, so that `a` is not in its past. Globally
+        /// `a` becomes unsound and its subject (active in `m`) loses that
+        /// admission, though no Revoke names it; under strict mode the Revoke
+        /// waits, and the subject, unless admitted another way, is paused. `pick`
+        /// chooses among the candidates.
+        fn revoke_that_unadmits(
+            run: &Run,
+            m: &Membership,
+            pick: usize,
+            ms: u64,
+        ) -> Option<SignedEntry> {
+            let trust = m.trust();
+            let log = m.entries();
+            let mut candidates = Vec::new();
+            for a in &log {
+                let entry = decoded(a);
+                let Some(Kind::Add(add)) = &entry.kind else {
+                    continue;
+                };
+                let adder = DeviceId::from_slice(&a.signer).unwrap();
+                let subject = DeviceId::from_slice(&add.subject).unwrap();
+                if Some(subject) == trust.me || subject == adder || !m.is_active(&subject) {
+                    continue;
+                }
+                // What a Revoke naming the parents of `a` is judged on.
+                let mut before = closure_in(&log, a);
+                before.retain(|e| entry_id(e) != entry_id(a));
+                let before = Membership::from_entries(before);
+                for key in &run.keys {
+                    let id = key.device_id();
+                    if Some(id) != trust.me
+                        && id != adder
+                        && id != subject
+                        && !trust.approved.contains(&id)
+                        && before.is_active(&id)
+                    {
+                        candidates.push((key, adder, entry.clone()));
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                return None;
+            }
+            let (key, adder, add) = candidates.swap_remove(pick % candidates.len());
+            let revoke = Entry {
+                group_id: add.group_id,
+                created_ms: ms,
+                kind: Some(Kind::Revoke(Revoke {
+                    subject: adder.0.to_vec(),
+                })),
+                parents: add.parents,
+            };
+            Some(v2_signed(key, &revoke))
+        }
+
+        /// A machine is paused that no pending Revoke names: one of them un-admits
+        /// it.
+        fn pauses_an_unnamed_machine(view: &LocalRef) -> bool {
+            view.paused.iter().any(|d| {
+                !view
+                    .pending
+                    .iter()
+                    .any(|c| c.kind == PendingKind::Revoke { subject: *d })
+            })
         }
 
         /// `me` signs an operation of `kind` (0 Add, 1 Revoke, 2 retirement, 3
@@ -6181,22 +6432,24 @@ mod tests {
         /// The scripts give the local-trust properties something to check: under
         /// strict mode (approved: the founder), suspended entries, suspended
         /// self-revocations, pending changes, a local view different from the
-        /// global one and machines removed elsewhere.
+        /// global one, machines removed elsewhere, paused machines, and paused
+        /// machines that no pending Revoke names (counted on the reference).
         #[test]
         fn strict_scripts_cover_the_interesting_cases() {
             let mut runner = proptest::test_runner::TestRunner::deterministic();
             let strategy = script();
             let cases = 64;
-            let mut with = [0usize; 6];
+            let mut with = [0usize; 7];
             let mut rng = Rng(0x5354_5249_4354);
             for i in 0..cases {
                 let script = strategy.new_tree(&mut runner).unwrap().current();
                 let run = run(&script);
                 let me = &run.keys[1 + i % (HONEST - 1)];
                 // As the proptests draw them: a few approved keys, often none.
-                let approved = (0..KEYS)
-                    .filter(|_| rng.below(4) == 0)
-                    .map(|k| run.keys[k].device_id())
+                let approved_keys: Vec<usize> = (0..KEYS).filter(|_| rng.below(4) == 0).collect();
+                let approved = approved_keys
+                    .iter()
+                    .map(|&k| run.keys[k].device_id())
                     .collect();
                 // And a pin of `me` on one replica's log, when admitted there.
                 let mut all = union(&run);
@@ -6246,9 +6499,36 @@ mod tests {
                         hostile.merge(vec![v2_revoke(&run.keys[k], &gid, 200_001, other, &refs)]);
                     }
                 }
+                // And a backdated one, which un-admits without naming. It takes a
+                // third active member, so the script runs again over a group of
+                // four, where `me`, when admitted, first accepted every replica's
+                // log (as a join does): those admissions count under strict mode.
+                let founded = run_cast(&script, founded_cast(3));
+                let joined = &founded.keys[1 + i % (HONEST - 1)];
+                let mut accepted =
+                    Membership::from_entries(union(&founded)).with_trust(LocalTrust {
+                        me: Some(joined.device_id()),
+                        ..LocalTrust::default()
+                    });
+                let _ = accepted.pin(joined, 150_000);
+                let mut backdated = accepted.with_trust(LocalTrust {
+                    me: Some(joined.device_id()),
+                    strict: true,
+                    approved: approved_keys
+                        .iter()
+                        .map(|&k| founded.keys[k].device_id())
+                        .collect(),
+                });
+                if let Some(r) = revoke_that_unadmits(&founded, &backdated, i, 200_002) {
+                    backdated.merge(vec![r]);
+                }
                 pauses_resolve(&m, me).unwrap();
                 pauses_resolve(&hostile, me).unwrap();
-                assert_eq!(local_of(&hostile), reference_local(&run, &hostile));
+                pauses_resolve(&backdated, joined).unwrap();
+                let hostile_view = reference_local(&run, &hostile);
+                assert_eq!(local_of(&hostile), hostile_view);
+                let backdated_view = reference_local(&founded, &backdated);
+                assert_eq!(local_of(&backdated), backdated_view);
                 for (k, hit) in [
                     !m.suspended_ids().is_empty(),
                     suspended_retirement,
@@ -6256,6 +6536,9 @@ mod tests {
                     differs,
                     hostile.removed_elsewhere(),
                     !m.paused().is_empty() || !hostile.paused().is_empty(),
+                    [&hostile_view, &backdated_view]
+                        .into_iter()
+                        .any(pauses_an_unnamed_machine),
                 ]
                 .into_iter()
                 .enumerate()
@@ -6265,11 +6548,94 @@ mod tests {
             }
             println!(
                 "strict scripts ({cases}): with [suspended, suspended self-revocation, pending, \
-                 local view ≠ global, removed elsewhere, paused]: {with:?}"
+                 local view ≠ global, removed elsewhere, paused, paused but unnamed]: {with:?}"
             );
             for (k, n) in with.iter().enumerate() {
                 assert!(*n >= cases / 16, "category {k} in only {n} scripts");
             }
+            // Only this shape tells `paused()` from the subjects of the pending
+            // Revokes.
+            assert!(
+                with[6] >= cases / 8,
+                "unnamed paused machines in only {} scripts",
+                with[6]
+            );
+        }
+
+        /// [`CROWDED`] reaches what [`SMALL`] cannot, the member cap, and there too
+        /// the state matches the reference (without the cap in the production code
+        /// it does not). Also counted: the cases where a `MemberInfo` field is not
+        /// the obvious one.
+        #[test]
+        fn crowded_scripts_cover_full_groups() {
+            let mut runner = proptest::test_runner::TestRunner::deterministic();
+            let strategy = crowded_script();
+            let cases = 32;
+            let mut with = [0usize; 6];
+            for _ in 0..cases {
+                let script = strategy.new_tree(&mut runner).unwrap().current();
+                let run = run_cast(&script, CROWDED);
+                let all: Vec<SignedEntry> = union(&run)
+                    .into_iter()
+                    .chain(run.signed.iter().cloned())
+                    .collect();
+                let mut reference = Reference::new(&run.genesis, &all);
+                let state = reference.state();
+                assert_eq!(state_of(&Membership::from_entries(all)), state);
+                let mut hit = [false; 6];
+                for e in &run.signed {
+                    let id = entry_id(e);
+                    let (signer, parents, kind) = reference.entries[&id].clone();
+                    let RefKind::Add(subject) = kind else {
+                        continue;
+                    };
+                    if !parents.iter().all(|p| reference.is_valid(p)) {
+                        continue;
+                    }
+                    let past = reference.past(&id).expect("valid parents are complete");
+                    let (active, _) = reference.active(&past);
+                    if !active.contains(&signer) {
+                        continue;
+                    }
+                    let newcomer = !active.contains(&subject);
+                    // Refused for the cap alone.
+                    hit[0] |= active.len() >= MAX_MEMBERS;
+                    // Takes the last place.
+                    hit[1] |= newcomer && active.len() == MAX_MEMBERS - 1;
+                    // Takes a place that a removal freed.
+                    hit[2] |= newcomer
+                        && active.len() < MAX_MEMBERS
+                        && reference.admitted(&past).len() >= MAX_MEMBERS;
+                }
+                // Concurrent admissions went past the cap: nobody is evicted.
+                hit[3] = state.active.len() > MAX_MEMBERS;
+                hit[4] = state.members.values().any(|m| m.introducer_revoked);
+                // A member with several sound Adds: the smallest id must win.
+                let admitted = reference.admitted(&state.stored);
+                let mut introductions: BTreeMap<DeviceId, usize> = BTreeMap::new();
+                for a in &state.stored {
+                    if let (signer, _, RefKind::Add(subject)) = reference.entries[a].clone() {
+                        if admitted.contains(&signer) && reference.sound(a, &state.stored) {
+                            *introductions.entry(subject).or_default() += 1;
+                        }
+                    }
+                }
+                hit[5] = introductions
+                    .iter()
+                    .any(|(d, &n)| n > 1 && state.active.contains(d));
+                for (n, hit) in with.iter_mut().zip(hit) {
+                    *n += usize::from(hit);
+                }
+            }
+            println!(
+                "crowded scripts ({cases}): with [refused by the cap, last place taken, freed \
+                 place taken, more than {MAX_MEMBERS} active, introducer revoked, several \
+                 introductions]: {with:?}"
+            );
+            for (k, n) in with.iter().enumerate() {
+                assert!(*n >= cases / 16, "category {k} in only {n} scripts");
+            }
+            assert!(with[0] >= cases / 2, "the cap alone refuses too rarely");
         }
 
         proptest! {
@@ -6337,6 +6703,21 @@ mod tests {
                 prop_assert_eq!(&state_of(&all), &reference(&run, &run.signed));
             }
 
+            /// The rules around full groups, which the other scripts never reach.
+            #[test]
+            fn full_groups_match_the_reference(script in crowded_script(), seed in any::<u64>()) {
+                let run = run_cast(&script, CROWDED);
+                let all: Vec<SignedEntry> =
+                    union(&run).into_iter().chain(run.signed.iter().cloned()).collect();
+                let expected = reference(&run, &all);
+                prop_assert_eq!(&state_of(&Membership::from_entries(all)), &expected);
+                let mut m = Membership::empty();
+                for batch in deliveries(&run, seed) {
+                    m.merge(batch);
+                }
+                prop_assert_eq!(&state_of(&m), &expected);
+            }
+
             /// Task 9: under strict mode, a suspended entry counts only if it is a
             /// self-revocation, and then exactly as in the global view; `me`'s
             /// automatic entries never change what is suspended.
@@ -6346,9 +6727,11 @@ mod tests {
                 me in 0..HONEST,
                 approved in prop::collection::btree_set(0..KEYS, 0..4),
                 pins in prop::collection::vec(any::<usize>(), 0..3),
+                unadmits in prop::collection::vec(any::<usize>(), 0..3),
                 ops in prop::collection::vec((0..4u8, 0..HONEST), 0..6),
+                founding in 0..4usize,
             ) {
-                let run = run(&script);
+                let run = run_cast(&script, founded_cast(founding));
                 let me_key = &run.keys[me];
                 let mut all = union(&run);
                 let mut ms = 100_000;
@@ -6370,6 +6753,12 @@ mod tests {
                     approved: approved.iter().map(|&k| run.keys[k].device_id()).collect(),
                 };
                 let mut m = Membership::from_entries(all).with_trust(trust);
+                for pick in unadmits {
+                    ms += 1;
+                    if let Some(r) = revoke_that_unadmits(&run, &m, pick, ms) {
+                        m.merge(vec![r]);
+                    }
+                }
                 let expected = reference_local(&run, &m);
                 prop_assert_eq!(&local_of(&m), &expected);
                 pauses_resolve(&m, me_key)?;
@@ -6448,8 +6837,9 @@ mod tests {
                 approve_founder in any::<bool>(),
                 join in prop::option::of(any::<usize>()),
                 steps in prop::collection::vec(step(), 1..40),
+                founding in 0..4usize,
             ) {
-                let run = run(&script);
+                let run = run_cast(&script, founded_cast(founding));
                 let me_key = &run.keys[me];
                 let mut batches = deliveries(&run, seed).into_iter();
                 // Approving the founder (as a joiner whose host is the founder does)
@@ -6535,6 +6925,11 @@ mod tests {
                                 let subject = subject.map_or(me_key.device_id(), |k| run.keys[k].device_id());
                                 let e = revoke_on_stored_heads(&m, &run.keys[s], subject, ms);
                                 m.merge(vec![e]);
+                            }
+                        }
+                        Step::Unadmit(pick) => {
+                            if let Some(r) = revoke_that_unadmits(&run, &m, pick, ms) {
+                                m.merge(vec![r]);
                             }
                         }
                         Step::Mine { kind, subject } => {

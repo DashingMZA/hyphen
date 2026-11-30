@@ -265,9 +265,16 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
     tray::refresh(&app, &core).await;
     // Told to the window once the events at hand are read: once for a burst.
     let mut window_stale = false;
+    // Events were lost: the states they may have told are to be checked.
+    let mut states_to_check = false;
     // A lagged receiver missed events: the status is read afresh anyway. Closed =
     // the node stopped.
     loop {
+        // Once the rest is read, so that what it still tells is not told twice.
+        if states_to_check && events.is_empty() {
+            notify::notify_untold_states(&app, &core, &mut notifier, &mut names).await;
+            states_to_check = false;
+        }
         match notify::next_followed(&mut events, notifier.summary_due()).await {
             Followed::SummaryDue => notify::notify_summary(&app, &core, &mut notifier).await,
             Followed::Event(Ok(event)) => {
@@ -289,8 +296,9 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
                 }
             }
             Followed::Event(Err(RecvError::Lagged(missed))) => {
-                tracing::info!(missed, "node events missed (no notification for them)");
+                tracing::info!(missed, "node events missed");
                 notifier.missed(Instant::now());
+                states_to_check = true;
                 names.refresh(&core).await;
                 tray::refresh(&app, &core).await;
                 tray::notify_window(&app);
@@ -690,6 +698,51 @@ mod tests {
             drop(held);
         });
         let claimed = claim(data.path(), &mut Vec::new());
+        release.join().unwrap();
+        assert!(claimed.is_ok(), "{claimed:?}");
+    }
+
+    /// Multiplier for wall-clock bounds (`HYPHEN_TEST_TIME_SCALE`, at least 1).
+    fn time_scale() -> u32 {
+        std::env::var("HYPHEN_TEST_TIME_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// After a restart the new process waits 5 s for the old one to let go of
+    /// the lock: a lock still held gives up no sooner, and not much later.
+    #[test]
+    fn a_restart_waits_five_seconds_for_the_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let _old = InstanceLock::acquire(data.path()).unwrap().expect("first");
+        let start = std::time::Instant::now();
+        let claimed = lock_then_open_logs(data.path(), true, |_, _| {});
+        let waited = start.elapsed();
+        assert!(
+            matches!(claimed, Err(Refused::AlreadyRunning)),
+            "{claimed:?}"
+        );
+        assert!(waited >= Duration::from_secs(5), "{waited:?}");
+        assert!(
+            waited < Duration::from_secs(5) + Duration::from_secs(2) * time_scale(),
+            "{waited:?}"
+        );
+    }
+
+    /// The old process lets go 2 s after the restart started: later than an
+    /// ordinary start waits, well within the restart's wait.
+    #[test]
+    fn a_restart_gets_a_lock_released_late() {
+        let data = tempfile::tempdir().unwrap();
+        let old = InstanceLock::acquire(data.path()).unwrap().expect("first");
+        assert!(START_LOCK_WAIT < Duration::from_secs(2));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            drop(old);
+        });
+        let claimed = lock_then_open_logs(data.path(), true, |_, _| {});
         release.join().unwrap();
         assert!(claimed.is_ok(), "{claimed:?}");
     }

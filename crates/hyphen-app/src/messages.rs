@@ -1,7 +1,7 @@
 //! French error texts of the settings window (node errors in the GUI's words: no
 //! command names) and the texts of the Windows notifications ([`toast_for`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use hyphen_core::identity::{is_unreadable_identity, DeviceId};
@@ -130,15 +130,28 @@ fn names(list: &[String]) -> String {
     list.join(", ")
 }
 
+/// Whether two lists show the same set of names: the texts then name who asked
+/// for a removal and whom to approve once.
+fn same_names(a: &[String], b: &[String]) -> bool {
+    let set = |list: &[String]| list.iter().cloned().collect::<BTreeSet<_>>();
+    set(a) == set(b)
+}
+
 /// This machine is no longer admitted: the machine that added it retired without
-/// covering that addition. `introducteur`: its name, already cleaned.
-pub fn admission_lost_text(introducteur: &str) -> String {
+/// covering that addition. `introducteur`: its name, already cleaned; `None`
+/// when no machine can be named, and then nothing is said about who added it.
+pub fn admission_lost_text(introducteur: Option<&str>) -> String {
+    let why = match introducteur {
+        Some(introducteur) => format!(
+            " : « {introducteur} », la machine qui l'avait ajoutée, s'est retirée du groupe sans \
+             tenir compte de cet ajout (ajout fait pendant une coupure réseau, ou clé volée)"
+        ),
+        None => String::new(),
+    };
     format!(
-        "Cette machine ne fait plus partie du groupe : « {introducteur} », la machine qui \
-         l'avait ajoutée, s'est retirée du groupe sans tenir compte de cet ajout (ajout fait \
-         pendant une coupure réseau, ou clé volée). Hyphen ne partage plus rien avec ce groupe. \
-         Pour revenir : quittez le groupe sur cette machine, puis faites-la rajouter depuis une \
-         autre machine du groupe (Ajouter une machine)."
+        "Cette machine ne fait plus partie du groupe{why}. Hyphen ne partage plus rien avec ce \
+         groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la rajouter \
+         depuis une autre machine du groupe (Ajouter une machine)."
     )
 }
 
@@ -148,7 +161,8 @@ pub fn admission_lost_text(introducteur: &str) -> String {
 /// an « Approuver » button). Names already cleaned. The node always gives both;
 /// an empty list is never quoted.
 pub fn removed_elsewhere_text(auteurs: &[String], attente: &[String]) -> String {
-    let (same, auteurs_cites, attente_citee) = (auteurs == attente, names(auteurs), names(attente));
+    let (same, auteurs_cites, attente_citee) =
+        (same_names(auteurs, attente), names(auteurs), names(attente));
     let par = match auteurs.is_empty() {
         true => String::new(),
         false => format!(" par « {auteurs_cites} »"),
@@ -173,9 +187,11 @@ pub fn removed_elsewhere_text(auteurs: &[String], attente: &[String]) -> String 
 
 /// Sharing with a member is paused by a pending removal (next to its switch, and
 /// the error of switching sharing on). `named`: a pending removal names that
-/// member; otherwise pending removals un-admit it without naming it. `attente`:
-/// the machines those removals wait for, names already cleaned.
-pub fn paused_peer_text(named: bool, attente: &[String]) -> String {
+/// member; otherwise pending removals un-admit it without naming it. `auteurs`:
+/// who signed those removals; `attente`: the machines they wait for. Names
+/// already cleaned; an empty list is never quoted.
+pub fn paused_peer_text(named: bool, auteurs: &[String], attente: &[String]) -> String {
+    const STAYS: &str = "Le partage restera suspendu tant qu'il est en attente.";
     if attente.is_empty() {
         let cause = match named {
             true => {
@@ -184,32 +200,46 @@ pub fn paused_peer_text(named: bool, attente: &[String]) -> String {
             }
             false => "un retrait qui attend votre approbation concerne aussi cette machine.",
         };
-        return format!(
-            "Partage suspendu : {cause} Le partage restera suspendu tant qu'il est en attente."
-        );
+        return format!("Partage suspendu : {cause} {STAYS}");
     }
-    let attente = names(attente);
-    if named {
-        format!(
-            "Partage suspendu : « {attente} » a demandé le retrait de cette machine, et ce \
-             retrait attend votre approbation. Le partage restera suspendu tant qu'il est en \
-             attente."
-        )
-    } else {
-        format!(
-            "Partage suspendu : un retrait demandé par « {attente} », qui attend votre \
-             approbation, concerne aussi cette machine. Le partage restera suspendu tant qu'il \
-             est en attente."
-        )
-    }
+    let same = same_names(auteurs, attente);
+    let (auteurs_cites, attente) = (names(auteurs), names(attente));
+    let cause = match (named, auteurs.is_empty(), same) {
+        (true, true, _) => {
+            format!("le retrait de cette machine attend ici votre approbation de « {attente} ».")
+        }
+        (false, true, _) => format!(
+            "un retrait qui attend ici votre approbation de « {attente} » concerne aussi cette \
+             machine."
+        ),
+        (true, false, true) => format!(
+            "« {attente} » a demandé le retrait de cette machine, et ce retrait attend votre \
+             approbation."
+        ),
+        (false, false, true) => format!(
+            "un retrait demandé par « {attente} », qui attend votre approbation, concerne aussi \
+             cette machine."
+        ),
+        (true, false, false) => format!(
+            "« {auteurs_cites} » a demandé le retrait de cette machine, et ce retrait attend \
+             ici votre approbation de « {attente} »."
+        ),
+        (false, false, false) => format!(
+            "un retrait demandé par « {auteurs_cites} », qui attend ici votre approbation de « \
+             {attente} », concerne aussi cette machine."
+        ),
+    };
+    format!("Partage suspendu : {cause} {STAYS}")
 }
 
-/// The confirmation the window asks before approving `nom` (already cleaned).
-pub fn approve_confirm_text(nom: &str) -> String {
+/// The confirmation the window asks before approving a machine: its name
+/// (already cleaned) followed by its short id `court`, since another machine can
+/// choose the same name, or one that looks like it.
+pub fn approve_confirm_text(nom: &str, court: &str) -> String {
     format!(
-        "Approuver « {nom} » ? Les changements que cette machine a signés dans le groupe, \
-         retraits compris, s'appliqueront ici. Cette approbation ne peut pas être annulée tant \
-         que vous restez dans ce groupe."
+        "Approuver « {nom} ({court}) » ? Les changements que cette machine a signés dans le \
+         groupe, retraits compris, s'appliqueront ici. Cette approbation ne peut pas être \
+         annulée tant que vous restez dans ce groupe."
     )
 }
 
@@ -310,8 +340,30 @@ pub fn pending_more_text(n: usize) -> String {
         1 => "autre changement",
         _ => "autres changements",
     };
-    format!("et {n} {changes} en attente.")
+    format!("Et {n} {changes} en attente.")
 }
+
+/// The summary notification of the joins not notified one by one.
+pub fn joined_summary_text(n: usize) -> String {
+    let machines = match n {
+        1 => "autre machine a rejoint",
+        _ => "autres machines ont rejoint",
+    };
+    format!("{n} {machines} le groupe (page Machines).")
+}
+
+/// The summary notification of the removals not notified one by one.
+pub fn removed_summary_text(n: usize) -> String {
+    let machines = match n {
+        1 => "autre machine a été retirée",
+        _ => "autres machines ont été retirées",
+    };
+    format!("{n} {machines} du groupe (page Machines).")
+}
+
+/// This machine was revoked from the group (notification and banner).
+pub const SELF_REVOKED: &str = "Cette machine a été révoquée du groupe. Réglages > Machines > \
+     Nouvelle identité pour la rajouter.";
 
 /// The text of `change` (`me`: this machine; `name`: a device's name as shown,
 /// already cleaned).
@@ -371,8 +423,8 @@ pub fn removed_elsewhere_notice(removed: &RemovedElsewhereBy) -> String {
 
 /// The text of a paused member (see `NodeHandle::group_status`).
 pub fn peer_paused_text(p: &PeerPaused) -> String {
-    let attente: Vec<String> = p.by.iter().map(shown_name).collect();
-    paused_peer_text(p.named, &attente)
+    let shown = |list: &[NamedDevice]| list.iter().map(shown_name).collect::<Vec<_>>();
+    paused_peer_text(p.named, &shown(&p.authors), &shown(&p.waits_for))
 }
 const NEW_CODE: &str = "Sur l'autre machine, cliquez sur « Ajouter une machine » pour obtenir \
      un nouveau code.";
@@ -596,9 +648,7 @@ pub fn toast_for(
             }
         }
         NodeEvent::MemberRevoked(id) => format!("{} a été révoquée du groupe.", named(id)),
-        NodeEvent::SelfRevoked => "Cette machine a été révoquée du groupe. Réglages > \
-             Machines > Nouvelle identité pour la rajouter."
-            .to_string(),
+        NodeEvent::SelfRevoked => SELF_REVOKED.to_string(),
         NodeEvent::IncompatiblePeer(id) => format!(
             "{} utilise une version incompatible de Hyphen : mettez-la à jour.",
             named(id)
@@ -610,7 +660,9 @@ pub fn toast_for(
         NodeEvent::GroupOverfull => GROUP_OVERFULL.to_string(),
         NodeEvent::StorageFailed => STORAGE_FAILED.to_string(),
         NodeEvent::GroupFileCorrupt => GROUP_FILE_CORRUPT.to_string(),
-        NodeEvent::AdmissionLost { introducer } => admission_lost_text(&named(introducer)),
+        NodeEvent::AdmissionLost { introducer } => {
+            admission_lost_text(introducer.as_ref().map(named).as_deref())
+        }
         NodeEvent::StrictNotApplied { cause } => strict_not_applied_notice(*cause),
         NodeEvent::PeerConnected(_)
         | NodeEvent::PeerDisconnected(_)
@@ -1008,8 +1060,19 @@ mod tests {
                         malveillante). Par sécurité, Hyphen ne partage plus rien avec ce groupe. \
                         Retirez des machines (page Machines) ou créez un nouveau groupe.";
         assert_eq!(body(NodeEvent::GroupOverfull), some(overfull));
+        // Nobody to name (never « this machine added itself »).
         assert_eq!(
-            body(NodeEvent::AdmissionLost { introducer: id(3) }),
+            body(NodeEvent::AdmissionLost { introducer: None }),
+            some(
+                "Cette machine ne fait plus partie du groupe. Hyphen ne partage plus rien avec \
+                 ce groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la \
+                 rajouter depuis une autre machine du groupe (Ajouter une machine)."
+            )
+        );
+        assert_eq!(
+            body(NodeEvent::AdmissionLost {
+                introducer: Some(id(3))
+            }),
             some(
                 "Cette machine ne fait plus partie du groupe : « Portable », la machine qui \
                  l'avait ajoutée, s'est retirée du groupe sans tenir compte de cet ajout (ajout \
@@ -1042,7 +1105,8 @@ mod tests {
             NodeError::Io(io::Error::other(PeerPaused {
                 peer: id(5),
                 named,
-                by: by.clone(),
+                authors: by.clone(),
+                waits_for: by.clone(),
             }))
         };
         assert_eq!(describe_error(&paused_error(true)), paused);
@@ -1143,6 +1207,59 @@ mod tests {
         assert_eq!(describe_error(&error), differ);
     }
 
+    /// Task 10b: a paused member's text tells who asked for the removal from whom
+    /// to approve, when they differ.
+    #[test]
+    fn a_paused_member_text_asks_for_the_approval_that_helps() {
+        let (a, c) = (names_of(&["A"]), names_of(&["C"]));
+        let stays = " Le partage restera suspendu tant qu'il est en attente.";
+        assert_eq!(
+            paused_peer_text(true, &a, &c),
+            format!(
+                "Partage suspendu : « A » a demandé le retrait de cette machine, et ce retrait \
+                 attend ici votre approbation de « C ».{stays}"
+            )
+        );
+        assert_eq!(
+            paused_peer_text(false, &a, &c),
+            format!(
+                "Partage suspendu : un retrait demandé par « A », qui attend ici votre \
+                 approbation de « C », concerne aussi cette machine.{stays}"
+            )
+        );
+        // The same machines shown: the plan's two texts.
+        assert_eq!(
+            paused_peer_text(true, &c, &c),
+            format!(
+                "Partage suspendu : « C » a demandé le retrait de cette machine, et ce retrait \
+                 attend votre approbation.{stays}"
+            )
+        );
+        assert_eq!(
+            paused_peer_text(false, &c, &c),
+            format!(
+                "Partage suspendu : un retrait demandé par « C », qui attend votre approbation, \
+                 concerne aussi cette machine.{stays}"
+            )
+        );
+        // Sets of the names as shown: neither order nor two machines of one name
+        // make them differ.
+        let (ab, ba) = (names_of(&["A", "B"]), names_of(&["B", "A", "A"]));
+        assert_eq!(
+            paused_peer_text(true, &ab, &ba),
+            paused_peer_text(true, &ab, &ab).replace("« A, B »", "« B, A, A »")
+        );
+        assert!(!removed_elsewhere_text(&ab, &ba).contains("approbation de"));
+        // The node's error, from its two lists.
+        let error = NodeError::Io(io::Error::other(PeerPaused {
+            peer: id(5),
+            named: true,
+            authors: vec![(id(1), "A".to_string())],
+            waits_for: vec![(id(3), "C\u{202e}".to_string())],
+        }));
+        assert_eq!(describe_error(&error), paused_peer_text(true, &a, &c));
+    }
+
     /// No text ever quotes an empty list of names: each has a sentence of its own.
     #[test]
     fn no_text_quotes_an_empty_list_of_names() {
@@ -1170,18 +1287,35 @@ mod tests {
             )
         );
         let stays = " Le partage restera suspendu tant qu'il est en attente.";
+        for authors in [&none, &one] {
+            assert_eq!(
+                paused_peer_text(true, authors, &none),
+                format!(
+                    "Partage suspendu : le retrait de cette machine a été demandé, et ce retrait \
+                     attend votre approbation.{stays}"
+                )
+            );
+            assert_eq!(
+                paused_peer_text(false, authors, &none),
+                format!(
+                    "Partage suspendu : un retrait qui attend votre approbation concerne aussi \
+                     cette machine.{stays}"
+                )
+            );
+        }
+        // No author to name, but a machine to approve.
         assert_eq!(
-            paused_peer_text(true, &none),
+            paused_peer_text(true, &none, &one),
             format!(
-                "Partage suspendu : le retrait de cette machine a été demandé, et ce retrait \
-                 attend votre approbation.{stays}"
+                "Partage suspendu : le retrait de cette machine attend ici votre approbation de \
+                 « C ».{stays}"
             )
         );
         assert_eq!(
-            paused_peer_text(false, &none),
+            paused_peer_text(false, &none, &one),
             format!(
-                "Partage suspendu : un retrait qui attend votre approbation concerne aussi cette \
-                 machine.{stays}"
+                "Partage suspendu : un retrait qui attend ici votre approbation de « C » \
+                 concerne aussi cette machine.{stays}"
             )
         );
         let after = "après une modification que vous n'avez pas approuvée. Sans effet ici tant \
@@ -1229,18 +1363,35 @@ mod tests {
             pending_summary_text(297),
             "297 autres changements attendent votre approbation (page Machines)."
         );
-        assert_eq!(pending_more_text(1), "et 1 autre changement en attente.");
-        assert_eq!(pending_more_text(2), "et 2 autres changements en attente.");
+        assert_eq!(pending_more_text(1), "Et 1 autre changement en attente.");
+        assert_eq!(pending_more_text(2), "Et 2 autres changements en attente.");
+        assert_eq!(
+            joined_summary_text(1),
+            "1 autre machine a rejoint le groupe (page Machines)."
+        );
+        assert_eq!(
+            joined_summary_text(987),
+            "987 autres machines ont rejoint le groupe (page Machines)."
+        );
+        assert_eq!(
+            removed_summary_text(1),
+            "1 autre machine a été retirée du groupe (page Machines)."
+        );
+        assert_eq!(
+            removed_summary_text(988),
+            "988 autres machines ont été retirées du groupe (page Machines)."
+        );
     }
 
-    /// Task 10b: the confirmation of an approval, exact.
+    /// Task 10b: the confirmation of an approval, exact: the name and the short
+    /// id, which tells apart machines whose names look alike.
     #[test]
     fn the_approval_confirmation_is_exact() {
         assert_eq!(
-            approve_confirm_text("Portable"),
-            "Approuver « Portable » ? Les changements que cette machine a signés dans le groupe, \
-             retraits compris, s'appliqueront ici. Cette approbation ne peut pas être annulée tant \
-             que vous restez dans ce groupe."
+            approve_confirm_text("Portable", "1a2b3c4d"),
+            "Approuver « Portable (1a2b3c4d) » ? Les changements que cette machine a signés dans \
+             le groupe, retraits compris, s'appliqueront ici. Cette approbation ne peut pas être \
+             annulée tant que vous restez dans ce groupe."
         );
     }
 
