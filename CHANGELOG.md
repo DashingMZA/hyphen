@@ -143,6 +143,8 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
 
 - The `hyphen` command-line tool is now in English only (it was in French). To confirm
   `reset-identity`, type `yes` (it was `oui`).
+- In a group of two machines, the **Machines** page no longer offers **Revoke**, which was
+  always refused; it says to use **Leave the group** instead.
 - While a copy waits to be prepared, text and other copies that need no preparation are shared at
   once and replace it. Received files transferred on receipt may then reach the clipboard up to 60
   seconds late.

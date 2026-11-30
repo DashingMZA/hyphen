@@ -429,11 +429,13 @@
         box.setAttribute("aria-describedby", why.id);
         detail = el("tr", { className: "detail" }, [el("td"), el("td", { colSpan: 3 }, [why])]);
       }
-      const revoke = el("button", { type: "button", className: "danger", text: t("ui-revoke") });
-      revoke.setAttribute("aria-label", t("ui-revoke-name", { name: m.name }));
-      revoke.dataset.key = "revoquer:" + m.id;
-      revoke.addEventListener("click", () => revokeMember(m));
-      actionCell.append(revoke);
+      if (m.revocable) {
+        const revoke = el("button", { type: "button", className: "danger", text: t("ui-revoke") });
+        revoke.setAttribute("aria-label", t("ui-revoke-name", { name: m.name }));
+        revoke.dataset.key = "revoquer:" + m.id;
+        revoke.addEventListener("click", () => revokeMember(m));
+        actionCell.append(revoke);
+      }
     }
     const row = el("tr", null, [nameCell, el("td", { text: state }), sharingCell, actionCell]);
     if (detail === null) return [row];
@@ -447,6 +449,8 @@
       () => $("machines-liste").replaceChildren(...members.flatMap(memberRows)));
     $("machines-table").hidden = others.length === 0;
     $("machines-vide").hidden = others.length > 0;
+    // Other machines, none revocable: a group of two. Says what to do instead.
+    $("machines-deux").hidden = others.length === 0 || others.some((m) => m.revocable);
   }
 
   const membersShown = live(api.listMembers, renderMembers);

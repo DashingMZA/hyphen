@@ -433,6 +433,33 @@ async fn sharing_toggle_and_revoke() {
     }
 }
 
+/// What the window offers agrees with what the core accepts: no revocation in a
+/// group of two, one from three machines on.
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_is_offered_exactly_when_the_core_accepts_it() {
+    let dirs = three_dirs();
+    let a = start("pc-a", dirs[0].path()).await;
+    let b = start("pc-b", dirs[1].path()).await;
+    let c = start("pc-c", dirs[2].path()).await;
+    pair(&a, &b).await;
+    let b_id = hex_of(&b);
+    assert!(!view_of(&a, &b_id).await.unwrap().revocable);
+    assert_eq!(
+        a.revoke(&b_id).await,
+        Err("Impossible de révoquer la dernière machine du groupe.".to_string())
+    );
+
+    pair(&a, &c).await;
+    assert!(view_of(&a, &b_id).await.unwrap().revocable);
+    a.revoke(&b_id).await.unwrap();
+    // Two again.
+    assert!(!view_of(&a, &hex_of(&c)).await.unwrap().revocable);
+
+    for core in [a, b, c] {
+        core.shutdown().await;
+    }
+}
+
 /// A12: the lock is per user, so another account's Hyphen is met at the bind. The
 /// failure must reach the shell as "address in use" (it then names the port).
 #[tokio::test(flavor = "multi_thread")]

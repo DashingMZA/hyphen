@@ -281,6 +281,7 @@ ui-column-state = État
 ui-column-sharing = Partage
 ui-column-actions = Actions
 ui-no-other-machine = Aucune autre machine dans le groupe. Utilisez « Ajouter une machine » ou « Rejoindre un groupe ».
+ui-two-machines = Dans un groupe de deux machines, aucune ne peut être révoquée. Pour ne plus partager avec l'autre, utilisez « Quitter le groupe » (sous « Avancé »).
 ui-advanced = Avancé
 ui-leave-group = Quitter le groupe
 ui-new-identity = Nouvelle identité

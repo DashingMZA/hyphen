@@ -271,6 +271,9 @@ pub struct MemberView {
     /// `None` for the founder.
     pub introduced_by: Option<String>,
     pub introducer_revoked: bool,
+    /// Whether the window offers to revoke it: another machine, in a group of
+    /// three or more (the core revokes nobody in a group of two).
+    pub revocable: bool,
     /// Sharing suspended by a pending removal (whatever `sharing` says).
     pub paused: bool,
     /// Why, as shown next to the sharing switch; present exactly when `paused`.
@@ -333,6 +336,8 @@ pub fn member_views(members: &[MemberStatus], c: &Config, status: &GroupStatus) 
                 sharing: m.is_self || (!c.sharing_disabled(&m.info.id) && !m.unapproved),
                 introduced_by,
                 introducer_revoked: m.info.introducer_revoked,
+                // `members` are the active ones, which `Membership::revoke` counts.
+                revocable: !m.is_self && members.len() > 2,
                 paused: paused_text.is_some(),
                 paused_text,
                 approve_confirm,
@@ -769,6 +774,24 @@ mod tests {
             paused: false,
             unapproved: false,
         }
+    }
+
+    /// The core revokes nobody in a group of two (`LastPeer`): the window then
+    /// offers no revocation. Never of ourselves.
+    #[test]
+    fn a_machine_is_revocable_only_in_a_group_of_three_or_more() {
+        let revocable = |members: &[MemberStatus]| -> Vec<bool> {
+            member_views(members, &Config::default(), &GroupStatus::default())
+                .iter()
+                .map(|v| v.revocable)
+                .collect()
+        };
+        let me = member(1, "moi", None, true);
+        let b = member(2, "b", Some(1), false);
+        let c = member(3, "c", Some(1), false);
+        assert_eq!(revocable(std::slice::from_ref(&me)), [false]);
+        assert_eq!(revocable(&[me.clone(), b.clone()]), [false, false]);
+        assert_eq!(revocable(&[me, b, c]), [false, true, true]);
     }
 
     #[test]

@@ -136,6 +136,8 @@ Launch options: `hyphen [--data-dir <folder>] [--port <n>] [--no-mdns] [--verbos
 
 ## Revoked machine
 
+A machine can be revoked only in a group of three or more: in a group of two, the window offers no **Revoke** button (and `revoke` is refused); to stop sharing with the other machine, leave the group (**Machines > Advanced > Leave the group**, or `leave`).
+
 A machine excluded with `revoke` can never come back into the group with the same identity: a new pairing is refused with a message that starts "This machine was revoked from this group and cannot come back with its current identity." To add it back anyway:
 
 1. on the revoked machine, type `reset-identity`, then `yes` to confirm: it leaves its group, its old identity is set aside (`identity.*.corrupt-…` files in the data folder, with the old group log as `group.pb.retired-…`) and a new one is created;

@@ -469,6 +469,24 @@ fn every_placeholder_of_a_window_text_is_filled() {
     }
 }
 
+/// A machine the core would refuse to revoke has no button; a group of two says
+/// what to do instead.
+#[test]
+fn the_window_offers_no_revocation_the_core_would_refuse() {
+    let js = read("ui/app.js");
+    let rows = &js[js.find("function memberRows(").unwrap()..];
+    let rows = &rows[..rows.find("function renderMembers(").unwrap()];
+    let guard = rows.find("if (m.revocable) {").expect("button not guarded");
+    assert!(guard < rows.find(r#"text: t("ui-revoke")"#).unwrap());
+    let render = &js[js.find("function renderMembers(").unwrap()..];
+    let render = &render[..render.find("const membersShown").unwrap()];
+    assert!(render.contains(
+        r#"$("machines-deux").hidden = others.length === 0 || others.some((m) => m.revocable);"#
+    ));
+    assert!(read("ui/index.html")
+        .contains(r#"<p id="machines-deux" class="aide" data-i18n="ui-two-machines" hidden></p>"#));
+}
+
 /// A reload of the settings reads the texts first, so that what it then says is in
 /// the new language; a change of language drops the banners written before it.
 #[test]
