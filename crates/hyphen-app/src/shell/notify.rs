@@ -69,7 +69,15 @@ impl Notifier {
 fn is_security(event: &NodeEvent) -> bool {
     matches!(
         event,
-        NodeEvent::SelfRevoked | NodeEvent::MemberRevoked(_) | NodeEvent::MemberJoined { .. }
+        NodeEvent::SelfRevoked
+            | NodeEvent::MemberRevoked(_)
+            | NodeEvent::MemberJoined { .. }
+            | NodeEvent::PendingChange(_)
+            | NodeEvent::GroupSaturated
+            | NodeEvent::GroupOverfull
+            | NodeEvent::StorageFailed
+            | NodeEvent::GroupFileCorrupt
+            | NodeEvent::AdmissionLost { .. }
     )
 }
 
@@ -87,6 +95,12 @@ fn kind(event: &NodeEvent) -> &'static str {
         NodeEvent::TransferFailed(_) => "transfer_failed",
         NodeEvent::ReceptionFailed { .. } => "reception_failed",
         NodeEvent::OutdatedPairingAttempt => "outdated_pairing_attempt",
+        NodeEvent::PendingChange(_) => "pending_change",
+        NodeEvent::GroupSaturated => "group_saturated",
+        NodeEvent::GroupOverfull => "group_overfull",
+        NodeEvent::StorageFailed => "storage_failed",
+        NodeEvent::GroupFileCorrupt => "group_file_corrupt",
+        NodeEvent::AdmissionLost { .. } => "admission_lost",
     }
 }
 

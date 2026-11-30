@@ -25,7 +25,7 @@ use crate::command::{
     is_confirmation, parse_command, resolve_join_target, resolve_revoke, Command,
 };
 use crate::display::{
-    connect_message, describe_error, describe_event, format_code, format_peers, is_silent,
+    connect_message, describe_error, describe_event_for, format_code, format_peers, is_silent,
     join_hint, nearby_empty_message, port_in_use, restart_for_config, safe_name, stdin_error,
     ALREADY_RUNNING, CONFIG_RELOADED, HELP, INVALID_CONFIG, OLD_GROUP_NOTICE, RESET_WARNING,
 };
@@ -266,7 +266,7 @@ async fn print_events(node: NodeHandle, mut events: broadcast::Receiver<NodeEven
             names.insert(member.info.id, safe_name(&member.info.name));
         }
         let name = |id: &DeviceId| names.get(id).cloned().unwrap_or_else(|| id.short());
-        println!("{}", describe_event(&event, name));
+        println!("{}", describe_event_for(&event, &node.device_id(), name));
     }
 }
 

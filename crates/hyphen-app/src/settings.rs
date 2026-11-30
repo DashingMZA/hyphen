@@ -250,6 +250,8 @@ pub struct MemberView {
     /// `None` for the founder.
     pub introduced_by: Option<String>,
     pub introducer_revoked: bool,
+    /// Sharing suspended by a pending removal (whatever `sharing` says).
+    pub paused: bool,
 }
 
 /// A peer-chosen name made safe for display: unsafe characters removed, trimmed,
@@ -289,6 +291,7 @@ pub fn member_views(members: &[MemberStatus], c: &Config) -> Vec<MemberView> {
                 sharing: m.is_self || !c.sharing_disabled(&m.info.id),
                 introduced_by,
                 introducer_revoked: m.info.introducer_revoked,
+                paused: m.paused,
             }
         })
         .collect()
@@ -551,6 +554,7 @@ mod tests {
             },
             connected: !is_self,
             is_self,
+            paused: false,
         }
     }
 

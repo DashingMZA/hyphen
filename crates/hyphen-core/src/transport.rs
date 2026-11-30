@@ -92,6 +92,9 @@ pub const CLOSE_REVOKED: u32 = 5;
 pub const CLOSE_SLOW: u32 = 6;
 /// The receiver is busy: its queue of accepted connections is full (retry later).
 pub const CLOSE_BUSY: u32 = 7;
+/// The sender's membership log is saturated: it sent that log first (to a machine
+/// its log names) and shares nothing any more; the group must be recreated.
+pub const CLOSE_SATURATED: u32 = 8;
 
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);

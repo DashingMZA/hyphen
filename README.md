@@ -46,6 +46,15 @@ After the update, each machine leaves its old group: the old group file is kept 
 
 Machine identities are kept: there is no need to reset them. The set-aside file is deleted once the machine belongs to a new group.
 
+## Group changes and « Exiger un appairage direct »
+
+- With **« Exiger un appairage direct »** ("Require direct pairing"), a machine introduced by another one cannot change the group on this machine (add or remove machines) until you turn sharing on with it (**Machines** page), and changes made on top of its changes wait too, even when a machine you approved made them. A machine's pairing with another one is such a change: after an introduced machine has joined, later additions or removals by your other machines can wait until you approve it. Each waiting change is announced and listed; approving the machine it waits for applies it.
+- A removal requested by a machine you have not approved pauses sharing with its target (and with any machine it would remove indirectly) until you decide; switching sharing back on does not lift the pause.
+- A removed machine can never come back into the same group and can never add one, but a machine that has been removed (or whose key was stolen) can still remove others by naming an earlier state of the group. If that happens, leave the group on every machine and create a new one.
+- A group of 10 machines refuses new ones, but simultaneous pairings on machines that cannot see each other can exceed 10. Above 16 machines, nothing is shared until you remove machines (from any member; removals keep working).
+- A group whose log is full (about a thousand additions and removals, possibly caused by a hostile machine) stops sharing and must be recreated.
+- Changes to the group are saved on disk before they take effect. If the disk refuses the save (full, access denied), nothing is shared until a save succeeds (Hyphen retries on its own). A damaged group file is set aside at start: pair the machine again from another one, or create a new group.
+
 ## Building
 
 You need the stable Rust toolchain (MSVC target):

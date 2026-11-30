@@ -22,10 +22,79 @@
 //! 1 MiB of entries to verify) is merged on the blocking pool, at most
 //! `MAX_PRESENTING` at a time. A member's log is merged here: entries we already
 //! store are skipped before any signature check, so only new entries (a join, a
-//! revocation) are verified. Saving the log (a few KiB, one `fsync`) stays here
-//! too, deliberately: it happens only when a merge changed the log, and doing it
-//! in order on this task means a stale save can never land after a newer one,
-//! and user commands (pairing, revoke) can report a failed save.
+//! revocation) are verified. Saving `group.pb` (log and trust, at most about
+//! 620 KB, flushed, renamed with a bounded retry) stays here too, deliberately:
+//! it happens only when the membership state changed, and doing it in order on
+//! this task means a stale save can never land after a newer one, and user
+//! commands (pairing, revoke, approvals) can report a failed save.
+//!
+//! ## Group membership: saved before observable (Codex review 4, B)
+//!
+//! `State::membership` is always a state saved in `group.pb`. Every change of
+//! the membership state is computed on a candidate (a clone), saved, and only
+//! then adopted (`State::adopt`): a member's log (`on_membership` → `commit`), a
+//! presentation (`on_presented`), a local `add` (host pairing, which approves the
+//! joiner's TLS identity), `revoke`, `approve` (`approve_signer`, or switching
+//! sharing on), `set_strict` (settings, a repaired `config.toml`, the start), a
+//! join (`finish_join`: received log admitting this machine and its TLS host,
+//! join pin, host approved, strict flag, then saved), and the group's creation.
+//! Nothing derived from a candidate happens before its save: no event, no
+//! connection closed or accepted, no offer gated or allowed by it, no log sent
+//! (every `MembershipSync` carries the adopted, saved state), no `PairResult`,
+//! no join reported. A crash at any point leaves on disk a state at least as large
+//! as anything a peer or the user observed. Task 11 moves the merge of member
+//! logs off this task and hands its result to `commit`.
+//!
+//! When a save fails (disk full, ACL): a local operation returns
+//! `NodeError::is_group_not_saved` and nothing changes; a merged or presented
+//! state is kept as `unsaved` (never adopted), later merges go into it, and the
+//! node enters `StorageFailed`: nothing is shared with anybody (see below), the
+//! connections and log exchanges continue, the save is retried every `SAVE_RETRY`
+//! and before each local operation, `NodeEvent::StorageFailed` once per episode.
+//! The first save that succeeds adopts the state (events then fire). `leave`,
+//! `reset_identity` and a join drop an unsaved state; a retry adopts it only in
+//! the group (`group_gen`) it was built in.
+//!
+//! ## Who gets what (blocked peers, local trust, saturation)
+//!
+//! `blocked` = `disabled_peers` ∪ `Membership::paused()` (machines a pending
+//! revocation pauses: derived from the stored log and trust, so it survives
+//! restarts, and switching sharing back on does not lift it), plus every peer
+//! while sharing is stopped (`StorageFailed`, an overfull group, a saturated
+//! log). It is the sync engine's `disabled_peers`. Gates: `broadcast_offer`
+//! (nothing to a blocked peer, nothing at all while stopped), the writer (an
+//! `Offer` already queued for a peer that became blocked is dropped), received
+//! offers and clocks (`shares_with`), fetch requests (`Gone`), downloads
+//! (`start_download`). When a peer becomes blocked (`refresh_blocked`): the
+//! engine is reconfigured (its `WithdrawRemote` aborts the live download of that
+//! peer's offer), every serve to it is aborted, every download from it (drained
+//! offers too) is aborted, its connections drop queued offers. Fire-and-forget:
+//! nothing waits for those tasks on this task.
+//!
+//! «Exiger un appairage direct» lives in `group.pb` (membership.rs, local
+//! trust): approvals are recorded for each direct pairing (the TLS identity of
+//! the pairing connection, host or joiner side, only for pairings of the current
+//! `group_gen`), for `approve_signer` and when sharing is switched on; none is
+//! ever removed within a group (leaving deletes `group.pb`). `config.toml`'s
+//! `require_direct_pairing` is applied through `set_strict` (turning it on always
+//! pins), at start only when `config.toml` was readable. Changes that wait are
+//! reported once per run (`NodeEvent::PendingChange`); members not approved get
+//! sharing switched off when they join or when the option is turned on.
+//!
+//! A saturated log (membership rule 6) is checked before any revocation (its
+//! `MergeOutcome` lists every member): `GroupSaturated` once per run, the log is
+//! flushed to every established connection, which is then closed with
+//! `CLOSE_SATURATED`; afterwards an incoming connection of a machine the log
+//! names gets the log, then `CLOSE_SATURATED` (anyone else is refused as before),
+//! pairing is refused (`LogFull`), nothing is merged or shared, until the user
+//! leaves the group. An overfull group (more than 16 active members) shares
+//! nothing and refuses pairing, but keeps exchanging logs and allows `revoke`, so
+//! removals bring it back (`GroupOverfull` once per episode). A damaged
+//! `group.pb` is set aside at start: no group, `GroupFileCorrupt`,
+//! `NodeHandle::group_file_corrupt` until a group is created or joined. This
+//! machine no longer active: `SelfRevoked` if revoked, `AdmissionLost` if only
+//! un-admitted (its introducer retired without covering its admission); both
+//! close every connection.
 //!
 //! Hyphen 0.1.x (see `membership.rs` and `transport.rs`): at start, a 0.1.x log
 //! (`membership.pb`) is set aside unread before the log is loaded, and
@@ -47,11 +116,11 @@
 //! offer, to the live connection of an active member, for an item we captured
 //! (else `Gone`), within `MAX_SERVES` / `MAX_SERVES_PER_PEER` (else `Busy`); a
 //! serve runs under `IMMEDIATE_DEADLINE` and is aborted when its connection closes
-//! or its peer is revoked. Received on-demand parts are downloaded into one receive
+//! or its peer is revoked or blocked. Received on-demand parts are downloaded into one receive
 //! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
 //! render callback (`differe`), or at once (`immediat`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
@@ -75,7 +144,9 @@ use crate::clipboard::{
 use crate::config::{Config, FileTransfer};
 use crate::discovery::{DiscoveredPeer, Discovery};
 use crate::identity::{DeviceId, Identity};
-use crate::membership::{LoadOutcome, MemberInfo, Membership, MembershipError, MergeOutcome};
+use crate::membership::{
+    LoadOutcome, MemberInfo, Membership, MembershipError, PendingChange, PendingKind,
+};
 use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
 use crate::store::Protector;
 use crate::sync::{
@@ -94,8 +165,9 @@ use crate::transfer::{
     PURGE_INTERVAL, RENDER_TIMEOUT,
 };
 use crate::transport::{
-    negotiated_alpn, Alpn, Incoming, Transport, TransportError, CLOSE_DUPLICATE,
-    CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SLOW,
+    negotiated_alpn, Alpn, Incoming, Transport, TransportError, CLOSE_BUSY, CLOSE_DUPLICATE,
+    CLOSE_INCOMPATIBLE, CLOSE_NOT_MEMBER, CLOSE_PAIRING_CLOSED, CLOSE_REVOKED, CLOSE_SATURATED,
+    CLOSE_SLOW,
 };
 use crate::wire::read_checked_frame;
 
@@ -203,6 +275,27 @@ pub enum NodeEvent {
     /// per window). Advisory: any certificate holder can cause it, and it changes
     /// nothing (the window, its code and its attempts are untouched).
     OutdatedPairingAttempt,
+    /// A change that waits for the user's approval («Exiger un appairage direct»):
+    /// not applied here (once per change and per run).
+    PendingChange(PendingChange),
+    /// The membership log is saturated (membership rule 6): nothing is shared any
+    /// more; the group must be recreated (once per run).
+    GroupSaturated,
+    /// More than `OVERFULL_MEMBERS` active members (membership rule 7): nothing is
+    /// shared and pairing is refused until machines are removed (once per episode).
+    GroupOverfull,
+    /// `group.pb` could not be saved: nothing is shared until a save succeeds
+    /// (retried; once per episode).
+    StorageFailed,
+    /// `group.pb` was damaged and set aside (local trust rule 10): no group until
+    /// this machine is paired again or creates one.
+    GroupFileCorrupt,
+    /// This machine is no longer admitted (not revoked): `introducer`, the machine
+    /// that added it, retired without covering that addition (local trust rule 13).
+    /// Handled like `SelfRevoked`.
+    AdmissionLost {
+        introducer: DeviceId,
+    },
     /// A paste of received files or of a large image failed (`differe`, once per
     /// attempt).
     TransferFailed(FetchFailure),
@@ -228,6 +321,124 @@ pub struct MemberStatus {
     /// Always `false` for ourselves.
     pub connected: bool,
     pub is_self: bool,
+    /// In `Membership::paused()`: active here but not in the global view, because
+    /// of pending revocations, which may name it or un-admit it without naming it.
+    /// Nothing is shared with it, whatever `sharing_enabled` says. Never ourselves.
+    pub paused: bool,
+}
+
+/// A device and the raw name the log gives it (empty when none): French texts name
+/// machines that may no longer be members. Cleaned by whoever shows it.
+pub type NamedDevice = (DeviceId, String);
+
+/// Why sharing with a paused member is suspended (see [`MemberStatus::paused`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerPaused {
+    pub peer: DeviceId,
+    /// `true`: a pending Revoke names `peer` (`by` = the machines those Revokes wait
+    /// for). `false`: pending Revokes un-admit it without naming it; `by` = the
+    /// machines every pending Revoke waits for (the membership API does not say
+    /// which Revokes un-admit a given machine, so the union is shown).
+    pub named: bool,
+    pub by: Vec<NamedDevice>,
+}
+
+impl fmt::Display for PeerPaused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("sharing with this member is paused by a pending revocation")
+    }
+}
+
+impl std::error::Error for PeerPaused {}
+
+/// `add`/`revoke` refused: this machine is active here but removed in the global
+/// view by Revokes that wait for approval (local trust rule 12). `by`: the signers
+/// of the suspended Revokes of the stored log (self-revocations included).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemovedElsewhereBy {
+    pub by: Vec<NamedDevice>,
+}
+
+impl fmt::Display for RemovedElsewhereBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("this machine was removed by another member; the removal waits for approval")
+    }
+}
+
+impl std::error::Error for RemovedElsewhereBy {}
+
+/// A membership change refused because `group.pb` could not be saved: nothing
+/// changed (see [`NodeEvent::StorageFailed`]).
+#[derive(Debug)]
+pub struct GroupNotSaved;
+
+impl fmt::Display for GroupNotSaved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("group.pb could not be saved; nothing changed")
+    }
+}
+
+impl std::error::Error for GroupNotSaved {}
+
+/// Pairing refused while the group shares nothing: more than `OVERFULL_MEMBERS`
+/// active members, or `group.pb` cannot be saved. (A saturated log refuses with
+/// `MembershipError::LogFull`.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GroupStopped {
+    Overfull,
+    StorageFailed,
+}
+
+impl fmt::Display for GroupStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GroupStopped::Overfull => f.write_str("the group has too many members"),
+            GroupStopped::StorageFailed => f.write_str("group.pb cannot be saved"),
+        }
+    }
+}
+
+impl std::error::Error for GroupStopped {}
+
+/// What the window shows about the group besides its members.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GroupStatus {
+    /// The log is saturated: nothing is shared; the group must be recreated.
+    pub saturated: bool,
+    /// More than `OVERFULL_MEMBERS` active members: nothing is shared.
+    pub overfull: bool,
+    /// `group.pb` cannot be saved: nothing is shared until a save succeeds.
+    pub storage_failed: bool,
+    /// See [`NodeHandle::group_file_corrupt`].
+    pub file_corrupt: bool,
+    /// Non-empty while this machine is removed elsewhere (local trust rule 12):
+    /// the signers of the suspended Revokes, to approve.
+    pub removed_elsewhere_by: Vec<NamedDevice>,
+    /// Changes waiting for approval, with the names of the machines involved.
+    pub pending: Vec<PendingNotice>,
+    /// Why each paused member is paused.
+    pub paused: Vec<PeerPaused>,
+}
+
+/// A pending change with the names its French text needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingNotice {
+    pub change: PendingChange,
+    pub signer_name: String,
+    pub subject_name: String,
+    pub waits_for: Vec<NamedDevice>,
+    /// The change concerns this machine (a Revoke of it).
+    pub about_me: bool,
+}
+
+/// Test hook: where a membership merge stops the node as a crash would.
+#[cfg(feature = "test-util")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CrashPoint {
+    /// The merged candidate exists, nothing is saved or adopted yet.
+    BeforeSave,
+    /// The candidate is saved, not adopted yet.
+    AfterSave,
 }
 
 #[derive(Debug)]
@@ -406,6 +617,41 @@ impl NodeError {
     pub fn is_config_still_unreadable(&self) -> bool {
         self.io_is::<ConfigStillUnreadable>()
     }
+
+    fn io_ref<T: std::error::Error + 'static>(&self) -> Option<&T> {
+        match self {
+            NodeError::Io(e) => e.get_ref().and_then(|r| r.downcast_ref::<T>()),
+            _ => None,
+        }
+    }
+
+    /// `set_peer_sharing(id, true)` switched sharing on, but `id` stays paused.
+    pub fn peer_paused(&self) -> Option<&PeerPaused> {
+        self.io_ref::<PeerPaused>()
+    }
+
+    /// `add`/`revoke` refused: this machine is removed elsewhere (rule 12).
+    pub fn removed_elsewhere_by(&self) -> Option<&RemovedElsewhereBy> {
+        self.io_ref::<RemovedElsewhereBy>()
+    }
+
+    /// A membership change refused because `group.pb` could not be saved.
+    pub fn is_group_not_saved(&self) -> bool {
+        self.io_is::<GroupNotSaved>()
+    }
+
+    /// Pairing refused while the group shares nothing.
+    pub fn group_stopped(&self) -> Option<GroupStopped> {
+        self.io_ref::<GroupStopped>().copied()
+    }
+}
+
+fn not_saved(e: &io::Error) -> NodeError {
+    NodeError::Io(io::Error::new(e.kind(), GroupNotSaved))
+}
+
+fn group_stopped(why: GroupStopped) -> NodeError {
+    NodeError::Io(io::Error::other(why))
 }
 
 fn stopped() -> NodeError {
@@ -437,16 +683,17 @@ fn sanitize_name(raw: &str) -> String {
 }
 
 /// The frame carrying a local `offer` to the connected `peer` (protocol minor
-/// `minor`), or `None`: nothing for a peer sharing is switched off for, nor for a
-/// peer that is not an active member, even if its connection is still registered.
+/// `minor`), or `None`: nothing for a blocked peer (sharing switched off for it, or
+/// paused by a pending revocation), nor for a peer that is not an active member,
+/// even if its connection is still registered.
 fn offer_envelope_for(
     offer: &Offer,
     peer: DeviceId,
     minor: u32,
-    disabled: &HashSet<DeviceId>,
+    blocked: &HashSet<DeviceId>,
     membership: &Membership,
 ) -> Option<Envelope> {
-    if disabled.contains(&peer) || !membership.is_active(&peer) {
+    if blocked.contains(&peer) || !membership.is_active(&peer) {
         return None;
     }
     offer_for_minor(offer, minor).map(|o| Envelope {
@@ -533,11 +780,12 @@ impl Node {
                 !Membership::is_stored(&data_dir),
             )?;
         let me = identity.device_id();
-        // A damaged group.pb has been set aside by `load` (logged there): no group.
-        // Task 10 reports it to the user.
-        let membership = match Membership::load(&data_dir, me)? {
-            LoadOutcome::Loaded(m) => m,
-            LoadOutcome::NoGroup | LoadOutcome::Corrupt => Membership::empty(),
+        // A damaged group.pb has been set aside whole by `load` (logged there): no
+        // group, reported to the user until a group is created or joined.
+        let (membership, group_file_corrupt) = match Membership::load(&data_dir, me)? {
+            LoadOutcome::Loaded(m) => (m, false),
+            LoadOutcome::NoGroup => (Membership::empty(), false),
+            LoadOutcome::Corrupt => (Membership::empty(), true),
         };
         // `disabled_peers` holds ids of the old group: cleared (and saved) with a
         // readable config, only while no group exists (also at each start while a
@@ -607,7 +855,9 @@ impl Node {
 
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
-        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        // Kept for `events_since_start`: the events of the start (a damaged group
+        // file, a saturated or overfull group) are emitted before anyone subscribes.
+        let (events, first_events) = broadcast::channel(EVENT_CAPACITY);
         let mut engine = SyncEngine::new(SyncConfig::from_config(me, &config));
         if paused {
             // Nothing is served or offered yet: no effect to carry out.
@@ -644,10 +894,20 @@ impl Node {
             port_overridden,
             #[cfg(feature = "test-util")]
             serve_hold: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-util")]
+            test_hooks: TestHooks::default(),
             disabled: config.disabled_peer_ids(),
+            blocked: config.disabled_peer_ids(),
             config,
             paused,
-            direct: HashSet::new(),
+            unsaved: None,
+            storage_failed: false,
+            retry_scheduled: false,
+            saturation_reported: false,
+            overfull_reported: false,
+            reported_pending: HashSet::new(),
+            group_file_corrupt,
+            crashed: false,
             received: VecDeque::new(),
             last_placed: None,
             local_addr,
@@ -701,6 +961,7 @@ impl Node {
                 local_addr,
                 tx: msg_tx,
                 events,
+                first_events: Mutex::new(Some(first_events)),
                 central: Mutex::new(Some(central)),
             }),
         })
@@ -712,6 +973,9 @@ struct Inner {
     local_addr: SocketAddr,
     tx: mpsc::UnboundedSender<Msg>,
     events: broadcast::Sender<NodeEvent>,
+    /// The receiver created with the channel, holding the events since start (the
+    /// last `EVENT_CAPACITY`); handed out once by `events_since_start`.
+    first_events: Mutex<Option<broadcast::Receiver<NodeEvent>>>,
     central: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -744,6 +1008,82 @@ impl NodeHandle {
 
     pub fn events(&self) -> broadcast::Receiver<NodeEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// The first call returns a receiver holding the events emitted since start
+    /// (the last `EVENT_CAPACITY` of them: a damaged group file, a saturated or
+    /// overfull group, pending changes, are reported before anyone can subscribe);
+    /// later calls are [`NodeHandle::events`].
+    pub fn events_since_start(&self) -> broadcast::Receiver<NodeEvent> {
+        lock(&self.inner.first_events)
+            .take()
+            .unwrap_or_else(|| self.inner.events.subscribe())
+    }
+
+    /// `group.pb` was damaged at start and set aside (local trust rule 10): true
+    /// until a group is created or joined.
+    pub async fn group_file_corrupt(&self) -> bool {
+        self.request(Cmd::GroupFileCorrupt)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The state of the group besides its members (banners of the window).
+    pub async fn group_status(&self) -> GroupStatus {
+        self.request(Cmd::GroupStatus).await.unwrap_or_default()
+    }
+
+    /// Approves a device listed in a pending change's `waits_for` (local trust rule
+    /// 11), active or not: its changes, and those built on them, then count. Saved
+    /// before it takes effect (an error: nothing changed). Refused
+    /// (`Membership(NotMember)`) for a device that signed no stored entry.
+    pub async fn approve_signer(&self, id: DeviceId) -> Result<(), NodeError> {
+        self.request(|reply| Cmd::ApproveSigner(id, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Test helper: the next `n` saves of `group.pb` fail (0: none).
+    #[cfg(feature = "test-util")]
+    pub async fn fail_next_saves(&self, n: usize) {
+        self.request(|reply| Cmd::FailNextSaves(n, reply)).await;
+    }
+
+    /// Test helper: the next membership merge stops the node at `point`, as a crash
+    /// would (nothing more is done, sent or saved; the transport is closed).
+    #[cfg(feature = "test-util")]
+    pub async fn crash_at(&self, point: Option<CrashPoint>) {
+        self.request(|reply| Cmd::CrashAt(point, reply)).await;
+    }
+
+    /// Test helper: retries an unsaved membership state now (as the periodic retry).
+    #[cfg(feature = "test-util")]
+    pub async fn retry_save_now(&self) {
+        self.request(Cmd::RetrySaveNow).await;
+    }
+
+    /// Test helper: while `stalled`, the writer of `peer`'s connection in use waits
+    /// before writing each frame (frames stay queued).
+    #[cfg(feature = "test-util")]
+    pub async fn stall_writer(&self, peer: DeviceId, stalled: bool) {
+        self.request(|reply| Cmd::StallWriter(peer, stalled, reply))
+            .await;
+    }
+
+    /// Test helper: frames queued for the writer of `peer`'s connection in use.
+    #[cfg(feature = "test-util")]
+    pub async fn queued_frames(&self, peer: DeviceId) -> usize {
+        self.request(|reply| Cmd::QueuedFrames(peer, reply))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Test helper: serves of `peer` running now (`serving_by_peer`).
+    #[cfg(feature = "test-util")]
+    pub async fn serving(&self, peer: DeviceId) -> usize {
+        self.request(|reply| Cmd::Serving(peer, reply))
+            .await
+            .unwrap_or_default()
     }
 
     async fn request<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Option<T> {
@@ -965,6 +1305,21 @@ enum Cmd {
     SetPeerSharing(DeviceId, bool, oneshot::Sender<Result<(), NodeError>>),
     MarkDeskflowReminderShown(oneshot::Sender<Result<(), NodeError>>),
     OldGroupClosed(oneshot::Sender<bool>),
+    GroupFileCorrupt(oneshot::Sender<bool>),
+    GroupStatus(oneshot::Sender<GroupStatus>),
+    ApproveSigner(DeviceId, oneshot::Sender<Result<(), NodeError>>),
+    #[cfg(feature = "test-util")]
+    FailNextSaves(usize, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    CrashAt(Option<CrashPoint>, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    RetrySaveNow(oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    StallWriter(DeviceId, bool, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    Serving(DeviceId, oneshot::Sender<usize>),
+    #[cfg(feature = "test-util")]
+    QueuedFrames(DeviceId, oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
     NegotiatedAlpns(oneshot::Sender<Vec<&'static [u8]>>),
     #[cfg(feature = "test-util")]
@@ -1047,9 +1402,12 @@ enum Msg {
         /// `State::group_gen` when the join started: stale once a leave or an
         /// identity reset ran meanwhile.
         group_gen: u64,
-        result: Result<Vec<SignedEntry>, NodeError>,
+        /// The host's TLS identity (of the pairing connection) and the group log.
+        result: Result<(DeviceId, Vec<SignedEntry>), NodeError>,
         reply: oneshot::Sender<Result<(), NodeError>>,
     },
+    /// Time to retry saving the unsaved membership state (`StorageFailed`).
+    RetrySave,
     /// A fetch stream of connection `gen` sent its request: answered with what to
     /// stream (and the guard holding its serve slot), or a refusal status.
     FetchRequest {
@@ -1319,6 +1677,13 @@ struct ConnInfo {
     serves: Arc<Mutex<ServeTasks>>,
     /// When it last became a standby (`add_standby`); `None` otherwise.
     standby_since: Option<Instant>,
+    /// Shared with the writer: set while nothing may be shared with the peer
+    /// (blocked, or the group shares nothing); the writer then drops any `Offer`
+    /// still queued instead of writing it.
+    blocked: Arc<AtomicBool>,
+    /// Test hook (`stall_writer`): the writer waits before each frame while `true`.
+    #[cfg(feature = "test-util")]
+    stall: tokio::sync::watch::Sender<bool>,
 }
 
 impl ConnInfo {
@@ -1386,14 +1751,36 @@ struct State {
     /// Test hook: while `true`, granted serves wait before streaming.
     #[cfg(feature = "test-util")]
     serve_hold: tokio::sync::watch::Sender<bool>,
-    /// `config.disabled_peers` as ids: nothing is sent to them, nothing taken from them.
+    /// Test hooks of the membership saves (`fail_next_saves`, `crash_at`).
+    #[cfg(feature = "test-util")]
+    test_hooks: TestHooks,
+    /// `config.disabled_peers` as ids (the user's switches).
     disabled: HashSet<DeviceId>,
+    /// `disabled ∪ membership.paused()`, plus every peer while the group shares
+    /// nothing (`sharing_stopped`): nothing is offered to, accepted from, fetched
+    /// from or served to them; it is the sync engine's `disabled_peers`. Recomputed
+    /// (`refresh_blocked`) after every membership change, trust or settings change,
+    /// and at start.
+    blocked: HashSet<DeviceId>,
     /// Set through `set_paused`.
     paused: bool,
-    /// Machines paired directly with this one during this run (host: the joiners we
-    /// added; joiner: our host). Members learned otherwise fall under
-    /// `require_direct_pairing`.
-    direct: HashSet<DeviceId>,
+    /// A membership state computed but not saved (`StorageFailed`): never adopted
+    /// until a save succeeds; later merges go into it, never into `membership`.
+    unsaved: Option<Unsaved>,
+    /// A `StorageFailed` episode is under way (its event was emitted).
+    storage_failed: bool,
+    /// A `RetrySave` is scheduled.
+    retry_scheduled: bool,
+    /// `GroupSaturated` was emitted in this run.
+    saturation_reported: bool,
+    /// `GroupOverfull` was emitted for the current overfull episode.
+    overfull_reported: bool,
+    /// Pending changes already reported in this run (`NodeEvent::PendingChange`).
+    reported_pending: HashSet<crate::membership::EntryId>,
+    /// `group.pb` was damaged at start (until a group is created or joined).
+    group_file_corrupt: bool,
+    /// Test hook `crash_at` fired: the run loop ends at once.
+    crashed: bool,
     /// Remote writes sent to the clipboard worker and not yet reported, with their
     /// author (for `Received`); bounded (a write the worker skips is never reported).
     received: VecDeque<(OfferId, DeviceId)>,
@@ -1486,6 +1873,33 @@ struct State {
     downloads_done: usize,
     /// Wakes of the central loop (test helper: an idle node must not spin).
     loop_turns: u64,
+}
+
+/// A membership state that could not be saved yet, with the `group_gen` it was
+/// built in: a retry adopts it only in that same group.
+struct Unsaved {
+    candidate: Membership,
+    group_gen: u64,
+}
+
+/// How long an unsaved membership state waits before the next save attempt.
+const SAVE_RETRY: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "test-util")]
+#[derive(Default)]
+struct TestHooks {
+    fail_saves: usize,
+    crash_at: Option<CrashPoint>,
+}
+
+/// Where an adopted membership change is relayed (the log, to established peers).
+#[derive(Clone, Copy, PartialEq)]
+enum Relay {
+    All,
+    Except(DeviceId),
+    /// Not now: the entries did not change (a trust change), or a host pairing
+    /// broadcasts once it ends (`on_pair_done`).
+    Nobody,
 }
 
 /// What a ready immediate write does about local copies still to be judged.
@@ -1582,7 +1996,13 @@ impl State {
     /// expire the same way, at the oldest one's deadline.
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
         let mut found = self.discovery.as_ref().map(Discovery::subscribe);
+        self.on_start();
         loop {
+            if self.crashed {
+                // Test hook `crash_at`: everything stops here, as in a crash (the
+                // tasks and connections go with `self`).
+                return;
+            }
             self.loop_turns += 1;
             // One candidate list per turn: nothing changes it before the deadline
             // fires (any other wake ends this turn and recomputes it).
@@ -1783,9 +2203,13 @@ impl State {
                     );
                     Err(NodeError::Io(io::Error::other(JoinCancelled)))
                 } else {
-                    result.and_then(|entries| self.finish_join(addr, entries))
+                    result.and_then(|(host, entries)| self.finish_join(addr, host, entries))
                 };
                 let _ = reply.send(result);
+            }
+            Msg::RetrySave => {
+                self.retry_scheduled = false;
+                self.retry_unsaved();
             }
             Msg::FetchRequest {
                 peer,
@@ -1809,7 +2233,7 @@ impl State {
                 result,
             } => self.on_download_done(offer, kind, result),
             Msg::OversizedOffer { peer, gen } => {
-                if self.is_live(peer, gen) && self.membership.is_active(&peer) {
+                if self.is_live(peer, gen) && self.shares_with(peer) {
                     self.emit(NodeEvent::Skipped(SkipReason::Malformed(peer)));
                 }
             }
@@ -1873,6 +2297,49 @@ impl State {
                 let closed = self.membership.group_id().is_none()
                     && Membership::old_file_present(&self.data_dir);
                 let _ = reply.send(closed);
+            }
+            Cmd::GroupFileCorrupt(reply) => {
+                let _ = reply.send(self.group_file_corrupt);
+            }
+            Cmd::GroupStatus(reply) => {
+                let _ = reply.send(self.group_status());
+            }
+            Cmd::ApproveSigner(id, reply) => {
+                let _ = reply.send(self.approve_signer(id));
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::FailNextSaves(n, reply) => {
+                self.test_hooks.fail_saves = n;
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::CrashAt(point, reply) => {
+                self.test_hooks.crash_at = point;
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::RetrySaveNow(reply) => {
+                self.retry_unsaved();
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::StallWriter(peer, stalled, reply) => {
+                if let Some(c) = self.peers.get(&peer) {
+                    c.stall.send_replace(stalled);
+                }
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::QueuedFrames(peer, reply) => {
+                let queued = self
+                    .peers
+                    .get(&peer)
+                    .map_or(0, |c| OUT_CAPACITY - c.tx.capacity());
+                let _ = reply.send(queued);
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::Serving(peer, reply) => {
+                let _ = reply.send(self.serving_by_peer.get(&peer).copied().unwrap_or(0));
             }
             #[cfg(feature = "test-util")]
             Cmd::NegotiatedAlpns(reply) => {
@@ -1955,6 +2422,12 @@ impl State {
             return Err(MembershipError::AlreadyInGroup.into());
         }
         let restart_required = self.restart_required(&new);
+        // «Exiger un appairage direct» goes to the stored trust first (saved before
+        // it takes effect; turning it on pins, and `LogFull` refuses it: the option
+        // then stays off and nothing is saved).
+        self.apply_strict(new.require_direct_pairing, true)?;
+        // Members switched off by turning it on.
+        new.disabled_peers = self.config.disabled_peers.clone();
         self.commit_config(new)?;
         tracing::info!(restart_required, "settings applied");
         Ok(Applied { restart_required })
@@ -1969,10 +2442,16 @@ impl State {
             || (!self.port_overridden && new.port != self.start_port)
     }
 
-    /// See [`NodeHandle::set_peer_sharing`].
+    /// See [`NodeHandle::set_peer_sharing`]. Switching sharing on also approves `id`
+    /// (local trust; saved first, an error changes nothing). A peer that stays
+    /// paused by a pending revocation is reported (`NodeError::peer_paused`): the
+    /// switch is on, but nothing is shared with it until that change is resolved.
     fn set_peer_sharing(&mut self, id: DeviceId, enabled: bool) -> Result<(), NodeError> {
         if id == self.me || !self.membership.is_active(&id) {
             return Err(MembershipError::NotMember.into());
+        }
+        if enabled {
+            self.approve(id)?;
         }
         let mut new = self.config.clone();
         let hex = id.to_hex();
@@ -1983,7 +2462,75 @@ impl State {
         }
         self.commit_config(new.normalized())?;
         tracing::info!(peer = %id.short(), enabled, "peer sharing changed");
+        if enabled {
+            if let Some(paused) = self.peer_paused(id) {
+                tracing::info!(peer = %id.short(), "peer still paused by a pending revocation");
+                return Err(NodeError::Io(io::Error::other(paused)));
+            }
+        }
         Ok(())
+    }
+
+    /// See [`NodeHandle::approve_signer`].
+    fn approve_signer(&mut self, id: DeviceId) -> Result<(), NodeError> {
+        if self.membership.group_id().is_none() {
+            return Err(MembershipError::NoGroup.into());
+        }
+        if !self.membership.signed_any(&id) {
+            return Err(MembershipError::NotMember.into());
+        }
+        self.approve(id)
+    }
+
+    /// Adds `id` to the stored approvals: computed on a copy, saved, then adopted
+    /// (events, revocations it applies, pauses it lifts). Never removes anything.
+    fn approve(&mut self, id: DeviceId) -> Result<(), NodeError> {
+        if self.membership.group_id().is_none() || self.membership.trust().approved.contains(&id) {
+            return Ok(());
+        }
+        self.flush_unsaved()?;
+        let mut m = self.membership.clone();
+        let _ = m.approve(id);
+        if m.trust() == self.membership.trust() {
+            return Ok(()); // at its cap (never in honest use)
+        }
+        self.save_group(&m).map_err(|e| not_saved(&e))?;
+        tracing::info!(peer = %id.short(), "device approved");
+        self.adopt(m, Relay::Nobody, true);
+        Ok(())
+    }
+
+    /// Applies «Exiger un appairage direct» to the stored trust of the group (none:
+    /// it applies at the next join or creation). Turning it on always pins first
+    /// (`set_strict`); computed on a copy, saved, then adopted; an error changes
+    /// nothing. Then sharing is switched off for the active members not approved
+    /// (saved in `config.toml` when `save_config`).
+    fn apply_strict(&mut self, on: bool, save_config: bool) -> Result<(), NodeError> {
+        if self.membership.group_id().is_none() || self.membership.trust().strict == on {
+            return Ok(());
+        }
+        self.flush_unsaved()?;
+        let mut m = self.membership.clone();
+        m.set_strict(on, &self.identity, now_ms())?;
+        self.save_group(&m).map_err(|e| not_saved(&e))?;
+        tracing::info!(on, "direct pairing requirement applied to the group");
+        self.adopt(m, Relay::All, true);
+        if on {
+            let unapproved = self.unapproved_members();
+            self.disable_peers_with(&unapproved, save_config);
+        }
+        Ok(())
+    }
+
+    /// Active members other than this machine that are not approved.
+    fn unapproved_members(&self) -> Vec<DeviceId> {
+        let trust = self.membership.trust();
+        self.membership
+            .active_members()
+            .into_iter()
+            .map(|m| m.id)
+            .filter(|id| *id != self.me && !trust.approved.contains(id))
+            .collect()
     }
 
     /// Saves `new` (nothing changes if that fails), then applies it: the sync engine
@@ -2057,7 +2604,14 @@ impl State {
         };
         let restart_required = self.restart_required(&new);
         tracing::info!(restart_required, "config.toml read again: settings applied");
+        let strict = new.require_direct_pairing;
         self.use_config(new);
+        // The stored trust changes only through `set_strict` (amendment 3): turning
+        // it on pins first, saved before adopted; the approvals are not in
+        // config.toml at all. The file itself is not written here.
+        if let Err(e) = self.apply_strict(strict, false) {
+            tracing::warn!(error = %e, "direct pairing setting of config.toml not applied");
+        }
         Ok(Applied { restart_required })
     }
 
@@ -2066,15 +2620,25 @@ impl State {
     fn use_config(&mut self, new: Config) {
         self.config = new;
         self.disabled = self.config.disabled_peer_ids();
-        let effects = self
-            .engine
-            .reconfigure(SyncConfig::from_config(self.me, &self.config));
-        self.apply(effects, None);
+        self.refresh_blocked(true);
+    }
+
+    /// The sync engine's settings: `config`'s, with the blocked peers disabled.
+    fn sync_config(&self) -> SyncConfig {
+        let mut c = SyncConfig::from_config(self.me, &self.config);
+        c.disabled_peers = self.blocked.clone();
+        c
     }
 
     /// Switches sharing off for `ids` (not yet in `disabled_peers`), saved; on a save
     /// failure they are still disabled for this run.
     fn disable_peers(&mut self, ids: &[DeviceId]) {
+        self.disable_peers_with(ids, true);
+    }
+
+    /// `disable_peers`, saving `config.toml` only when `save` (a reload never
+    /// rewrites the file the user just repaired: kept in memory until the next save).
+    fn disable_peers_with(&mut self, ids: &[DeviceId], save: bool) {
         let fresh: Vec<DeviceId> = ids
             .iter()
             .copied()
@@ -2094,8 +2658,10 @@ impl State {
             "sharing off for members not paired directly"
         );
         // Enforced even if it cannot be saved (privacy first), just not remembered.
-        if let Err(e) = new.save(&self.data_dir) {
-            tracing::warn!(kind = ?e.kind(), "cannot save config.toml");
+        if save {
+            if let Err(e) = new.save(&self.data_dir) {
+                tracing::warn!(kind = ?e.kind(), "cannot save config.toml");
+            }
         }
         self.use_config(new);
     }
@@ -2378,11 +2944,10 @@ impl State {
         request: &FetchRequest,
         reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
     ) {
-        // A peer sharing is switched off for is refused like a stale offer (`Gone`);
-        // a serve of it already running finishes.
-        let member = self.is_live(peer, gen)
-            && self.membership.is_active(&peer)
-            && !self.disabled.contains(&peer);
+        // A blocked peer (sharing switched off, or paused), or any peer while the
+        // group shares nothing, is refused like a stale offer (`Gone`); its serves
+        // already running were aborted when it became blocked (`refresh_blocked`).
+        let member = self.is_live(peer, gen) && self.shares_with(peer);
         let decision = decide_fetch(
             member,
             self.served.as_deref(),
@@ -2487,6 +3052,10 @@ impl State {
     /// connected, else `SourceGone`).
     fn start_download(&mut self, kind: RenderKind, deadline: Duration) -> Result<(), FetchFailure> {
         let remote = self.remote.as_ref().ok_or(FetchFailure::SourceGone)?;
+        // Nothing is fetched from a blocked peer, nor while the group shares nothing.
+        if !self.shares_with(remote.from) {
+            return Err(FetchFailure::SourceGone);
+        }
         let conn = self
             .peers
             .get(&remote.from)
@@ -2710,6 +3279,7 @@ impl State {
     // --- Membership ---
 
     fn members(&self) -> Vec<MemberStatus> {
+        let paused = self.membership.paused();
         self.membership
             .active_members()
             .into_iter()
@@ -2719,10 +3289,93 @@ impl State {
                 MemberStatus {
                     connected: info.id != self.me && self.peers.contains_key(&info.id),
                     is_self: info.id == self.me,
+                    paused: paused.contains(&info.id),
                     info,
                 }
             })
             .collect()
+    }
+
+    /// `id` with the raw name the log gives it (empty when none).
+    fn named(&self, id: DeviceId) -> NamedDevice {
+        (id, self.membership.device_name(&id).unwrap_or_default())
+    }
+
+    /// Why `peer` is paused, if it is (see [`PeerPaused`]).
+    fn peer_paused(&self, peer: DeviceId) -> Option<PeerPaused> {
+        if !self.membership.paused().contains(&peer) {
+            return None;
+        }
+        let revokes: Vec<PendingChange> = self
+            .membership
+            .pending()
+            .into_iter()
+            .filter(|c| matches!(c.kind, PendingKind::Revoke { .. }))
+            .collect();
+        let naming: Vec<&PendingChange> = revokes
+            .iter()
+            .filter(|c| c.kind == PendingKind::Revoke { subject: peer })
+            .collect();
+        let named = !naming.is_empty();
+        let by: std::collections::BTreeSet<DeviceId> = if named {
+            naming
+                .iter()
+                .flat_map(|c| c.waits_for.iter().copied())
+                .collect()
+        } else {
+            revokes
+                .iter()
+                .flat_map(|c| c.waits_for.iter().copied())
+                .collect()
+        };
+        Some(PeerPaused {
+            peer,
+            named,
+            by: by.into_iter().map(|d| self.named(d)).collect(),
+        })
+    }
+
+    /// See [`NodeHandle::group_status`].
+    fn group_status(&self) -> GroupStatus {
+        let m = &self.membership;
+        let removed_elsewhere_by = if m.removed_elsewhere() {
+            m.suspended_revokers()
+                .into_iter()
+                .map(|d| self.named(d))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let pending = m
+            .pending()
+            .into_iter()
+            .map(|change| {
+                let subject = match change.kind {
+                    PendingKind::Add { subject } | PendingKind::Revoke { subject } => subject,
+                };
+                PendingNotice {
+                    signer_name: self.named(change.signer).1,
+                    subject_name: self.named(subject).1,
+                    waits_for: change.waits_for.iter().map(|d| self.named(*d)).collect(),
+                    about_me: subject == self.me,
+                    change,
+                }
+            })
+            .collect();
+        let paused = m
+            .paused()
+            .into_iter()
+            .filter_map(|p| self.peer_paused(p))
+            .collect();
+        GroupStatus {
+            saturated: m.is_saturated(),
+            overfull: m.is_overfull(),
+            storage_failed: self.storage_failed,
+            file_corrupt: self.group_file_corrupt,
+            removed_elsewhere_by,
+            pending,
+            paused,
+        }
     }
 
     fn hello(&self) -> Envelope {
@@ -2749,16 +3402,21 @@ impl State {
     }
 
     /// Sends a local offer to each peer as its protocol version may receive it
-    /// ([`offer_for_minor`]; nothing when no part is left for it). Peers sharing is
-    /// switched off for get nothing, nor do peers that are no longer active members
-    /// (checked at every send, whatever closed or not their connection).
+    /// ([`offer_for_minor`]; nothing when no part is left for it). Blocked peers
+    /// (sharing switched off, or paused) get nothing, nor do peers that are no
+    /// longer active members (checked at every send, whatever closed or not their
+    /// connection), nor anybody while the group shares nothing.
     fn broadcast_offer(&mut self, offer: Offer) {
+        if self.sharing_stopped() {
+            tracing::debug!("local offer withheld: the group shares nothing now");
+            return;
+        }
         let slow = self.queue_to_peers(None, |conn| {
             offer_envelope_for(
                 &offer,
                 conn.peer,
                 conn.proto_minor,
-                &self.disabled,
+                &self.blocked,
                 &self.membership,
             )
         });
@@ -2831,12 +3489,20 @@ impl State {
         self.check_can_pair()?;
         if self.membership.group_id().is_none() {
             let name = sanitize_name(&self.device_name);
-            let m = Membership::create_group(&self.identity, &name, now_ms());
-            m.save(&self.data_dir)?;
+            let mut m = Membership::create_group(&self.identity, &name, now_ms());
+            if !m.set_me(self.me) {
+                return Err(MembershipError::NotMember.into());
+            }
+            // The setting applies from the creation (a pin of the Genesis).
+            if self.config.require_direct_pairing {
+                m.set_strict(true, &self.identity, now_ms())?;
+            }
+            self.save_group(&m)?;
             self.membership = m;
             tracing::info!("group created");
-            self.forget_old_group();
+            self.group_created();
         }
+        self.check_group_usable()?;
         if !self.membership.is_active(&self.me) {
             return Err(MembershipError::NotMember.into());
         }
@@ -2847,25 +3513,59 @@ impl State {
         Ok(code)
     }
 
-    /// Host side of a pairing: adds the new machine and persists the log.
-    fn add_member(&mut self, peer: DeviceId, name: &str) -> Result<Vec<SignedEntry>, NodeError> {
-        let was_active = self.membership.is_active(&peer);
-        let mut m = self.membership.clone();
-        m.add(&self.identity, peer, name, now_ms())?;
-        m.save(&self.data_dir)?;
-        self.membership = m;
-        // Paired with us directly.
-        self.direct.insert(peer);
-        if !was_active {
-            tracing::info!(peer = %peer.short(), "member added by pairing");
-            self.emit(NodeEvent::MemberJoined {
-                member: peer,
-                name: name.to_string(),
-                via: self.me,
-                sharing_enabled: !self.disabled.contains(&peer),
-            });
+    /// A group exists again (created or joined): the damaged-file notice ends and
+    /// the 0.1.x file is no longer needed.
+    fn group_created(&mut self) {
+        self.group_file_corrupt = false;
+        self.forget_old_group();
+    }
+
+    /// Pairing (and the host side of it) is refused while the group shares
+    /// nothing: saturated log (`LogFull`), overfull, or `group.pb` not saved.
+    fn check_group_usable(&self) -> Result<(), NodeError> {
+        if self.membership.is_saturated() {
+            return Err(MembershipError::LogFull.into());
         }
+        if self.unsaved.is_some() {
+            return Err(group_stopped(GroupStopped::StorageFailed));
+        }
+        if self.membership.is_overfull() {
+            return Err(group_stopped(GroupStopped::Overfull));
+        }
+        Ok(())
+    }
+
+    /// Host side of a pairing: adds the new machine and approves it (its TLS
+    /// identity), computed on a copy, saved, and only then adopted: the joiner's
+    /// answer (`PairResult`, built from the returned entries) is sent only after.
+    fn add_member(&mut self, peer: DeviceId, name: &str) -> Result<Vec<SignedEntry>, NodeError> {
+        self.check_group_usable()?;
+        let mut m = self.membership.clone();
+        m.add(&self.identity, peer, name, now_ms())
+            .map_err(|e| self.membership_error(e))?;
+        // Paired with us directly.
+        let _ = m.approve(peer);
+        self.save_group(&m).map_err(|e| not_saved(&e))?;
+        tracing::info!(peer = %peer.short(), "member added by pairing");
+        self.adopt(m, Relay::Nobody, true);
         Ok(self.membership.entries())
+    }
+
+    /// A membership error as the node reports it: `RemovedElsewhere` carries the
+    /// machines whose removal of this one waits for approval.
+    fn membership_error(&self, e: MembershipError) -> NodeError {
+        match e {
+            MembershipError::RemovedElsewhere => {
+                let by = self
+                    .membership
+                    .suspended_revokers()
+                    .into_iter()
+                    .map(|d| self.named(d))
+                    .collect();
+                NodeError::Io(io::Error::other(RemovedElsewhereBy { by }))
+            }
+            e => e.into(),
+        }
     }
 
     fn on_pair_done(&mut self, window: Option<PairingWindow>, window_gen: u64, paired: bool) {
@@ -2917,46 +3617,45 @@ impl State {
         });
     }
 
+    /// Joiner side, once the host answered: `host` is the TLS identity of the
+    /// pairing connection (Codex N9: never deduced from an Add signer). The
+    /// received log must admit this machine and the host; then, in this handler
+    /// (before any other frame is handled), this machine pins the received history
+    /// (`join_pin`: pin, approve the host, the stored strict flag), saves log and
+    /// trust, and only then adopts it. Any failure: nothing saved, nothing adopted.
     fn finish_join(
         &mut self,
         addr: SocketAddr,
+        host: DeviceId,
         entries: Vec<SignedEntry>,
     ) -> Result<(), NodeError> {
         if self.membership.group_id().is_some() {
             return Err(MembershipError::AlreadyInGroup.into());
         }
-        let m = Membership::from_entries(entries);
-        if !m.is_active(&self.me) {
-            tracing::warn!("pairing: received log does not admit this machine");
+        let mut m = Membership::from_entries(entries);
+        if !m.set_me(self.me) {
+            return Err(PairError::Protocol.into()); // a fresh log has no `me`
+        }
+        if !m.is_active(&self.me) || !m.is_active(&host) {
+            tracing::warn!("pairing: received log does not admit this machine and its host");
             return Err(PairError::Protocol.into());
         }
-        m.save(&self.data_dir)?;
-        self.forget_old_group();
-        // Our host is the member that signed our admission.
-        let host = m
-            .active_members()
-            .into_iter()
-            .find(|i| i.id == self.me)
-            .and_then(|i| i.introduced_by);
-        self.membership = m;
-        tracing::info!(
-            members = self.membership.active_members().len(),
-            "joined group"
-        );
-        if let Some(host) = host {
-            self.direct.insert(host);
-        }
+        m.join_pin(
+            &self.identity,
+            host,
+            self.config.require_direct_pairing,
+            now_ms(),
+        )?;
+        self.save_group(&m).map_err(|e| not_saved(&e))?;
+        // A join replaces nothing: no unsaved state of an earlier group survives.
+        self.unsaved = None;
+        self.group_created();
+        tracing::info!(members = m.active_members().len(), "joined group");
         // Members we got with the log were not paired with us (F2): no event here.
-        if self.config.require_direct_pairing {
-            let me = self.me;
-            let others: Vec<DeviceId> = self
-                .membership
-                .active_members()
-                .into_iter()
-                .map(|i| i.id)
-                .filter(|id| *id != me && Some(*id) != host)
-                .collect();
-            self.disable_peers(&others);
+        self.adopt(m, Relay::All, false);
+        if self.membership.trust().strict {
+            let unapproved = self.unapproved_members();
+            self.disable_peers(&unapproved);
         }
         self.add_manual_peer(addr);
         Ok(())
@@ -2977,16 +3676,17 @@ impl State {
         }
     }
 
+    /// Signs a revocation of `id` on a copy, saves it, then adopts it (the event,
+    /// the revoked peer's connections closed, the log relayed). Allowed while
+    /// overfull (that is how the group recovers).
     fn revoke(&mut self, id: DeviceId) -> Result<(), NodeError> {
+        self.flush_unsaved()?;
         let mut m = self.membership.clone();
-        m.revoke(&self.identity, id, now_ms())?;
-        m.save(&self.data_dir)?;
-        self.membership = m;
+        m.revoke(&self.identity, id, now_ms())
+            .map_err(|e| self.membership_error(e))?;
+        self.save_group(&m).map_err(|e| not_saved(&e))?;
         tracing::info!(peer = %id.short(), "member revoked");
-        self.emit(NodeEvent::MemberRevoked(id));
-        let sync = self.sync_envelope();
-        self.drop_peer_flushed(id, &sync, CLOSE_REVOKED);
-        self.broadcast(&sync, None);
+        self.adopt(m, Relay::All, true);
         Ok(())
     }
 
@@ -2995,10 +3695,18 @@ impl State {
         // running can no longer add its joiner (also by `reset_identity`, which
         // leaves first), even if deleting the log fails below.
         self.group_gen += 1;
+        // An unsaved state belongs to the group left: never saved or adopted.
+        self.unsaved = None;
         Membership::delete(&self.data_dir)?;
         self.close_all(0);
+        // `group.pb` held the trust: the approvals go with the group.
         self.membership = Membership::empty();
         self.window = None;
+        self.storage_failed = false;
+        self.saturation_reported = false;
+        self.overfull_reported = false;
+        self.reported_pending.clear();
+        self.refresh_blocked(false);
         tracing::info!("left the group");
         Ok(())
     }
@@ -3034,14 +3742,129 @@ impl State {
         Ok(())
     }
 
+    /// A member's log: merged into a candidate (the unsaved state of this group if
+    /// there is one, never the adopted state), which is saved and only then
+    /// adopted (`commit`). Task 11 moves the merge itself off this task and calls
+    /// `commit` with its result.
     fn on_membership(&mut self, from: DeviceId, entries: Vec<SignedEntry>) {
-        let outcome = self.membership.merge(entries);
+        let (mut candidate, had_unsaved) = match self.unsaved.take() {
+            Some(u) if u.group_gen == self.group_gen => (u.candidate, true),
+            _ => (self.membership.clone(), false),
+        };
+        let outcome = candidate.merge(entries);
         // By content, not by length: at the entry cap a revocation replaces a
         // dropped entry and leaves the length unchanged.
-        if !outcome.changed {
+        if !outcome.changed && !had_unsaved {
             return;
         }
-        self.after_merge(from, outcome);
+        // A new change is also a new attempt to save (an unchanged unsaved state
+        // waits for its retry).
+        if !outcome.changed {
+            self.unsaved = Some(Unsaved {
+                candidate,
+                group_gen: self.group_gen,
+            });
+            return;
+        }
+        self.commit(candidate, Relay::Except(from));
+    }
+
+    /// Saves `candidate` (log and trust, flushed), then adopts it. Nothing derived
+    /// from it is observable before the save succeeded (no event, no connection
+    /// closed or accepted, no offer gated or allowed by it, no log sent). If the
+    /// save fails, the candidate stays unsaved and the node shares nothing
+    /// (`StorageFailed`) until a retry succeeds.
+    fn commit(&mut self, candidate: Membership, relay: Relay) {
+        #[cfg(feature = "test-util")]
+        if self.test_hooks.crash_at == Some(CrashPoint::BeforeSave) {
+            return self.crash();
+        }
+        match self.save_group(&candidate) {
+            Ok(()) => {
+                #[cfg(feature = "test-util")]
+                if self.test_hooks.crash_at == Some(CrashPoint::AfterSave) {
+                    return self.crash();
+                }
+                self.end_storage_failure();
+                self.adopt(candidate, relay, true);
+            }
+            Err(e) => self.storage_failure(candidate, &e),
+        }
+    }
+
+    /// Writes `m` to `group.pb` (the one place membership state is saved).
+    fn save_group(&mut self, m: &Membership) -> io::Result<()> {
+        #[cfg(feature = "test-util")]
+        if self.test_hooks.fail_saves > 0 {
+            self.test_hooks.fail_saves -= 1;
+            return Err(io::Error::other("test hook: save failed"));
+        }
+        m.save(&self.data_dir)
+    }
+
+    /// Test hook `crash_at`: stops everything now, as a crash would.
+    #[cfg(feature = "test-util")]
+    fn crash(&mut self) {
+        tracing::warn!("test hook: simulated crash");
+        self.crashed = true;
+        self.transport.close();
+    }
+
+    /// `group.pb` could not be saved: `candidate` is kept unsaved (not adopted),
+    /// sharing stops with everybody, a retry is scheduled.
+    fn storage_failure(&mut self, candidate: Membership, e: &io::Error) {
+        tracing::warn!(kind = ?e.kind(), "cannot save the group: nothing is shared until a save succeeds");
+        self.unsaved = Some(Unsaved {
+            candidate,
+            group_gen: self.group_gen,
+        });
+        if !self.storage_failed {
+            self.storage_failed = true;
+            self.emit(NodeEvent::StorageFailed);
+        }
+        self.refresh_blocked(false);
+        if !self.retry_scheduled {
+            self.retry_scheduled = true;
+            let tx = self.msg_tx.clone();
+            self.tasks.spawn(async move {
+                tokio::time::sleep(SAVE_RETRY).await;
+                let _ = tx.send(Msg::RetrySave);
+            });
+        }
+    }
+
+    /// The `StorageFailed` episode is over (a save succeeded, or the unsaved state
+    /// was dropped by a leave).
+    fn end_storage_failure(&mut self) {
+        if self.storage_failed {
+            tracing::info!("group saved again");
+        }
+        self.storage_failed = false;
+    }
+
+    /// Retries saving the unsaved state; adopted only in the group it was built in.
+    fn retry_unsaved(&mut self) {
+        match self.unsaved.take() {
+            Some(u) if u.group_gen == self.group_gen => self.commit(u.candidate, Relay::All),
+            _ => {
+                self.end_storage_failure();
+                self.refresh_blocked(false);
+            }
+        }
+    }
+
+    /// Before a local membership change: an unsaved state is saved and adopted
+    /// first (the change then builds on it); if it still cannot be saved, the
+    /// change is refused and nothing changes.
+    fn flush_unsaved(&mut self) -> Result<(), NodeError> {
+        if self.unsaved.is_none() {
+            return Ok(());
+        }
+        self.retry_unsaved();
+        if self.unsaved.is_some() {
+            return Err(not_saved(&io::Error::other("group.pb still not saved")));
+        }
+        Ok(())
     }
 
     /// Membership presentation of a peer we do not know (yet): its first frame
@@ -3083,12 +3906,24 @@ impl State {
             info.conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
             return;
         };
+        // The candidate carries the trust of when the check started: after a trust
+        // change it would undo that change (rule 9), and while the group cannot be
+        // saved nothing new is accepted. The presenter retries later.
+        if self.unsaved.is_some() || candidate.trust() != self.membership.trust() {
+            tracing::debug!(peer = %peer.short(), "presentation deferred");
+            info.conn.close(CLOSE_BUSY.into(), b"busy");
+            return;
+        }
         let current = self.membership.entries();
         if base != current {
             candidate.merge(current.clone());
         }
+        // Accepted only if the candidate keeps the group, makes the peer active,
+        // keeps every member active today, and is neither saturated nor overfull.
         let accepted = candidate.group_id().is_some()
             && candidate.group_id() == self.membership.group_id()
+            && !candidate.is_saturated()
+            && !candidate.is_overfull()
             && candidate.is_active(&peer)
             && self
                 .membership
@@ -3101,20 +3936,15 @@ impl State {
             return;
         }
         tracing::info!(peer = %peer.short(), "peer presented a log admitting it");
-        let changed = candidate.entries() != current;
-        // Every current member stays active: only joins can result.
-        let outcome = MergeOutcome {
-            joined: candidate
-                .active_members()
-                .into_iter()
-                .filter(|m| !self.membership.is_active(&m.id))
-                .collect(),
-            revoked: Vec::new(),
-            changed,
-        };
-        self.membership = candidate;
-        if changed {
-            self.after_merge(peer, outcome);
+        if candidate.entries() != current {
+            // Saved before the peer is accepted (or anything else is observable).
+            if let Err(e) = self.save_group(&candidate) {
+                self.storage_failure(candidate, &e);
+                info.conn.close(CLOSE_BUSY.into(), b"busy");
+                return;
+            }
+            // Every current member stays active: only joins can result.
+            self.adopt(candidate, Relay::Except(peer), true);
         }
         info.authorized = true;
         info.admitted.store(true, Ordering::SeqCst);
@@ -3130,47 +3960,271 @@ impl State {
         }
     }
 
-    /// Saves the log and reacts to a merge that changed it: events, revocations,
-    /// re-broadcast to the other peers.
-    fn after_merge(&mut self, from: DeviceId, outcome: MergeOutcome) {
-        // Applied in memory even if saving fails, so that revocations are enforced.
-        if let Err(e) = self.membership.save(&self.data_dir) {
-            tracing::warn!(error = %e, "cannot save the membership log");
-        }
-        let me = self.me;
-        let joined: Vec<&MemberInfo> = outcome.joined.iter().filter(|m| m.id != me).collect();
-        // `require_direct_pairing`: members introduced by someone else get nothing.
-        if self.config.require_direct_pairing {
-            let indirect: Vec<DeviceId> = joined
-                .iter()
-                .map(|m| m.id)
-                .filter(|id| !self.direct.contains(id))
-                .collect();
-            self.disable_peers(&indirect);
-        }
-        for info in joined {
-            self.emit(NodeEvent::MemberJoined {
-                member: info.id,
-                name: sanitize_name(&info.name),
-                via: info.introduced_by.unwrap_or(from),
-                sharing_enabled: !self.disabled.contains(&info.id),
-            });
-        }
-        let sync = self.sync_envelope();
-        for id in outcome.revoked.iter().filter(|id| **id != me) {
-            tracing::info!(peer = %id.short(), "member revoked (learned from peer)");
-            self.emit(NodeEvent::MemberRevoked(*id));
-            self.drop_peer_flushed(*id, &sync, CLOSE_REVOKED);
-        }
-        if outcome.revoked.contains(&self.me) {
-            tracing::warn!("this machine was revoked from the group");
-            self.emit(NodeEvent::SelfRevoked);
-            self.close_all(CLOSE_REVOKED);
-            self.window = None;
+    /// Puts a SAVED membership state in use and reacts to what changed against the
+    /// adopted one: saturation first (it is not a revocation storm: every member,
+    /// this machine included, stops being active), then joins (announced when
+    /// `announce`), revocations (their connections closed, the log flushed first),
+    /// this machine removed (`SelfRevoked`, or `AdmissionLost` when it is no longer
+    /// admitted without being revoked), pending changes, the overfull state, the
+    /// blocked peers, and the log relayed. The only way `membership` changes once a
+    /// group exists; every caller saved `new` first.
+    fn adopt(&mut self, new: Membership, relay: Relay, announce: bool) {
+        let before: BTreeMap<DeviceId, MemberInfo> = self
+            .membership
+            .active_members()
+            .into_iter()
+            .map(|m| (m.id, m))
+            .collect();
+        let was_saturated = self.membership.is_saturated();
+        self.membership = new;
+        if self.membership.is_saturated() {
+            if !was_saturated {
+                self.on_saturated();
+            }
             return;
         }
-        self.broadcast(&sync, Some(from));
+        let me = self.me;
+        let joined: Vec<MemberInfo> = self
+            .membership
+            .active_members()
+            .into_iter()
+            .filter(|m| m.id != me && !before.contains_key(&m.id))
+            .collect();
+        let revoked: Vec<DeviceId> = before
+            .keys()
+            .filter(|id| **id != me && !self.membership.is_active(id))
+            .copied()
+            .collect();
+        // «Exiger un appairage direct»: members not approved get nothing.
+        if self.membership.trust().strict {
+            let approved = &self.membership.trust().approved;
+            let unapproved: Vec<DeviceId> = joined
+                .iter()
+                .map(|m| m.id)
+                .filter(|id| !approved.contains(id))
+                .collect();
+            self.disable_peers(&unapproved);
+        }
+        if announce {
+            for info in &joined {
+                self.emit(NodeEvent::MemberJoined {
+                    member: info.id,
+                    name: sanitize_name(&info.name),
+                    via: info.introduced_by.unwrap_or(me),
+                    sharing_enabled: !self.disabled.contains(&info.id),
+                });
+            }
+        }
+        let sync = self.sync_envelope();
+        for id in revoked {
+            tracing::info!(peer = %id.short(), "member revoked");
+            self.emit(NodeEvent::MemberRevoked(id));
+            self.drop_peer_flushed(id, &sync, CLOSE_REVOKED);
+        }
+        if let Some(mine) = before.get(&me).filter(|_| !self.membership.is_active(&me)) {
+            if self.membership.revoked().contains(&me) {
+                tracing::warn!("this machine was revoked from the group");
+                self.emit(NodeEvent::SelfRevoked);
+            } else {
+                tracing::warn!("this machine is no longer admitted in the group");
+                let introducer = mine.introduced_by.unwrap_or(me);
+                self.emit(NodeEvent::AdmissionLost { introducer });
+            }
+            self.close_all(CLOSE_REVOKED);
+            self.window = None;
+            self.refresh_blocked(false);
+            return;
+        }
+        self.report_pending();
+        self.check_overfull();
+        self.refresh_blocked(false);
+        match relay {
+            Relay::All => self.broadcast(&sync, None),
+            Relay::Except(from) => self.broadcast(&sync, Some(from)),
+            Relay::Nobody => {}
+        }
         self.schedule_dials();
+    }
+
+    /// The adopted log just saturated (membership rule 6), or was saturated at
+    /// start: told once per run; the log is flushed to every established
+    /// connection, then all are closed with `CLOSE_SATURATED`; no pairing.
+    fn on_saturated(&mut self) {
+        tracing::warn!("the group log is saturated: nothing is shared any more");
+        if !self.saturation_reported {
+            self.saturation_reported = true;
+            self.emit(NodeEvent::GroupSaturated);
+        }
+        self.window = None;
+        let sync = self.sync_envelope();
+        let established: Vec<DeviceId> = self.peers.keys().copied().collect();
+        let members: Vec<ConnInfo> = self
+            .peers
+            .drain()
+            .map(|(_, c)| c)
+            .chain(self.standby.drain().map(|(_, c)| c))
+            .chain(self.pending.drain().map(|(_, c)| c))
+            .collect();
+        for c in members {
+            c.abort_serves();
+            if c.authorized {
+                c.close_flushed(Some(sync.clone()), CLOSE_SATURATED, &mut self.tasks);
+            } else {
+                // A presenting peer not accepted: nothing reaches it.
+                c.conn.close(CLOSE_SATURATED.into(), b"saturated");
+            }
+        }
+        for id in established {
+            self.emit(NodeEvent::PeerDisconnected(id));
+        }
+        for (_, c) in self.verifying.drain() {
+            c.conn.close(CLOSE_SATURATED.into(), b"saturated");
+        }
+        self.early_frames.clear();
+        self.refresh_blocked(false);
+    }
+
+    /// A connection to a saturated node: a machine the log names gets the log as
+    /// its first frame (flushed, bounded), then `CLOSE_SATURATED`; anyone else is
+    /// refused as before (nothing reaches a peer that is not in the log).
+    fn send_saturated_log(&mut self, conn: Connection, peer: DeviceId) {
+        if self.membership.device_name(&peer).is_none() && !self.membership.signed_any(&peer) {
+            conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
+            return;
+        }
+        let sync = self.sync_envelope();
+        self.tasks.spawn(async move {
+            let mut send = None;
+            let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
+                write_on(&conn, &mut send, &sync).await?;
+                if let Some(stream) = send.as_mut() {
+                    let _ = stream.finish();
+                    let _ = stream.stopped().await;
+                }
+                Ok::<(), String>(())
+            })
+            .await;
+            conn.close(CLOSE_SATURATED.into(), b"saturated");
+        });
+    }
+
+    /// Emits `PendingChange` for each pending change not reported in this run.
+    fn report_pending(&mut self) {
+        for change in self.membership.pending() {
+            if self.reported_pending.insert(change.id) {
+                tracing::info!(signer = %change.signer.short(), "a change waits for approval");
+                self.emit(NodeEvent::PendingChange(change));
+            }
+        }
+    }
+
+    /// `GroupOverfull` once per episode; the pairing window closes meanwhile.
+    fn check_overfull(&mut self) {
+        if !self.membership.is_overfull() {
+            self.overfull_reported = false;
+            return;
+        }
+        self.window = None;
+        if !self.overfull_reported {
+            self.overfull_reported = true;
+            tracing::warn!("more than 16 active members: nothing is shared");
+            self.emit(NodeEvent::GroupOverfull);
+        }
+    }
+
+    /// Nothing is shared with anybody: the log is saturated, the group overfull,
+    /// or a membership state is not saved (`StorageFailed`).
+    fn sharing_stopped(&self) -> bool {
+        self.unsaved.is_some() || self.membership.is_overfull() || self.membership.is_saturated()
+    }
+
+    /// Sharing with `peer` is allowed now: an active member, not blocked, and the
+    /// group shares at all.
+    fn shares_with(&self, peer: DeviceId) -> bool {
+        self.membership.is_active(&peer) && !self.blocked.contains(&peer) && !self.sharing_stopped()
+    }
+
+    /// Recomputes `blocked` (`disabled ∪ paused`, every peer while sharing is
+    /// stopped). For each peer that became blocked, in this order (Codex review 4,
+    /// D): the sync engine is reconfigured (its `WithdrawRemote` for a live offer of
+    /// that peer is applied: the download stops, nothing of it is written), every
+    /// serve to it is aborted, every download from it still running is aborted, and
+    /// its connections drop any offer still queued. Fire-and-forget: nothing here
+    /// waits for a serve or a download to end. `force`: reconfigure the engine even
+    /// if nothing changed (new settings).
+    fn refresh_blocked(&mut self, force: bool) {
+        let mut blocked: HashSet<DeviceId> = self.disabled.clone();
+        blocked.extend(self.membership.paused());
+        let stopped = self.sharing_stopped();
+        if stopped {
+            blocked.extend(self.membership.active_members().into_iter().map(|m| m.id));
+            blocked.extend(self.peers.keys().copied());
+            blocked.extend(self.remote.as_ref().map(|r| r.from));
+            blocked.extend(self.draining.iter().map(|r| r.from));
+        }
+        blocked.remove(&self.me);
+        let newly: Vec<DeviceId> = blocked.difference(&self.blocked).copied().collect();
+        let changed = blocked != self.blocked;
+        self.blocked = blocked;
+        if changed || force {
+            let effects = self.engine.reconfigure(self.sync_config());
+            self.apply(effects, None);
+        }
+        for peer in newly {
+            for c in self
+                .peers
+                .values()
+                .chain(self.standby.values())
+                .chain(self.pending.values())
+                .filter(|c| c.peer == peer)
+            {
+                c.abort_serves();
+            }
+            if let Some(remote) = self.remote.take_if(|r| r.from == peer) {
+                let waiting = remote.waiting() > 0;
+                drop(remote); // aborts its downloads, answers its pastes
+                if waiting {
+                    self.transfer_failed(FetchFailure::SourceGone);
+                }
+            }
+            let before = self.draining.len();
+            self.draining.retain(|r| r.from != peer);
+            if self.draining.len() != before {
+                self.transfer_failed(FetchFailure::SourceGone);
+            }
+        }
+        for c in self
+            .peers
+            .values()
+            .chain(self.standby.values())
+            .chain(self.pending.values())
+        {
+            let block = stopped || self.blocked.contains(&c.peer);
+            c.blocked.store(block, Ordering::SeqCst);
+        }
+    }
+
+    /// At the start of the run loop: the damaged-file notice, a saturated or
+    /// overfull group, «Exiger un appairage direct» from a readable `config.toml`
+    /// applied to the stored trust (an unreadable one leaves it as it is), the
+    /// pending changes and the blocked peers.
+    fn on_start(&mut self) {
+        if self.group_file_corrupt {
+            self.emit(NodeEvent::GroupFileCorrupt);
+        }
+        if self.membership.is_saturated() {
+            self.on_saturated();
+            return;
+        }
+        if self.membership.group_id().is_some() && !self.config.invalid_on_disk {
+            let strict = self.config.require_direct_pairing;
+            if let Err(e) = self.apply_strict(strict, true) {
+                tracing::warn!(error = %e, "direct pairing setting not applied to the group");
+            }
+        }
+        self.report_pending();
+        self.check_overfull();
+        self.refresh_blocked(true);
     }
 
     // --- Connections ---
@@ -3179,6 +4233,12 @@ impl State {
         let Incoming { conn, peer, alpn } = inc;
         match alpn {
             Alpn::Sync => {
+                if peer != self.me && self.membership.is_saturated() {
+                    // A member that still counts us merges it and saturates in turn;
+                    // one that revoked us refuses it as a presentation.
+                    self.send_saturated_log(conn, peer);
+                    return;
+                }
                 if peer == self.me || !self.membership.is_active(&self.me) {
                     tracing::debug!(peer = %peer.short(), "refusing a connection: not in a group");
                     conn.close(CLOSE_NOT_MEMBER.into(), b"not a member");
@@ -3212,6 +4272,7 @@ impl State {
         let now = Instant::now();
         let usable = !self.pairing_busy
             && self.membership.is_active(&self.me)
+            && self.check_group_usable().is_ok()
             && self.window.as_ref().is_some_and(|w| w.check(now).is_ok());
         let window = match self.window.take() {
             Some(window) if usable => window,
@@ -3317,10 +4378,24 @@ impl State {
         }
         let admitted = Arc::new(AtomicBool::new(authorized));
         let serves = Arc::new(Mutex::new(ServeTasks::new()));
+        let blocked = Arc::new(AtomicBool::new(
+            self.sharing_stopped() || self.blocked.contains(&peer),
+        ));
+        #[cfg(feature = "test-util")]
+        let (stall, stall_rx) = tokio::sync::watch::channel(false);
+        let out = WriterIn {
+            out: rx,
+            close: close_rx,
+            blocked: Arc::clone(&blocked),
+            stall: Stall {
+                #[cfg(feature = "test-util")]
+                rx: stall_rx,
+            },
+        };
         self.tasks.spawn(run_conn(
             (conn.clone(), peer, gen),
             (!authorized, Arc::clone(&admitted)),
-            (rx, close_rx),
+            out,
             self.msg_tx.clone(),
             Arc::clone(&serves),
         ));
@@ -3339,6 +4414,9 @@ impl State {
                 proto_minor: 0,
                 serves,
                 standby_since: None,
+                blocked,
+                #[cfg(feature = "test-util")]
+                stall,
             },
         );
     }
@@ -3388,9 +4466,9 @@ impl State {
             match env.body {
                 Some(Body::Hello(hello)) if versions_compatible(PROTO_MAJOR, hello.proto_major) => {
                     info.proto_minor = hello.proto_minor;
-                    // Nothing is taken from a peer sharing is switched off for, its
-                    // clock included.
-                    if !self.disabled.contains(&peer) {
+                    // Nothing is taken from a blocked peer (sharing switched off,
+                    // or paused), its clock included.
+                    if self.shares_with(peer) {
                         self.feed(SyncInput::ObserveClock(hello.clock));
                     }
                     self.establish(info);
@@ -3417,11 +4495,12 @@ impl State {
         }
         match env.body {
             Some(Body::Membership(sync)) => self.on_membership(peer, sync.entries),
-            Some(Body::Offer(offer)) if self.membership.is_active(&peer) => {
+            // Also frames parked or queued before the peer became blocked.
+            Some(Body::Offer(offer)) if self.shares_with(peer) => {
                 self.feed(SyncInput::Remote { from: peer, offer });
             }
             Some(Body::Offer(_)) => {
-                tracing::debug!(peer = %peer.short(), "offer from a non-member dropped");
+                tracing::debug!(peer = %peer.short(), "offer from a non-member or blocked peer dropped");
             }
             Some(Body::Hello(_)) => {}
             _ => tracing::debug!(peer = %peer.short(), "unexpected message ignored"),
@@ -4327,7 +5406,7 @@ async fn serve_fetch(
 async fn run_conn(
     (conn, peer, gen): (Connection, DeviceId, u64),
     (presentation, admitted): (bool, Arc<AtomicBool>),
-    out: (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
+    out: WriterIn,
     tx: mpsc::UnboundedSender<Msg>,
     serves: Arc<Mutex<ServeTasks>>,
 ) {
@@ -4493,15 +5572,61 @@ async fn write_on(
     write_frame(stream, env).await.map_err(|e| e.to_string())
 }
 
-async fn write_loop(
-    conn: &Connection,
-    (mut out, mut close): (mpsc::Receiver<Envelope>, oneshot::Receiver<CloseReq>),
-) {
+/// What the writer of one connection reads.
+struct WriterIn {
+    out: mpsc::Receiver<Envelope>,
+    close: oneshot::Receiver<CloseReq>,
+    /// See [`ConnInfo::blocked`].
+    blocked: Arc<AtomicBool>,
+    stall: Stall,
+}
+
+/// Test hook `stall_writer` (never stalled without `test-util`).
+struct Stall {
+    #[cfg(feature = "test-util")]
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Stall {
+    fn is_stalled(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        {
+            *self.rx.borrow()
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            false
+        }
+    }
+
+    /// Returns when the hook may have changed (never without `test-util`).
+    async fn changed(&mut self) {
+        #[cfg(feature = "test-util")]
+        {
+            if self.rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        #[cfg(not(feature = "test-util"))]
+        std::future::pending::<()>().await
+    }
+}
+
+async fn write_loop(conn: &Connection, input: WriterIn) {
+    let WriterIn {
+        mut out,
+        mut close,
+        blocked,
+        mut stall,
+    } = input;
     let mut send: Option<SendStream> = None;
     loop {
+        let stalled = stall.is_stalled();
         tokio::select! {
             // A close request wins over queued frames, which are then discarded.
             biased;
+            // A change of the test hook is looked at before any frame is written.
+            () = stall.changed() => {}
             req = &mut close => {
                 // `Err`: the central task dropped this connection; it closes it itself.
                 if let Ok(CloseReq { last, code }) = req {
@@ -4516,8 +5641,13 @@ async fn write_loop(
                 }
                 return;
             }
-            item = out.recv() => {
+            item = out.recv(), if !stalled => {
                 let Some(env) = item else { return };
+                // Queued before the peer became blocked: never delivered.
+                if matches!(env.body, Some(Body::Offer(_))) && blocked.load(Ordering::SeqCst) {
+                    tracing::debug!("queued offer to a blocked peer dropped");
+                    continue;
+                }
                 match tokio::time::timeout(WRITE_TIMEOUT, write_on(conn, &mut send, &env)).await {
                     Ok(Ok(())) => {}
                     // A connection that cannot write any more must not stay open, mute.
@@ -4578,14 +5708,15 @@ async fn host_pairing(
     }
 }
 
-/// Joiner side: pairs with the member at `addr` and returns the group log.
+/// Joiner side: pairs with the member at `addr` and returns the host's identity
+/// (from its TLS certificate, authenticated by the pairing) and the group log.
 async fn join_remote(
     transport: &Transport,
     addr: SocketAddr,
     code: &PairingCode,
     me: DeviceId,
     name: &str,
-) -> Result<Vec<SignedEntry>, NodeError> {
+) -> Result<(DeviceId, Vec<SignedEntry>), NodeError> {
     let (conn, host) =
         tokio::time::timeout(CONNECT_TIMEOUT, transport.connect(addr, Alpn::Pair, None))
             .await
@@ -4609,7 +5740,7 @@ async fn join_remote(
     );
     conn.close(0u32.into(), b"");
     match result {
-        Ok(entries) => Ok(entries),
+        Ok(entries) => Ok((host, entries)),
         Err(PairError::Io) if window_closed => Err(PairError::Expired.into()),
         // The member's refusals that already have a membership meaning.
         Err(PairError::Revoked) => Err(MembershipError::Revoked.into()),

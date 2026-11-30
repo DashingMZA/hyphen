@@ -503,6 +503,8 @@ struct Derived {
     judging: BTreeSet<EntryId>,
     /// Local trust rule 7, in id order.
     pending: Vec<PendingChange>,
+    /// Signers of the suspended Revokes (self-revocations included).
+    suspended_revokers: BTreeSet<DeviceId>,
 }
 
 /// Work of one merge (logged; tests read it).
@@ -1453,6 +1455,34 @@ impl Membership {
         self.derived.pending.clone()
     }
 
+    /// Signers of the suspended Revokes of the stored log, self-revocations
+    /// included (local trust rule 2): the machines to approve when this one is
+    /// [`Membership::removed_elsewhere`] (the node's « Retirée ailleurs » text).
+    pub fn suspended_revokers(&self) -> BTreeSet<DeviceId> {
+        self.derived.suspended_revokers.clone()
+    }
+
+    /// The name the stored log gives `id`, for texts about machines that may no
+    /// longer be members: the Genesis name for the founder, else the name of the
+    /// stored Add of `id` with the smallest id; `None` if no entry names it. A
+    /// peer-chosen name: callers clean it before showing it.
+    pub fn device_name(&self, id: &DeviceId) -> Option<String> {
+        let group = self.group.as_ref()?;
+        if group.founder == *id {
+            return Some(group.founder_name.clone());
+        }
+        // `entries` is in id order: the first Add found has the smallest id.
+        self.entries.values().find_map(|s| match &s.parsed {
+            Parsed::Add { subject, name } if subject == id => Some(name.clone()),
+            _ => None,
+        })
+    }
+
+    /// `id` signed at least one stored entry (the Genesis included).
+    pub fn signed_any(&self, id: &DeviceId) -> bool {
+        self.entries.values().any(|s| s.signer == *id)
+    }
+
     /// `NotMember` unless `me` is active locally, then `RemovedElsewhere` unless it
     /// is also active in the global view (local trust rule 12).
     fn may_change_the_group(&self, me: &DeviceId) -> Result<(), MembershipError> {
@@ -1926,8 +1956,13 @@ impl Membership {
             }
             pending.sort_by_key(|c| c.id);
         }
+        let suspended_revokers = ones(&suspended)
+            .filter(|&i| dag.nodes[i].kind == NodeKind::Revoke)
+            .map(|i| device(dag.nodes[i].signer))
+            .collect();
         let ids = |bits: &Bits| -> BTreeSet<EntryId> { ones(bits).map(|i| dag.ids[i]).collect() };
         self.derived = Derived {
+            suspended_revokers,
             revoked,
             active,
             global_revoked,
@@ -4572,6 +4607,69 @@ mod tests {
         assert_eq!(active_set(&global(&m)), ids_set(&[&h, &z]));
         assert!(!global(&m).revoked().contains(&x.device_id()));
         refuses(m);
+    }
+
+    /// Task 10: `save`/`load` keep the stored trust (`strict`, `approved`); a
+    /// `group.pb` written without trust fields loads non-strict, with no approval.
+    #[test]
+    fn stored_trust_roundtrips() {
+        let (h, x, z, _gid, all) = joined_x();
+        let dir = tempfile::tempdir().unwrap();
+        let m = strict_log(&x, &[&h, &z], all.clone());
+        m.save(dir.path()).unwrap();
+        let back = loaded(dir.path(), &x);
+        assert_eq!(back.trust(), m.trust());
+        assert!(back.trust().strict);
+        assert_eq!(back.trust().approved, ids_set(&[&h, &z]));
+        // Without trust fields (a StoredGroup of entries only).
+        let bare = StoredGroup {
+            entries: all,
+            strict: false,
+            approved: Vec::new(),
+        };
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            group_file(&bare.encode_to_vec()),
+        )
+        .unwrap();
+        let back = loaded(dir.path(), &x);
+        assert!(!back.trust().strict);
+        assert!(back.trust().approved.is_empty());
+        assert_eq!(back.trust().me, Some(x.device_id()));
+    }
+
+    /// Task 10's texts name machines that may no longer be members: the name the log
+    /// gives a device (Genesis, else its Add with the smallest id), whether it signed
+    /// an entry, and the signers of the suspended Revokes (« Retirée ailleurs »).
+    #[test]
+    fn names_signers_and_suspended_removals_of_the_log() {
+        let (h, x, z, gid, mut all) = joined_x();
+        let stranger = Identity::generate("s");
+        let r = v2_revoke(&z, &gid, 5, &x, &[&all[3]]);
+        all.push(r.clone());
+        let m = strict_log(&x, &[&h], all.clone());
+        assert_eq!(m.device_name(&h.device_id()).as_deref(), Some("pc-h"));
+        assert!(m.device_name(&z.device_id()).is_some());
+        assert_eq!(m.device_name(&stranger.device_id()), None);
+        assert!(m.signed_any(&h.device_id()));
+        assert!(m.signed_any(&z.device_id()));
+        assert!(m.signed_any(&x.device_id()), "the pin");
+        assert!(!m.signed_any(&stranger.device_id()));
+        assert!(m.removed_elsewhere());
+        assert_eq!(m.suspended_revokers(), ids_set(&[&z]));
+        // A suspended self-revocation counts as a suspended Revoke too.
+        let w = v2_revoke(&z, &gid, 6, &z, &[&all[3]]);
+        let mut with_w = all.clone();
+        with_w.push(w);
+        assert_eq!(
+            strict_log(&x, &[&h], with_w).suspended_revokers(),
+            ids_set(&[&z])
+        );
+        // Approved, or strict off: nothing is suspended.
+        assert!(strict_log(&x, &[&h, &z], all.clone())
+            .suspended_revokers()
+            .is_empty());
+        assert!(global(&m).suspended_revokers().is_empty());
     }
 
     #[test]

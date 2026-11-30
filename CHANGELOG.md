@@ -36,6 +36,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in one step, flushed to disk. With the option, a change made by a machine you have not
   approved, and every change built on top of it, has no effect on this machine until you
   approve that machine; a machine retiring itself is applied everywhere.
+- Every group change is saved before anything shows it (notifications, connections closed,
+  copies shared or refused, logs sent to other machines); if the group cannot be saved,
+  nothing is shared until a save succeeds. The trust of « Exiger un appairage direct » is kept
+  with the group: a machine joining pins the history it received and approves the machine it
+  actually paired with (its authenticated identity), approvals are never removed within a
+  group, and an unreadable `config.toml` leaves them as they are. A pending removal pauses
+  sharing with its target, also after a restart and after switching sharing back on, and
+  transfers already running with it stop. A full group log, a group of more than 16
+  machines, a waiting change and a damaged group file are each explained to the user.
 
 - Releases are signed outside the build: the build job has no secret and produces an unsigned
   installer; a separate job, run only after approval (GitHub environment `release`), signs it

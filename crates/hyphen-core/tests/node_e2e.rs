@@ -3978,3 +3978,1395 @@ async fn a_standby_expires_from_when_it_last_became_one() {
     assert_eq!(a.connection_count(c_id).await, 1);
     assert!(connected_to(&a, c_id).await);
 }
+
+// --- Group membership on the node (Task 10): trust, pauses, saturation, saves ---
+
+use hyphen_core::membership::{PendingKind, MAX_STORED_ENTRIES};
+use hyphen_core::node::CrashPoint;
+use hyphen_core::transport::CLOSE_SATURATED;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// `s` seconds, scaled by `HYPHEN_TEST_TIME_SCALE`.
+fn secs(s: u64) -> Duration {
+    Duration::from_secs(s) * time_scale()
+}
+
+fn strict(name: &str) -> Config {
+    Config {
+        require_direct_pairing: true,
+        ..config(name)
+    }
+}
+
+/// The identity a node stored in `dir` (or a new one stored there).
+fn identity_of(dir: &Path, name: &str) -> Identity {
+    Identity::load_or_create(dir, &PlainProtector, name).unwrap()
+}
+
+/// A `Hello` of the current protocol.
+fn hello_now() -> Envelope {
+    Envelope {
+        body: Some(Body::Hello(Hello {
+            proto_major: hyphen_proto::PROTO_MAJOR,
+            proto_minor: hyphen_proto::PROTO_MINOR,
+            device_name: "raw".into(),
+            clock: 0,
+        })),
+    }
+}
+
+fn now_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 60_000
+}
+
+fn text_offer(id: u8, text: &str) -> Envelope {
+    Envelope {
+        body: Some(Body::Offer(Offer {
+            id: vec![id; 16],
+            clock: now_clock() + u64::from(id),
+            text: Some(text.into()),
+            ..Default::default()
+        })),
+    }
+}
+
+/// An offer with a large image on demand (fetched at reception in `immediat`).
+fn image_offer(id: u8) -> Envelope {
+    Envelope {
+        body: Some(Body::Offer(Offer {
+            id: vec![id; 16],
+            clock: now_clock() + u64::from(id),
+            text: Some("img".into()),
+            image: Some(hyphen_proto::v1::ImageRef {
+                size: 4096,
+                width: 32,
+                height: 32,
+                blake3: vec![7; 32],
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+/// A raw client connected to a node: it writes `first` on its control stream, then
+/// forwards every frame the node sends and counts the other streams the node
+/// opens (fetches).
+struct RawPeer {
+    _raw: Transport,
+    conn: quinn::Connection,
+    send: quinn::SendStream,
+    frames: tokio::sync::mpsc::UnboundedReceiver<Envelope>,
+    fetches: Arc<AtomicUsize>,
+}
+
+impl RawPeer {
+    async fn connect(identity: &Identity, node: &NodeHandle, first: &[Envelope]) -> RawPeer {
+        let raw = Transport::bind(identity, localhost()).unwrap();
+        let (conn, _) = raw
+            .connect(node.local_addr(), Alpn::Sync, Some(node.device_id()))
+            .await
+            .unwrap();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        for env in first {
+            hyphen_proto::write_frame(&mut send, env).await.unwrap();
+        }
+        let (tx, frames) = tokio::sync::mpsc::unbounded_channel();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let (reader, counted) = (conn.clone(), Arc::clone(&fetches));
+        tokio::spawn(async move {
+            let Ok((_s, mut recv)) = reader.accept_bi().await else {
+                return;
+            };
+            let others = reader.clone();
+            tokio::spawn(async move {
+                // Kept open (never answered): the node's download waits.
+                let mut held = Vec::new();
+                while let Ok(stream) = others.accept_bi().await {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    held.push(stream);
+                }
+            });
+            while let Ok(env) = hyphen_proto::read_frame(&mut recv).await {
+                if tx.send(env).is_err() {
+                    return;
+                }
+            }
+        });
+        RawPeer {
+            _raw: raw,
+            conn,
+            send,
+            frames,
+            fetches,
+        }
+    }
+
+    async fn send(&mut self, env: &Envelope) {
+        hyphen_proto::write_frame(&mut self.send, env)
+            .await
+            .unwrap();
+    }
+
+    /// Frames received so far.
+    fn drain(&mut self) -> Vec<Envelope> {
+        let mut out = Vec::new();
+        while let Ok(env) = self.frames.try_recv() {
+            out.push(env);
+        }
+        out
+    }
+
+    /// Texts of the offers received so far.
+    fn offered_texts(&mut self) -> Vec<String> {
+        self.drain()
+            .into_iter()
+            .filter_map(|env| match env.body {
+                Some(Body::Offer(o)) => Some(o.text.unwrap_or_default()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether a log frame holding `id` arrived (drains).
+    fn got_log_with(&mut self, id: EntryId) -> bool {
+        self.drain().into_iter().any(|env| match env.body {
+            Some(Body::Membership(m)) => m.entries.iter().any(|e| entry_id(e) == id),
+            _ => false,
+        })
+    }
+}
+
+/// Events received so far.
+fn drained(rx: &mut broadcast::Receiver<NodeEvent>) -> Vec<NodeEvent> {
+    let mut out = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => out.push(ev),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => return out,
+        }
+    }
+}
+
+fn is_removal(e: &NodeEvent) -> bool {
+    matches!(
+        e,
+        NodeEvent::MemberRevoked(_) | NodeEvent::SelfRevoked | NodeEvent::AdmissionLost { .. }
+    )
+}
+
+fn decoded(e: &SignedEntry) -> hyphen_proto::v1::Entry {
+    use prost::Message;
+    hyphen_proto::v1::Entry::decode(e.payload.as_slice()).unwrap()
+}
+
+fn signer_of(e: &SignedEntry) -> DeviceId {
+    DeviceId::from_slice(&e.signer).unwrap()
+}
+
+fn is_checkpoint(e: &SignedEntry) -> bool {
+    matches!(
+        decoded(e).kind,
+        Some(hyphen_proto::v1::entry::Kind::Checkpoint(_))
+    )
+}
+
+/// Checkpoints of `log` signed by `who`.
+fn checkpoints_by(log: &[SignedEntry], who: DeviceId) -> Vec<SignedEntry> {
+    log.iter()
+        .filter(|e| signer_of(e) == who && is_checkpoint(e))
+        .cloned()
+        .collect()
+}
+
+/// `past(id)` in `log` (the transitive parents).
+fn past_of(log: &[SignedEntry], id: EntryId) -> std::collections::BTreeSet<EntryId> {
+    let by_id: std::collections::BTreeMap<EntryId, &SignedEntry> =
+        log.iter().map(|e| (entry_id(e), e)).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![id];
+    while let Some(x) = stack.pop() {
+        for p in &decoded(by_id[&x]).parents {
+            let p = EntryId::try_from(p.as_slice()).unwrap();
+            if seen.insert(p) {
+                stack.push(p);
+            }
+        }
+    }
+    seen
+}
+
+/// Entries of `after` not in `before`.
+fn new_entries(before: &[SignedEntry], after: &[SignedEntry]) -> Vec<SignedEntry> {
+    let old: std::collections::BTreeSet<EntryId> = before.iter().map(entry_id).collect();
+    after
+        .iter()
+        .filter(|e| !old.contains(&entry_id(e)))
+        .cloned()
+        .collect()
+}
+
+/// `n` checkpoints of `signer` (a member) in one chain, the first naming `heads`.
+fn chain_after(signer: &Identity, gid: &[u8], heads: &[EntryId], n: usize) -> Vec<SignedEntry> {
+    let mut parents: Vec<Vec<u8>> = heads.iter().map(|h| h.to_vec()).collect();
+    (0..n)
+        .map(|i| {
+            let signed = v2_signed(
+                signer,
+                &hyphen_proto::v1::Entry {
+                    group_id: gid.to_vec(),
+                    created_ms: 500 + i as u64,
+                    kind: Some(hyphen_proto::v1::entry::Kind::Checkpoint(
+                        hyphen_proto::v1::Checkpoint {},
+                    )),
+                    parents: parents.clone(),
+                },
+            );
+            parents = vec![entry_id(&signed).to_vec()];
+            signed
+        })
+        .collect()
+}
+
+/// The log of `log` grown to `MAX_STORED_ENTRIES` valid entries (saturated) with a
+/// chain of `member`'s checkpoints.
+fn saturating(log: &Membership, member: &Identity) -> Vec<SignedEntry> {
+    let mut entries = log.entries();
+    let n = MAX_STORED_ENTRIES - entries.len();
+    entries.extend(chain_after(
+        member,
+        &log.group_id().unwrap(),
+        &log.heads(),
+        n,
+    ));
+    let check = Membership::from_entries(entries.clone());
+    assert!(check.is_saturated(), "the fixture must saturate");
+    entries
+}
+
+/// A hosts B (with `b_config`) and C; C is connected to B (so B knows C only
+/// through A: introduced). Then A stops and comes back as a raw client with its
+/// identity, connected to B (it sends `Hello` and applies nothing).
+struct RawHost {
+    a_id: DeviceId,
+    b: NodeHandle,
+    cb: Arc<FakeClipboard>,
+    db: TempDir,
+    c: NodeHandle,
+    c_id: DeviceId,
+    raw_a: RawPeer,
+    _keep: (Arc<FakeClipboard>, TempDir, TempDir),
+}
+
+async fn strict_b_with_raw_a(b_config: Config) -> RawHost {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, cb, db) = spawn_with("b", b_config).await;
+    let (c, cc, dc) = spawn("c").await;
+    let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    pair(&a, &c).await;
+    c.add_manual_peer(b.local_addr()).await;
+    eventually(secs(5), || async {
+        connected_to(&b, c_id).await && connected_to(&c, b_id).await
+    })
+    .await;
+    a.shutdown().await;
+    eventually(secs(3), || async { !connected_to(&b, a_id).await }).await;
+    let raw_a = RawPeer::connect(&identity_of(da.path(), "a"), &b, &[hello_now()]).await;
+    eventually(secs(3), || connected_to(&b, a_id)).await;
+    RawHost {
+        a_id,
+        b,
+        cb,
+        db,
+        c,
+        c_id,
+        raw_a,
+        _keep: (cc, da, dc),
+    }
+}
+
+/// Waits for B's `PendingChange` of C's revocation of A, and checks its fields.
+async fn pending_revocation_of_a(f: &RawHost, events: &mut broadcast::Receiver<NodeEvent>) {
+    let (a_id, c_id) = (f.a_id, f.c_id);
+    let ev = expect_event(events, secs(5), |e| {
+        matches!(e, NodeEvent::PendingChange(_))
+    })
+    .await;
+    let NodeEvent::PendingChange(change) = ev else {
+        unreachable!()
+    };
+    assert_eq!(change.signer, c_id);
+    assert_eq!(change.kind, PendingKind::Revoke { subject: a_id });
+    assert_eq!(change.waits_for, [c_id].into_iter().collect());
+}
+
+#[tokio::test]
+async fn introduced_member_under_strict_mode_cannot_revoke() {
+    let mut f = strict_b_with_raw_a(strict("b")).await;
+    let a_id = f.a_id;
+    // Before: B shares with A both ways.
+    f.cb.copy_text("before");
+    eventually(secs(3), || {
+        let got = f.raw_a.offered_texts().contains(&"before".to_string());
+        async move { got }
+    })
+    .await;
+    let disabled = f.b.config().await.disabled_peers;
+    let mut events = f.b.events();
+    f.c.revoke(a_id).await.unwrap();
+    pending_revocation_of_a(&f, &mut events).await;
+    // A still active and connected at B, paused.
+    let members = f.b.members().await;
+    let a = members
+        .iter()
+        .find(|m| m.info.id == a_id)
+        .expect("A no longer listed");
+    assert!(a.connected && a.paused, "{a:?}");
+    // Nothing offered to A, nothing accepted from it.
+    f.raw_a.drain();
+    f.cb.copy_text("after");
+    let writes = f.cb.remote_writes();
+    f.raw_a.send(&text_offer(9, "from a")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(f.raw_a.offered_texts().is_empty(), "an offer reached A");
+    assert_eq!(f.cb.remote_writes(), writes);
+    assert_eq!(f.cb.current_text().as_deref(), Some("after"));
+    // The pause is not in the user's switches.
+    assert_eq!(f.b.config().await.disabled_peers, disabled);
+    assert!(!drained(&mut events).iter().any(is_removal));
+}
+
+#[tokio::test]
+async fn approving_the_signer_applies_its_pending_change() {
+    let f = strict_b_with_raw_a(strict("b")).await;
+    let a_id = f.a_id;
+    let mut events = f.b.events();
+    f.c.revoke(a_id).await.unwrap();
+    pending_revocation_of_a(&f, &mut events).await;
+    f.b.set_peer_sharing(f.c_id, true).await.unwrap();
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(a_id)
+    })
+    .await;
+    assert!(!f.b.members().await.iter().any(|m| m.info.id == a_id));
+    let err = tokio::time::timeout(secs(3), f.raw_a.conn.closed())
+        .await
+        .expect("A still connected");
+    assert_eq!(close_code(err), CLOSE_REVOKED);
+}
+
+#[tokio::test]
+async fn pending_revocation_pause_survives_reenable_and_restart() {
+    let b_config = Config {
+        file_transfer: FileTransfer::Immediat,
+        ..strict("b")
+    };
+    let mut f = strict_b_with_raw_a(b_config).await;
+    let (a_id, c_id) = (f.a_id, f.c_id);
+    // Before: an image offered by A is fetched at once (immediat).
+    f.raw_a.send(&image_offer(1)).await;
+    eventually(secs(3), || {
+        let n = f.raw_a.fetches.load(Ordering::SeqCst);
+        async move { n >= 1 }
+    })
+    .await;
+    let mut events = f.b.events();
+    f.c.revoke(a_id).await.unwrap();
+    pending_revocation_of_a(&f, &mut events).await;
+    // Switching sharing on with A does not lift the pause: the "Paused peer" error.
+    let err = f.b.set_peer_sharing(a_id, true).await.unwrap_err();
+    let paused = err.peer_paused().expect("not reported as paused");
+    assert!(paused.named);
+    assert_eq!(
+        paused.by.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+        vec![c_id]
+    );
+    // Still nothing offered, accepted or fetched.
+    f.raw_a.drain();
+    let fetches = f.raw_a.fetches.load(Ordering::SeqCst);
+    f.cb.copy_text("from b");
+    f.raw_a.send(&text_offer(2, "from a")).await;
+    f.raw_a.send(&image_offer(3)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(f.raw_a.offered_texts().is_empty(), "an offer reached A");
+    assert_eq!(f.cb.current_text().as_deref(), Some("from b"));
+    assert_eq!(
+        f.raw_a.fetches.load(Ordering::SeqCst),
+        fetches,
+        "a fetch started"
+    );
+    // Restart B: still paused (derived from the stored log and trust).
+    let b_addr = f.b.local_addr();
+    f.b.shutdown().await;
+    let saved = Config {
+        device_name: "b".into(),
+        ..Config::load(f.db.path())
+    };
+    let (b, _cb) = start_at("b", f.db.path(), b_addr, saved).await;
+    let a = b.members().await.into_iter().find(|m| m.info.id == a_id);
+    assert!(
+        a.is_some_and(|a| a.paused),
+        "A not paused after the restart"
+    );
+    // Approving C applies its revocation.
+    b.set_peer_sharing(c_id, true).await.unwrap();
+    assert!(!b.members().await.iter().any(|m| m.info.id == a_id));
+}
+
+#[tokio::test]
+async fn no_approval_is_removed_when_its_signer_is_revoked() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn_with("b", strict("b")).await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let (v, _cv, _dv) = spawn("v").await;
+    let (b_id, c_id, v_id) = (b.device_id(), c.device_id(), v.device_id());
+    // V first: B's join pin then accepts V's own pin (an entry of a machine B
+    // does not approve; changes built on it would wait at B).
+    pair(&a, &v).await;
+    eventually(secs(3), || connected_to(&a, v_id)).await;
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    pair(&a, &c).await;
+    eventually(secs(5), || async {
+        let m = b.members().await;
+        m.iter().any(|x| x.info.id == c_id) && m.iter().any(|x| x.info.id == v_id)
+    })
+    .await;
+    // B approves C (and A, its host): C's pin and changes count at B.
+    b.set_peer_sharing(c_id, true).await.unwrap();
+    eventually(secs(3), || connected_to(&a, c_id)).await;
+    c.revoke(v_id).await.unwrap();
+    eventually(secs(5), || async {
+        !b.members().await.iter().any(|m| m.info.id == v_id)
+    })
+    .await;
+    a.revoke(c_id).await.unwrap();
+    eventually(secs(5), || async {
+        !b.members().await.iter().any(|m| m.info.id == c_id)
+    })
+    .await;
+    let check = |dir: &Path| {
+        let log = load_log(dir, b_id);
+        assert!(log.revoked().contains(&v_id), "V's revocation un-applied");
+        assert!(!log.is_active(&v_id));
+        assert!(log.trust().approved.contains(&c_id), "C's approval removed");
+        assert!(log.trust().approved.contains(&a.device_id()));
+    };
+    check(db.path());
+    let addr = b.local_addr();
+    b.shutdown().await;
+    let saved = Config {
+        device_name: "b".into(),
+        ..Config::load(db.path())
+    };
+    let (b, _cb) = start_at("b", db.path(), addr, saved).await;
+    assert!(!b.members().await.iter().any(|m| m.info.id == v_id));
+    check(db.path());
+}
+
+#[tokio::test]
+async fn joiner_pins_the_received_history() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn_with("b", strict("b")).await;
+    pair(&a, &b).await;
+    // A saved its log before answering: what B received (B's own pin may have
+    // reached A since).
+    let at_join: Vec<EntryId> = load_log(da.path(), a.device_id())
+        .entries()
+        .iter()
+        .filter(|e| signer_of(e) != b.device_id())
+        .map(entry_id)
+        .collect();
+    let log = load_log(db.path(), b.device_id()).entries();
+    let mine: Vec<SignedEntry> = log
+        .iter()
+        .filter(|e| signer_of(e) == b.device_id())
+        .cloned()
+        .collect();
+    assert_eq!(mine.len(), 1, "B signed one pin, nothing else");
+    assert!(is_checkpoint(&mine[0]));
+    let past = past_of(&log, entry_id(&mine[0]));
+    assert_eq!(
+        past,
+        at_join.iter().copied().collect(),
+        "the pin names exactly the history B received"
+    );
+    let trust = load_log(db.path(), b.device_id()).trust().clone();
+    assert!(trust.strict);
+    assert_eq!(trust.approved, [a.device_id()].into_iter().collect());
+}
+
+/// A scripted pairing host (identity `host`) that answers `make_log(joiner)`.
+async fn scripted_host(
+    host: Identity,
+    make_log: impl FnOnce(DeviceId) -> Vec<SignedEntry> + Send + 'static,
+) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
+    use hyphen_core::pairing::{host_finish, host_handshake, PairingWindow};
+    let raw = Transport::bind(&host, localhost()).unwrap();
+    let addr = raw.local_addr();
+    let mut window = PairingWindow::open(Instant::now());
+    let code = window.code().as_str().to_string();
+    let task = tokio::spawn(async move {
+        let inc = raw.accept().await.unwrap();
+        let (mut send, mut recv) = inc.conn.accept_bi().await.unwrap();
+        let req = host_handshake(
+            &mut recv,
+            &mut send,
+            &mut window,
+            Instant::now(),
+            host.device_id(),
+            inc.peer,
+        )
+        .await
+        .unwrap();
+        let _ = host_finish(&mut send, &req, make_log(inc.peer)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), inc.conn.closed()).await;
+    });
+    (addr, code, task)
+}
+
+#[tokio::test]
+async fn the_host_is_the_authenticated_pairing_peer() {
+    // Z, a member, already signed an Add of X; then X really pairs with H.
+    let (x, _cx, dx) = spawn("x").await;
+    let x_id = x.device_id();
+    let (dh, dz) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (h_identity, z_identity) = (identity_of(dh.path(), "h"), identity_of(dz.path(), "z"));
+    let mut log = Membership::create_group(&h_identity, "h", 1);
+    log.add(&h_identity, z_identity.device_id(), "z", 2)
+        .unwrap();
+    log.add(&z_identity, x_id, "x", 3).unwrap();
+    log.save(dh.path()).unwrap();
+    log.save(dz.path()).unwrap();
+    let (h, _ch) = start_at("h", dh.path(), localhost(), config("h")).await;
+    let (_z, _cz) = start_at(
+        "z",
+        dz.path(),
+        localhost(),
+        Config {
+            manual_peers: vec![h.local_addr()],
+            ..config("z")
+        },
+    )
+    .await;
+    pair(&h, &x).await;
+    let saved = load_log(dx.path(), x_id);
+    assert_eq!(
+        saved.trust().approved,
+        [h.device_id()].into_iter().collect(),
+        "approved Z (the Add signer) instead of the TLS host"
+    );
+    assert_eq!(checkpoints_by(&saved.entries(), x_id).len(), 1, "no pin");
+
+    // A host whose log admits the joiner but not itself is refused.
+    let (y, _cy, dy) = spawn("y").await;
+    let founder = Identity::generate("f");
+    let (addr, code, task) = scripted_host(Identity::generate("h2"), move |joiner| {
+        let mut log = Membership::create_group(&founder, "f", 1);
+        log.add(&founder, joiner, "y", 2).unwrap();
+        log.entries()
+    })
+    .await;
+    let r = y.join(addr, &code).await;
+    assert!(
+        matches!(r, Err(NodeError::Pair(PairError::Protocol))),
+        "{r:?}"
+    );
+    assert!(!Membership::is_stored(dy.path()));
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn direct_pairing_approval_survives_restart() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (d, _cd, _dd) = spawn("d").await;
+    let (a_id, b_id, d_id) = (a.device_id(), b.device_id(), d.device_id());
+    pair(&a, &b).await;
+    let addr = b.local_addr();
+    b.shutdown().await;
+    let (b, _cb) = start_at(
+        "b",
+        db.path(),
+        addr,
+        Config {
+            require_direct_pairing: true,
+            ..Config::load(db.path())
+        },
+    )
+    .await;
+    eventually(secs(5), || async {
+        connected_to(&b, a_id).await && connected_to(&a, b_id).await
+    })
+    .await;
+    let mut events = b.events();
+    pair(&a, &d).await;
+    expect_event(&mut events, secs(5), |e| {
+        matches!(e, NodeEvent::MemberJoined { member, sharing_enabled: false, .. } if *member == d_id)
+    })
+    .await;
+    let trust = load_log(db.path(), b_id).trust().clone();
+    assert!(trust.strict);
+    assert_eq!(trust.approved, [a_id].into_iter().collect());
+}
+
+#[tokio::test]
+async fn enabling_strict_mode_keeps_members_and_pins() {
+    let [(a, _ca, da), (b, _cb, _db), (c, _cc, _dc)] = three_connected().await;
+    let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    let ids = |m: Vec<hyphen_core::node::MemberStatus>| {
+        m.into_iter()
+            .map(|m| m.info.id)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = ids(b.members().await);
+    let pins = checkpoints_by(&load_log(da.path(), a_id).entries(), b_id).len();
+    b.apply_config(Config {
+        require_direct_pairing: true,
+        ..b.config().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(ids(b.members().await), before);
+    eventually(secs(5), || async {
+        checkpoints_by(&load_log(da.path(), a_id).entries(), b_id).len() > pins
+    })
+    .await;
+    assert!(
+        b.config().await.sharing_disabled(&c_id),
+        "C not switched off"
+    );
+    assert!(!b.config().await.sharing_disabled(&a_id));
+}
+
+#[tokio::test]
+async fn unreadable_config_keeps_the_stored_trust() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn_with("b", strict("b")).await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let (v, _cv, _dv) = spawn("v").await;
+    let (a_id, b_id, v_id) = (a.device_id(), b.device_id(), v.device_id());
+    // V first (B's join pin accepts V's own pin), then B; A revokes V before C
+    // joins: nothing of an unapproved machine is in that revocation's past.
+    pair(&a, &v).await;
+    eventually(secs(3), || connected_to(&a, v_id)).await;
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    eventually(secs(5), || async {
+        b.members().await.iter().any(|m| m.info.id == v_id)
+    })
+    .await;
+    a.revoke(v_id).await.unwrap();
+    eventually(secs(5), || async {
+        !b.members().await.iter().any(|m| m.info.id == v_id)
+    })
+    .await;
+    assert!(load_log(db.path(), b_id).revoked().contains(&v_id));
+    pair(&a, &c).await;
+    c.add_manual_peer(b.local_addr()).await;
+    eventually(secs(5), || connected_to(&c, b_id)).await;
+    let addr = b.local_addr();
+    b.shutdown().await;
+    std::fs::write(db.path().join("config.toml"), "text_only = \"oui\"").unwrap();
+    let (b, _cb) = start_at(
+        "b",
+        db.path(),
+        addr,
+        Config {
+            device_name: "b".into(),
+            ..Config::load(db.path())
+        },
+    )
+    .await;
+    assert!(b.is_paused().await);
+    let trust = load_log(db.path(), b_id).trust().clone();
+    assert!(trust.strict, "an unreadable config turned strict mode off");
+    assert_eq!(trust.approved, [a_id].into_iter().collect());
+    assert!(!b.members().await.iter().any(|m| m.info.id == v_id));
+    assert!(load_log(db.path(), b_id).revoked().contains(&v_id));
+    // C (not approved) revokes A meanwhile: no effect at B.
+    eventually(secs(10), || connected_to(&c, b_id)).await;
+    let mut events = b.events();
+    c.revoke(a_id).await.unwrap();
+    expect_event(&mut events, secs(5), |e| {
+        matches!(e, NodeEvent::PendingChange(_))
+    })
+    .await;
+    assert!(b.members().await.iter().any(|m| m.info.id == a_id));
+    assert!(load_log(db.path(), b_id).trust().strict);
+
+    // Non-strict before such a restart: still non-strict.
+    let (e, _ce, de) = spawn("e").await;
+    let (g, _cg, _dg) = spawn("g").await;
+    pair(&g, &e).await;
+    let e_id = e.device_id();
+    e.shutdown().await;
+    std::fs::write(de.path().join("config.toml"), "require_direct_pairing = 7").unwrap();
+    let (_e, _ce) = start_at(
+        "e",
+        de.path(),
+        localhost(),
+        Config {
+            device_name: "e".into(),
+            ..Config::load(de.path())
+        },
+    )
+    .await;
+    assert!(!load_log(de.path(), e_id).trust().strict);
+}
+
+/// Amendment 3: resuming after repairing `config.toml` applies its
+/// `require_direct_pairing` through `set_strict` only (a pin when turning it on),
+/// keeps the approvals, and does not rewrite the file.
+#[tokio::test]
+async fn repaired_config_applies_its_strict_setting_monotonically() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    pair(&a, &b).await;
+    let addr = b.local_addr();
+    b.shutdown().await;
+    let path = db.path().join("config.toml");
+    std::fs::write(&path, "text_only = \"oui\"").unwrap();
+    let (b, _cb) = start_at(
+        "b",
+        db.path(),
+        addr,
+        Config {
+            device_name: "b".into(),
+            ..Config::load(db.path())
+        },
+    )
+    .await;
+    let before = load_log(db.path(), b_id);
+    assert!(!before.trust().strict);
+    let repaired = "device_name = \"b\"\nrequire_direct_pairing = true\n";
+    std::fs::write(&path, repaired).unwrap();
+    b.set_paused(false).await.unwrap();
+    let after = load_log(db.path(), b_id);
+    assert!(after.trust().strict);
+    assert_eq!(after.trust().approved, [a_id].into_iter().collect());
+    assert_eq!(
+        checkpoints_by(&after.entries(), b_id).len(),
+        checkpoints_by(&before.entries(), b_id).len() + 1,
+        "turning it on pins"
+    );
+    // Nothing stored before is lost.
+    let kept: std::collections::BTreeSet<EntryId> = after.entries().iter().map(entry_id).collect();
+    assert!(before.entries().iter().all(|e| kept.contains(&entry_id(e))));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), repaired);
+}
+
+#[tokio::test]
+async fn leaving_the_group_clears_approvals() {
+    let (a, _ca, _da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let (c, _cc, _dc) = spawn("c").await;
+    pair(&a, &b).await;
+    assert!(load_log(db.path(), b.device_id())
+        .trust()
+        .approved
+        .contains(&a.device_id()));
+    b.leave_group().await.unwrap();
+    assert!(!Membership::is_stored(db.path()));
+    pair(&c, &b).await;
+    assert_eq!(
+        load_log(db.path(), b.device_id()).trust().approved,
+        [c.device_id()].into_iter().collect()
+    );
+}
+
+/// Codex's entries: H hosts X (strict), `aX=H:+X[g]`, `p=X:PIN[aX]`; then
+/// `aZ=H:+Z[p]` (Z unapproved at X, a raw client) and `r=Z:−H[aZ]`, signed, not
+/// sent. H is strict too, so `r` waits at H as well (H keeps running).
+struct PauseFixture {
+    h: NodeHandle,
+    ch: Arc<FakeClipboard>,
+    x: NodeHandle,
+    cx: Arc<FakeClipboard>,
+    dx: TempDir,
+    raw_z: RawPeer,
+    r_log: Vec<SignedEntry>,
+    _keep: TempDir,
+}
+
+async fn pause_fixture() -> PauseFixture {
+    let (h, ch, dh) = spawn_with("h", strict("h")).await;
+    let (x, cx, dx) = spawn_with("x", strict("x")).await;
+    let (h_id, x_id) = (h.device_id(), x.device_id());
+    pair(&h, &x).await;
+    eventually(secs(3), || async {
+        connected_to(&h, x_id).await && connected_to(&x, h_id).await
+    })
+    .await;
+    let h_identity = identity_of(dh.path(), "h");
+    let z = Identity::generate("z");
+    // H's log as X saved it (the pin included), H's Add of Z on it.
+    let mut lh = Membership::from_entries(load_log(dx.path(), x_id).entries());
+    lh.add(&h_identity, z.device_id(), "z", 10).unwrap();
+    let mut lr = Membership::from_entries(lh.entries());
+    lr.revoke(&z, h_id, 11).unwrap();
+    // Z presents H's log admitting it, then says Hello.
+    let raw_z = RawPeer::connect(&z, &x, &[sync_env(lh.entries()), hello_now()]).await;
+    eventually(secs(3), || connected_to(&x, z.device_id())).await;
+    PauseFixture {
+        h,
+        ch,
+        x,
+        cx,
+        dx,
+        raw_z,
+        r_log: lr.entries(),
+        _keep: dh,
+    }
+}
+
+#[tokio::test]
+async fn a_pause_stops_transfers_already_running() {
+    // 1. H's current offer with files on X's clipboard: X's download is aborted.
+    let mut f = pause_fixture().await;
+    let h_id = f.h.device_id();
+    let src = tempfile::tempdir().unwrap();
+    f.h.hold_serves(true).await;
+    f.ch.copy_files(tree(src.path()));
+    deferred_write(&f.cx, secs(3), None).await;
+    let writes = f.cx.remote_writes();
+    let pasting = {
+        let cx = Arc::clone(&f.cx);
+        tokio::spawn(async move { paste(&cx, RenderKind::Files).await })
+    };
+    eventually(secs(3), || async { f.h.serves_started().await == 1 }).await;
+    f.raw_z.send(&sync_env(f.r_log.clone())).await;
+    let got = tokio::time::timeout(secs(3), pasting)
+        .await
+        .expect("X's download went on")
+        .unwrap();
+    assert!(got.is_err(), "{got:?}");
+    assert_eq!(f.cx.remote_writes(), writes, "something was written");
+    assert!(f
+        .x
+        .members()
+        .await
+        .iter()
+        .any(|m| m.info.id == h_id && m.paused));
+    f.h.hold_serves(false).await;
+
+    // 2. X's serve to H held, an offer queued to H, then the pause.
+    let mut f = pause_fixture().await;
+    let (h_id, x_id) = (f.h.device_id(), f.x.device_id());
+    let src = tempfile::tempdir().unwrap();
+    f.x.hold_serves(true).await;
+    f.cx.copy_files(tree(src.path()));
+    deferred_write(&f.ch, secs(3), None).await;
+    let mut h_events = f.h.events();
+    let pasting = {
+        let ch = Arc::clone(&f.ch);
+        tokio::spawn(async move { paste(&ch, RenderKind::Files).await })
+    };
+    eventually(secs(3), || async { f.x.serving(h_id).await == 1 }).await;
+    f.x.stall_writer(h_id, true).await;
+    let queued = f.x.queued_frames(h_id).await;
+    f.cx.copy_text("queued");
+    eventually(secs(3), || async { f.x.queued_frames(h_id).await > queued }).await;
+    f.raw_z.send(&sync_env(f.r_log.clone())).await;
+    // The held serve is aborted: H's paste fails, X serves H nothing any more.
+    let got = tokio::time::timeout(secs(3), pasting)
+        .await
+        .expect("the serve to H went on")
+        .unwrap();
+    assert!(got.is_err(), "{got:?}");
+    expect_event(&mut h_events, secs(3), |e| {
+        matches!(e, NodeEvent::TransferFailed(_))
+    })
+    .await;
+    eventually(secs(3), || async { f.x.serving(h_id).await == 0 }).await;
+    // The offer queued before the pause is never delivered; a new copy is not offered.
+    f.x.stall_writer(h_id, false).await;
+    f.x.hold_serves(false).await;
+    f.cx.copy_text("after");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let text = f.ch.current_text();
+    assert_ne!(text.as_deref(), Some("queued"));
+    assert_ne!(text.as_deref(), Some("after"));
+    assert!(
+        connected_to(&f.x, h_id).await,
+        "the pause closed the connection"
+    );
+    // Restart X: H still paused.
+    f.x.shutdown().await;
+    let saved = Config {
+        device_name: "x".into(),
+        ..Config::load(f.dx.path())
+    };
+    let (x, _cx) = start_at("x", f.dx.path(), localhost(), saved).await;
+    assert_eq!(x.device_id(), x_id);
+    let h = x.members().await.into_iter().find(|m| m.info.id == h_id);
+    assert!(
+        h.is_some_and(|h| h.paused),
+        "H not paused after the restart"
+    );
+}
+
+// --- Persistence before anything is observable (Codex review 4, B) ---
+
+/// X with saved `aX=H:+X[g]`, `p=X:PIN[aX]`, `aV=H:+V[p]`; H and V are raw members
+/// connected to X; `r=H:−V[aV]` is signed, not sent (`r_log`: H's log with it).
+struct SavedFixture {
+    x: NodeHandle,
+    cx: Arc<FakeClipboard>,
+    dx: TempDir,
+    h: Identity,
+    v_id: DeviceId,
+    raw_h: RawPeer,
+    raw_v: RawPeer,
+    r: EntryId,
+    r_log: Vec<SignedEntry>,
+}
+
+async fn saved_fixture() -> SavedFixture {
+    let dx = tempfile::tempdir().unwrap();
+    let x_identity = identity_of(dx.path(), "x");
+    let x_id = x_identity.device_id();
+    let (h, v) = (Identity::generate("h"), Identity::generate("v"));
+    let mut lh = Membership::create_group(&h, "h", 1);
+    lh.add(&h, x_id, "x", 2).unwrap();
+    let mut lx = Membership::from_entries(lh.entries());
+    assert!(lx.set_me(x_id));
+    lx.join_pin(&x_identity, h.device_id(), false, 3).unwrap();
+    lh.merge(lx.entries());
+    lh.add(&h, v.device_id(), "v", 4).unwrap();
+    lx.merge(lh.entries());
+    lx.save(dx.path()).unwrap();
+    let mut lr = Membership::from_entries(lh.entries());
+    lr.revoke(&h, v.device_id(), 5).unwrap();
+    let fresh = new_entries(&lh.entries(), &lr.entries());
+    assert_eq!(fresh.len(), 1);
+    let (x, cx) = start_at("x", dx.path(), localhost(), config("x")).await;
+    let raw_h = RawPeer::connect(&h, &x, &[hello_now()]).await;
+    let raw_v = RawPeer::connect(&v, &x, &[hello_now()]).await;
+    eventually(secs(3), || async {
+        connected_to(&x, h.device_id()).await && connected_to(&x, v.device_id()).await
+    })
+    .await;
+    SavedFixture {
+        x,
+        cx,
+        dx,
+        v_id: v.device_id(),
+        h,
+        raw_h,
+        raw_v,
+        r: entry_id(&fresh[0]),
+        r_log: lr.entries(),
+    }
+}
+
+#[tokio::test]
+async fn a_revocation_is_observable_only_once_saved() {
+    let mut f = saved_fixture().await;
+    let v_id = f.v_id;
+    let mut events = f.x.events();
+    f.x.fail_next_saves(usize::MAX).await;
+    f.raw_h.send(&sync_env(f.r_log.clone())).await;
+    expect_event(&mut events, secs(3), |e| *e == NodeEvent::StorageFailed).await;
+    assert!(!drained(&mut events).iter().any(is_removal));
+    assert!(f.x.members().await.iter().any(|m| m.info.id == v_id));
+    // Nothing shared with anybody; V's connection not closed by the revocation.
+    f.raw_h.drain();
+    f.cx.copy_text("stopped");
+    let writes = f.cx.remote_writes();
+    f.raw_v.send(&text_offer(5, "from v")).await;
+    f.raw_h.send(&text_offer(6, "from h")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(f.raw_h.offered_texts().is_empty());
+    assert!(f.raw_v.offered_texts().is_empty());
+    assert_eq!(f.cx.remote_writes(), writes);
+    assert!(f.raw_v.conn.close_reason().is_none());
+    assert!(!f.raw_v.got_log_with(f.r), "an unsaved log was sent");
+    assert!(f.x.group_status().await.storage_failed);
+    // The save works again: the retry saves, then V is revoked and sharing resumes.
+    f.x.fail_next_saves(0).await;
+    f.x.retry_save_now().await;
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(v_id)
+    })
+    .await;
+    let err = tokio::time::timeout(secs(3), f.raw_v.conn.closed())
+        .await
+        .expect("V still connected");
+    assert_eq!(close_code(err), CLOSE_REVOKED);
+    assert!(!f.x.group_status().await.storage_failed);
+    f.cx.copy_text("resumed");
+    eventually(secs(3), || {
+        let got = f.raw_h.offered_texts().contains(&"resumed".to_string());
+        async move { got }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_crash_before_adoption_leaves_a_consistent_state() {
+    let mut f = saved_fixture().await;
+    let (v_id, x_id) = (f.v_id, f.x.device_id());
+    let mut events = f.x.events();
+    f.x.crash_at(Some(CrashPoint::BeforeSave)).await;
+    f.raw_h.send(&sync_env(f.r_log.clone())).await;
+    tokio::time::timeout(secs(5), f.raw_v.conn.closed())
+        .await
+        .expect("no crash");
+    assert!(!drained(&mut events).iter().any(is_removal));
+    assert!(!f.raw_v.got_log_with(f.r));
+    f.x.shutdown().await;
+    let saved = load_log(f.dx.path(), x_id);
+    assert!(saved.is_active(&v_id));
+    assert!(!saved.entries().iter().any(|e| entry_id(e) == f.r));
+    // Restarted, the next exchange with H brings `r` back.
+    let (x, _cx) = start_at("x", f.dx.path(), localhost(), config("x")).await;
+    assert!(x.members().await.iter().any(|m| m.info.id == v_id));
+    let mut events = x.events();
+    let mut raw_h = RawPeer::connect(&f.h, &x, &[hello_now()]).await;
+    raw_h.send(&sync_env(f.r_log.clone())).await;
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(v_id)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_crash_after_the_save_keeps_the_revocation() {
+    let mut f = saved_fixture().await;
+    let (v_id, x_id) = (f.v_id, f.x.device_id());
+    let mut events = f.x.events();
+    f.x.crash_at(Some(CrashPoint::AfterSave)).await;
+    f.raw_h.send(&sync_env(f.r_log.clone())).await;
+    tokio::time::timeout(secs(5), f.raw_v.conn.closed())
+        .await
+        .expect("no crash");
+    assert!(!drained(&mut events).iter().any(is_removal));
+    f.x.shutdown().await;
+    assert!(!load_log(f.dx.path(), x_id).is_active(&v_id));
+    let (x, _cx) = start_at("x", f.dx.path(), localhost(), config("x")).await;
+    assert!(!x.members().await.iter().any(|m| m.info.id == v_id));
+}
+
+#[tokio::test]
+async fn an_unsaved_approval_is_not_applied() {
+    // X strict, approving H; `r=Z:−H[aZ]` by Z (not approved) waits at X.
+    let dx = tempfile::tempdir().unwrap();
+    let x_identity = identity_of(dx.path(), "x");
+    let x_id = x_identity.device_id();
+    let (h, z) = (Identity::generate("h"), Identity::generate("z"));
+    let mut lh = Membership::create_group(&h, "h", 1);
+    lh.add(&h, x_id, "x", 2).unwrap();
+    let mut lx = Membership::from_entries(lh.entries());
+    assert!(lx.set_me(x_id));
+    lx.join_pin(&x_identity, h.device_id(), true, 3).unwrap();
+    lh.merge(lx.entries());
+    lh.add(&h, z.device_id(), "z", 4).unwrap();
+    let mut lz = Membership::from_entries(lh.entries());
+    lz.revoke(&z, h.device_id(), 5).unwrap();
+    lx.merge(lz.entries());
+    lx.save(dx.path()).unwrap();
+    let (x, _cx) = start_at("x", dx.path(), localhost(), strict("x")).await;
+    assert_eq!(x.group_status().await.pending.len(), 1);
+    // A device that signed nothing cannot be approved.
+    let stranger = Identity::generate("s").device_id();
+    assert!(matches!(
+        x.approve_signer(stranger).await,
+        Err(NodeError::Membership(MembershipError::NotMember))
+    ));
+    x.fail_next_saves(1).await;
+    let err = x.approve_signer(z.device_id()).await.unwrap_err();
+    assert!(err.is_group_not_saved(), "{err:?}");
+    assert_eq!(x.group_status().await.pending.len(), 1);
+    assert!(x
+        .members()
+        .await
+        .iter()
+        .any(|m| m.info.id == h.device_id() && m.paused));
+    assert_eq!(
+        load_log(dx.path(), x_id).trust().approved,
+        [h.device_id()].into_iter().collect()
+    );
+    // Saved this time: applied.
+    x.approve_signer(z.device_id()).await.unwrap();
+    assert!(!x.members().await.iter().any(|m| m.info.id == h.device_id()));
+    assert!(load_log(dx.path(), x_id)
+        .trust()
+        .approved
+        .contains(&z.device_id()));
+}
+
+#[tokio::test]
+async fn a_retirement_ack_is_a_saved_state() {
+    // A (a node) with raw members B and C; B retires (Task 13 signs this entry).
+    let da = tempfile::tempdir().unwrap();
+    let a_identity = identity_of(da.path(), "a");
+    let (b, c) = (Identity::generate("b"), Identity::generate("c"));
+    let mut la = Membership::create_group(&a_identity, "a", 1);
+    la.add(&a_identity, b.device_id(), "b", 2).unwrap();
+    la.add(&a_identity, c.device_id(), "c", 3).unwrap();
+    la.save(da.path()).unwrap();
+    let mut lb = Membership::from_entries(la.entries());
+    let retire = entry_id(&lb.retire(&b, 4).unwrap());
+    let (a, _ca) = start_at("a", da.path(), localhost(), config("a")).await;
+    let mut raw_b = RawPeer::connect(&b, &a, &[hello_now()]).await;
+    let mut raw_c = RawPeer::connect(&c, &a, &[hello_now()]).await;
+    eventually(secs(3), || async {
+        connected_to(&a, b.device_id()).await && connected_to(&a, c.device_id()).await
+    })
+    .await;
+    let mut events = a.events();
+    a.fail_next_saves(usize::MAX).await;
+    raw_b.send(&sync_env(lb.entries())).await;
+    expect_event(&mut events, secs(3), |e| *e == NodeEvent::StorageFailed).await;
+    // A member that just connected gets the saved log, without the retirement.
+    let mut raw_c2 = RawPeer::connect(&c, &a, &[hello_now()]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !raw_c.got_log_with(retire),
+        "an unsaved state acknowledged it"
+    );
+    assert!(!raw_c2.got_log_with(retire));
+    a.fail_next_saves(0).await;
+    a.retry_save_now().await;
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::MemberRevoked(b.device_id())
+    })
+    .await;
+    eventually(secs(3), || {
+        let got = raw_c.got_log_with(retire) || raw_c2.got_log_with(retire);
+        async move { got }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pairing_answer_is_sent_only_after_the_save() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, db) = spawn("b").await;
+    let code = a.open_pairing().await.unwrap();
+    a.fail_next_saves(1).await;
+    let r = b.join(a.local_addr(), code.as_str()).await;
+    assert!(
+        matches!(r, Err(NodeError::Pair(PairError::Internal))),
+        "{r:?}"
+    );
+    assert_eq!(
+        a.members().await.len(),
+        1,
+        "the host adopted the new member"
+    );
+    assert!(!load_log(da.path(), a.device_id()).is_active(&b.device_id()));
+    assert!(!Membership::is_stored(db.path()));
+}
+
+#[tokio::test]
+async fn a_damaged_group_file_is_reported_and_recovered_by_pairing() {
+    let [(a, _ca, _da), (b, _cb, db), (c, _cc, _dc)] = three_connected().await;
+    let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    a.revoke(c_id).await.unwrap();
+    eventually(secs(3), || async {
+        !b.members().await.iter().any(|m| m.info.id == c_id)
+    })
+    .await;
+    b.shutdown().await;
+    let path = db.path().join("group.pb");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    let (b, _cb) = start_at("b", db.path(), localhost(), config("b")).await;
+    let mut first = b.events_since_start();
+    expect_event(&mut first, secs(3), |e| *e == NodeEvent::GroupFileCorrupt).await;
+    assert!(b.group_file_corrupt().await);
+    assert!(b.members().await.is_empty());
+    let set_aside = std::fs::read_dir(db.path()).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("group.pb.corrupt-")
+    });
+    assert!(set_aside);
+    // Paired again from A: B pins the group's history, every revocation applied.
+    pair(&a, &b).await;
+    assert!(!b.group_file_corrupt().await);
+    let log = load_log(db.path(), b_id);
+    assert!(log.revoked().contains(&c_id));
+    assert!(log.is_active(&a_id) && log.is_active(&b_id));
+    assert!(!checkpoints_by(&log.entries(), b_id).is_empty());
+    assert!(!b.members().await.iter().any(|m| m.info.id == c_id));
+}
+
+#[tokio::test]
+async fn saturated_log_stops_sharing_and_spreads() {
+    let [(a, ca, da), (b, cb, _db), (c, cc, dc)] = three_connected().await;
+    let a_id = a.device_id();
+    let (mut a_events, mut b_events, mut c_events) = (a.events(), b.events(), c.events());
+    // A raw connection of member C sends a valid log of MAX_STORED_ENTRIES entries.
+    let c_identity = identity_of(dc.path(), "c");
+    let full = saturating(&load_log(da.path(), a_id), &c_identity);
+    let raw = RawPeer::connect(&c_identity, &a, &[sync_env(full)]).await;
+    expect_event(&mut a_events, secs(5), |e| *e == NodeEvent::GroupSaturated).await;
+    let err = tokio::time::timeout(secs(5), raw.conn.closed())
+        .await
+        .expect("still connected");
+    assert_eq!(close_code(err), CLOSE_SATURATED);
+    assert!(matches!(
+        a.open_pairing().await,
+        Err(NodeError::Membership(MembershipError::LogFull))
+    ));
+    // B and C receive the log and saturate in turn.
+    expect_event(&mut b_events, secs(10), |e| *e == NodeEvent::GroupSaturated).await;
+    expect_event(&mut c_events, secs(10), |e| *e == NodeEvent::GroupSaturated).await;
+    // Saturation is not reported as revocations (every member stops being active).
+    for events in [&mut a_events, &mut b_events, &mut c_events] {
+        assert!(!drained(events).iter().any(is_removal));
+    }
+    assert!(a.members().await.is_empty());
+    ca.copy_text("after");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(cb.current_text().as_deref(), Some("after"));
+    assert_ne!(cc.current_text().as_deref(), Some("after"));
+    // Still saturated after a restart.
+    a.shutdown().await;
+    let (a, _ca) = start_at("a", da.path(), localhost(), config("a")).await;
+    let mut first = a.events_since_start();
+    expect_event(&mut first, secs(3), |e| *e == NodeEvent::GroupSaturated).await;
+    assert!(a.group_status().await.saturated);
+    assert!(a.members().await.is_empty());
+    // A new group works.
+    a.leave_group().await.unwrap();
+    let (d, _cd, _dd) = spawn("d").await;
+    pair(&a, &d).await;
+    eventually(secs(3), || connected_to(&a, d.device_id())).await;
+}
+
+#[tokio::test]
+async fn a_known_revoked_machine_cannot_saturate_directly() {
+    let [(a, _ca, da), (b, _cb, _db), (c, _cc, dc)] = three_connected().await;
+    let (a_id, c_id) = (a.device_id(), c.device_id());
+    a.revoke(c_id).await.unwrap();
+    c.shutdown().await;
+    let c_identity = identity_of(dc.path(), "c");
+    let full = saturating(&load_log(da.path(), a_id), &c_identity);
+    let (code, sent) = present(&c_identity, &a, full).await;
+    assert_eq!(code, CLOSE_NOT_MEMBER);
+    assert!(!sent);
+    assert!(!a.group_status().await.saturated);
+    assert!(a.members().await.iter().any(|m| m.info.id == b.device_id()));
+}
+
+#[tokio::test]
+async fn overfull_group_shares_nothing_until_machines_are_removed() {
+    use hyphen_core::membership::OVERFULL_MEMBERS;
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a_identity, b_identity) = (identity_of(da.path(), "a"), identity_of(db.path(), "b"));
+    let mut log = Membership::create_group(&a_identity, "a", 1);
+    log.add(&a_identity, b_identity.device_id(), "b", 2)
+        .unwrap();
+    let gid = log.group_id().unwrap();
+    let head = log.heads();
+    // 15 concurrent admissions on the same past (2 active < 10 there): 17 active.
+    let others: Vec<DeviceId> = (0..15)
+        .map(|_| Identity::generate("o").device_id())
+        .collect();
+    let adds: Vec<SignedEntry> = others
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            v2_signed(
+                &a_identity,
+                &hyphen_proto::v1::Entry {
+                    group_id: gid.to_vec(),
+                    created_ms: 10 + i as u64,
+                    kind: Some(hyphen_proto::v1::entry::Kind::Add(hyphen_proto::v1::Add {
+                        subject: o.0.to_vec(),
+                        subject_name: "o".into(),
+                    })),
+                    parents: head.iter().map(|h| h.to_vec()).collect(),
+                },
+            )
+        })
+        .collect();
+    log.merge(adds);
+    assert_eq!(log.active_members().len(), OVERFULL_MEMBERS + 1);
+    log.save(da.path()).unwrap();
+    log.save(db.path()).unwrap();
+    let (a, ca) = start_at("a", da.path(), localhost(), config("a")).await;
+    let (b, cb) = start_at(
+        "b",
+        db.path(),
+        localhost(),
+        Config {
+            manual_peers: vec![a.local_addr()],
+            ..config("b")
+        },
+    )
+    .await;
+    let mut first = a.events_since_start();
+    expect_event(&mut first, secs(3), |e| *e == NodeEvent::GroupOverfull).await;
+    assert!(a.group_status().await.overfull);
+    eventually(secs(5), || connected_to(&a, b.device_id())).await;
+    ca.copy_text("overfull");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(cb.current_text().as_deref(), Some("overfull"));
+    assert!(a
+        .open_pairing()
+        .await
+        .unwrap_err()
+        .group_stopped()
+        .is_some());
+    // A removes one machine (allowed while overfull): sharing resumes on both.
+    a.revoke(others[0]).await.unwrap();
+    eventually(secs(5), || async {
+        !b.group_status().await.overfull && !a.group_status().await.overfull
+    })
+    .await;
+    ca.copy_text("next");
+    eventually(secs(3), || async {
+        cb.current_text().as_deref() == Some("next")
+    })
+    .await;
+}
+
+/// Local trust rule 13 on the node: X was added by Z; Z retires on a past without
+/// that addition, so X is no longer admitted (not revoked): `AdmissionLost`, its
+/// connections closed, as for `SelfRevoked`.
+#[tokio::test]
+async fn admission_lost_is_handled_like_a_revocation() {
+    let dx = tempfile::tempdir().unwrap();
+    let x_identity = identity_of(dx.path(), "x");
+    let x_id = x_identity.device_id();
+    let (h, z) = (Identity::generate("h"), Identity::generate("z"));
+    let mut lh = Membership::create_group(&h, "h", 1);
+    lh.add(&h, z.device_id(), "z", 2).unwrap();
+    // Z's retirement, signed before Z adds X: X's admission is not in its past.
+    let mut lr = Membership::from_entries(lh.entries());
+    lr.retire(&z, 3).unwrap();
+    lh.add(&z, x_id, "x", 4).unwrap();
+    let mut lx = Membership::from_entries(lh.entries());
+    assert!(lx.set_me(x_id));
+    lx.join_pin(&x_identity, z.device_id(), false, 5).unwrap();
+    lx.save(dx.path()).unwrap();
+    let (x, _cx) = start_at("x", dx.path(), localhost(), config("x")).await;
+    let mut raw_h = RawPeer::connect(&h, &x, &[hello_now()]).await;
+    eventually(secs(3), || connected_to(&x, h.device_id())).await;
+    let mut events = x.events();
+    raw_h.send(&sync_env(lr.entries())).await;
+    let z_id = z.device_id();
+    expect_event(&mut events, secs(3), |e| {
+        *e == NodeEvent::AdmissionLost { introducer: z_id }
+    })
+    .await;
+    assert!(!drained(&mut events).contains(&NodeEvent::SelfRevoked));
+    let err = tokio::time::timeout(secs(3), raw_h.conn.closed())
+        .await
+        .expect("still connected");
+    assert_eq!(close_code(err), CLOSE_REVOKED);
+    let saved = load_log(dx.path(), x_id);
+    assert!(!saved.is_active(&x_id) && !saved.revoked().contains(&x_id));
+}

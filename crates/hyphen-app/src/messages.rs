@@ -5,8 +5,10 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use hyphen_core::identity::{is_unreadable_identity, DeviceId};
-use hyphen_core::membership::MembershipError;
-use hyphen_core::node::{NodeError, NodeEvent};
+use hyphen_core::membership::{MembershipError, PendingChange, PendingKind};
+use hyphen_core::node::{
+    GroupStopped, NamedDevice, NodeError, NodeEvent, PeerPaused, PendingNotice,
+};
 use hyphen_core::pairing::PairError;
 use hyphen_core::sync::SkipReason;
 use hyphen_core::transfer::FetchFailure;
@@ -78,12 +80,200 @@ const REVOKED: &str = "Cette machine a été révoquée de ce groupe et ne peut 
      son identité actuelle. Pour la rajouter, créez une nouvelle identité (page Machines), \
      puis appairez-la de nouveau.";
 const GROUP_FULL: &str = "Le groupe est complet (10 machines au maximum).";
-const LOG_FULL: &str = "Le journal du groupe est plein : plus aucun ajout ni retrait n'est \
+/// An add, a removal, a join or turning « Exiger un appairage direct » on refused:
+/// the log is at its entry cap (or saturated).
+pub const LOG_FULL: &str = "Le journal du groupe est plein : plus aucun ajout ni retrait n'est \
      possible. Créez un nouveau groupe sur une machine et ajoutez-y les autres.";
-/// Task 9 rule 12 (Task 10 gives the full text, with the names of the signers).
+/// `RemovedElsewhere` without the names of the machines (the node always gives
+/// them: [`removed_elsewhere_text`]).
 const REMOVED_ELSEWHERE: &str = "Pour les autres machines du groupe, cette machine a été \
      retirée ; ce retrait attend votre approbation ici. En attendant, cette machine ne peut ni \
      ajouter ni retirer de machine.";
+/// The membership log is saturated: nothing is shared any more.
+pub const GROUP_SATURATED: &str = "Le journal du groupe est plein (beaucoup trop d'ajouts et de \
+     retraits, peut-être provoqués par une machine malveillante). Par sécurité, Hyphen ne \
+     partage plus rien avec ce groupe. Quittez le groupe sur chaque machine, puis créez-en un \
+     nouveau et ajoutez-y vos machines.";
+/// More than 16 active members: nothing is shared until machines are removed.
+pub const GROUP_OVERFULL: &str = "Le groupe compte plus de 16 machines (ajouts simultanés, ou \
+     machine malveillante). Par sécurité, Hyphen ne partage plus rien avec ce groupe. Retirez \
+     des machines (page Machines) ou créez un nouveau groupe.";
+/// `group.pb` cannot be saved: nothing is shared until a save succeeds.
+pub const STORAGE_FAILED: &str = "Hyphen ne peut pas enregistrer l'état du groupe sur ce disque \
+     (disque plein ou accès refusé). Par sécurité, plus rien n'est partagé tant que \
+     l'enregistrement échoue ; Hyphen réessaie automatiquement.";
+/// `group.pb` was damaged and set aside at start.
+pub const GROUP_FILE_CORRUPT: &str = "Le fichier du groupe de cette machine est endommagé : \
+     Hyphen l'a mis de côté et ne l'utilise plus. Pour retrouver le groupe, ajoutez à nouveau \
+     cette machine depuis une autre machine du groupe (Ajouter une machine), ou créez un \
+     nouveau groupe.";
+
+/// Names as the texts of the group show them, joined by « , » (`{attente}`).
+fn names(list: &[String]) -> String {
+    list.join(", ")
+}
+
+/// This machine is no longer admitted: the machine that added it retired without
+/// covering that addition. `introducteur`: its name, already cleaned.
+pub fn admission_lost_text(introducteur: &str) -> String {
+    format!(
+        "Cette machine ne fait plus partie du groupe : « {introducteur} », la machine qui \
+         l'avait ajoutée, s'est retirée du groupe sans tenir compte de cet ajout (ajout fait \
+         pendant une coupure réseau, ou clé volée). Hyphen ne partage plus rien avec ce groupe. \
+         Pour revenir : quittez le groupe sur cette machine, puis faites-la rajouter depuis une \
+         autre machine du groupe (Ajouter une machine)."
+    )
+}
+
+/// This machine is removed in the global view by removals that wait for approval
+/// here (banner, and the error of an add or a removal). `attente`: the signers of
+/// those removals, names already cleaned.
+pub fn removed_elsewhere_text(attente: &[String]) -> String {
+    let attente = names(attente);
+    format!(
+        "Pour les autres machines du groupe, cette machine a été retirée par « {attente} » ; ce \
+         retrait attend votre approbation ici. En attendant, cette machine partage encore avec \
+         celles qui la reconnaissent, mais ne peut ni ajouter ni retirer de machine. Pour régler \
+         la situation : approuvez « {attente} » (page Machines, « Approuver ») ; si ce retrait \
+         est une erreur, faites ensuite rajouter cette machine depuis une autre, ou créez un \
+         nouveau groupe."
+    )
+}
+
+/// Sharing with a member is paused by a pending removal (next to its switch, and
+/// the error of switching sharing on). `named`: a pending removal names that
+/// member; otherwise pending removals un-admit it without naming it. `attente`:
+/// the machines those removals wait for, names already cleaned.
+pub fn paused_peer_text(named: bool, attente: &[String]) -> String {
+    let attente = names(attente);
+    if named {
+        format!(
+            "Partage suspendu : « {attente} » a demandé le retrait de cette machine, et ce \
+             retrait attend votre approbation. Le partage restera suspendu tant qu'il est en \
+             attente."
+        )
+    } else {
+        format!(
+            "Partage suspendu : un retrait demandé par « {attente} », qui attend votre \
+             approbation, concerne aussi cette machine. Le partage restera suspendu tant qu'il \
+             est en attente."
+        )
+    }
+}
+
+/// The kinds of pending change texts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PendingText {
+    Add,
+    /// A removal of another machine.
+    Revoke,
+    /// A removal of this machine.
+    RevokeOfMe,
+}
+
+/// The text of a change that waits for approval. `signer_waits`: its own signer is
+/// among the machines it waits for (not approved here); otherwise it waits for
+/// earlier changes of `attente`. Names already cleaned.
+pub fn pending_text(
+    kind: PendingText,
+    signer_waits: bool,
+    signataire: &str,
+    sujet: &str,
+    attente: &[String],
+) -> String {
+    let attente = names(attente);
+    match (kind, signer_waits) {
+        (PendingText::Add, true) => format!(
+            "« {signataire} » (introduite par une autre machine, non approuvée) a ajouté \
+             « {sujet} » au groupe. Sans effet ici tant que vous n'avez pas activé le partage \
+             avec « {signataire} » (page Machines)."
+        ),
+        (PendingText::Revoke, true) => format!(
+            "« {signataire} » (non approuvée) a demandé le retrait de « {sujet} ». Sans effet \
+             ici tant que vous n'avez pas activé le partage avec « {signataire} » ; par \
+             précaution, le partage avec « {sujet} » est suspendu tant que ce retrait est en \
+             attente."
+        ),
+        (PendingText::RevokeOfMe, true) => format!(
+            "« {signataire} » (non approuvée) a demandé le retrait de cette machine. Sans effet \
+             tant que vous ne l'approuvez pas."
+        ),
+        (PendingText::Add, false) => format!(
+            "« {signataire} » a ajouté « {sujet} » au groupe après une modification faite par \
+             « {attente} », que vous n'avez pas approuvée. Sans effet ici tant que vous n'avez \
+             pas activé le partage avec « {attente} »."
+        ),
+        (PendingText::Revoke, false) => format!(
+            "« {signataire} » a demandé le retrait de « {sujet} » après une modification faite \
+             par « {attente} », que vous n'avez pas approuvée. Sans effet ici tant que vous \
+             n'avez pas activé le partage avec « {attente} » ; par précaution, le partage avec \
+             « {sujet} » est suspendu tant que ce retrait est en attente."
+        ),
+        // Not in the plan's list: a removal of this machine signed by an approved
+        // machine, built on a change waiting for approval (no sharing to suspend).
+        (PendingText::RevokeOfMe, false) => format!(
+            "« {signataire} » a demandé le retrait de cette machine après une modification \
+             faite par « {attente} », que vous n'avez pas approuvée. Sans effet ici tant que \
+             vous n'avez pas activé le partage avec « {attente} »."
+        ),
+    }
+}
+
+/// The text of `change` (`me`: this machine; `name`: a device's name as shown,
+/// already cleaned).
+pub fn pending_change_text(
+    change: &PendingChange,
+    me: &DeviceId,
+    name: impl Fn(&DeviceId) -> String,
+) -> String {
+    let (kind, subject) = match change.kind {
+        PendingKind::Add { subject } => (PendingText::Add, subject),
+        PendingKind::Revoke { subject } if subject == *me => (PendingText::RevokeOfMe, subject),
+        PendingKind::Revoke { subject } => (PendingText::Revoke, subject),
+    };
+    let attente: Vec<String> = change.waits_for.iter().map(&name).collect();
+    pending_text(
+        kind,
+        change.waits_for.contains(&change.signer),
+        &name(&change.signer),
+        &name(&subject),
+        &attente,
+    )
+}
+
+/// A device named by the node (raw log name) as the window shows it.
+pub fn shown_name((id, raw): &NamedDevice) -> String {
+    display_name(raw, &id.short())
+}
+
+/// The text of a pending change listed by `NodeHandle::group_status`.
+pub fn pending_notice_text(notice: &PendingNotice, me: &DeviceId) -> String {
+    let names: HashMap<DeviceId, String> = notice
+        .waits_for
+        .iter()
+        .map(|d| (d.0, shown_name(d)))
+        .chain([(
+            notice.change.signer,
+            display_name(&notice.signer_name, &notice.change.signer.short()),
+        )])
+        .collect();
+    let subject = match notice.change.kind {
+        PendingKind::Add { subject } | PendingKind::Revoke { subject } => subject,
+    };
+    pending_change_text(&notice.change, me, |d| {
+        if *d == subject {
+            display_name(&notice.subject_name, &d.short())
+        } else {
+            names.get(d).cloned().unwrap_or_else(|| d.short())
+        }
+    })
+}
+
+/// The text of a paused member (see `NodeHandle::group_status`).
+pub fn peer_paused_text(p: &PeerPaused) -> String {
+    let attente: Vec<String> = p.by.iter().map(shown_name).collect();
+    paused_peer_text(p.named, &attente)
+}
 const NEW_CODE: &str = "Sur l'autre machine, cliquez sur « Ajouter une machine » pour obtenir \
      un nouveau code.";
 
@@ -155,6 +345,14 @@ pub fn describe_error(error: &NodeError) -> String {
                 "Connexion impossible avec l'autre machine.".to_string()
             }
         },
+        e if e.peer_paused().is_some() => e.peer_paused().map(peer_paused_text).unwrap_or_default(),
+        e if e.removed_elsewhere_by().is_some() => e
+            .removed_elsewhere_by()
+            .map(|r| removed_elsewhere_text(&r.by.iter().map(shown_name).collect::<Vec<_>>()))
+            .unwrap_or_default(),
+        e if e.is_group_not_saved() => STORAGE_FAILED.to_string(),
+        e if e.group_stopped() == Some(GroupStopped::StorageFailed) => STORAGE_FAILED.to_string(),
+        e if e.group_stopped() == Some(GroupStopped::Overfull) => GROUP_OVERFULL.to_string(),
         e if e.is_rename_pending() => RENAME_PENDING.to_string(),
         e if e.is_config_unreadable() => CONFIG_UNREADABLE.to_string(),
         e if e.is_config_still_unreadable() => CONFIG_STILL_PAUSED.to_string(),
@@ -303,6 +501,12 @@ pub fn toast_for(
         ),
         NodeEvent::Received { from } => format!("Contenu reçu de {}.", named(from)),
         NodeEvent::OutdatedPairingAttempt => OUTDATED_PAIRING_ATTEMPT.to_string(),
+        NodeEvent::PendingChange(change) => pending_change_text(change, me, named),
+        NodeEvent::GroupSaturated => GROUP_SATURATED.to_string(),
+        NodeEvent::GroupOverfull => GROUP_OVERFULL.to_string(),
+        NodeEvent::StorageFailed => STORAGE_FAILED.to_string(),
+        NodeEvent::GroupFileCorrupt => GROUP_FILE_CORRUPT.to_string(),
+        NodeEvent::AdmissionLost { introducer } => admission_lost_text(&named(introducer)),
         NodeEvent::PeerConnected(_)
         | NodeEvent::PeerDisconnected(_)
         | NodeEvent::Skipped(SkipReason::RateLimited(_))
@@ -595,6 +799,181 @@ mod tests {
         ] {
             assert_eq!(body(quiet), None);
         }
+    }
+
+    /// Task 10: the texts of the group membership, exact (with the names).
+    #[test]
+    fn group_membership_texts_are_exact() {
+        use std::collections::BTreeSet;
+        let some = |s: &str| Some(s.to_string());
+        let change = |kind, signer: u8, waits: &[u8]| PendingChange {
+            id: [7; 32],
+            signer: id(signer),
+            kind,
+            waits_for: waits.iter().map(|b| id(*b)).collect::<BTreeSet<_>>(),
+        };
+        // `body` names: 1 = « Moi » (this machine), 2 = « ab », 3 = « Portable »,
+        // others unknown (« Machine <short id> »).
+        let unknown = format!("Machine {}", id(4).short());
+        // PendingChange Add, signer unapproved.
+        assert_eq!(
+            body(NodeEvent::PendingChange(change(
+                PendingKind::Add { subject: id(4) },
+                3,
+                &[3]
+            ))),
+            Some(format!(
+                "« Portable » (introduite par une autre machine, non approuvée) a ajouté « \
+                 {unknown} » au groupe. Sans effet ici tant que vous n'avez pas activé le partage \
+                 avec « Portable » (page Machines)."
+            ))
+        );
+        // PendingChange Revoke of another machine, signer unapproved.
+        assert_eq!(
+            body(NodeEvent::PendingChange(change(
+                PendingKind::Revoke { subject: id(2) },
+                3,
+                &[3]
+            ))),
+            some(
+                "« Portable » (non approuvée) a demandé le retrait de « ab ». Sans effet ici tant \
+                 que vous n'avez pas activé le partage avec « Portable » ; par précaution, le \
+                 partage avec « ab » est suspendu tant que ce retrait est en attente."
+            )
+        );
+        // PendingChange Revoke of this machine.
+        assert_eq!(
+            body(NodeEvent::PendingChange(change(
+                PendingKind::Revoke { subject: id(1) },
+                3,
+                &[3]
+            ))),
+            some(
+                "« Portable » (non approuvée) a demandé le retrait de cette machine. Sans effet \
+                 tant que vous ne l'approuvez pas."
+            )
+        );
+        // PendingChange Add waiting on others (signer approved).
+        assert_eq!(
+            body(NodeEvent::PendingChange(change(
+                PendingKind::Add { subject: id(2) },
+                3,
+                &[2, 4]
+            ))),
+            Some(format!(
+                "« Portable » a ajouté « ab » au groupe après une modification faite par « ab, \
+                 {unknown} », que vous n'avez pas approuvée. Sans effet ici tant que vous n'avez \
+                 pas activé le partage avec « ab, {unknown} »."
+            ))
+        );
+        // PendingChange Revoke waiting on others (signer approved).
+        assert_eq!(
+            body(NodeEvent::PendingChange(change(
+                PendingKind::Revoke { subject: id(2) },
+                3,
+                &[4]
+            ))),
+            Some(format!(
+                "« Portable » a demandé le retrait de « ab » après une modification faite par « \
+                 {unknown} », que vous n'avez pas approuvée. Sans effet ici tant que vous n'avez \
+                 pas activé le partage avec « {unknown} » ; par précaution, le partage avec « ab \
+                 » est suspendu tant que ce retrait est en attente."
+            ))
+        );
+        // A removal of this machine by an approved machine, waiting on others (no
+        // sharing to suspend: not one of the plan's texts).
+        assert_eq!(
+            body(NodeEvent::PendingChange(change(
+                PendingKind::Revoke { subject: id(1) },
+                3,
+                &[2]
+            ))),
+            some(
+                "« Portable » a demandé le retrait de cette machine après une modification faite \
+                 par « ab », que vous n'avez pas approuvée. Sans effet ici tant que vous n'avez \
+                 pas activé le partage avec « ab »."
+            )
+        );
+        let saturated = "Le journal du groupe est plein (beaucoup trop d'ajouts et de retraits, \
+                         peut-être provoqués par une machine malveillante). Par sécurité, Hyphen \
+                         ne partage plus rien avec ce groupe. Quittez le groupe sur chaque \
+                         machine, puis créez-en un nouveau et ajoutez-y vos machines.";
+        assert_eq!(body(NodeEvent::GroupSaturated), some(saturated));
+        let overfull = "Le groupe compte plus de 16 machines (ajouts simultanés, ou machine \
+                        malveillante). Par sécurité, Hyphen ne partage plus rien avec ce groupe. \
+                        Retirez des machines (page Machines) ou créez un nouveau groupe.";
+        assert_eq!(body(NodeEvent::GroupOverfull), some(overfull));
+        assert_eq!(
+            body(NodeEvent::AdmissionLost { introducer: id(3) }),
+            some(
+                "Cette machine ne fait plus partie du groupe : « Portable », la machine qui \
+                 l'avait ajoutée, s'est retirée du groupe sans tenir compte de cet ajout (ajout \
+                 fait pendant une coupure réseau, ou clé volée). Hyphen ne partage plus rien avec \
+                 ce groupe. Pour revenir : quittez le groupe sur cette machine, puis faites-la \
+                 rajouter depuis une autre machine du groupe (Ajouter une machine)."
+            )
+        );
+        let removed = "Pour les autres machines du groupe, cette machine a été retirée par « \
+                       Portable, ab » ; ce retrait attend votre approbation ici. En attendant, \
+                       cette machine partage encore avec celles qui la reconnaissent, mais ne \
+                       peut ni ajouter ni retirer de machine. Pour régler la situation : \
+                       approuvez « Portable, ab » (page Machines, « Approuver ») ; si ce retrait \
+                       est une erreur, faites ensuite rajouter cette machine depuis une autre, \
+                       ou créez un nouveau groupe.";
+        let by = vec![
+            (id(3), "Portable".to_string()),
+            (id(2), "a\u{202e}b".to_string()),
+        ];
+        let removed_error =
+            NodeError::Io(io::Error::other(hyphen_core::node::RemovedElsewhereBy {
+                by: by.clone(),
+            }));
+        assert_eq!(describe_error(&removed_error), removed);
+        let paused = "Partage suspendu : « Portable, ab » a demandé le retrait de cette \
+                      machine, et ce retrait attend votre approbation. Le partage restera \
+                      suspendu tant qu'il est en attente.";
+        let paused_error = |named| {
+            NodeError::Io(io::Error::other(PeerPaused {
+                peer: id(5),
+                named,
+                by: by.clone(),
+            }))
+        };
+        assert_eq!(describe_error(&paused_error(true)), paused);
+        assert_eq!(
+            describe_error(&paused_error(false)),
+            "Partage suspendu : un retrait demandé par « Portable, ab », qui attend votre \
+             approbation, concerne aussi cette machine. Le partage restera suspendu tant qu'il \
+             est en attente."
+        );
+        let storage = "Hyphen ne peut pas enregistrer l'état du groupe sur ce disque (disque \
+                       plein ou accès refusé). Par sécurité, plus rien n'est partagé tant que \
+                       l'enregistrement échoue ; Hyphen réessaie automatiquement.";
+        assert_eq!(body(NodeEvent::StorageFailed), some(storage));
+        assert_eq!(
+            describe_error(&NodeError::Io(io::Error::other(
+                hyphen_core::node::GroupNotSaved
+            ))),
+            storage
+        );
+        assert_eq!(
+            body(NodeEvent::GroupFileCorrupt),
+            some(
+                "Le fichier du groupe de cette machine est endommagé : Hyphen l'a mis de côté et \
+                 ne l'utilise plus. Pour retrouver le groupe, ajoutez à nouveau cette machine \
+                 depuis une autre machine du groupe (Ajouter une machine), ou créez un nouveau \
+                 groupe."
+            )
+        );
+        assert_eq!(
+            describe_error(&NodeError::Membership(MembershipError::LogFull)),
+            "Le journal du groupe est plein : plus aucun ajout ni retrait n'est possible. Créez \
+             un nouveau groupe sur une machine et ajoutez-y les autres."
+        );
+        assert_eq!(
+            describe_error(&NodeError::Io(io::Error::other(GroupStopped::Overfull))),
+            overfull
+        );
     }
 
     #[test]

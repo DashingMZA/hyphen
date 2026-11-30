@@ -66,7 +66,10 @@ pub struct Config {
     pub file_cap_mib: u32,
     /// Share text only (no images or files).
     pub text_only: bool,
-    /// Do not share with members this device did not pair with directly.
+    /// «Exiger un appairage direct»: the user's setting. The node applies it to the
+    /// trust stored with the group (`group.pb`, where the approvals live, never
+    /// here): changes of machines not approved wait, and sharing is off with them.
+    /// An unreadable `config.toml` leaves the stored trust as it is.
     pub require_direct_pairing: bool,
     /// Lowercase hex ids of the peers sharing is switched off for.
     pub disabled_peers: Vec<String>,
