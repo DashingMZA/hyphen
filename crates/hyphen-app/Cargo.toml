@@ -1,6 +1,6 @@
 [package]
 name = "hyphen-app"
-version = "0.1.1"
+version = "0.2.0"
 publish = false
 edition = "2021"
 license = "MIT OR Apache-2.0"
@@ -14,7 +14,7 @@ path = "src/main.rs"
 base64 = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-hyphen-core = { version = "0.1.1", path = "../hyphen-core" }
+hyphen-core = { version = "0.2.0", path = "../hyphen-core" }
 # The bounded installer download; same version and TLS stack as the updater plugin.
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "stream"] }
 tauri = { version = "2.12.7", features = ["tray-icon", "image-png", "custom-protocol"] }
@@ -33,7 +33,7 @@ windows-registry = "0.100.0"
 
 [dev-dependencies]
 minisign = "0.10.0"
-hyphen-core = { version = "0.1.1", path = "../hyphen-core", features = ["test-util"] }
+hyphen-core = { version = "0.2.0", path = "../hyphen-core", features = ["test-util"] }
 tauri = { version = "2.12.7", features = ["test"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

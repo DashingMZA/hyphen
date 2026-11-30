@@ -28,6 +28,11 @@ How updates work:
   user's temporary folder and starts it from there. A program already running as the same
   user could replace it in between. The installer runs without elevation, and such a program
   could already change the installed application;
+- 0.2.0 is a breaking release: it cannot talk to 0.1.x, and every group must be recreated
+  (see README, Upgrading from 0.1.x). Installed 0.1.x copies are offered it automatically
+  and show only **Mise à jour 0.2.0 prête.**: `latest.json` carries no release notes, so the
+  warning at the top of the CHANGELOG section is seen only on the Release page. Publish it
+  when users can update all their machines;
 - the signature must also cover the announced version (`requireSignedVersion`): a
   modified `latest.json` cannot make the application reinstall an older signed version;
 - unchecking **Installer les mises à jour automatiquement** ("Install updates
