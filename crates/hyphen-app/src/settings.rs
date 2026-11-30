@@ -314,7 +314,9 @@ pub fn member_views(members: &[MemberStatus], c: &Config, status: &GroupStatus) 
                 short,
                 connected: m.connected,
                 is_self: m.is_self,
-                sharing: m.is_self || !c.sharing_disabled(&m.info.id),
+                // Off while switched off by the user, or not approved under
+                // «Exiger un appairage direct» (stored trust; switching on approves).
+                sharing: m.is_self || (!c.sharing_disabled(&m.info.id) && !m.unapproved),
                 introduced_by,
                 introducer_revoked: m.info.introducer_revoked,
                 paused: paused_text.is_some(),
@@ -740,7 +742,22 @@ mod tests {
             connected: !is_self,
             is_self,
             paused: false,
+            unapproved: false,
         }
+    }
+
+    #[test]
+    fn a_member_not_approved_under_strict_mode_shows_sharing_off() {
+        let mut unapproved = member(2, "v", Some(1), false);
+        unapproved.unapproved = true;
+        let members = [
+            member(1, "moi", None, true),
+            unapproved,
+            member(3, "h", None, false),
+        ];
+        // config.toml does not switch it off (it may lag behind group.pb).
+        let v = member_views(&members, &Config::default(), &GroupStatus::default());
+        assert!(v[0].sharing && !v[1].sharing && v[2].sharing);
     }
 
     #[test]

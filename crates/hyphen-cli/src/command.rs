@@ -176,6 +176,7 @@ mod tests {
             connected: false,
             is_self,
             paused: false,
+            unapproved: false,
         }
     }
 

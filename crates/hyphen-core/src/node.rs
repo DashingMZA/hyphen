@@ -76,17 +76,27 @@
 //!
 //! `blocked` = `disabled_peers` ∪ `Membership::paused()` (machines a pending
 //! revocation pauses: derived from the stored log and trust, so it survives
-//! restarts, and switching sharing back on does not lift it), plus every peer
-//! while sharing is stopped (`StorageFailed`, an overfull group, a saturated
-//! log). It is the sync engine's `disabled_peers`. Gates: `broadcast_offer`
-//! (nothing to a blocked peer, nothing at all while stopped), the writer (an
-//! `Offer` already queued for a peer that became blocked is dropped), received
-//! offers and clocks (`shares_with`), fetch requests (`Gone`), downloads
-//! (`start_download`). When a peer becomes blocked (`refresh_blocked`): the
+//! restarts, and switching sharing back on does not lift it) ∪ the members not
+//! approved while the trust stored in `group.pb` is strict (whatever
+//! `config.toml` says: its `disabled_peers` may lag behind) ∪ the current
+//! sources and connected peers that are no longer members, plus every peer while
+//! sharing is stopped (`StorageFailed`, an overfull group, a saturated log). It
+//! is the sync engine's `disabled_peers`. One predicate, `shares_with(peer)`
+//! (an active member, not blocked, the group sharing), decides every path:
+//! `broadcast_offer`, the writer (an `Offer` queued for a peer that became
+//! blocked is dropped; one being written, in 64 KiB chunks, is cut off and the
+//! connection closed, since a partial frame ends the stream), received offers
+//! and clocks, fetch requests (`Gone`), downloads (`start_download`), and the
+//! late results: `on_download_done`, `finish_immediate`, the deferred render
+//! (`on_render`) and `place_on_demand`. After every change of membership, trust,
+//! settings or storage state (`refresh_blocked`), `cut_off_unshareable` applies it
+//! to what is running, whatever the reason a peer stopped being shareable: the
 //! engine is reconfigured (its `WithdrawRemote` aborts the live download of that
-//! peer's offer), every serve to it is aborted, every download from it (drained
-//! offers too) is aborted, its connections drop queued offers. Fire-and-forget:
-//! nothing waits for those tasks on this task.
+//! peer's offer), every serve to it is aborted, its offer on the clipboard and the
+//! drained ones are dropped (downloads aborted, pastes answered `SourceGone`), its
+//! connections cut off offers. Fire-and-forget: nothing waits for those tasks on
+//! this task. Turning strict mode off keeps the members it kept off switched off
+//! (written to `disabled_peers`).
 //!
 //! «Exiger un appairage direct» lives in `group.pb` (membership.rs, local
 //! trust): approvals are recorded for each direct pairing (the TLS identity of
@@ -352,6 +362,11 @@ pub struct MemberStatus {
     /// of pending revocations, which may name it or un-admit it without naming it.
     /// Nothing is shared with it, whatever `sharing_enabled` says. Never ourselves.
     pub paused: bool,
+    /// «Exiger un appairage direct» is on in the trust stored with the group and
+    /// this member is not approved: nothing is shared with it (whatever
+    /// `config.toml` says) until it is approved; switching sharing on approves it.
+    /// Never ourselves.
+    pub unapproved: bool,
 }
 
 /// A device and the raw name the log gives it (empty when none): French texts name
@@ -961,6 +976,8 @@ impl Node {
             #[cfg(feature = "test-util")]
             serve_hold: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-util")]
+            download_hold: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-util")]
             test_hooks: TestHooks::default(),
             disabled: config.disabled_peer_ids(),
             blocked: config.disabled_peer_ids(),
@@ -1134,7 +1151,30 @@ impl NodeHandle {
     /// before writing each frame (frames stay queued).
     #[cfg(feature = "test-util")]
     pub async fn stall_writer(&self, peer: DeviceId, stalled: bool) {
-        self.request(|reply| Cmd::StallWriter(peer, stalled, reply))
+        self.request(|reply| {
+            Cmd::StallWriter(
+                peer,
+                if stalled {
+                    StallAt::Frames
+                } else {
+                    StallAt::Nowhere
+                },
+                reply,
+            )
+        })
+        .await;
+    }
+
+    /// Test helper: while `stalled`, the writer of `peer`'s connection in use waits
+    /// after the first chunk of each offer frame (a slow reader, mid-frame).
+    #[cfg(feature = "test-util")]
+    pub async fn stall_mid_offer(&self, peer: DeviceId, stalled: bool) {
+        let at = if stalled {
+            StallAt::MidOffer
+        } else {
+            StallAt::Nowhere
+        };
+        self.request(|reply| Cmd::StallWriter(peer, at, reply))
             .await;
     }
 
@@ -1299,6 +1339,13 @@ impl NodeHandle {
         self.request(|reply| Cmd::HoldServes(held, reply)).await;
     }
 
+    /// Test helper: while `held`, a download that ended (done or failed) waits
+    /// before reporting its result to this node.
+    #[cfg(feature = "test-util")]
+    pub async fn hold_downloads(&self, held: bool) {
+        self.request(|reply| Cmd::HoldDownloads(held, reply)).await;
+    }
+
     /// Test helper: replaces `STANDBY_TIMEOUT` for the standby connections (an
     /// existing one too: its deadline counts from when it became a standby).
     #[cfg(feature = "test-util")]
@@ -1383,7 +1430,7 @@ enum Cmd {
     #[cfg(feature = "test-util")]
     RetrySaveNow(oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
-    StallWriter(DeviceId, bool, oneshot::Sender<()>),
+    StallWriter(DeviceId, StallAt, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     Serving(DeviceId, oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
@@ -1398,6 +1445,8 @@ enum Cmd {
     ServesStarted(oneshot::Sender<usize>),
     #[cfg(feature = "test-util")]
     HoldServes(bool, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
+    HoldDownloads(bool, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     SetStandbyTimeout(Duration, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
@@ -1747,11 +1796,11 @@ struct ConnInfo {
     standby_since: Option<Instant>,
     /// Shared with the writer: set while nothing may be shared with the peer
     /// (blocked, or the group shares nothing); the writer then drops any `Offer`
-    /// still queued instead of writing it.
-    blocked: Arc<AtomicBool>,
-    /// Test hook (`stall_writer`): the writer waits before each frame while `true`.
+    /// still queued instead of writing it, and cuts off one being written.
+    blocked: Arc<BlockFlag>,
+    /// Test hooks (`stall_writer`, `stall_mid_offer`): where the writer waits.
     #[cfg(feature = "test-util")]
-    stall: tokio::sync::watch::Sender<bool>,
+    stall: tokio::sync::watch::Sender<StallAt>,
 }
 
 impl ConnInfo {
@@ -1819,6 +1868,9 @@ struct State {
     /// Test hook: while `true`, granted serves wait before streaming.
     #[cfg(feature = "test-util")]
     serve_hold: tokio::sync::watch::Sender<bool>,
+    /// Test hook: while `true`, a finished download waits before reporting.
+    #[cfg(feature = "test-util")]
+    download_hold: tokio::sync::watch::Sender<bool>,
     /// Test hooks of the membership saves (`fail_next_saves`, `crash_at`).
     #[cfg(feature = "test-util")]
     test_hooks: TestHooks,
@@ -2398,9 +2450,9 @@ impl State {
                 let _ = reply.send(());
             }
             #[cfg(feature = "test-util")]
-            Cmd::StallWriter(peer, stalled, reply) => {
+            Cmd::StallWriter(peer, at, reply) => {
                 if let Some(c) = self.peers.get(&peer) {
-                    c.stall.send_replace(stalled);
+                    c.stall.send_replace(at);
                 }
                 let _ = reply.send(());
             }
@@ -2472,6 +2524,11 @@ impl State {
             #[cfg(feature = "test-util")]
             Cmd::HoldServes(held, reply) => {
                 self.serve_hold.send_replace(held);
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::HoldDownloads(held, reply) => {
+                self.download_hold.send_replace(held);
                 let _ = reply.send(());
             }
             // Handled by `run`.
@@ -2643,9 +2700,13 @@ impl State {
         }
     }
 
-    /// Active members other than this machine that are not approved.
+    /// Active members other than this machine that are not approved, while the
+    /// stored trust is strict (none otherwise): nothing is shared with them.
     fn unapproved_members(&self) -> Vec<DeviceId> {
         let trust = self.membership.trust();
+        if !trust.strict {
+            return Vec::new();
+        }
         self.membership
             .active_members()
             .into_iter()
@@ -3126,6 +3187,15 @@ impl State {
                 .is_some_and(|before| self.purge_epoch.current() > before),
             "an on-demand offer placed without advancing the purge epoch first"
         );
+        // Never placed for a source not shareable now (the reception gate already
+        // refuses its offers; this keeps every clipboard path under the same rule).
+        if !self.shares_with(from) {
+            self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            });
+            return;
+        }
         let immediate = self.config.file_transfer == FileTransfer::Immediat;
         let (files, image) = (parts.files.is_some(), parts.image.is_some());
         // The previous remote offer's downloads stop here (see `RemoteOffer::drop`).
@@ -3199,6 +3269,8 @@ impl State {
             (remote.offer, remote.parts.files.clone(), remote.parts.image);
         let root = self.recus.clone();
         let tx = self.msg_tx.clone();
+        #[cfg(feature = "test-util")]
+        let mut hold = self.download_hold.subscribe();
         let abort = self.tasks.spawn(async move {
             let download = async {
                 match kind {
@@ -3220,6 +3292,8 @@ impl State {
             let result = tokio::time::timeout(deadline, download)
                 .await
                 .unwrap_or(Err(FetchFailure::Timeout));
+            #[cfg(feature = "test-util")]
+            let _ = hold.wait_for(|held| !*held).await;
             let _ = tx.send(Msg::DownloadDone {
                 offer,
                 kind,
@@ -3264,6 +3338,16 @@ impl State {
             let _ = reply.send(Err(FetchFailure::SourceGone));
             return;
         };
+        // A paste of a source no longer shared with gets nothing, even downloaded.
+        let from = remote.from;
+        if !self.shares_with(from) {
+            let _ = reply.send(Err(FetchFailure::SourceGone));
+            return;
+        }
+        let Some(remote) = self.remote.as_mut() else {
+            let _ = reply.send(Err(FetchFailure::SourceGone));
+            return;
+        };
         match remote.slot(kind) {
             Slot::Done(rendered) => {
                 let _ = reply.send(Ok(rendered.clone()));
@@ -3292,6 +3376,21 @@ impl State {
         result: Result<Rendered, FetchFailure>,
     ) {
         self.downloads_done += 1;
+        // A late result of a source no longer shareable never reaches the
+        // clipboard (its offer is normally dropped already: `cut_off_unshareable`).
+        let source = self
+            .remote
+            .iter()
+            .chain(&self.draining)
+            .find(|r| r.offer == offer)
+            .map(|r| r.from);
+        let result = match source {
+            Some(from) if !self.shares_with(from) => {
+                tracing::debug!("download of a source no longer shared with dropped");
+                Err(FetchFailure::SourceGone)
+            }
+            _ => result,
+        };
         // A replaced offer kept for the pastes waiting on it: answered, then let go.
         if let Some(i) = self.draining.iter().position(|r| r.offer == offer) {
             let drained = &mut self.draining[i];
@@ -3348,6 +3447,16 @@ impl State {
         let Some(offer) = ready else {
             return;
         };
+        // Checked again at the moment of writing (also after a hold for local copies).
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| !self.shares_with(r.from))
+        {
+            tracing::debug!("downloaded offer of a source no longer shared with: not written");
+            self.remote = None;
+            return;
+        }
         if self.engine.live_remote_offer() != Some(offer) {
             tracing::debug!("downloaded offer replaced meanwhile: not written");
             self.remote = None;
@@ -3414,6 +3523,7 @@ impl State {
 
     fn members(&self) -> Vec<MemberStatus> {
         let paused = self.membership.paused();
+        let unapproved: HashSet<DeviceId> = self.unapproved_members().into_iter().collect();
         self.membership
             .active_members()
             .into_iter()
@@ -3424,6 +3534,7 @@ impl State {
                     connected: info.id != self.me && self.peers.contains_key(&info.id),
                     is_self: info.id == self.me,
                     paused: paused.contains(&info.id),
+                    unapproved: unapproved.contains(&info.id),
                     info,
                 }
             })
@@ -4157,7 +4268,14 @@ impl State {
             .collect();
         let was_saturated = self.membership.is_saturated();
         let was_strict = self.membership.trust().strict;
+        let unapproved_before = self.unapproved_members();
         self.membership = new;
+        // The option turned off: the members it kept off stay switched off (the
+        // user's switch, `config.toml`, which may have lagged behind group.pb).
+        if was_strict && !self.membership.trust().strict {
+            let save = !self.config_frozen;
+            self.disable_peers_with(&unapproved_before, save);
+        }
         if self.membership.trust().strict {
             self.strict_not_applied = None;
         }
@@ -4202,7 +4320,8 @@ impl State {
                     member: info.id,
                     name: sanitize_name(&info.name),
                     via: info.introduced_by.unwrap_or(me),
-                    sharing_enabled: !self.disabled.contains(&info.id),
+                    sharing_enabled: !self.disabled.contains(&info.id)
+                        && !self.unapproved_members().contains(&info.id),
                 });
             }
         }
@@ -4346,52 +4465,80 @@ impl State {
     fn refresh_blocked(&mut self, force: bool) {
         let mut blocked: HashSet<DeviceId> = self.disabled.clone();
         blocked.extend(self.membership.paused());
+        // «Exiger un appairage direct», from the trust stored in group.pb (not from
+        // config.toml, whose `disabled_peers` may lag behind it): no member that is
+        // not approved is shared with while it is strict.
+        blocked.extend(self.unapproved_members());
+        // Sources and connected peers that are no longer members (revoked,
+        // un-admitted, the group left): their offers stop now.
+        let sources: Vec<DeviceId> = self
+            .peers
+            .values()
+            .chain(self.standby.values())
+            .chain(self.pending.values())
+            .map(|c| c.peer)
+            .chain(self.remote.as_ref().map(|r| r.from))
+            .chain(self.draining.iter().map(|r| r.from))
+            .collect();
+        blocked.extend(
+            sources
+                .iter()
+                .copied()
+                .filter(|p| !self.membership.is_active(p)),
+        );
         let stopped = self.sharing_stopped();
         if stopped {
             blocked.extend(self.membership.active_members().into_iter().map(|m| m.id));
-            blocked.extend(self.peers.keys().copied());
-            blocked.extend(self.remote.as_ref().map(|r| r.from));
-            blocked.extend(self.draining.iter().map(|r| r.from));
+            blocked.extend(sources);
         }
         blocked.remove(&self.me);
-        let newly: Vec<DeviceId> = blocked.difference(&self.blocked).copied().collect();
         let changed = blocked != self.blocked;
         self.blocked = blocked;
         if changed || force {
             let effects = self.engine.reconfigure(self.sync_config());
             self.apply(effects, None);
         }
-        for peer in newly {
-            for c in self
-                .peers
-                .values()
-                .chain(self.standby.values())
-                .chain(self.pending.values())
-                .filter(|c| c.peer == peer)
-            {
-                c.abort_serves();
-            }
-            if let Some(remote) = self.remote.take_if(|r| r.from == peer) {
-                let waiting = remote.waiting() > 0;
-                drop(remote); // aborts its downloads, answers its pastes
-                if waiting {
-                    self.transfer_failed(FetchFailure::SourceGone);
-                }
-            }
-            let before = self.draining.len();
-            self.draining.retain(|r| r.from != peer);
-            if self.draining.len() != before {
-                self.transfer_failed(FetchFailure::SourceGone);
-            }
-        }
+        self.cut_off_unshareable();
+    }
+
+    /// Everything of a peer that is not shareable now (`shares_with`: not an active
+    /// member, blocked, or the group shares nothing), whatever the reason: its
+    /// serves are aborted, its offer on the clipboard (`remote`) and the drained
+    /// ones are dropped (their downloads aborted, their pastes answered
+    /// `SourceGone`), and its connections cut off any offer queued or being
+    /// written. Idempotent; fire-and-forget (nothing waits for those tasks).
+    fn cut_off_unshareable(&mut self) {
         for c in self
             .peers
             .values()
             .chain(self.standby.values())
             .chain(self.pending.values())
         {
-            let block = stopped || self.blocked.contains(&c.peer);
-            c.blocked.store(block, Ordering::SeqCst);
+            let block = !self.shares_with(c.peer);
+            if block {
+                c.abort_serves();
+            }
+            c.blocked.store(block);
+        }
+        if let Some(from) = self.remote.as_ref().map(|r| r.from) {
+            if !self.shares_with(from) {
+                if let Some(remote) = self.remote.take() {
+                    let waiting = remote.waiting() > 0;
+                    drop(remote); // aborts its downloads, answers its pastes
+                    if waiting {
+                        self.transfer_failed(FetchFailure::SourceGone);
+                    }
+                }
+            }
+        }
+        let before = self.draining.len();
+        let draining = std::mem::take(&mut self.draining);
+        self.draining = draining
+            .into_iter()
+            .filter(|r| self.shares_with(r.from))
+            .collect();
+        if self.draining.len() != before {
+            self.transfer_failed(FetchFailure::SourceGone);
         }
     }
 
@@ -4582,11 +4729,11 @@ impl State {
         }
         let admitted = Arc::new(AtomicBool::new(authorized));
         let serves = Arc::new(Mutex::new(ServeTasks::new()));
-        let blocked = Arc::new(AtomicBool::new(
+        let blocked = Arc::new(BlockFlag::new(
             self.sharing_stopped() || self.blocked.contains(&peer),
         ));
         #[cfg(feature = "test-util")]
-        let (stall, stall_rx) = tokio::sync::watch::channel(false);
+        let (stall, stall_rx) = tokio::sync::watch::channel(StallAt::Nowhere);
         let out = WriterIn {
             out: rx,
             close: close_rx,
@@ -5781,26 +5928,91 @@ struct WriterIn {
     out: mpsc::Receiver<Envelope>,
     close: oneshot::Receiver<CloseReq>,
     /// See [`ConnInfo::blocked`].
-    blocked: Arc<AtomicBool>,
+    blocked: Arc<BlockFlag>,
     stall: Stall,
 }
 
-/// Test hook `stall_writer` (never stalled without `test-util`).
+/// "Nothing may be shared with this peer now" (see [`ConnInfo::blocked`]), shared
+/// between the central task and the connection's writer, which it wakes when it
+/// becomes set (an offer being written is then cut off).
+#[derive(Default)]
+struct BlockFlag {
+    set: AtomicBool,
+    became_set: Notify,
+}
+
+impl BlockFlag {
+    fn new(set: bool) -> Self {
+        Self {
+            set: AtomicBool::new(set),
+            became_set: Notify::new(),
+        }
+    }
+
+    fn store(&self, set: bool) {
+        let was = self.set.swap(set, Ordering::SeqCst);
+        if set && !was {
+            self.became_set.notify_waiters();
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.set.load(Ordering::SeqCst)
+    }
+
+    /// Returns once the flag is set (at once if it already is).
+    async fn wait_set(&self) {
+        loop {
+            let woken = self.became_set.notified();
+            tokio::pin!(woken);
+            // Registered before the check: a `store(true)` in between wakes it.
+            woken.as_mut().enable();
+            if self.is_set() {
+                return;
+            }
+            woken.await;
+        }
+    }
+}
+
+/// Bytes of an offer frame written at a time: the write can be cut off between
+/// two of them, or during one, when its peer becomes blocked or the connection is
+/// closed.
+const OFFER_CHUNK: usize = 64 * 1024;
+
+/// Test hooks `stall_writer` and `stall_mid_offer` (never stalled without
+/// `test-util`).
 struct Stall {
     #[cfg(feature = "test-util")]
-    rx: tokio::sync::watch::Receiver<bool>,
+    rx: tokio::sync::watch::Receiver<StallAt>,
+}
+
+/// Where the writer waits (test hooks).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[cfg_attr(not(feature = "test-util"), allow(dead_code))]
+enum StallAt {
+    #[default]
+    Nowhere,
+    /// Before writing each frame.
+    Frames,
+    /// After the first chunk of each offer frame.
+    MidOffer,
 }
 
 impl Stall {
-    fn is_stalled(&self) -> bool {
+    fn at(&self) -> StallAt {
         #[cfg(feature = "test-util")]
         {
             *self.rx.borrow()
         }
         #[cfg(not(feature = "test-util"))]
         {
-            false
+            StallAt::Nowhere
         }
+    }
+
+    fn is_stalled(&self) -> bool {
+        self.at() == StallAt::Frames
     }
 
     /// Returns when the hook may have changed (never without `test-util`).
@@ -5814,6 +6026,61 @@ impl Stall {
         #[cfg(not(feature = "test-util"))]
         std::future::pending::<()>().await
     }
+}
+
+/// How the writing of an offer frame ended.
+enum OfferWrite {
+    Done,
+    Failed(String),
+    /// Cut off mid-frame: its peer became blocked.
+    Blocked,
+    /// Cut off mid-frame: the central task asked for this close (its code;
+    /// `None`: it dropped the connection and closes it itself).
+    Closing(Option<u32>),
+}
+
+/// Writes one offer frame in chunks, giving up as soon as its peer becomes blocked
+/// or a close is requested: bytes not yet handed to QUIC then never leave.
+async fn write_offer(
+    conn: &Connection,
+    send: &mut Option<SendStream>,
+    env: &Envelope,
+    (blocked, close, stall): (&BlockFlag, &mut oneshot::Receiver<CloseReq>, &mut Stall),
+) -> OfferWrite {
+    let len = prost::Message::encoded_len(env);
+    if len > hyphen_proto::MAX_FRAME_LEN {
+        return OfferWrite::Failed(format!("frame too large ({len})"));
+    }
+    let mut buf = Vec::with_capacity(4 + len);
+    buf.extend_from_slice(&(len as u32).to_be_bytes());
+    if prost::Message::encode(env, &mut buf).is_err() {
+        return OfferWrite::Failed("cannot encode".into());
+    }
+    let Some(stream) = send_stream(conn, send).await else {
+        return OfferWrite::Failed("cannot open a stream".into());
+    };
+    for (i, chunk) in buf.chunks(OFFER_CHUNK).enumerate() {
+        // Test hook: wait after the first chunk (stands for a slow reader).
+        while i > 0 && stall.at() == StallAt::MidOffer {
+            tokio::select! {
+                biased;
+                req = &mut *close => return OfferWrite::Closing(req.ok().map(|r| r.code)),
+                () = blocked.wait_set() => return OfferWrite::Blocked,
+                () = stall.changed() => {}
+            }
+        }
+        tokio::select! {
+            biased;
+            req = &mut *close => return OfferWrite::Closing(req.ok().map(|r| r.code)),
+            () = blocked.wait_set() => return OfferWrite::Blocked,
+            written = stream.write_all(chunk) => {
+                if let Err(e) = written {
+                    return OfferWrite::Failed(e.to_string());
+                }
+            }
+        }
+    }
+    OfferWrite::Done
 }
 
 async fn write_loop(conn: &Connection, input: WriterIn) {
@@ -5847,12 +6114,39 @@ async fn write_loop(conn: &Connection, input: WriterIn) {
             }
             item = out.recv(), if !stalled => {
                 let Some(env) = item else { return };
+                let is_offer = matches!(env.body, Some(Body::Offer(_)));
                 // Queued before the peer became blocked: never delivered.
-                if matches!(env.body, Some(Body::Offer(_))) && blocked.load(Ordering::SeqCst) {
+                if is_offer && blocked.is_set() {
                     tracing::debug!("queued offer to a blocked peer dropped");
                     continue;
                 }
-                match tokio::time::timeout(WRITE_TIMEOUT, write_on(conn, &mut send, &env)).await {
+                let written = if is_offer {
+                    let cut = (&*blocked, &mut close, &mut stall);
+                    match tokio::time::timeout(WRITE_TIMEOUT, write_offer(conn, &mut send, &env, cut)).await {
+                        Ok(OfferWrite::Done) => Ok(Ok(())),
+                        Ok(OfferWrite::Failed(error)) => Ok(Err(error)),
+                        Err(elapsed) => Err(elapsed),
+                        // A partial frame: the stream cannot go on. The peer gets
+                        // nothing more; a member reconnects (logs only, while it
+                        // stays blocked).
+                        Ok(OfferWrite::Blocked) => {
+                            tracing::info!("offer cut off: its peer is blocked; connection closed");
+                            conn.close(0u32.into(), b"blocked");
+                            return;
+                        }
+                        Ok(OfferWrite::Closing(code)) => {
+                            tracing::debug!("offer cut off by a close");
+                            // `None`: dropped by the central task, which closes it.
+                            if let Some(code) = code {
+                                conn.close(code.into(), b"");
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    tokio::time::timeout(WRITE_TIMEOUT, write_on(conn, &mut send, &env)).await
+                };
+                match written {
                     Ok(Ok(())) => {}
                     // A connection that cannot write any more must not stay open, mute.
                     Ok(Err(error)) => {
