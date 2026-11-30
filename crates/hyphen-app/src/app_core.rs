@@ -338,7 +338,9 @@ impl AppCore {
     /// The banners of the group's states and the changes that wait for approval.
     pub async fn group_view(&self) -> GroupView {
         let status = self.shared.node.group_status().await;
-        group_view(&status, &self.shared.node.device_id())
+        let mut view = group_view(&status, &self.shared.node.device_id());
+        view.in_group = self.in_group().await;
+        view
     }
 
     /// Approves a device a pending change waits for (`id_hex`, as `group_view`

@@ -107,7 +107,7 @@ The rule above does not apply to the Public profile: the machines do not find ea
 ## 5. First launch and pairing
 
 1. Launch Hyphen from the Start menu. The icon appears in the notification area (grey: no machine connected). If the machine is in no group, the window opens on **Join a group**.
-2. On the first PC (A): icon menu > **Add a machine…**. A 6-digit code is displayed; it is valid for 2 minutes.
+2. On the first PC (A): icon menu > **Add a machine…**, then **Show a code**. A 6-digit code is displayed; it is valid for 2 minutes. The first code creates the group: do this on one PC only, and never on the PC being added (a PC that has a group, even alone in it, must leave it before it can join another).
 3. On the second PC (B): **Join a group…**, choose A in the list of detected machines (or enter its address, for example `192.168.1.20` or `office-pc:47600`), then enter the code.
 4. **B joined the group.** is displayed on A. The icon turns green on both sides.
 
@@ -149,7 +149,7 @@ The uninstaller's **Delete the application data** checkbox only removes the fold
 
 To erase everything:
 
-1. before uninstalling, leave the group (**Machines** > **Advanced** > **Leave the group**), or revoke the machine from another one;
+1. before uninstalling, leave the group (**Machines** > **Leave the group**), or revoke the machine from another one;
 2. after uninstalling, delete the `%LOCALAPPDATA%\HyphenData` folder;
 3. as administrator, remove the firewall rule (`Remove-NetFirewallRule -DisplayName "Hyphen"`).
 

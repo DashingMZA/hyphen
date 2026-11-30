@@ -183,8 +183,7 @@ tr.detail > td { padding-top: 0; }
 .approbations .nom { min-width: 0; overflow-wrap: anywhere; }
 .approbations button { flex: none; margin-left: auto; }
 
-details.avance { margin-top: 24px; }
-details.avance summary { cursor: pointer; font-weight: 600; }
+.actions.gestion { margin-top: 24px; }
 
 .code {
   font-size: 48px;

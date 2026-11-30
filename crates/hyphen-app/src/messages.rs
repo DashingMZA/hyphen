@@ -876,8 +876,8 @@ mod tests {
         assert_eq!(
             body(NodeEvent::SelfRevoked),
             some(
-                "Cette machine a été révoquée du groupe. Machines > Avancé > Nouvelle \
-                 identité pour la rajouter."
+                "Cette machine a été révoquée du groupe. Machines > Nouvelle identité pour la \
+                 rajouter."
             )
         );
         assert_eq!(
