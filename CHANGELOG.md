@@ -9,37 +9,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Large files: a copy of files over the size limit (at most 50 MiB) is now shared, and can be
-  pasted in a File Explorer window or on the Desktop. There is no size limit, only the limit of
-  10,000 items. Nothing is transferred until you paste; File Explorer then fetches the files one
-  by one, shows its older "Copying" window, and writes them straight into the destination. Other
-  applications have not been tested.
+- Large files: a copy of files over the size limit (at most 50 MiB) of the sending **or** the
+  receiving machine can now be pasted, in a File Explorer window or on the Desktop only. A copy
+  over the sender's limit is now shared, with no size limit, only the limit of 10,000 items.
+  Nothing is transferred until you paste; File Explorer then fetches the files one by one, shows
+  its older "Copying" window, and writes them straight into the destination. Other applications
+  have not been tested.
 - The setting **Large files: above this size, offer them for pasting in File Explorer**
   (`large_files` in `config.toml`), ticked by default, and the organization policy
   `DisableLargeFiles` (DWORD 1 under `HKLM` or `HKCU\Software\Policies\Hyphen`, read at start by
   the application and by `hyphen`), which forces it off.
-- When the source's clipboard changes while a machine pastes a large copy (one over the
-  source's own limit), the source goes on sending it to that machine, with up to 30 seconds
-  between two files. A pause, a revocation, switching sharing off or any other stop of sharing,
-  on either machine, still stops the paste.
+- When the source's clipboard changes while a machine pastes a copy over the source's own
+  limit, the source goes on sending it to that machine, with up to 30 seconds between two files.
+  A pause, a revocation, switching sharing off or any other stop of sharing, on either machine,
+  still stops the paste. A copy within the source's limit but over the receiver's is not
+  protected in this way, and each of its files has the ordinary 60-second limit.
 
 ### Changed
 
 - The size limit setting is now **Maximum size of files pasted anywhere, and of large images
-  (MiB, 1 to 50)**. Images over it are still not shared.
-- The **as soon as received** transfer mode applies only up to the size limit: large files are
-  always transferred on paste.
+  (MiB, 1 to 50)**. For images, it still applies only to those sent on demand (a PNG over 2 MiB,
+  or one that does not fit in the 2 MiB together with the text and formatting copied with it).
+- The **as soon as received** transfer mode applies only to images sent on demand and to copies
+  of files within the limits of both machines: large files are always transferred on paste.
 - The notifications for a refused copy now mention large files. With large files off, a received
   copy that is too large or has too many items may now show a notification where 0.2.0 stayed
   silent.
-- A machine still on 0.2.0 receives nothing from a large copy, and the sending application no
-  longer shows a notification for it. Update every machine.
+- A machine still on 0.2.0 receives nothing from a copy over the sender's limit, and the
+  sending application no longer shows a notification for it. Update every machine.
 
 ### Known limitations
 
 - **Mark-of-the-Web is partial for large files:** only the files at the root of a paste are
   marked, never the files inside a pasted folder. Where every received file must be marked, turn
-  large files off on the receiving machine (setting or `DisableLargeFiles`).
+  large files off on every machine that receives files (setting or `DisableLargeFiles`).
 - When Hyphen replaces a duplicate connection after a short network interruption, a long paste
   in progress on the old one fails, and File Explorer deletes the partial file.
 - When one file of a pasted folder fails, the files already completed can remain.

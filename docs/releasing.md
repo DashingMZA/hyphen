@@ -407,10 +407,13 @@ reg add HKLM\Software\Policies\Hyphen /v DisableUpdates /t REG_DWORD /d 1 /f
 
 ### Turning large files off (`DisableLargeFiles`)
 
-Large files are copies whose total size is over a machine's size limit
-(at most 50 MiB). They are pasted in File Explorer as virtual files,
-with no size limit, up to 10,000 items (see "Large files" in the
-[README](../README.md#large-files)). To turn this off:
+A file copy is pasted as large files when its total size is over the
+size limit (at most 50 MiB) of the sending **or** of the receiving
+machine. A sender over its own limit sends no content hashes, so every
+receiver treats that copy as large. Large files are pasted in File
+Explorer as virtual files, with no size limit, up to 10,000 items (see
+"Large files" in the [README](../README.md#large-files)). To turn this
+off:
 
 ```cmd
 reg add HKLM\Software\Policies\Hyphen /v DisableLargeFiles /t REG_DWORD /d 1 /f
@@ -425,23 +428,27 @@ reg add HKLM\Software\Policies\Hyphen /v DisableLargeFiles /t REG_DWORD /d 1 /f
 - It is read **once, at start**, by the application and by the
   `hyphen` tool: a change applies at the next start.
 - Effect: large files are off, whatever `config.toml` says. This
-  machine does not send a file copy that is over its size limit, and
-  refuses a received one (over its limit, or sent as large files), each
-  time with a notification. A received copy that is too large or has
-  too many items may therefore show a notification where 0.2.0 stayed
-  silent. Copies within the limit and large images are not affected. In
-  the settings, the **Large files: above this size, offer them for
-  pasting in File Explorer** box is unticked and greyed out, with **Set
-  by your organization's policy.** The user's own choice stays stored
-  and applies again once the policy is lifted.
+  machine does not send a file copy that is over its own limit, and
+  refuses a received one that is over its own limit **or over the
+  sender's**, even if it is within its own, each time with a
+  notification. A received copy that is too large or has too many items
+  may therefore show a notification where 0.2.0 stayed silent. Copies
+  of files within the limits of both machines are not affected, and
+  neither are images. In the settings, the **Large files: above this
+  size, offer them for pasting in File Explorer** box is unticked and
+  greyed out, with **Set by your organization's policy.** The user's
+  own choice stays stored and applies again once the policy is lifted.
 - **Mark-of-the-Web.** Without this policy, large files are only partly
   marked as coming from the Internet: File Explorer marks the files at
   the root of a paste, **never the files inside a pasted folder**, and
   Hyphen cannot mark them. SmartScreen and Office Protected View do not
-  apply to unmarked files. Files received within the size limit all
-  carry the mark. Where every received file must be marked, deploy
-  `DisableLargeFiles`, or have users untick the box. What counts is the
-  setting of the **receiving** machine.
+  apply to unmarked files. The files of a copy within the limits of
+  both machines all carry the mark. Where every received file must be
+  marked, apply `DisableLargeFiles` to **every machine that receives
+  files**, or have their users untick the box. Applying it only to
+  sending machines is not enough: they then stop sending copies over
+  their own limit, but a copy within the sender's limit and over a
+  receiver's would still be pasted there as large files.
 - To lift the policy:
   `reg delete HKLM\Software\Policies\Hyphen /v DisableLargeFiles /f`.
 

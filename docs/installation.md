@@ -165,13 +165,18 @@ Hyphen passes HTML and RTF on as they were copied: it does not filter their cont
 
 ## 11. Large files and the Mark-of-the-Web
 
-Each machine has a size limit for copied files: **Maximum size of files pasted anywhere, and of large images (MiB, 1 to 50)**, 50 by default. A copy of files over the limit can still be pasted, in a File Explorer window or on the Desktop only; other applications have not been tested. Nothing is transferred until you paste, there is no size limit, and a copy holds at most 10,000 items. The **Large files: above this size, offer them for pasting in File Explorer** box, ticked by default, turns this on or off. The [README](../README.md#large-files) describes how these pastes behave.
+Each machine has its own size limit for copied files: **Maximum size of files pasted anywhere, and of large images (MiB, 1 to 50)**, 50 by default. The total size of a copy is compared with the limits of both the sending and the receiving machine:
+
+- an **ordinary copy** is within **both** limits, and can be pasted into any application;
+- a **large copy** is over **either** limit. A machine whose copy is over its own limit sends no content hashes, so every receiver treats that copy as large, even if it is within the receiver's limit.
+
+A large copy can be pasted in a File Explorer window or on the Desktop only; other applications have not been tested. Nothing is transferred until you paste, there is no size limit, and a copy holds at most 10,000 items. The **Large files: above this size, offer them for pasting in File Explorer** box, ticked by default, turns this on or off. The [README](../README.md#large-files) describes how these pastes behave.
 
 **Not every pasted file is marked as coming from the Internet.** Windows adds the Mark-of-the-Web to downloaded files, so that SmartScreen and Office Protected View can warn you before they are opened.
 
-- Files received **within** the size limit all carry the mark.
-- For a copy **over** the limit, File Explorer marks **only the files at the root of the paste**. Files **inside a pasted folder are never marked**, and Hyphen cannot mark them: it does not know where you paste. Windows then treats them like files created on this PC.
+- The files received from an **ordinary copy** all carry the mark.
+- For a **large copy**, File Explorer marks **only the files at the root of the paste**. Files **inside a pasted folder are never marked**, and Hyphen cannot mark them: it does not know where you paste. Windows then treats them like files created on this PC. This includes a copy that is within this machine's limit but over the sender's.
 
 Treat the files of a large pasted folder with the same care as a download. To check a file: `Get-Content -LiteralPath <file> -Stream Zone.Identifier` shows `ZoneId=3` if it is marked, and reports an error if it is not.
 
-**For IT.** Where every received file must carry the mark, turn large files off on the receiving machines with the `DisableLargeFiles` policy (§6). Users can also untick the box themselves.
+**For IT.** Where every received file must carry the mark, turn large files off with the `DisableLargeFiles` policy (§6) on every machine that receives files. Users can also untick the box themselves. Turning it off only on sending machines is not enough: they then stop sending copies over their own limit, but a copy within the sender's limit and over a receiver's would still be pasted there as large files.
