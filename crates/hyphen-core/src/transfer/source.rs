@@ -359,7 +359,7 @@ fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt>
                 None => EntryKind::Dir,
                 Some(i) => EntryKind::File {
                     size: sources[i].size,
-                    hash: hashes[i],
+                    hash: Some(hashes[i]),
                 },
             },
         })
@@ -951,7 +951,7 @@ mod tests {
         assert_eq!(size, content.len() as u64);
         assert_eq!(
             hash,
-            blake3::hash(&content).as_bytes(),
+            Some(blake3::hash(&content).as_bytes()),
             "hashed raw WOF data"
         );
         let mut served = Vec::new();
@@ -1002,9 +1002,9 @@ mod tests {
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].0, p(&["Photos", "a.txt"]).as_slice());
         assert_eq!(files[0].1, 1);
-        assert_eq!(files[0].2, blake3::hash(b"a").as_bytes());
-        assert_eq!(files[1].2, blake3::hash(b"bb").as_bytes());
-        assert_eq!(files[2].2, blake3::hash(b"n").as_bytes());
+        assert_eq!(files[0].2, Some(blake3::hash(b"a").as_bytes()));
+        assert_eq!(files[1].2, Some(blake3::hash(b"bb").as_bytes()));
+        assert_eq!(files[2].2, Some(blake3::hash(b"n").as_bytes()));
         assert_eq!(
             got.sources
                 .iter()
@@ -1438,7 +1438,7 @@ mod tests {
         assert_eq!(fs::read(d.join("f.txt")).unwrap(), b"secret");
         let (path, _, hash) = got.manifest.files().next().unwrap();
         assert_eq!(path, p(&["D", "f.txt"]).as_slice());
-        assert_eq!(hash, blake3::hash(b"public").as_bytes());
+        assert_eq!(hash, Some(blake3::hash(b"public").as_bytes()));
     }
 
     /// Scans `tmp/D` (`f.txt`, `sub/g.txt`), then puts in place of `tmp/<swap>`

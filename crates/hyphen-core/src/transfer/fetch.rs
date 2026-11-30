@@ -778,6 +778,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Tracked<R> {
 mod tests {
     use super::*;
     use crate::identity::Identity;
+    use crate::transfer::manifest::{EntryKind, FileEntry};
     use crate::transfer::receive::offer_dir;
     use crate::transfer::source::scan;
     use crate::transport::{Alpn, Transport};
@@ -1083,6 +1084,28 @@ mod tests {
             srv.await.unwrap();
             assert_eq!(got, Err(FetchFailure::Corrupt));
         }
+    }
+
+    /// The one-stream download checks every file against its hash: a manifest
+    /// without hashes is refused and leaves nothing behind.
+    #[tokio::test]
+    async fn a_manifest_without_hashes_is_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recus");
+        let manifest = FileManifest::new(vec![FileEntry {
+            path: vec!["a".to_string()],
+            kind: EntryKind::File {
+                size: 3,
+                hash: None,
+            },
+        }])
+        .unwrap();
+        let (client, server) = pipe();
+        let srv = fake_server(server, 0, b"aaa".to_vec());
+        let got = fetch_files_on(client.0, client.1, OFFER, &manifest, &root).await;
+        srv.await.unwrap();
+        assert_eq!(got, Err(FetchFailure::Corrupt));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[tokio::test]

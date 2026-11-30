@@ -10,7 +10,10 @@ use hyphen_proto::v1::{FileList, ImageRef as WireImage};
 fuzz_target!(|data: &[u8]| {
     if let Ok(list) = FileList::decode(data) {
         if let Ok(m) = FileManifest::from_proto(&list) {
-            assert!(m.total_bytes() <= MAX_TRANSFER_BYTES);
+            // A large manifest (no hashes) has no size cap.
+            if !m.is_large() {
+                assert!(m.total_bytes() <= MAX_TRANSFER_BYTES);
+            }
             assert_eq!(m.to_proto(), list);
         }
     }

@@ -83,7 +83,11 @@ fn path_shape_ok(path: &[String]) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 pub enum EntryKind {
     Dir,
-    File { size: u64, hash: [u8; HASH_LEN] },
+    File {
+        size: u64,
+        /// BLAKE3 of the content; `None` in a large manifest ([`FileManifest::is_large`]).
+        hash: Option<[u8; HASH_LEN]>,
+    },
 }
 
 impl fmt::Debug for EntryKind {
@@ -116,7 +120,8 @@ impl fmt::Debug for FileEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestError {
-    /// More than `MAX_ENTRIES` entries or more than `MAX_TRANSFER_BYTES` in all.
+    /// More than `MAX_ENTRIES` entries; or, in all, more than
+    /// `MAX_TRANSFER_BYTES` with hashes, or than a `u64` holds without.
     TooLarge,
     /// Any other rule is broken.
     Invalid,
@@ -124,15 +129,17 @@ pub enum ManifestError {
 
 /// A manifest that satisfies every rule below; only `new` / `from_proto` build one.
 ///
-/// Rules: at least one entry; at most `MAX_ENTRIES` (else `TooLarge`); file
-/// sizes summed with `checked_add` at most `MAX_TRANSFER_BYTES` (else
-/// `TooLarge`); every path of depth 1..=`MAX_DEPTH`, every component
-/// [`name_allowed`], joined length at most `MAX_REL_PATH_UNITS`; an entry of
-/// depth > 1 has its exact parent as an earlier `Dir` entry; no two paths
-/// equal after `to_uppercase()` of each component. `Invalid` wins over
-/// `TooLarge`, except that the cross-entry rules (parents, duplicates) are not
-/// evaluated beyond `MAX_ENTRIES` entries, which bounds the memory a hostile
-/// list can cost.
+/// Rules: at least one entry; at most `MAX_ENTRIES` (else `TooLarge`); either
+/// every file has a hash or none has (a mix is `Invalid`); file sizes summed
+/// with `checked_add`, at most `MAX_TRANSFER_BYTES` with hashes and any `u64`
+/// without (a large manifest, [`is_large`](Self::is_large)), else `TooLarge`;
+/// every path of depth 1..=`MAX_DEPTH`, every component [`name_allowed`],
+/// joined length at most `MAX_REL_PATH_UNITS`; an entry of depth > 1 has its
+/// exact parent as an earlier `Dir` entry; no two paths equal after
+/// `to_uppercase()` of each component. `Invalid` wins over `TooLarge`, except
+/// that the cross-entry rules (parents, duplicates, the mix) are not evaluated
+/// beyond `MAX_ENTRIES` entries, which bounds the memory a hostile list can
+/// cost.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FileManifest {
     entries: Vec<FileEntry>,
@@ -168,10 +175,18 @@ impl FileManifest {
     fn new_checked(entries: Vec<FileEntry>) -> Result<FileManifest, ManifestError> {
         debug_assert!(!entries.is_empty() && entries.len() <= MAX_ENTRIES);
         let mut total = Some(0u64);
+        let (mut hashed, mut unhashed) = (false, false);
         for e in &entries {
-            if let EntryKind::File { size, .. } = e.kind {
+            if let EntryKind::File { size, hash } = e.kind {
                 total = total.and_then(|t| t.checked_add(size));
+                match hash {
+                    Some(_) => hashed = true,
+                    None => unhashed = true,
+                }
             }
+        }
+        if hashed && unhashed {
+            return Err(ManifestError::Invalid);
         }
         // Pass 2, across entries: parents and case-insensitive duplicates.
         let mut seen: HashMap<Vec<String>, usize> = HashMap::with_capacity(entries.len());
@@ -191,14 +206,21 @@ impl FileManifest {
                 return Err(ManifestError::Invalid);
             }
         }
+        // Only the one-stream download is capped: it needs the hashes.
+        let cap = if unhashed {
+            u64::MAX
+        } else {
+            MAX_TRANSFER_BYTES
+        };
         match total {
-            Some(total) if total <= MAX_TRANSFER_BYTES => Ok(FileManifest { entries, total }),
+            Some(total) if total <= cap => Ok(FileManifest { entries, total }),
             _ => Err(ManifestError::TooLarge),
         }
     }
 
     /// The rules of [`new`](Self::new), plus: `Dir` entries have size 0 and an
-    /// empty hash, files a hash of exactly `HASH_LEN` bytes; else `Invalid`.
+    /// empty hash, files a hash of exactly `HASH_LEN` bytes or none (empty);
+    /// else `Invalid`.
     pub fn from_proto(list: &FileList) -> Result<FileManifest, ManifestError> {
         if list.entries.is_empty() {
             return Err(ManifestError::Invalid);
@@ -209,7 +231,7 @@ impl FileManifest {
             let kind_ok = if w.dir {
                 w.size == 0 && w.blake3.is_empty()
             } else {
-                w.blake3.len() == HASH_LEN
+                w.blake3.is_empty() || w.blake3.len() == HASH_LEN
             };
             if !kind_ok || !path_shape_ok(&w.path) {
                 return Err(ManifestError::Invalid);
@@ -243,7 +265,7 @@ impl FileManifest {
                         path: e.path.clone(),
                         dir: false,
                         size: *size,
-                        blake3: hash.to_vec(),
+                        blake3: hash.map_or_else(Vec::new, |h| h.to_vec()),
                     },
                 })
                 .collect(),
@@ -254,15 +276,25 @@ impl FileManifest {
         &self.entries
     }
 
-    /// Sum of the file sizes, at most `MAX_TRANSFER_BYTES`.
+    /// Sum of the file sizes: at most `MAX_TRANSFER_BYTES`, unless the manifest
+    /// [`is_large`](Self::is_large), where any `u64` is possible.
     pub fn total_bytes(&self) -> u64 {
         self.total
     }
 
+    /// A large manifest: its files carry no hash (none does, or all do). A
+    /// manifest without any file (folders alone) is not large.
+    pub fn is_large(&self) -> bool {
+        // The files agree, so the first one tells.
+        self.files()
+            .next()
+            .is_some_and(|(_, _, hash)| hash.is_none())
+    }
+
     /// Files only, in manifest order (the order of `all_files` bytes; `file_index` indexes it).
-    pub fn files(&self) -> impl Iterator<Item = (&[String], u64, &[u8; HASH_LEN])> {
+    pub fn files(&self) -> impl Iterator<Item = (&[String], u64, Option<&[u8; HASH_LEN]>)> {
         self.entries.iter().filter_map(|e| match &e.kind {
-            EntryKind::File { size, hash } => Some((e.path.as_slice(), *size, hash)),
+            EntryKind::File { size, hash } => Some((e.path.as_slice(), *size, hash.as_ref())),
             EntryKind::Dir => None,
         })
     }
@@ -277,17 +309,19 @@ impl FileManifest {
     }
 }
 
-/// The wire entry as a [`FileEntry`]; `None` for a bad hash length. That case
-/// is unreachable from `from_proto`, which checks the hash length first; the
-/// `None` is kept defensively instead of a panic.
+/// The wire entry as a [`FileEntry`] (an empty hash is no hash); `None` for a
+/// bad hash length. That case is unreachable from `from_proto`, which checks
+/// the hash length first; the `None` is kept defensively instead of a panic.
 fn entry_from_wire(w: &WireEntry) -> Option<FileEntry> {
     let kind = if w.dir {
         EntryKind::Dir
     } else {
-        EntryKind::File {
-            size: w.size,
-            hash: w.blake3.as_slice().try_into().ok()?,
-        }
+        let hash = if w.blake3.is_empty() {
+            None
+        } else {
+            Some(w.blake3.as_slice().try_into().ok()?)
+        };
+        EntryKind::File { size: w.size, hash }
     };
     Some(FileEntry {
         path: w.path.clone(),
@@ -315,9 +349,100 @@ mod tests {
             path: path(p),
             kind: EntryKind::File {
                 size,
-                hash: [1; 32],
+                hash: Some([1; 32]),
             },
         }
+    }
+    fn large_file(p: &[&str], size: u64) -> FileEntry {
+        FileEntry {
+            path: path(p),
+            kind: EntryKind::File { size, hash: None },
+        }
+    }
+
+    #[test]
+    fn large_manifest_has_no_hash_and_no_size_cap() {
+        let m = FileManifest::new(vec![
+            dir(&["d"]),
+            large_file(&["d", "a"], 6 << 30),
+            large_file(&["b"], 0),
+        ])
+        .unwrap();
+        assert!(m.is_large());
+        assert_eq!(m.total_bytes(), 6 << 30);
+        assert_eq!(
+            m.files()
+                .map(|(_, size, hash)| (size, hash))
+                .collect::<Vec<_>>(),
+            vec![(6 << 30, None), (0, None)]
+        );
+        assert!(m.to_proto().entries.iter().all(|w| w.blake3.is_empty()));
+        assert_eq!(FileManifest::from_proto(&m.to_proto()), Ok(m));
+        // A total of exactly u64::MAX still fits.
+        let max = FileManifest::new(vec![large_file(&["a"], u64::MAX)]).unwrap();
+        assert_eq!(max.total_bytes(), u64::MAX);
+        // Folders alone have no file without a hash: not large.
+        assert!(!FileManifest::new(vec![dir(&["d"])]).unwrap().is_large());
+    }
+
+    #[test]
+    fn hashed_and_unhashed_files_cannot_mix() {
+        for mixed in [
+            vec![file(&["a"], 1), large_file(&["b"], 1)],
+            vec![large_file(&["a"], 1), file(&["b"], 1)],
+            // Invalid wins over a size error, whichever rule the sizes would break.
+            vec![file(&["a"], MAX_TRANSFER_BYTES + 1), large_file(&["b"], 1)],
+            vec![large_file(&["a"], u64::MAX), file(&["b"], 1)],
+        ] {
+            assert_eq!(FileManifest::new(mixed), Err(ManifestError::Invalid));
+        }
+    }
+
+    #[test]
+    fn large_total_overflow_is_too_large() {
+        assert_eq!(
+            FileManifest::new(vec![large_file(&["a"], u64::MAX), large_file(&["b"], 1)]),
+            Err(ManifestError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn hashed_manifest_keeps_the_v1_cap() {
+        assert_eq!(
+            FileManifest::new(vec![file(&["a"], MAX_TRANSFER_BYTES + 1)]),
+            Err(ManifestError::TooLarge)
+        );
+        assert!(!FileManifest::new(vec![file(&["a"], 1)]).unwrap().is_large());
+    }
+
+    #[test]
+    fn wire_hash_must_be_empty_or_full() {
+        let wire = |hashes: &[usize]| FileList {
+            entries: hashes
+                .iter()
+                .enumerate()
+                .map(|(i, &len)| WireEntry {
+                    path: vec![format!("f{i}")],
+                    dir: false,
+                    size: 1,
+                    blake3: vec![2; len],
+                })
+                .collect(),
+        };
+        let bad_lists: [&[usize]; 7] = [&[1], &[5], &[31], &[33], &[0, 5], &[0, 32], &[32, 0]];
+        for bad in bad_lists {
+            assert_eq!(
+                FileManifest::from_proto(&wire(bad)),
+                Err(ManifestError::Invalid),
+                "{bad:?}"
+            );
+        }
+        let large = FileManifest::from_proto(&wire(&[0, 0])).unwrap();
+        assert!(large.is_large());
+        assert_eq!(large.to_proto(), wire(&[0, 0]));
+        assert!(!FileManifest::from_proto(&wire(&[32, 32]))
+            .unwrap()
+            .is_large());
     }
 
     #[test]
@@ -795,7 +920,7 @@ mod tests {
                 path: path(&["d", "f"]),
                 kind: EntryKind::File {
                     size: 7,
-                    hash: [9; 32],
+                    hash: Some([9; 32]),
                 },
             },
             file(&["g"], 5),
@@ -815,8 +940,8 @@ mod tests {
         assert_eq!(
             files,
             vec![
-                (path(&["d", "f"]).as_slice(), 7, &[9; 32]),
-                (path(&["g"]).as_slice(), 5, &[1; 32]),
+                (path(&["d", "f"]).as_slice(), 7, Some(&[9; 32])),
+                (path(&["g"]).as_slice(), 5, Some(&[1; 32])),
             ]
         );
         assert_eq!(m.top_level().collect::<Vec<_>>(), vec![0, 2]);
@@ -838,7 +963,6 @@ mod tests {
         for bad in [
             vec![wf(&["a"], 1, vec![0; 31])],
             vec![wf(&["a"], 1, vec![0; 33])],
-            vec![wf(&["a"], 1, vec![])],
             vec![wd(&["d"], 5, vec![])],
             vec![wd(&["d"], 0, vec![0; 32])],
             vec![wd(&["d"], 0, vec![0])],

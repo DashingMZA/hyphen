@@ -17,7 +17,9 @@ use hyphen_proto::v1::ImageRef as WireImage;
 
 use crate::clipboard::image::dimensions_allowed;
 
-/// Largest transfer: the sum of the file sizes of one offer, or one image.
+/// Largest checked transfer: the sum of the file sizes of one offer whose files
+/// carry hashes, or one image. A large manifest (no hashes) is not bound by it
+/// (see [`manifest::FileManifest::is_large`]).
 pub const MAX_TRANSFER_BYTES: u64 = 50 * 1024 * 1024;
 /// Most entries (files and folders) in one manifest.
 pub const MAX_ENTRIES: usize = 10_000;
@@ -37,6 +39,13 @@ pub const RENDER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DOWNLOAD_DEADLINE: Duration = Duration::from_millis(9_500);
 /// Bound on a download in `immediat` mode, and on every serve (F10).
 pub const IMMEDIATE_DEADLINE: Duration = Duration::from_secs(60);
+/// Large offers: longest a transfer may stand still, on both sides (they have no
+/// total deadline).
+pub const LARGE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Large offers: how long after its last serve of an offer ended a peer still
+/// counts as pulling it, so that a paste under way (one request per file) can go
+/// on once the offer is replaced.
+pub const PULL_GRACE: Duration = Duration::from_secs(30);
 /// How often old received folders are swept.
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 /// Most serves running at once on a source. A cancelled serve counts until its

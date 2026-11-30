@@ -1008,7 +1008,9 @@ pub fn downgrade_offer(offer: &Offer) -> Option<Offer> {
 /// Structural checks on a remote offer whose text, HTML and RTF were moved into
 /// `content` (the PNG is still in `offer` and is checked in place, without a copy).
 /// Returns the id and the validated on-demand parts. An offer with files carries
-/// nothing else, and a PNG excludes an image reference. Every `Malformed` check comes
+/// nothing else, and a PNG excludes an image reference. A file without a hash (a
+/// large manifest, see `FileManifest::is_large`) is `Malformed`: the engine only
+/// places what the checked download can fetch. Every `Malformed` check comes
 /// before the size checks; on-demand parts over the user `cap` (but within the
 /// protocol cap) are `OverUserCap`.
 fn validate_remote(
@@ -1025,6 +1027,12 @@ fn validate_remote(
         None => None,
     };
     let files = offer.files.as_ref().map(FileManifest::from_proto);
+    // Read on the wire list, so that such an offer is malformed even when the
+    // manifest is refused for its size.
+    let unhashed_file = offer
+        .files
+        .as_ref()
+        .is_some_and(|l| l.entries.iter().any(|f| !f.dir && f.blake3.is_empty()));
     if clock_too_far(offer.clock, wall_ms)
         || content.text.as_deref() == Some("")
         || content.html.as_ref().is_some_and(|h| !h.is_valid())
@@ -1033,6 +1041,7 @@ fn validate_remote(
         || (offer.png.is_some() && image.is_some())
         || (files.is_some() && (!content.is_empty() || offer.png.is_some() || image.is_some()))
         || matches!(files, Some(Err(ManifestError::Invalid)))
+        || unhashed_file
     {
         return Err(malformed);
     }
@@ -2857,7 +2866,7 @@ mod tests {
     use crate::clipboard::LargePng;
     use crate::transfer::manifest::{EntryKind, FileEntry, FileManifest};
     use crate::transfer::source::{FilesRefusal, LocalFiles};
-    use crate::transfer::{ImageRef, MAX_TRANSFER_BYTES};
+    use crate::transfer::{ImageRef, MAX_ENTRIES, MAX_TRANSFER_BYTES};
     use hyphen_proto::v1::{FileEntry as WireEntry, FileList, ImageRef as WireImage};
 
     const MIB: usize = 1024 * 1024;
@@ -2867,7 +2876,7 @@ mod tests {
             path: path.iter().map(|c| c.to_string()).collect(),
             kind: EntryKind::File {
                 size,
-                hash: [3; 32],
+                hash: Some([3; 32]),
             },
         }
     }
@@ -3393,6 +3402,46 @@ mod tests {
             remote_from(&mut engine(), PEER_LO, too_large),
             vec![SyncEffect::Notify(SkipReason::TooLarge)]
         );
+    }
+
+    /// A file without a hash announces a large offer, which the engine does not
+    /// accept yet: the offer is ignored as malformed, whatever else is wrong with
+    /// it, and does not move our clock.
+    #[test]
+    fn remote_files_without_a_hash_are_still_malformed() {
+        let many = (0..=MAX_ENTRIES)
+            .map(|i| wire_file(&[&format!("f{i:05}")], 0, 0))
+            .collect();
+        for (name, list) in [
+            ("one small file", vec![wire_file(&["a"], 1, 0)]),
+            (
+                "in a folder",
+                vec![wire_dir(&["d"]), wire_file(&["d", "a"], 6 << 30, 0)],
+            ),
+            (
+                "mixed",
+                vec![wire_file(&["a"], 1, 32), wire_file(&["b"], 1, 0)],
+            ),
+            (
+                "total overflow",
+                vec![wire_file(&["a"], u64::MAX, 0), wire_file(&["b"], 1, 0)],
+            ),
+            ("too many entries", many),
+        ] {
+            for text_only in [false, true] {
+                let mut e = engine_with(|c| c.text_only = text_only);
+                let fx = remote_from(&mut e, PEER_LO, remote_files(7, list.clone()));
+                // In text-only mode an offer without text is dropped in silence.
+                let want = if text_only {
+                    vec![]
+                } else {
+                    vec![SyncEffect::Notify(SkipReason::Malformed(PEER_LO))]
+                };
+                assert_eq!(fx, want, "{name}, text_only {text_only}");
+                assert_eq!(e.current_key(), None, "{name}");
+                assert_eq!(e.clock, 0, "{name}, text_only {text_only}");
+            }
+        }
     }
 
     #[test]

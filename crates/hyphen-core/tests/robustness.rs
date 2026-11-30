@@ -309,7 +309,8 @@ fn hostile_files() -> impl Strategy<Value = FileList> {
 }
 
 /// A pre-order tree (each entry under an earlier folder or at the root), with
-/// occasional case twins, bad names, sizes and hashes: often valid.
+/// occasional case twins, bad names, sizes and hashes: often valid. One tree in
+/// four is a large one (files without a hash), where the odd hashes make mixes.
 fn tree_files() -> impl Strategy<Value = FileList> {
     let item = || {
         (
@@ -324,11 +325,12 @@ fn tree_files() -> impl Strategy<Value = FileList> {
             prop_oneof![24 => Just(None), 1 => any_hash().prop_map(Some)],
         )
     };
-    prop_oneof![
+    let items = prop_oneof![
         3 => prop::collection::vec(item(), 1..=6),
         1 => prop::collection::vec(item(), 1..=40),
-    ]
-    .prop_map(|items| {
+    ];
+    (items, prop::bool::weighted(0.25)).prop_map(|(items, large)| {
+        let file_hash = if large { vec![] } else { vec![7; HASH_LEN] };
         let mut dirs: Vec<Vec<String>> = vec![vec![]];
         let mut entries = Vec::new();
         for (parent, name, dir, size, hash) in items {
@@ -341,7 +343,7 @@ fn tree_files() -> impl Strategy<Value = FileList> {
                 path,
                 dir,
                 size: if dir && hash.is_none() { 0 } else { size },
-                blake3: hash.unwrap_or_else(|| if dir { vec![] } else { vec![7; HASH_LEN] }),
+                blake3: hash.unwrap_or_else(|| if dir { vec![] } else { file_hash.clone() }),
             });
         }
         FileList { entries }
@@ -610,7 +612,7 @@ fn envelope_bytes() -> impl Strategy<Value = Vec<u8>> {
 // 4. FileManifest::from_proto: independent model of the structure rules
 // ---------------------------------------------------------------------------
 
-/// The plan-3 rules, re-checked without the production code (names use
+/// The manifest rules, re-checked without the production code (names use
 /// `name_allowed`, which property 3 and the manifest unit tests cover).
 fn model_accepts(list: &FileList) -> bool {
     let entries = &list.entries;
@@ -618,6 +620,8 @@ fn model_accepts(list: &FileList) -> bool {
         return false;
     }
     let mut total: u64 = 0;
+    // Files with a full hash, and without one: never both.
+    let (mut hashed, mut unhashed) = (0usize, 0usize);
     for (i, e) in entries.iter().enumerate() {
         if e.path.is_empty() || e.path.len() > MAX_DEPTH {
             return false;
@@ -639,8 +643,10 @@ fn model_accepts(list: &FileList) -> bool {
             return false;
         }
         if !e.dir {
-            if e.blake3.len() != HASH_LEN {
-                return false;
+            match e.blake3.len() {
+                0 => unhashed += 1,
+                HASH_LEN => hashed += 1,
+                _ => return false,
             }
             total = match total.checked_add(e.size) {
                 Some(t) => t,
@@ -663,7 +669,12 @@ fn model_accepts(list: &FileList) -> bool {
             return false;
         }
     }
-    total <= MAX_TRANSFER_BYTES
+    // Without hashes, any total a u64 holds (checked above) is fine.
+    match (hashed, unhashed) {
+        (_, 0) => total <= MAX_TRANSFER_BYTES,
+        (0, _) => true,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +879,7 @@ proptest! {
                     prop_assert!(parts.files.is_some() || parts.image.is_some());
                     if let Some(m) = &parts.files {
                         prop_assert!(content.is_empty(), "files carry nothing else");
+                        prop_assert!(!m.is_large(), "only checked files are placed");
                         prop_assert!(!m.entries().is_empty() && m.entries().len() <= MAX_ENTRIES);
                         for e in m.entries() {
                             prop_assert!(!e.path.is_empty() && e.path.len() <= MAX_DEPTH);
@@ -904,9 +916,15 @@ proptest! {
                         EntryKind::File { size, hash } => {
                             prop_assert!(!wire.dir);
                             prop_assert_eq!(*size, wire.size);
-                            prop_assert_eq!(&hash[..], &wire.blake3[..]);
+                            // No hash is the empty one on the wire.
+                            let hash = hash.as_ref().map_or(&[][..], |h| &h[..]);
+                            prop_assert_eq!(hash, &wire.blake3[..]);
+                            prop_assert_eq!(m.is_large(), wire.blake3.is_empty());
                         }
                     }
+                }
+                if !m.is_large() {
+                    prop_assert!(m.total_bytes() <= MAX_TRANSFER_BYTES);
                 }
                 prop_assert_eq!(m.to_proto(), list);
             }
@@ -1095,6 +1113,10 @@ fn generators_reach_the_accepting_paths() {
         let l = any_files().new_tree(r).unwrap().current();
         FileManifest::from_proto(&l).is_ok()
     });
+    let large = rate("large manifest ok", 200, &mut |r| {
+        let l = any_files().new_tree(r).unwrap().current();
+        FileManifest::from_proto(&l).is_ok_and(|m| m.is_large())
+    });
     let writes = rate("offer written", 200, &mut |r| {
         let o = any_offer().new_tree(r).unwrap().current();
         let mut e = engine(false, false, MAX_TRANSFER_BYTES);
@@ -1159,7 +1181,7 @@ fn generators_reach_the_accepting_paths() {
         PairingCode::parse(&typed_code().new_tree(r).unwrap().current()).is_some()
     });
     for hits in [
-        files, writes, on_demand, env, html, png, dib, image, peer, code,
+        files, large, writes, on_demand, env, html, png, dib, image, peer, code,
     ] {
         assert!(hits >= 10, "{hits}");
     }
