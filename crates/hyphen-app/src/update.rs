@@ -1,6 +1,7 @@
 //! Signed automatic updates, decided without any UI library: where the updates come
 //! from (set at build time, never in the repository), whether they may run (the
 //! organization's policy key, then the setting) and the status line of the window.
+//! The policy key is read here for large files too ([`large_files_blocked`]).
 
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ pub const BUILD_PUBKEY: Option<&str> = option_env!("HYPHEN_UPDATER_PUBKEY");
 pub const POLICY_SUBKEY: &str = r"Software\Policies\Hyphen";
 /// `REG_DWORD` 1 = no automatic update.
 pub const POLICY_VALUE: &str = "DisableUpdates";
+/// `REG_DWORD` 1 = no large files, under the same key.
+pub const LARGE_FILES_POLICY_VALUE: &str = "DisableLargeFiles";
 /// First check, after the start-up.
 pub const CHECK_DELAY: Duration = Duration::from_secs(60);
 /// Between two checks.
@@ -128,6 +131,21 @@ pub fn current_policy(setting: bool, configured: bool) -> UpdatePolicy {
 /// setting is then locked in the window.
 pub fn policy_disables() -> bool {
     current_policy(true, true) == UpdatePolicy::DisabledByPolicy
+}
+
+/// Either hive == 1: the organization's policy switches large files off.
+pub fn large_files_policy(hklm: Option<u32>, hkcu: Option<u32>) -> bool {
+    hklm == Some(1) || hkcu == Some(1)
+}
+
+/// [`large_files_policy`] as the registry says now. The application reads it once,
+/// at start (`AppOptions::large_files_blocked`), so that the node and the
+/// settings window cannot disagree: a change applies at the next start.
+pub fn large_files_blocked() -> bool {
+    large_files_policy(
+        read_policy_dword(Hive::LocalMachine, POLICY_SUBKEY, LARGE_FILES_POLICY_VALUE),
+        read_policy_dword(Hive::CurrentUser, POLICY_SUBKEY, LARGE_FILES_POLICY_VALUE),
+    )
 }
 
 /// Toast when the click on « Installer la mise à jour » meets the policy.
@@ -358,14 +376,36 @@ mod tests {
             read_policy_dword(Hive::CurrentUser, &s.0, POLICY_VALUE),
             None
         );
+        // The large-files policy, its own value under the same key.
+        assert_eq!(
+            read_policy_dword(Hive::CurrentUser, &s.0, LARGE_FILES_POLICY_VALUE),
+            None
+        );
+        key.set_u32(LARGE_FILES_POLICY_VALUE, 1).unwrap();
+        assert_eq!(
+            read_policy_dword(Hive::CurrentUser, &s.0, LARGE_FILES_POLICY_VALUE),
+            Some(1)
+        );
         // Reading HKLM (never written here) works without admin rights.
         let _ = read_policy_dword(Hive::LocalMachine, POLICY_SUBKEY, POLICY_VALUE);
+    }
+
+    #[test]
+    fn large_files_policy_of_either_hive() {
+        assert!(large_files_policy(Some(1), None));
+        assert!(large_files_policy(None, Some(1)));
+        assert!(large_files_policy(Some(0), Some(1)));
+        assert!(large_files_policy(Some(1), Some(0)));
+        for (hklm, hkcu) in [(None, None), (Some(0), None), (None, Some(2))] {
+            assert!(!large_files_policy(hklm, hkcu), "{hklm:?} {hkcu:?}");
+        }
     }
 
     #[test]
     fn build_without_env_is_not_configured() {
         assert_eq!(POLICY_SUBKEY, r"Software\Policies\Hyphen");
         assert_eq!(POLICY_VALUE, "DisableUpdates");
+        assert_eq!(LARGE_FILES_POLICY_VALUE, "DisableLargeFiles");
         assert_eq!(CHECK_DELAY, Duration::from_secs(60));
         assert_eq!(CHECK_INTERVAL, Duration::from_secs(86_400));
         // Tests compiled in a release shell (HYPHEN_UPDATE_ENDPOINT / HYPHEN_UPDATER_PUBKEY

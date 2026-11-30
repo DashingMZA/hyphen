@@ -118,6 +118,10 @@ pub async fn save_settings(
     if updates_locked() {
         form.keep_stored_updates(&core.node().config().await);
     }
+    // The policy as read at start, not now: what the window showed locked.
+    if core.large_files_blocked() {
+        form.keep_stored_large_files(&core.node().config().await);
+    }
     let mut result = core.save_settings(form).await;
     if result.errors.is_empty() {
         // The saved (or kept) setting decides; a failure joins the banner.

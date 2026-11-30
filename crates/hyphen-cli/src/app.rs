@@ -22,6 +22,7 @@ use hyphen_core::store::{default_data_dir, DpapiProtector};
 use hyphen_core::transport::TransportError;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use windows_registry::{Key, Type, CURRENT_USER, LOCAL_MACHINE};
 use zeroize::Zeroize;
 
 use crate::command::{
@@ -34,6 +35,30 @@ use crate::display::{
     CONFIG_RELOADED, HELP, INVALID_CONFIG, OLD_GROUP_NOTICE, RETIRING,
 };
 use crate::input::ZeroizingLines;
+
+/// The organization's policy key, under `HKEY_LOCAL_MACHINE` or
+/// `HKEY_CURRENT_USER`, and its large-files value: the application's
+/// (`hyphen-app`, `update.rs`).
+const POLICY_SUBKEY: &str = r"Software\Policies\Hyphen";
+const LARGE_FILES_POLICY_VALUE: &str = "DisableLargeFiles";
+
+/// Whether the organization's policy (either hive) switches large files off. It
+/// binds this tool as it binds the application, and is read once, at start.
+fn large_files_blocked() -> bool {
+    [LOCAL_MACHINE, CURRENT_USER]
+        .into_iter()
+        .any(|hive| policy_blocks(hive, POLICY_SUBKEY))
+}
+
+/// Whether `hive\subkey` holds the value as a `REG_DWORD` equal to 1.
+fn policy_blocks(hive: &Key, subkey: &str) -> bool {
+    hive.open(subkey).is_ok_and(|key| {
+        // `get_u32` alone would also accept a QWORD.
+        key.get_type(LARGE_FILES_POLICY_VALUE)
+            .is_ok_and(|t| t == Type::U32)
+            && key.get_u32(LARGE_FILES_POLICY_VALUE).is_ok_and(|v| v == 1)
+    })
+}
 
 /// Clipboard shared between Windows PCs on the local network.
 #[derive(Parser, Debug)]
@@ -144,7 +169,7 @@ async fn main_async(args: Args, data_dir: PathBuf) -> ExitCode {
         config,
         bind,
         port_overridden,
-        large_files_blocked: false,
+        large_files_blocked: large_files_blocked(),
         mdns,
         protector: Arc::new(DpapiProtector),
         clipboard: Arc::clone(&clipboard) as Arc<dyn Clipboard>,
@@ -547,6 +572,55 @@ mod tests {
         }
         let other = failure(std::io::ErrorKind::AddrNotAvailable);
         assert_eq!(start_failure_text(&other, 5000), describe_error(&other));
+    }
+
+    /// A fresh `HKCU\Software\Hyphen-tests\<random>`, deleted on drop (HKLM is
+    /// never written).
+    struct ScratchKey(String);
+
+    impl Drop for ScratchKey {
+        fn drop(&mut self) {
+            let _ = CURRENT_USER.remove_tree(&self.0);
+        }
+    }
+
+    /// The policy as the application reads it: the same key and value, set only by
+    /// a `REG_DWORD` equal to 1.
+    #[test]
+    fn large_files_policy_is_a_dword_of_one() {
+        assert_eq!(POLICY_SUBKEY, r"Software\Policies\Hyphen");
+        assert_eq!(LARGE_FILES_POLICY_VALUE, "DisableLargeFiles");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let s = ScratchKey(format!(
+            r"Software\Hyphen-tests\cli-policy-{}-{nanos}",
+            std::process::id()
+        ));
+        // Absent key, then absent value.
+        assert!(!policy_blocks(CURRENT_USER, &s.0));
+        let key = CURRENT_USER.create(&s.0).unwrap();
+        assert!(!policy_blocks(CURRENT_USER, &s.0));
+        for (value, blocked) in [(1, true), (0, false), (2, false)] {
+            key.set_u32(LARGE_FILES_POLICY_VALUE, value).unwrap();
+            assert_eq!(policy_blocks(CURRENT_USER, &s.0), blocked, "{value}");
+        }
+        // Not a DWORD: ignored.
+        key.set_string(LARGE_FILES_POLICY_VALUE, "1").unwrap();
+        assert!(!policy_blocks(CURRENT_USER, &s.0));
+        key.set_u64(LARGE_FILES_POLICY_VALUE, 1).unwrap();
+        assert!(!policy_blocks(CURRENT_USER, &s.0));
+    }
+
+    /// The node gets the policy read at start, never a fixed value.
+    #[test]
+    fn the_node_gets_the_large_files_policy() {
+        let source = include_str!("app.rs");
+        let fixed = ["large_files_blocked: ", "false"].concat();
+        assert!(!source.contains(&fixed));
+        let read = ["large_files_blocked: ", "large_files_blocked(),"].concat();
+        assert!(source.contains(&read));
     }
 
     /// A data folder removed when dropped (this crate has no `tempfile`).

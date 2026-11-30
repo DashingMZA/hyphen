@@ -229,11 +229,11 @@
   // ---- Settings ----
 
   const FIELDS = [
-    "deviceName", "port", "fileCapMib", "textExpiryEnabled", "textExpirySecs", "excludedApps",
-    "fileTransfer", "autostart", "textOnly", "requireDirectPairing", "notifyReceived", "updatesEnabled",
-    "language",
+    "deviceName", "port", "fileCapMib", "largeFiles", "textExpiryEnabled", "textExpirySecs",
+    "excludedApps", "fileTransfer", "autostart", "textOnly", "requireDirectPairing", "notifyReceived",
+    "updatesEnabled", "language",
   ];
-  const CHECKBOXES = ["textExpiryEnabled", "autostart", "textOnly", "requireDirectPairing", "notifyReceived", "updatesEnabled"];
+  const CHECKBOXES = ["largeFiles", "textExpiryEnabled", "autostart", "textOnly", "requireDirectPairing", "notifyReceived", "updatesEnabled"];
   let settingsLoaded = false;
   // Counts the loads of the form: a save checks that the form it read is current.
   let settingsGeneration = 0;
@@ -283,6 +283,8 @@
     $("fileTransfer-immediat").checked = v.fileTransfer === "immediat";
     $("updatesEnabled").disabled = !!v.updatesLocked;
     $("updates-verrou").hidden = !v.updatesLocked;
+    $("largeFiles").disabled = !!v.largeFilesLocked;
+    $("large-files-verrou").hidden = !v.largeFilesLocked;
     syncExpiry();
   }
 

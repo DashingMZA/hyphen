@@ -58,6 +58,13 @@
     </div>
 
     <div class="champ">
+      <input id="largeFiles" name="largeFiles" type="checkbox" aria-describedby="large-files-verrou">
+      <label for="largeFiles" class="en-ligne" data-i18n="ui-large-files"></label>
+      <p id="large-files-verrou" class="aide" hidden data-i18n="ui-large-files-locked"></p>
+      <p id="err-largeFiles" class="erreur-champ" hidden></p>
+    </div>
+
+    <div class="champ">
       <input id="textExpiryEnabled" name="textExpiryEnabled" type="checkbox">
       <label for="textExpiryEnabled" class="en-ligne" data-i18n="ui-text-expiry"></label>
       <p id="err-textExpiryEnabled" class="erreur-champ" hidden></p>

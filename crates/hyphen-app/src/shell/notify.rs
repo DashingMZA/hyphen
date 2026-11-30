@@ -1188,6 +1188,7 @@ mod tests {
             clipboard: hyphen_core::clipboard::fake::FakeClipboard::new(),
             bind_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port_override: Some(0),
+            large_files_blocked: false,
         })
         .await
         .unwrap()

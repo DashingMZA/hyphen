@@ -472,14 +472,17 @@ pub fn describe_event(event: &NodeEvent, name: impl Fn(&DeviceId) -> String) -> 
             "Image not shared: over the configured size limit.".to_string()
         }
         NodeEvent::Skipped(SkipReason::FilesTooLarge) => {
-            "Files not shared: over the configured size limit or more than 10,000 items."
+            "Files not shared: more than 10,000 items, or over the configured size limit while \
+             large files are off."
                 .to_string()
         }
         NodeEvent::Skipped(SkipReason::TextOnly) => {
             "Content not shared: text-only mode is on.".to_string()
         }
         NodeEvent::Skipped(SkipReason::OverUserCap) => {
-            "Received content not accepted: over the configured size limit.".to_string()
+            "Received content not accepted: over the configured size limit, or sent as large \
+             files while large files are off."
+                .to_string()
         }
         NodeEvent::Skipped(SkipReason::FilesUnsupported) => {
             "Files not shared: unsupported link, name or path, or unreadable file.".to_string()
@@ -1359,7 +1362,8 @@ mod tests {
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::FilesTooLarge), name),
-            "Files not shared: over the configured size limit or more than 10,000 items."
+            "Files not shared: more than 10,000 items, or over the configured size limit while \
+             large files are off."
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::TextOnly), name),
@@ -1367,7 +1371,8 @@ mod tests {
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::OverUserCap), name),
-            "Received content not accepted: over the configured size limit."
+            "Received content not accepted: over the configured size limit, or sent as large \
+             files while large files are off."
         );
         assert_eq!(
             describe_event(&NodeEvent::Skipped(SkipReason::FilesUnsupported), name),

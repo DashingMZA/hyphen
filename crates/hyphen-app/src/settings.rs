@@ -52,6 +52,9 @@ pub struct SettingsView {
     /// Always `false` while locked by policy.
     pub updates_enabled: bool,
     pub updates_locked: bool,
+    /// Always `false` while locked by policy.
+    pub large_files: bool,
+    pub large_files_locked: bool,
     pub version: String,
     /// A language tag, or empty to follow the Windows display language.
     pub language: String,
@@ -74,6 +77,7 @@ pub struct SettingsForm {
     pub require_direct_pairing: bool,
     pub notify_received: bool,
     pub updates_enabled: bool,
+    pub large_files: bool,
     /// Empty, or one of the offered language tags.
     pub language: String,
 }
@@ -93,6 +97,7 @@ impl From<&SettingsView> for SettingsForm {
             require_direct_pairing: v.require_direct_pairing,
             notify_received: v.notify_received,
             updates_enabled: v.updates_enabled,
+            large_files: v.large_files,
             language: v.language.clone(),
         }
     }
@@ -102,6 +107,11 @@ impl SettingsForm {
     /// Updates locked by policy: the stored choice stays as it is.
     pub fn keep_stored_updates(&mut self, current: &Config) {
         self.updates_enabled = current.updates_enabled;
+    }
+
+    /// Large files locked by policy: the stored choice stays as it is.
+    pub fn keep_stored_large_files(&mut self, current: &Config) {
+        self.large_files = current.large_files;
     }
 }
 
@@ -126,7 +136,12 @@ fn file_transfer_name(f: FileTransfer) -> &'static str {
     }
 }
 
-pub fn settings_view(c: &Config, in_group: bool, updates_locked: bool) -> SettingsView {
+pub fn settings_view(
+    c: &Config,
+    in_group: bool,
+    updates_locked: bool,
+    large_files_locked: bool,
+) -> SettingsView {
     SettingsView {
         device_name: c.device_name.clone(),
         name_editable: !in_group,
@@ -142,6 +157,8 @@ pub fn settings_view(c: &Config, in_group: bool, updates_locked: bool) -> Settin
         notify_received: c.notify_received,
         updates_enabled: c.updates_enabled && !updates_locked,
         updates_locked,
+        large_files: c.large_files_on(large_files_locked),
+        large_files_locked,
         version: env!("CARGO_PKG_VERSION").to_string(),
         // A language no longer offered shows as « same as Windows ».
         language: if offers(&c.language) {
@@ -241,6 +258,7 @@ pub fn apply_form(
     new.require_direct_pairing = form.require_direct_pairing;
     new.notify_received = form.notify_received;
     new.updates_enabled = form.updates_enabled;
+    new.large_files = form.large_files;
     if form.language.is_empty() || offers(&form.language) {
         new.language = form.language;
     } else {
@@ -630,7 +648,7 @@ mod tests {
     use hyphen_core::node::{PeerPaused, RemovedElsewhereBy};
 
     fn form(c: &Config) -> SettingsForm {
-        SettingsForm::from(&settings_view(c, false, false))
+        SettingsForm::from(&settings_view(c, false, false, false))
     }
 
     #[test]
@@ -759,11 +777,58 @@ mod tests {
             updates_enabled: true,
             ..Config::default()
         };
-        let v = settings_view(&c, false, true);
+        let v = settings_view(&c, false, true, false);
         assert!(v.updates_locked && !v.updates_enabled);
         let mut f = SettingsForm::from(&v);
         f.keep_stored_updates(&c);
         assert!(apply_form(&c, f, false).unwrap().updates_enabled);
+    }
+
+    #[test]
+    fn settings_view_locks_large_files() {
+        for stored in [true, false] {
+            let c = Config {
+                large_files: stored,
+                ..Config::default()
+            };
+            let free = settings_view(&c, false, false, false);
+            assert_eq!((free.large_files, free.large_files_locked), (stored, false));
+            let locked = settings_view(&c, false, false, true);
+            assert_eq!(
+                (locked.large_files, locked.large_files_locked),
+                (false, true)
+            );
+            // Its own lock: the updates one is not touched.
+            assert!(locked.updates_enabled && !locked.updates_locked);
+        }
+        let updates_only = settings_view(&Config::default(), false, true, false);
+        assert!(updates_only.large_files && !updates_only.large_files_locked);
+    }
+
+    #[test]
+    fn form_keeps_stored_large_files_when_locked() {
+        for stored in [true, false] {
+            let c = Config {
+                large_files: stored,
+                ..Config::default()
+            };
+            let mut f = SettingsForm::from(&settings_view(&c, false, false, true));
+            assert!(!f.large_files);
+            f.keep_stored_large_files(&c);
+            assert_eq!(apply_form(&c, f, false).unwrap().large_files, stored);
+        }
+    }
+
+    #[test]
+    fn large_files_roundtrip() {
+        let mut c = Config::default();
+        for wanted in [false, true] {
+            let mut f = form(&c);
+            f.large_files = wanted;
+            c = apply_form(&c, f, false).unwrap();
+            assert_eq!(c.large_files, wanted);
+            assert_eq!(settings_view(&c, false, false, false).large_files, wanted);
+        }
     }
 
     fn member(b: u8, name: &str, by: Option<u8>, is_self: bool) -> MemberStatus {
@@ -1184,7 +1249,7 @@ mod tests {
         assert!(serde_json::from_str::<JoinTarget>(r#"{"kind":"nearby","index":2}"#).is_err());
         let t: JoinTarget = serde_json::from_str(r#"{"kind":"address","text":"pc"}"#).unwrap();
         assert_eq!(t, JoinTarget::Address { text: "pc".into() });
-        let v = settings_view(&Config::default(), true, false);
+        let v = settings_view(&Config::default(), true, false, false);
         let json = serde_json::to_value(&v).unwrap();
         for key in [
             "deviceName",
@@ -1199,6 +1264,8 @@ mod tests {
             "notifyReceived",
             "updatesEnabled",
             "updatesLocked",
+            "largeFiles",
+            "largeFilesLocked",
             "version",
         ] {
             assert!(json.get(key).is_some(), "{key}");

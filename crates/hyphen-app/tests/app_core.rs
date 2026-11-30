@@ -24,6 +24,7 @@ use hyphen_core::identity::{DeviceId, Identity};
 use hyphen_core::membership::{LoadOutcome, Membership, MAX_ENTRIES};
 use hyphen_core::node::{NodeError, NodeEvent, RotationBlock, RETIRE_WAIT};
 use hyphen_core::store::PlainProtector;
+use hyphen_core::sync::SkipReason;
 use hyphen_core::transport::TransportError;
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -34,6 +35,15 @@ fn in_french() {
 }
 
 async fn start_in(dir: &Path) -> (AppCore, Arc<FakeClipboard>) {
+    start_under_policy(dir, false).await
+}
+
+/// [`start_in`], with the large-files policy as read at start (never this
+/// machine's registry).
+async fn start_under_policy(
+    dir: &Path,
+    large_files_blocked: bool,
+) -> (AppCore, Arc<FakeClipboard>) {
     in_french();
     let clipboard = FakeClipboard::new();
     let core = AppCore::start(AppOptions {
@@ -43,6 +53,7 @@ async fn start_in(dir: &Path) -> (AppCore, Arc<FakeClipboard>) {
         clipboard: clipboard.clone(),
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port_override: Some(0),
+        large_files_blocked,
     })
     .await
     .unwrap_or_else(|e| panic!("{} failed to start: {e:?}", dir.display()));
@@ -475,6 +486,45 @@ async fn revocation_is_offered_exactly_when_the_core_accepts_it() {
     }
 }
 
+/// The organization's policy, read at start, reaches the window and the node
+/// alike: the box shows unticked and locked, a copy over the cap is refused as
+/// with large files off, and a save keeps the stored choice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_large_files_policy_reaches_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    Config {
+        device_name: "pc-a".to_string(),
+        file_cap_mib: 1,
+        ..Config::default()
+    }
+    .save(dir.path())
+    .unwrap();
+    let (a, clipboard) = start_under_policy(dir.path(), true).await;
+
+    assert!(a.large_files_blocked());
+    let view = a.settings(false).await;
+    assert!(view.large_files_locked && !view.large_files);
+    // As `commands::save_settings` does while the policy applies.
+    let mut form = SettingsForm::from(&view);
+    form.keep_stored_large_files(&a.node().config().await);
+    let result = a.save_settings(form).await;
+    assert_eq!((result.errors, result.message), (Vec::new(), None));
+    assert!(a.node().config().await.large_files);
+    assert!(Config::load(dir.path()).large_files);
+
+    let source = tempfile::tempdir().unwrap();
+    let big = source.path().join("big.bin");
+    std::fs::write(&big, vec![0_u8; 1024 * 1024 + 1]).unwrap();
+    let mut events = a.node().events();
+    clipboard.copy_files(vec![big]);
+    tokio::time::timeout(secs(5), async {
+        while events.recv().await.unwrap() != NodeEvent::Skipped(SkipReason::FilesTooLarge) {}
+    })
+    .await
+    .expect("the node shared a copy over the cap despite the policy");
+    a.shutdown().await;
+}
+
 /// A12: the lock is per user, so another account's Hyphen is met at the bind. The
 /// failure must reach the shell as "address in use" (it then names the port).
 #[tokio::test(flavor = "multi_thread")]
@@ -489,6 +539,7 @@ async fn port_taken_by_another_socket_is_reported_as_in_use() {
         clipboard: FakeClipboard::new(),
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port_override: Some(taken.local_addr().unwrap().port()),
+        large_files_blocked: false,
     })
     .await;
     match started {

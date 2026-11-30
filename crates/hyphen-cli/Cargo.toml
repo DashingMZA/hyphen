@@ -17,3 +17,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", 
 tracing = { workspace = true }
 zeroize = { workspace = true }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi"] }
+
+[target."cfg(windows)".dependencies]
+# The organization's policy key; same version as the application.
+windows-registry = "0.100.0"

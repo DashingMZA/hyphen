@@ -46,6 +46,10 @@ pub struct AppOptions {
     pub bind_ip: IpAddr,
     /// Tests: `Some(0)` for an ephemeral port; `None` = `config.port`.
     pub port_override: Option<u16>,
+    /// The organization's policy switches large files off
+    /// ([`crate::update::large_files_blocked`]; tests choose). Read once, before
+    /// the start: the node and the settings window get this value for the run.
+    pub large_files_blocked: bool,
 }
 
 /// What the tray shows.
@@ -79,6 +83,8 @@ struct Shared {
     toggling: Mutex<()>,
     /// `config.port` at start: a different saved port waits for a restart.
     start_port: u16,
+    /// See [`AppOptions::large_files_blocked`].
+    large_files_blocked: bool,
 }
 
 /// A rotation done by [`AppCore::rotate_identity`].
@@ -128,6 +134,7 @@ impl AppCore {
             clipboard,
             bind_ip,
             port_override,
+            large_files_blocked,
         } = opts;
         let config = Config::load(&data_dir);
         let bind = SocketAddr::new(bind_ip, port_override.unwrap_or(config.port));
@@ -139,7 +146,7 @@ impl AppCore {
             // `port_override` is a test hook (an ephemeral port): the application
             // itself always binds `config.port`, whose changes need a restart.
             port_overridden: false,
-            large_files_blocked: false,
+            large_files_blocked,
             mdns,
             protector,
             clipboard,
@@ -152,6 +159,7 @@ impl AppCore {
                 data_dir,
                 toggling: Mutex::new(()),
                 start_port,
+                large_files_blocked,
             }),
         })
     }
@@ -254,9 +262,20 @@ impl AppCore {
         self.shared.node.old_group_closed().await
     }
 
+    /// Whether the organization's policy, as read at start, switches large files
+    /// off: the window's box is then locked, and a save keeps the stored choice.
+    pub fn large_files_blocked(&self) -> bool {
+        self.shared.large_files_blocked
+    }
+
     pub async fn settings(&self, updates_locked: bool) -> SettingsView {
         let config = self.shared.node.config().await;
-        settings_view(&config, self.in_group().await, updates_locked)
+        settings_view(
+            &config,
+            self.in_group().await,
+            updates_locked,
+            self.large_files_blocked(),
+        )
     }
 
     /// Validates the whole form, then saves and applies it. A port or name change
