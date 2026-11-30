@@ -5662,41 +5662,233 @@ async fn a_strict_change_that_cannot_be_saved_stops_sharing_until_saved() {
     assert!(!x.group_status().await.storage_failed);
 }
 
-/// Task 10b: `removed_elsewhere` is the state itself. It holds with
-/// `removed_elsewhere_by` empty when the removal of this machine is signed by an
-/// approved machine and built on an unapproved one's entry (the join pin of a
-/// machine that machine introduced): no suspended Revoke is stored then.
+/// The ids of a list of named devices.
+fn ids_of(named: &[(DeviceId, String)]) -> Vec<DeviceId> {
+    named.iter().map(|(d, _)| *d).collect()
+}
+
+/// Task 10b: « removed elsewhere » names who removed this machine (the signers of
+/// the pending removals of it) and whom to approve (what those removals wait
+/// for). Here A, approved, removes B on top of the join pin of C, which A
+/// introduced and B has not approved: no suspended Revoke is stored, the author
+/// is A and the machine to approve is C.
 #[tokio::test]
-async fn removed_elsewhere_is_reported_without_a_suspended_revoker() {
+async fn removed_elsewhere_names_the_authors_and_whom_to_approve() {
     let (a, _ca, da) = spawn("a").await;
     let (b, _cb, _db) = spawn_with("b", strict("b")).await;
     let (c, _cc, _dc) = spawn("c").await;
-    let (b_id, c_id) = (b.device_id(), c.device_id());
+    let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
     pair(&a, &b).await;
     eventually(secs(3), || connected_to(&a, b_id)).await;
-    assert!(!b.group_status().await.removed_elsewhere);
+    assert_eq!(b.group_status().await.removed_elsewhere, None);
     pair(&a, &c).await;
     // A holds C's join pin: its next removal builds on it.
     eventually(secs(5), || {
-        let held = !checkpoints_by(&load_log(da.path(), a.device_id()).entries(), c_id).is_empty();
+        let held = !checkpoints_by(&load_log(da.path(), a_id).entries(), c_id).is_empty();
         async move { held }
     })
     .await;
     a.revoke(b_id).await.unwrap();
     eventually(secs(5), || async {
-        b.group_status().await.removed_elsewhere
+        b.group_status().await.removed_elsewhere.is_some()
     })
     .await;
     let status = b.group_status().await;
-    assert!(
-        status.removed_elsewhere_by.is_empty(),
-        "{:?}",
-        status.removed_elsewhere_by
-    );
+    let removed = status.removed_elsewhere.unwrap();
+    assert_eq!(ids_of(&removed.authors), [a_id]);
+    assert_eq!(ids_of(&removed.waits_for), [c_id]);
     let mine: Vec<_> = status.pending.iter().filter(|p| p.about_me).collect();
     assert_eq!(mine.len(), 1, "{:?}", status.pending);
     assert_eq!(mine[0].change.waits_for, [c_id].into_iter().collect());
+    // A refused removal names the same machines.
+    let err = b.revoke(c_id).await.unwrap_err();
+    assert_eq!(err.removed_elsewhere_by(), Some(&removed));
     // Approving what the change waits for applies the removal: the state ends.
+    let mut events = b.events();
     b.approve_signer(c_id).await.unwrap();
-    assert!(!b.group_status().await.removed_elsewhere);
+    expect_event(&mut events, secs(3), |e| *e == NodeEvent::SelfRevoked).await;
+    assert_eq!(b.group_status().await.removed_elsewhere, None);
+}
+
+/// Task 10b: while a removal of this machine is only in the unsaved state
+/// (`StorageFailed`), a refused local removal still names the machines (read from
+/// that state, not from the adopted one, which holds no pending removal yet).
+#[tokio::test]
+async fn a_refusal_from_the_unsaved_state_names_the_machines() {
+    let (a, _ca, da) = spawn("a").await;
+    let (b, _cb, _db) = spawn_with("b", strict("b")).await;
+    let (c, _cc, _dc) = spawn("c").await;
+    let (a_id, b_id, c_id) = (a.device_id(), b.device_id(), c.device_id());
+    pair(&a, &b).await;
+    eventually(secs(3), || connected_to(&a, b_id)).await;
+    pair(&a, &c).await;
+    eventually(secs(5), || {
+        let held = !checkpoints_by(&load_log(da.path(), a_id).entries(), c_id).is_empty();
+        async move { held }
+    })
+    .await;
+    // B knows C before saves start failing.
+    eventually(secs(5), || async {
+        b.members().await.iter().any(|m| m.info.id == c_id)
+    })
+    .await;
+    b.fail_next_saves(usize::MAX).await;
+    let mut events = b.events();
+    a.revoke(b_id).await.unwrap();
+    expect_event(&mut events, secs(5), |e| *e == NodeEvent::StorageFailed).await;
+    assert_eq!(b.group_status().await.removed_elsewhere, None);
+    let err = b.revoke(c_id).await.unwrap_err();
+    let named = err.removed_elsewhere_by().expect("removed elsewhere");
+    assert_eq!(ids_of(&named.authors), [a_id], "{err:?}");
+    assert_eq!(ids_of(&named.waits_for), [c_id], "{err:?}");
+}
+
+/// Task 10b: when no pending removal names this machine (they un-admit it), the
+/// authors and the machines to approve are those of every pending removal; once
+/// one names it, only of those that do.
+#[tokio::test]
+async fn removed_elsewhere_names_every_pending_removal_unless_one_names_this_machine() {
+    for named in [false, true] {
+        let db = tempfile::tempdir().unwrap();
+        let b = identity_of(db.path(), "b");
+        let [a, h, c, d] = ["a", "h", "c", "d"].map(Identity::generate);
+        let mut base = Membership::create_group(&a, "a", 1);
+        assert!(base.set_me(a.device_id()));
+        for (who, name) in [(&h, "h"), (&c, "c"), (&d, "d")] {
+            base.add(&a, who.device_id(), name, 2).unwrap();
+        }
+        // The log as `who` extends `from`.
+        let signed = |from: &Membership, who: &Identity| {
+            let mut m = Membership::from_entries(from.entries());
+            assert!(m.set_me(who.device_id()));
+            m
+        };
+        let mut by_h = signed(&base, &h);
+        by_h.add(&h, b.device_id(), "b", 3).unwrap();
+        // C removes H without having seen B's addition: B is then not admitted.
+        let mut by_c = signed(&base, &c);
+        by_c.revoke(&c, h.device_id(), 4).unwrap();
+        // Unrelated to B.
+        let mut by_d = signed(&base, &d);
+        by_d.revoke(&d, c.device_id(), 5).unwrap();
+        let mut at_b = signed(&by_h, &b);
+        at_b.join_pin(&b, h.device_id(), true, 6).unwrap();
+        let mut others = by_c.entries();
+        others.extend(by_d.entries());
+        if named {
+            let mut of_b = signed(&by_h, &c);
+            of_b.revoke(&c, b.device_id(), 7).unwrap();
+            others.extend(of_b.entries());
+        }
+        at_b.merge(others);
+        at_b.save(db.path()).unwrap();
+        let (node, _cb) = start_at("b", db.path(), localhost(), strict("b")).await;
+        let status = node.group_status().await;
+        assert_eq!(status.pending.iter().any(|p| p.about_me), named);
+        let removed = status.removed_elsewhere.expect("removed elsewhere");
+        let expected = if named {
+            vec![c.device_id()]
+        } else {
+            let mut both = vec![c.device_id(), d.device_id()];
+            both.sort();
+            both
+        };
+        assert_eq!(ids_of(&removed.authors), expected, "named: {named}");
+        assert_eq!(ids_of(&removed.waits_for), expected, "named: {named}");
+        node.shutdown().await;
+    }
+}
+
+/// A group.pb in `dir` for strict B, approving only the founder A, holding `n`
+/// pending changes: `n` removals of D, each signed by the unapproved C from its
+/// own copy of the log.
+fn flooded_strict_log(dir: &Path, n: usize) -> DeviceId {
+    let b = identity_of(dir, "b");
+    let [a, c, d] = ["a", "c", "d"].map(Identity::generate);
+    let mut base = Membership::create_group(&a, "a", 1);
+    assert!(base.set_me(a.device_id()));
+    for (who, name) in [(&b, "b"), (&c, "c"), (&d, "d")] {
+        base.add(&a, who.device_id(), name, 2).unwrap();
+    }
+    let flood: Vec<SignedEntry> = (0..n as u64)
+        .flat_map(|i| {
+            let mut m = Membership::from_entries(base.entries());
+            assert!(m.set_me(c.device_id()));
+            m.revoke(&c, d.device_id(), 100 + i).unwrap();
+            m.entries()
+        })
+        .collect();
+    let mut at_b = Membership::from_entries(base.entries());
+    assert!(at_b.set_me(b.device_id()));
+    at_b.join_pin(&b, a.device_id(), true, 3).unwrap();
+    at_b.merge(flood);
+    assert_eq!(at_b.pending().len(), n);
+    at_b.save(dir).unwrap();
+    b.device_id()
+}
+
+/// Task 10b: the events of the start are all there for the first subscriber, also
+/// those emitted before a flood of pending changes (one event each).
+#[tokio::test]
+async fn start_events_survive_a_flood_of_pending_changes() {
+    const N: usize = 500;
+    let db = tempfile::tempdir().unwrap();
+    flooded_strict_log(db.path(), N);
+    // Turning strict mode off cannot be saved: StorageFailed, emitted first.
+    let group = db.path().join("group.pb");
+    let set_readonly = |on: bool| {
+        let mut p = std::fs::metadata(&group).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&group, p).unwrap();
+    };
+    set_readonly(true);
+    let (b, _cb) = start_at("b", db.path(), localhost(), config("b")).await;
+    let mut first = b.events_since_start();
+    // Every command is answered after the start: all its events were emitted.
+    assert_eq!(b.group_status().await.pending.len(), N);
+    let (mut pending, mut storage) = (0, 0);
+    loop {
+        match first.try_recv() {
+            Ok(NodeEvent::PendingChange(_)) => pending += 1,
+            Ok(NodeEvent::StorageFailed) => storage += 1,
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Lagged(n)) => panic!("{n} events lost"),
+            Err(_) => break,
+        }
+    }
+    assert_eq!((storage, pending), (1, N));
+    set_readonly(false);
+}
+
+/// Task 10b: « Exiger un appairage direct » that could not be turned on is part
+/// of the group status while it holds: until the option is saved off, applied, or
+/// the group is left; at the next start it holds again if `config.toml` still
+/// asks for it.
+#[tokio::test]
+async fn strict_not_applied_is_reported_while_it_holds() {
+    let full = Some(MembershipError::LogFull);
+    let db = tempfile::tempdir().unwrap();
+    full_solo_group(db.path());
+    let (b, _cb) = start_at("b", db.path(), localhost(), strict("b")).await;
+    assert_eq!(b.group_status().await.strict_not_applied, full);
+    let with = |on: bool, c: Config| Config {
+        require_direct_pairing: on,
+        ..c
+    };
+    // Asked again from the settings: refused again, still reported.
+    let err = b.apply_config(with(true, b.config().await)).await;
+    assert!(err.is_err());
+    assert_eq!(b.group_status().await.strict_not_applied, full);
+    // Saved off: it no longer holds.
+    b.apply_config(with(false, b.config().await)).await.unwrap();
+    assert_eq!(b.group_status().await.strict_not_applied, None);
+    // Refused from the settings alone (no start): reported too; leaving ends it.
+    assert!(b.apply_config(with(true, b.config().await)).await.is_err());
+    assert_eq!(b.group_status().await.strict_not_applied, full);
+    b.leave_group().await.unwrap();
+    assert_eq!(b.group_status().await.strict_not_applied, None);
+    // In a new group the option applies.
+    b.apply_config(with(true, b.config().await)).await.unwrap();
+    b.open_pairing().await.unwrap();
+    assert_eq!(b.group_status().await.strict_not_applied, None);
 }

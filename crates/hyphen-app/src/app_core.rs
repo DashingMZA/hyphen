@@ -10,7 +10,7 @@ use std::sync::Arc;
 use hyphen_core::clipboard::Clipboard;
 use hyphen_core::config::Config;
 use hyphen_core::identity::DeviceId;
-use hyphen_core::membership::{Membership, MembershipError};
+use hyphen_core::membership::{EntryId, Membership, MembershipError};
 use hyphen_core::node::{MemberStatus, Node, NodeError, NodeHandle, NodeOptions};
 use hyphen_core::pairing::CODE_TTL;
 use hyphen_core::store::Protector;
@@ -21,9 +21,9 @@ use crate::messages::{
     RESTART_FOR_PORT, UNKNOWN_HOST, UNKNOWN_MACHINE,
 };
 use crate::settings::{
-    apply_form, display_name, group_view, member_views, parse_address, removed_elsewhere_notice,
-    settings_view, spaced_code, FieldError, GroupView, JoinTarget, MemberView, NearbyView,
-    PairingView, SaveResult, SettingsForm, SettingsView,
+    apply_form, display_name, group_view, member_views, parse_address, settings_view, spaced_code,
+    FieldError, GroupView, JoinTarget, MemberView, NearbyView, PairingView, SaveResult,
+    SettingsForm, SettingsView,
 };
 
 #[derive(Clone)]
@@ -266,7 +266,14 @@ impl AppCore {
         let members = self.shared.node.members().await;
         let config = self.shared.node.config().await;
         let status = self.shared.node.group_status().await;
-        member_views(&members, &config, &status.paused)
+        member_views(&members, &config, &status)
+    }
+
+    /// The ids of the changes that wait for approval now (for the summary
+    /// notification).
+    pub async fn pending_ids(&self) -> Vec<EntryId> {
+        let status = self.shared.node.group_status().await;
+        status.pending.iter().map(|p| p.change.id).collect()
     }
 
     /// The banners of the group's states and the changes that wait for approval.
@@ -298,16 +305,11 @@ impl AppCore {
 
     pub async fn revoke(&self, id_hex: &str) -> Result<(), String> {
         let id = member_id(id_hex)?;
-        let Err(e) = self.shared.node.revoke(id).await else {
-            return Ok(());
-        };
-        // The error names no machine when no suspended Revoke is stored: the text
-        // then names those the banner names.
-        if e.removed_elsewhere_by().is_some_and(|r| r.by.is_empty()) {
-            let status = self.shared.node.group_status().await;
-            return Err(removed_elsewhere_notice(&status));
-        }
-        Err(describe_member_error(&e))
+        self.shared
+            .node
+            .revoke(id)
+            .await
+            .map_err(|e| describe_member_error(&e))
     }
 
     /// Opens a fresh pairing window (creating the group if there is none).

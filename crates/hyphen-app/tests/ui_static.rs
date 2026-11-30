@@ -239,7 +239,12 @@ fn the_window_shows_the_group_states() {
         .expect("no container for the group banners");
     assert!(banners < html.find(r#"id="ancien-groupe""#).unwrap());
     assert!(banners < html.find("<section ").unwrap());
-    for id in ["attente", "attente-liste"] {
+    for id in [
+        "attente",
+        "attente-liste",
+        "attente-reste",
+        "attente-autres",
+    ] {
         assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
     }
     // A distinctive part of each text: not copied (or reworded around it) in the page.
@@ -252,6 +257,9 @@ fn the_window_shows_the_group_states() {
         "Partage suspendu :",
         "Cette approbation ne peut pas",
         "demandé le retrait",
+        "en attente.\"",
+        "autres changements",
+        "pas pu être activé",
     ] {
         assert!(!js.contains(text), "app.js holds « {text} »");
         assert!(!html.contains(text), "index.html holds « {text} »");
@@ -264,6 +272,38 @@ fn the_window_shows_the_group_states() {
     // The shell tells the window at once about the events that change these states.
     let shell = read("src/shell/mod.rs");
     assert!(shell.contains("notify::changes_window(&event)"));
+}
+
+/// Switching sharing on approves the machine: when a pending change waits for it,
+/// the window asks with the text Hyphen gives, from a list read at the click, and
+/// sends nothing if refused.
+#[test]
+fn the_sharing_switch_asks_before_an_approval() {
+    let js = read("ui/app.js");
+    let toggle = &js[js.find("async function toggleSharing(").unwrap()..];
+    let toggle = &toggle[..toggle.find("async function revokeMember(").unwrap()];
+    let read_at = toggle
+        .find("await api.listMembers()")
+        .expect("no fresh read");
+    let asked = toggle
+        .find("window.confirm(now.approveConfirm)")
+        .expect("no confirmation");
+    let sent = toggle.find("api.setSharing(").unwrap();
+    assert!(read_at < asked && asked < sent);
+    assert_eq!(js.matches("api.setSharing(").count(), 1);
+}
+
+/// The shell follows the events from the start of the node, through the reader
+/// that also wakes it for the summary of pending changes.
+#[test]
+fn the_shell_follows_the_events_since_start() {
+    let shell = read("src/shell/mod.rs");
+    assert!(shell.contains("notify::subscribe(&core)"));
+    assert!(shell.contains("notify::next_followed(&mut events, notifier.summary_due())"));
+    assert!(shell.contains("notify::notify_summary("));
+    assert!(!shell.contains(".events()"));
+    let notify = read("src/shell/notify.rs");
+    assert!(notify.contains("events_since_start()"));
 }
 
 #[test]

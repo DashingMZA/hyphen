@@ -65,7 +65,12 @@
 //! the start) that cannot apply for another reason (`LogFull`) leaves the option
 //! as stored: the setting in use goes back to it (and the file too, for a
 //! settings change, which saves `config.toml` first), the error is returned, and
-//! at start `NodeEvent::StrictNotApplied` is emitted.
+//! at start `NodeEvent::StrictNotApplied` is emitted. While it holds,
+//! `GroupStatus::strict_not_applied` says so (see there for when it ends).
+//!
+//! Events: the channel holds the largest burst one state change can cause (a
+//! pending change each), so a burst never pushes out the events before it, and
+//! `events_since_start` gives its first caller every event of the start.
 //!
 //! ## Who gets what (blocked peers, local trust, saturation)
 //!
@@ -132,7 +137,7 @@
 //! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
 //! render callback (`differe`), or at once (`immediat`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
@@ -157,7 +162,7 @@ use crate::config::{Config, FileTransfer};
 use crate::discovery::{DiscoveredPeer, Discovery};
 use crate::identity::{DeviceId, Identity};
 use crate::membership::{
-    LoadOutcome, MemberInfo, Membership, MembershipError, PendingChange, PendingKind,
+    LoadOutcome, MemberInfo, Membership, MembershipError, PendingChange, PendingKind, MAX_ENTRIES,
 };
 use crate::pairing::{self, PairError, PairingCode, PairingWindow, PAIR_STEP_TIMEOUT};
 use crate::store::Protector;
@@ -188,7 +193,11 @@ pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 /// Longest wait between two dial attempts to the same target.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-const EVENT_CAPACITY: usize = 64;
+/// Events a subscriber may be behind before it loses the oldest. One change of
+/// the membership state (or the start) emits at most one event per stored entry
+/// (a flood of pending changes) plus a few: all of them fit, so a burst never
+/// pushes out the events emitted before it.
+const EVENT_CAPACITY: usize = 2 * MAX_ENTRIES;
 /// Bound on one QUIC connection attempt (an unreachable address would otherwise
 /// wait for the idle timeout).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -369,12 +378,19 @@ impl fmt::Display for PeerPaused {
 
 impl std::error::Error for PeerPaused {}
 
-/// `add`/`revoke` refused: this machine is active here but removed in the global
-/// view by Revokes that wait for approval (local trust rule 12). `by`: the signers
-/// of the suspended Revokes of the stored log (self-revocations included).
+/// This machine is active here but removed in the global view by Revokes that
+/// wait for approval (local trust rule 12): the error of a refused `add` or
+/// `revoke`, and [`GroupStatus::removed_elsewhere`]. Both lists come from the
+/// pending Revokes ([`Membership::pending`]) that name this machine, or, when
+/// none does (they un-admit it without naming it), from every pending Revoke.
+/// Neither is empty: only a pending Revoke can cause this state (rule 7).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemovedElsewhereBy {
-    pub by: Vec<NamedDevice>,
+    /// The signers of those Revokes: who removed this machine.
+    pub authors: Vec<NamedDevice>,
+    /// What those Revokes wait for: approving these applies them. Each is in the
+    /// `waits_for` of a pending change, so the window offers to approve it.
+    pub waits_for: Vec<NamedDevice>,
 }
 
 impl fmt::Display for RemovedElsewhereBy {
@@ -449,12 +465,15 @@ pub struct GroupStatus {
     pub storage_failed: bool,
     /// See [`NodeHandle::group_file_corrupt`].
     pub file_corrupt: bool,
-    /// This machine is removed elsewhere (local trust rule 12).
-    pub removed_elsewhere: bool,
-    /// While `removed_elsewhere`: the signers of the suspended Revokes, to
-    /// approve. May be empty: the removal can be signed by an approved machine
-    /// and wait only for the entry it builds on (see `pending`).
-    pub removed_elsewhere_by: Vec<NamedDevice>,
+    /// Present while this machine is removed elsewhere (local trust rule 12).
+    pub removed_elsewhere: Option<RemovedElsewhereBy>,
+    /// «Exiger un appairage direct» could not be turned on for this group, and
+    /// that still holds: set by a failed attempt (start, settings, a repaired
+    /// `config.toml`); cleared once the option is applied, saved off, or the
+    /// group left. Not stored: after a restart it holds again only if the start
+    /// tries again (`config.toml` still asks for the option; after a refused
+    /// settings change the file was written back).
+    pub strict_not_applied: Option<MembershipError>,
     /// Changes waiting for approval, with the names of the machines involved.
     pub pending: Vec<PendingNotice>,
     /// Why each paused member is paused.
@@ -954,6 +973,7 @@ impl Node {
             saturation_reported: false,
             overfull_reported: false,
             reported_pending: HashSet::new(),
+            strict_not_applied: None,
             group_file_corrupt,
             crashed: false,
             received: VecDeque::new(),
@@ -1830,6 +1850,8 @@ struct State {
     overfull_reported: bool,
     /// Pending changes already reported in this run (`NodeEvent::PendingChange`).
     reported_pending: HashSet<crate::membership::EntryId>,
+    /// See [`GroupStatus::strict_not_applied`].
+    strict_not_applied: Option<MembershipError>,
     /// `group.pb` was damaged at start (until a group is created or joined).
     group_file_corrupt: bool,
     /// Test hook `crash_at` fired: the run loop ends at once.
@@ -2480,6 +2502,10 @@ impl State {
         // config.toml first: a crash before the trust is saved leaves the user's
         // latest intent in the file, which the next start applies.
         self.commit_config(new)?;
+        if !strict {
+            // Saved off: no longer asked for.
+            self.strict_not_applied = None;
+        }
         // Then «Exiger un appairage direct» goes to the stored trust (saved before it
         // takes effect; turning it on pins).
         match self.apply_strict(strict, true) {
@@ -2608,6 +2634,9 @@ impl State {
             // Not applicable (`LogFull`...): the stored value stays.
             Err(NodeError::Membership(cause)) => {
                 tracing::warn!(?cause, on, "direct pairing requirement not applied");
+                if on {
+                    self.strict_not_applied = Some(cause);
+                }
                 Err(NodeError::Io(io::Error::other(StrictNotApplied { cause })))
             }
             Err(e) => Err(e),
@@ -2698,6 +2727,9 @@ impl State {
         tracing::info!(restart_required, "config.toml read again: settings applied");
         let strict = new.require_direct_pairing;
         self.use_config(new);
+        if !strict {
+            self.strict_not_applied = None;
+        }
         // The stored trust changes only through `set_strict` (amendment 3): turning
         // it on pins first, saved before adopted; the approvals are not in
         // config.toml at all. The file itself is not written here. A save failure
@@ -3419,7 +3451,7 @@ impl State {
             .filter(|c| c.kind == PendingKind::Revoke { subject: peer })
             .collect();
         let named = !naming.is_empty();
-        let by: std::collections::BTreeSet<DeviceId> = if named {
+        let by: BTreeSet<DeviceId> = if named {
             naming
                 .iter()
                 .flat_map(|c| c.waits_for.iter().copied())
@@ -3437,17 +3469,31 @@ impl State {
         })
     }
 
+    /// Who removed this machine elsewhere and what the removal waits for (see
+    /// [`RemovedElsewhereBy`]).
+    fn removed_elsewhere_by(&self, state: &Membership) -> RemovedElsewhereBy {
+        let removals: Vec<PendingChange> = state
+            .pending()
+            .into_iter()
+            .filter(|c| matches!(c.kind, PendingKind::Revoke { .. }))
+            .collect();
+        let me = PendingKind::Revoke { subject: self.me };
+        let named_me = removals.iter().any(|c| c.kind == me);
+        let chosen = || removals.iter().filter(|c| !named_me || c.kind == me);
+        let named = |ids: BTreeSet<DeviceId>| {
+            let name = |d| (d, state.device_name(&d).unwrap_or_default());
+            ids.into_iter().map(name).collect()
+        };
+        RemovedElsewhereBy {
+            authors: named(chosen().map(|c| c.signer).collect()),
+            waits_for: named(chosen().flat_map(|c| c.waits_for.iter().copied()).collect()),
+        }
+    }
+
     /// See [`NodeHandle::group_status`].
     fn group_status(&self) -> GroupStatus {
         let m = &self.membership;
-        let removed_elsewhere_by = if m.removed_elsewhere() {
-            m.suspended_revokers()
-                .into_iter()
-                .map(|d| self.named(d))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let removed_elsewhere = m.removed_elsewhere().then(|| self.removed_elsewhere_by(m));
         let pending = m
             .pending()
             .into_iter()
@@ -3474,8 +3520,8 @@ impl State {
             overfull: m.is_overfull(),
             storage_failed: self.unsaved.is_some(),
             file_corrupt: self.group_file_corrupt,
-            removed_elsewhere: m.removed_elsewhere(),
-            removed_elsewhere_by,
+            removed_elsewhere,
+            strict_not_applied: self.strict_not_applied,
             pending,
             paused,
         }
@@ -3645,7 +3691,7 @@ impl State {
         self.check_group_usable()?;
         let mut m = self.membership.clone();
         m.add(&self.identity, peer, name, now_ms())
-            .map_err(|e| self.membership_error(e))?;
+            .map_err(|e| self.membership_error(e, &m))?;
         // Paired with us directly.
         let _ = m.approve(peer);
         self.save_group(&m).map_err(|e| not_saved(&e))?;
@@ -3654,18 +3700,13 @@ impl State {
         Ok(self.membership.entries())
     }
 
-    /// A membership error as the node reports it: `RemovedElsewhere` carries the
-    /// machines whose removal of this one waits for approval.
-    fn membership_error(&self, e: MembershipError) -> NodeError {
+    /// A membership error as the node reports it, raised on `state` (the adopted
+    /// state, or a copy of it or of the unsaved one): `RemovedElsewhere` carries
+    /// who removed this machine there and what that removal waits for.
+    fn membership_error(&self, e: MembershipError, state: &Membership) -> NodeError {
         match e {
             MembershipError::RemovedElsewhere => {
-                let by = self
-                    .membership
-                    .suspended_revokers()
-                    .into_iter()
-                    .map(|d| self.named(d))
-                    .collect();
-                NodeError::Io(io::Error::other(RemovedElsewhereBy { by }))
+                NodeError::Io(io::Error::other(self.removed_elsewhere_by(state)))
             }
             e => e.into(),
         }
@@ -3804,7 +3845,7 @@ impl State {
             Some(u) if u.group_gen == self.group_gen => u.candidate.clone(),
             _ => self.membership.clone(),
         };
-        change(&mut m, &self.identity).map_err(|e| self.membership_error(e))?;
+        change(&mut m, &self.identity).map_err(|e| self.membership_error(e, &m))?;
         match self.save_group(&m) {
             Ok(()) => {
                 self.unsaved = None;
@@ -3844,6 +3885,7 @@ impl State {
         self.saturation_reported = false;
         self.overfull_reported = false;
         self.reported_pending.clear();
+        self.strict_not_applied = None;
         self.refresh_blocked(false);
         tracing::info!("left the group");
         Ok(())
@@ -4116,6 +4158,9 @@ impl State {
         let was_saturated = self.membership.is_saturated();
         let was_strict = self.membership.trust().strict;
         self.membership = new;
+        if self.membership.trust().strict {
+            self.strict_not_applied = None;
+        }
         if self.membership.is_saturated() {
             if !was_saturated {
                 self.on_saturated();

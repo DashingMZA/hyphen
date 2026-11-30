@@ -1456,8 +1456,9 @@ impl Membership {
     }
 
     /// Signers of the suspended Revokes of the stored log, self-revocations
-    /// included (local trust rule 2): the machines to approve when this one is
-    /// [`Membership::removed_elsewhere`] (the node's « Retirée ailleurs » text).
+    /// included (local trust rule 2). Not the machines to approve when this one
+    /// is [`Membership::removed_elsewhere`]: that removal can be signed by an
+    /// approved machine (empty here then), see [`Membership::pending`].
     pub fn suspended_revokers(&self) -> BTreeSet<DeviceId> {
         self.derived.suspended_revokers.clone()
     }

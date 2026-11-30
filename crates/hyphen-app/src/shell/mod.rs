@@ -13,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyphen_core::clipboard::windows::WindowsClipboard;
 use hyphen_core::clipboard::Clipboard;
@@ -29,7 +29,7 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use crate::app_core::{AppCore, AppOptions};
 use crate::autostart::{reconcile, RunKey};
 use crate::messages::{describe_error, AUTOSTART_NOT_CHANGED};
-use notify::{names_may_change, Names, Notifier};
+use notify::{names_may_change, Followed, Names, Notifier};
 use window::{open_page, Page};
 
 /// Shown when this user's lock on the data folder is held: Hyphen runs in this
@@ -257,16 +257,20 @@ pub fn apply_autostart(app: &AppHandle, wanted: bool) -> Result<(), String> {
 }
 
 async fn follow_node_events(app: AppHandle, core: AppCore) {
-    let mut events = core.node().events();
+    // From the start of the node: what it reported before this task ran, too.
+    let mut events = notify::subscribe(&core);
     let mut notifier = Notifier::new();
     let mut names = Names::default();
     names.refresh(&core).await;
     tray::refresh(&app, &core).await;
+    // Told to the window once the events at hand are read: once for a burst.
+    let mut window_stale = false;
     // A lagged receiver missed events: the status is read afresh anyway. Closed =
     // the node stopped.
     loop {
-        match events.recv().await {
-            Ok(event) => {
+        match notify::next_followed(&mut events, notifier.summary_due()).await {
+            Followed::SummaryDue => notify::notify_summary(&app, &core, &mut notifier).await,
+            Followed::Event(Ok(event)) => {
                 if names_may_change(&event) {
                     names.refresh(&core).await;
                 }
@@ -274,21 +278,24 @@ async fn follow_node_events(app: AppHandle, core: AppCore) {
                 tray::refresh(&app, &core).await;
                 // The window shows « {nom} a rejoint le groupe. », the banners
                 // and the pending changes even when the tray itself did not change.
-                if notify::changes_window(&event) {
+                window_stale |= notify::changes_window(&event);
+                if window_stale && events.is_empty() {
                     tray::notify_window(&app);
+                    window_stale = false;
                 }
                 // The « Ajouter une machine » page shows it too.
                 if event == NodeEvent::OutdatedPairingAttempt {
                     tray::notify_window_outdated_pairing(&app);
                 }
             }
-            Err(RecvError::Lagged(missed)) => {
+            Followed::Event(Err(RecvError::Lagged(missed))) => {
                 tracing::info!(missed, "node events missed (no notification for them)");
+                notifier.missed(Instant::now());
                 names.refresh(&core).await;
                 tray::refresh(&app, &core).await;
                 tray::notify_window(&app);
             }
-            Err(RecvError::Closed) => break,
+            Followed::Event(Err(RecvError::Closed)) => break,
         }
     }
 }

@@ -15,7 +15,8 @@
     listMembers: () => invoke("list_members"),
     setSharing: (id, enabled) => invoke("set_sharing", { id, enabled }),
     revoke: (id) => invoke("revoke", { id }),
-    // { banners: [{ kind, error, text }], pending: [{ id, text, approve: [{ id, short, name, confirm }] }] }
+    // { banners: [{ kind, error, text }], pending: [{ id, text, approve: [device] }],
+    //   hidden: { text, approve: [device] } | null }, device: { id, short, name, confirm }
     groupState: () => invoke("group_state"),
     approveSigner: (id) => invoke("approve_signer", { id }),
     openPairing: () => invoke("open_pairing"),
@@ -85,41 +86,54 @@
   }
 
   /**
-   * Something read from Hyphen again and again. `render(value)` runs only when the
-   * value changed since it was last shown (a control keeps the focus, a click is
-   * not lost), and never with an answer older than one already used (a poll and an
-   * event can be waiting together). `forget()` makes the next answer shown again:
-   * a control then holds what the user did, which Hyphen may not have done.
+   * Something read from Hyphen again and again. One read at a time: whatever is
+   * asked while it is under way (events can come by the hundred) makes it read
+   * once more afterwards, so an older answer never replaces a newer one.
+   * `render(value)` runs only when the value changed since it was last shown (a
+   * control keeps the focus, a click is not lost). `forget()` makes the next
+   * answer shown again: a control then holds what the user did, which Hyphen may
+   * not have done.
    */
   function live(read, render) {
-    let asked = 0;
-    let used = 0;
     let shown = null;
+    let running = null;
+    let again = false;
+    async function run() {
+      try {
+        do {
+          again = false;
+          const value = await read();
+          const signature = JSON.stringify(value);
+          if (signature !== shown) {
+            render(value);
+            shown = signature;
+          }
+        } while (again);
+      } finally {
+        running = null;
+      }
+    }
     return {
-      async refresh() {
-        const turn = ++asked;
-        const value = await read();
-        if (turn < used) return;
-        used = turn;
-        const signature = JSON.stringify(value);
-        if (signature === shown) return;
-        render(value);
-        shown = signature;
+      refresh() {
+        // Started after `running` is set, so that `run` can clear it.
+        if (running === null) running = Promise.resolve().then(run);
+        else again = true;
+        return running;
       },
       forget() { shown = null; },
     };
   }
 
   /**
-   * Replaces the children of `box`. A focused control with a `data-key` gives the
-   * focus to the new control of the same key, else to `fallback`.
+   * `redraw` replaces what is in `scope`. A focused control with a `data-key`
+   * gives the focus to the new control of the same key, else to `fallback`.
    */
-  function replaceKeepingFocus(box, children, fallback) {
+  function keepingFocus(scope, fallback, redraw) {
     const focused = document.activeElement;
-    const key = focused && box.contains(focused) ? focused.dataset.key : undefined;
-    box.replaceChildren(...children);
+    const key = focused && scope.contains(focused) ? focused.dataset.key : undefined;
+    redraw();
     if (key === undefined) return;
-    const again = Array.from(box.querySelectorAll("[data-key]")).find((n) => n.dataset.key === key);
+    const again = Array.from(scope.querySelectorAll("[data-key]")).find((n) => n.dataset.key === key);
     (again || fallback).focus({ preventScroll: true });
   }
 
@@ -330,7 +344,8 @@
 
   function renderMembers(members) {
     const others = members.filter((m) => !m.isSelf);
-    replaceKeepingFocus($("machines-liste"), members.flatMap(memberRows), $("titre-machines"));
+    keepingFocus($("machines-liste"), $("titre-machines"),
+      () => $("machines-liste").replaceChildren(...members.flatMap(memberRows)));
     $("machines-table").hidden = others.length === 0;
     $("machines-vide").hidden = others.length > 0;
   }
@@ -364,22 +379,24 @@
     loadMembers();
   }
 
+  /** A device to approve; `scope` tells apart its buttons across redraws. */
+  function approvalItem(device, scope) {
+    const button = el("button", { type: "button", text: "Approuver" });
+    button.setAttribute("aria-label", "Approuver " + device.name + " " + device.short);
+    button.dataset.key = scope + ":" + device.id;
+    button.addEventListener("click", () => approve(device, button));
+    // The short id tells apart machines that chose the same name.
+    const who = el("span", { className: "nom" }, [
+      el("span", { text: device.name }),
+      el("span", { className: "court", text: device.short }),
+    ]);
+    return el("li", null, [who, button]);
+  }
+
   function pendingItem(change) {
-    const approvals = change.approve.map((device) => {
-      const button = el("button", { type: "button", text: "Approuver" });
-      button.setAttribute("aria-label", "Approuver " + device.name + " " + device.short);
-      button.dataset.key = change.id + ":" + device.id;
-      button.addEventListener("click", () => approve(device, button));
-      // The short id tells apart machines that chose the same name.
-      const who = el("span", { className: "nom" }, [
-        el("span", { text: device.name }),
-        el("span", { className: "court", text: device.short }),
-      ]);
-      return el("li", null, [who, button]);
-    });
     return el("li", null, [
       el("p", { text: change.text }),
-      el("ul", { className: "approbations" }, approvals),
+      el("ul", { className: "approbations" }, change.approve.map((d) => approvalItem(d, change.id))),
     ]);
   }
 
@@ -387,8 +404,15 @@
   function renderGroup(group) {
     $("bannieres-groupe").replaceChildren(...group.banners.map((b) =>
       el("p", { className: b.error ? "banner erreur" : "banner", text: b.text })));
-    replaceKeepingFocus($("attente-liste"), group.pending.map(pendingItem), $("titre-machines"));
-    $("attente").hidden = group.pending.length === 0;
+    const hidden = group.hidden;
+    keepingFocus($("attente"), $("titre-machines"), () => {
+      $("attente-liste").replaceChildren(...group.pending.map(pendingItem));
+      $("attente-reste").textContent = hidden ? hidden.text : "";
+      $("attente-reste").hidden = !hidden;
+      $("attente-autres").replaceChildren(
+        ...(hidden ? hidden.approve : []).map((d) => approvalItem(d, "reste")));
+      $("attente").hidden = group.pending.length === 0;
+    });
   }
 
   const groupShown = live(api.groupState, renderGroup);
@@ -417,6 +441,15 @@
     const wanted = box.checked;
     box.disabled = true;
     try {
+      if (wanted) {
+        // Switching sharing on approves the machine. Read now: changes may wait
+        // for it since the row was shown.
+        const now = (await api.listMembers()).find((x) => x.id === m.id);
+        if (now && now.approveConfirm && !window.confirm(now.approveConfirm)) {
+          box.checked = false;
+          return;
+        }
+      }
       await api.setSharing(m.id, wanted);
       banner("machines-banniere", "");
     } catch (e) {
@@ -424,12 +457,12 @@
       banner("machines-banniere", errorText(e), "erreur");
     } finally {
       box.disabled = false;
+      // What Hyphen did, whatever it answered: the switch of a paused machine
+      // stays on, and switching sharing on approves the machine.
+      membersShown.forget();
+      loadMembers();
+      refreshGroup();
     }
-    // What Hyphen did, whatever it answered: the switch of a paused machine stays
-    // on, and switching sharing on approves the machine.
-    membersShown.forget();
-    loadMembers();
-    refreshGroup();
   }
 
   async function revokeMember(m) {
@@ -700,12 +733,15 @@
   }
 
   /** The old-group banner, shown while the node says so (not announced again). */
+  const oldGroupShown = live(api.oldGroupClosed, (closed) => {
+    const box = $("ancien-groupe");
+    box.textContent = closed ? OLD_GROUP_BANNER : "";
+    box.hidden = !closed;
+  });
+
   async function refreshOldGroup() {
     try {
-      const closed = await api.oldGroupClosed();
-      const box = $("ancien-groupe");
-      box.textContent = closed ? OLD_GROUP_BANNER : "";
-      box.hidden = !closed;
+      await oldGroupShown.refresh();
     } catch (e) {
       // Leave the banner as it is: the next state change asks again.
     }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use hyphen_core::identity::{is_unreadable_identity, DeviceId};
 use hyphen_core::membership::{MembershipError, PendingChange, PendingKind};
 use hyphen_core::node::{
-    GroupStopped, NamedDevice, NodeError, NodeEvent, PeerPaused, PendingNotice,
+    GroupStopped, NamedDevice, NodeError, NodeEvent, PeerPaused, PendingNotice, RemovedElsewhereBy,
 };
 use hyphen_core::pairing::PairError;
 use hyphen_core::sync::SkipReason;
@@ -113,6 +113,12 @@ pub fn strict_not_applied_text(cause: &str) -> String {
     format!("« Exiger un appairage direct » n'a pas pu être activé. {cause}")
 }
 
+/// [`strict_not_applied_text`] for the node's cause: the notification, the error
+/// and the window's banner say the same.
+pub fn strict_not_applied_notice(cause: MembershipError) -> String {
+    strict_not_applied_text(&describe_error(&NodeError::Membership(cause)))
+}
+
 /// `group.pb` was damaged and set aside at start.
 pub const GROUP_FILE_CORRUPT: &str = "Le fichier du groupe de cette machine est endommagé : \
      Hyphen l'a mis de côté et ne l'utilise plus. Pour retrouver le groupe, ajoutez à nouveau \
@@ -137,17 +143,31 @@ pub fn admission_lost_text(introducteur: &str) -> String {
 }
 
 /// This machine is removed in the global view by removals that wait for approval
-/// here (banner, and the error of an add or a removal). `attente`: the signers of
-/// those removals, names already cleaned.
-pub fn removed_elsewhere_text(attente: &[String]) -> String {
-    let attente = names(attente);
+/// here (banner, and the error of an add or a removal). `auteurs`: who signed
+/// those removals; `attente`: the machines whose approval applies them (each has
+/// an « Approuver » button). Names already cleaned. The node always gives both;
+/// an empty list is never quoted.
+pub fn removed_elsewhere_text(auteurs: &[String], attente: &[String]) -> String {
+    let (same, auteurs_cites, attente_citee) = (auteurs == attente, names(auteurs), names(attente));
+    let par = match auteurs.is_empty() {
+        true => String::new(),
+        false => format!(" par « {auteurs_cites} »"),
+    };
+    // With nobody to name, or the authors themselves: the removal waits « ici ».
+    let waits = match attente.is_empty() || same {
+        true => "ce retrait attend votre approbation ici".to_string(),
+        false => format!("ce retrait attend ici votre approbation de « {attente_citee} »"),
+    };
+    let approve = match attente.is_empty() {
+        true => "les changements en attente".to_string(),
+        false => format!("« {attente_citee} »"),
+    };
     format!(
-        "Pour les autres machines du groupe, cette machine a été retirée par « {attente} » ; ce \
-         retrait attend votre approbation ici. En attendant, cette machine partage encore avec \
-         celles qui la reconnaissent, mais ne peut ni ajouter ni retirer de machine. Pour régler \
-         la situation : approuvez « {attente} » (page Machines, « Approuver ») ; si ce retrait \
-         est une erreur, faites ensuite rajouter cette machine depuis une autre, ou créez un \
-         nouveau groupe."
+        "Pour les autres machines du groupe, cette machine a été retirée{par} ; {waits}. En \
+         attendant, cette machine partage encore avec celles qui la reconnaissent, mais ne peut \
+         ni ajouter ni retirer de machine. Pour régler la situation : approuvez {approve} (page \
+         Machines, « Approuver ») ; si ce retrait est une erreur, faites ensuite rajouter cette \
+         machine depuis une autre, ou créez un nouveau groupe."
     )
 }
 
@@ -156,6 +176,18 @@ pub fn removed_elsewhere_text(attente: &[String]) -> String {
 /// member; otherwise pending removals un-admit it without naming it. `attente`:
 /// the machines those removals wait for, names already cleaned.
 pub fn paused_peer_text(named: bool, attente: &[String]) -> String {
+    if attente.is_empty() {
+        let cause = match named {
+            true => {
+                "le retrait de cette machine a été demandé, et ce retrait attend votre \
+                 approbation."
+            }
+            false => "un retrait qui attend votre approbation concerne aussi cette machine.",
+        };
+        return format!(
+            "Partage suspendu : {cause} Le partage restera suspendu tant qu'il est en attente."
+        );
+    }
     let attente = names(attente);
     if named {
         format!(
@@ -201,6 +233,9 @@ pub fn pending_text(
     sujet: &str,
     attente: &[String],
 ) -> String {
+    if !signer_waits && attente.is_empty() {
+        return pending_text_unnamed(kind, signataire, sujet);
+    }
     let attente = names(attente);
     match (kind, signer_waits) {
         (PendingText::Add, true) => format!(
@@ -237,6 +272,45 @@ pub fn pending_text(
              vous n'avez pas activé le partage avec « {attente} »."
         ),
     }
+}
+
+/// A change waiting on earlier ones when no machine can be named (the node always
+/// names one): an empty list is never quoted.
+fn pending_text_unnamed(kind: PendingText, signataire: &str, sujet: &str) -> String {
+    let change = match kind {
+        PendingText::Add => format!("a ajouté « {sujet} » au groupe"),
+        PendingText::Revoke => format!("a demandé le retrait de « {sujet} »"),
+        PendingText::RevokeOfMe => "a demandé le retrait de cette machine".to_string(),
+    };
+    let pause = match kind {
+        PendingText::Revoke => format!(
+            " ; par précaution, le partage avec « {sujet} » est suspendu tant que ce retrait est \
+             en attente"
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "« {signataire} » {change} après une modification que vous n'avez pas approuvée. Sans \
+         effet ici tant qu'elle n'est pas approuvée{pause}."
+    )
+}
+
+/// The summary notification of the pending changes not notified one by one.
+pub fn pending_summary_text(n: usize) -> String {
+    let changes = match n {
+        1 => "autre changement attend",
+        _ => "autres changements attendent",
+    };
+    format!("{n} {changes} votre approbation (page Machines).")
+}
+
+/// The line of the Machines page about the pending changes it does not list.
+pub fn pending_more_text(n: usize) -> String {
+    let changes = match n {
+        1 => "autre changement",
+        _ => "autres changements",
+    };
+    format!("et {n} {changes} en attente.")
 }
 
 /// The text of `change` (`me`: this machine; `name`: a device's name as shown,
@@ -287,6 +361,12 @@ pub fn pending_notice_text(notice: &PendingNotice, me: &DeviceId) -> String {
             names.get(d).cloned().unwrap_or_else(|| d.short())
         }
     })
+}
+
+/// The « removed elsewhere » text of what the node found.
+pub fn removed_elsewhere_notice(removed: &RemovedElsewhereBy) -> String {
+    let shown = |list: &[NamedDevice]| list.iter().map(shown_name).collect::<Vec<_>>();
+    removed_elsewhere_text(&shown(&removed.authors), &shown(&removed.waits_for))
 }
 
 /// The text of a paused member (see `NodeHandle::group_status`).
@@ -368,12 +448,12 @@ pub fn describe_error(error: &NodeError) -> String {
         e if e.peer_paused().is_some() => e.peer_paused().map(peer_paused_text).unwrap_or_default(),
         e if e.removed_elsewhere_by().is_some() => e
             .removed_elsewhere_by()
-            .map(|r| removed_elsewhere_text(&r.by.iter().map(shown_name).collect::<Vec<_>>()))
+            .map(removed_elsewhere_notice)
             .unwrap_or_default(),
         e if e.is_group_not_saved() => GROUP_NOT_SAVED.to_string(),
         e if e.strict_not_applied().is_some() => e
             .strict_not_applied()
-            .map(|cause| strict_not_applied_text(&describe_error(&NodeError::Membership(cause))))
+            .map(strict_not_applied_notice)
             .unwrap_or_default(),
         e if e.group_stopped() == Some(GroupStopped::StorageFailed) => STORAGE_FAILED.to_string(),
         e if e.group_stopped() == Some(GroupStopped::Overfull) => GROUP_OVERFULL.to_string(),
@@ -531,9 +611,7 @@ pub fn toast_for(
         NodeEvent::StorageFailed => STORAGE_FAILED.to_string(),
         NodeEvent::GroupFileCorrupt => GROUP_FILE_CORRUPT.to_string(),
         NodeEvent::AdmissionLost { introducer } => admission_lost_text(&named(introducer)),
-        NodeEvent::StrictNotApplied { cause } => {
-            strict_not_applied_text(&describe_error(&NodeError::Membership(*cause)))
-        }
+        NodeEvent::StrictNotApplied { cause } => strict_not_applied_notice(*cause),
         NodeEvent::PeerConnected(_)
         | NodeEvent::PeerDisconnected(_)
         | NodeEvent::Skipped(SkipReason::RateLimited(_))
@@ -953,7 +1031,8 @@ mod tests {
         ];
         let removed_error =
             NodeError::Io(io::Error::other(hyphen_core::node::RemovedElsewhereBy {
-                by: by.clone(),
+                authors: by.clone(),
+                waits_for: by.clone(),
             }));
         assert_eq!(describe_error(&removed_error), removed);
         let paused = "Partage suspendu : « Portable, ab » a demandé le retrait de cette \
@@ -1027,6 +1106,131 @@ mod tests {
             describe_error(&NodeError::Io(io::Error::other(GroupStopped::Overfull))),
             overfull
         );
+    }
+
+    fn names_of(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// Task 10b: « removed elsewhere » says whom to approve. The plan's text when
+    /// the authors are the machines to approve, the other one when they differ.
+    #[test]
+    fn removed_elsewhere_asks_for_the_approval_that_helps() {
+        assert_eq!(
+            removed_elsewhere_text(&names_of(&["A", "B"]), &names_of(&["A", "B"])),
+            "Pour les autres machines du groupe, cette machine a été retirée par « A, B » ; ce \
+             retrait attend votre approbation ici. En attendant, cette machine partage encore avec \
+             celles qui la reconnaissent, mais ne peut ni ajouter ni retirer de machine. Pour \
+             régler la situation : approuvez « A, B » (page Machines, « Approuver ») ; si ce \
+             retrait est une erreur, faites ensuite rajouter cette machine depuis une autre, ou \
+             créez un nouveau groupe."
+        );
+        let differ = "Pour les autres machines du groupe, cette machine a été retirée par « A » ; \
+                      ce retrait attend ici votre approbation de « C ». En attendant, cette \
+                      machine partage encore avec celles qui la reconnaissent, mais ne peut ni \
+                      ajouter ni retirer de machine. Pour régler la situation : approuvez « C » \
+                      (page Machines, « Approuver ») ; si ce retrait est une erreur, faites \
+                      ensuite rajouter cette machine depuis une autre, ou créez un nouveau groupe.";
+        assert_eq!(
+            removed_elsewhere_text(&names_of(&["A"]), &names_of(&["C"])),
+            differ
+        );
+        // The node's error: the same text, from its two lists (cleaned).
+        let error = NodeError::Io(io::Error::other(hyphen_core::node::RemovedElsewhereBy {
+            authors: vec![(id(1), "A\u{202e}".to_string())],
+            waits_for: vec![(id(3), "C".to_string())],
+        }));
+        assert_eq!(describe_error(&error), differ);
+    }
+
+    /// No text ever quotes an empty list of names: each has a sentence of its own.
+    #[test]
+    fn no_text_quotes_an_empty_list_of_names() {
+        let (none, one): (Vec<String>, _) = (Vec::new(), names_of(&["C"]));
+        let end = " En attendant, cette machine partage encore avec celles qui la reconnaissent, \
+                   mais ne peut ni ajouter ni retirer de machine. Pour régler la situation : ";
+        let last = " (page Machines, « Approuver ») ; si ce retrait est une erreur, faites \
+                    ensuite rajouter cette machine depuis une autre, ou créez un nouveau groupe.";
+        let head = "Pour les autres machines du groupe, cette machine a été retirée";
+        let here = " ; ce retrait attend votre approbation ici.";
+        let pending = "approuvez les changements en attente";
+        assert_eq!(
+            removed_elsewhere_text(&none, &none),
+            format!("{head}{here}{end}{pending}{last}")
+        );
+        assert_eq!(
+            removed_elsewhere_text(&one, &none),
+            format!("{head} par « C »{here}{end}{pending}{last}")
+        );
+        assert_eq!(
+            removed_elsewhere_text(&none, &one),
+            format!(
+                "{head} ; ce retrait attend ici votre approbation de « C ».{end}approuvez « C \
+                 »{last}"
+            )
+        );
+        let stays = " Le partage restera suspendu tant qu'il est en attente.";
+        assert_eq!(
+            paused_peer_text(true, &none),
+            format!(
+                "Partage suspendu : le retrait de cette machine a été demandé, et ce retrait \
+                 attend votre approbation.{stays}"
+            )
+        );
+        assert_eq!(
+            paused_peer_text(false, &none),
+            format!(
+                "Partage suspendu : un retrait qui attend votre approbation concerne aussi cette \
+                 machine.{stays}"
+            )
+        );
+        let after = "après une modification que vous n'avez pas approuvée. Sans effet ici tant \
+                     qu'elle n'est pas approuvée";
+        let waiting = |kind| pending_text(kind, false, "S", "X", &none);
+        assert_eq!(
+            waiting(PendingText::Add),
+            format!("« S » a ajouté « X » au groupe {after}.")
+        );
+        assert_eq!(
+            waiting(PendingText::Revoke),
+            format!(
+                "« S » a demandé le retrait de « X » {after} ; par précaution, le partage avec « \
+                 X » est suspendu tant que ce retrait est en attente."
+            )
+        );
+        assert_eq!(
+            waiting(PendingText::RevokeOfMe),
+            format!("« S » a demandé le retrait de cette machine {after}.")
+        );
+        // With the signer waited for, the list is not quoted.
+        for kind in [
+            PendingText::Add,
+            PendingText::Revoke,
+            PendingText::RevokeOfMe,
+        ] {
+            let text = pending_text(kind, true, "S", "X", &none);
+            assert!(
+                !text.contains("« »") && !text.contains("«  »"),
+                "{kind:?}: {text}"
+            );
+        }
+        // A name the log does not give, or that cleaning empties: the short id.
+        let blank = (id(9), "\u{202e}".to_string());
+        assert_eq!(shown_name(&blank), id(9).short());
+    }
+
+    #[test]
+    fn counted_texts_agree_in_number() {
+        assert_eq!(
+            pending_summary_text(1),
+            "1 autre changement attend votre approbation (page Machines)."
+        );
+        assert_eq!(
+            pending_summary_text(297),
+            "297 autres changements attendent votre approbation (page Machines)."
+        );
+        assert_eq!(pending_more_text(1), "et 1 autre changement en attente.");
+        assert_eq!(pending_more_text(2), "et 2 autres changements en attente.");
     }
 
     /// Task 10b: the confirmation of an approval, exact.

@@ -177,6 +177,8 @@ tr.detail > td { padding-top: 0; }
   margin: 0 0 8px;
 }
 #attente-liste p { margin: 0 0 6px; overflow-wrap: anywhere; }
+#attente-reste { margin: 0 0 6px; }
+#attente-autres { padding: 0 13px; }
 .approbations li { display: flex; align-items: center; gap: 12px; margin: 4px 0; }
 .approbations .nom { min-width: 0; overflow-wrap: anywhere; }
 .approbations button { flex: none; margin-left: auto; }

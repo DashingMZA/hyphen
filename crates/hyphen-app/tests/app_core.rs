@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 
 use hyphen_app::app_core::{AppCore, AppOptions, Toggled};
 use hyphen_app::messages::{
-    approve_confirm_text, removed_elsewhere_text, CONFIG_PAUSED, GROUP_FILE_CORRUPT,
-    GROUP_NOT_SAVED, NEARBY_GONE, STORAGE_FAILED, UNKNOWN_MACHINE,
+    approve_confirm_text, strict_not_applied_text, CONFIG_PAUSED, GROUP_FILE_CORRUPT,
+    GROUP_NOT_SAVED, LOG_FULL, NEARBY_GONE, STORAGE_FAILED, UNKNOWN_MACHINE,
 };
 use hyphen_app::settings::{ApproveView, JoinTarget, MemberView, SettingsForm};
+use hyphen_app::shell::notify::{self, Followed, Notifier};
 use hyphen_core::clipboard::fake::FakeClipboard;
 use hyphen_core::config::Config;
-use hyphen_core::membership::{LoadOutcome, Membership};
+use hyphen_core::identity::Identity;
+use hyphen_core::membership::{LoadOutcome, Membership, MAX_ENTRIES};
 use hyphen_core::node::NodeError;
 use hyphen_core::store::PlainProtector;
 use hyphen_core::transport::TransportError;
@@ -548,6 +550,12 @@ async fn a_pending_removal_pauses_its_target_until_approved() {
     assert!(paused.paused && paused.sharing, "{paused:?}");
     assert_eq!(paused.paused_text.as_deref(), Some(paused_text));
     assert_eq!(view_of(&b, &c_id).await.unwrap().paused_text, None);
+    // Switching sharing on with pc-c would apply that removal: it asks first.
+    assert_eq!(
+        view_of(&b, &c_id).await.unwrap().approve_confirm,
+        Some(approve_confirm_text("pc-c"))
+    );
+    assert_eq!(paused.approve_confirm, None);
     // The switch: kept on by the node, which says why nothing is shared.
     assert_eq!(
         b.set_sharing(&a_id, true).await,
@@ -598,7 +606,14 @@ async fn removed_elsewhere_names_the_machine_to_approve_until_approved() {
     a.revoke(&hex_of(&b)).await.unwrap();
     eventually(secs(5), || async { !banner_texts(&b).await.is_empty() }).await;
     let view = b.group_view().await;
-    let expected = removed_elsewhere_text(&["pc-c".to_string()]);
+    // pc-a removed this machine; pc-c is the one to approve.
+    let expected = "Pour les autres machines du groupe, cette machine a été retirée par « pc-a » \
+                    ; ce retrait attend ici votre approbation de « pc-c ». En attendant, cette \
+                    machine partage encore avec celles qui la reconnaissent, mais ne peut ni \
+                    ajouter ni retirer de machine. Pour régler la situation : approuvez « pc-c » \
+                    (page Machines, « Approuver ») ; si ce retrait est une erreur, faites \
+                    ensuite rajouter cette machine depuis une autre, ou créez un nouveau groupe."
+        .to_string();
     assert_eq!(banner_texts(&b).await, std::slice::from_ref(&expected));
     assert_eq!(view.banners[0].kind, "retiree");
     assert!(view
@@ -632,6 +647,103 @@ async fn the_storage_failure_banner_ends_with_the_next_save() {
     a.node().retry_save_now().await;
     assert_eq!(banner_texts(&a).await, Vec::<String>::new());
     a.shutdown().await;
+}
+
+/// A one-machine group of `dir`'s identity whose log is full: « Exiger un
+/// appairage direct » (a pin) cannot be turned on.
+fn full_solo_group(dir: &Path) {
+    let me = Identity::load_or_create(dir, &PlainProtector, "pc-a").unwrap();
+    let mut log = Membership::create_group(&me, "pc-a", 1);
+    assert!(log.set_me(me.device_id()));
+    for i in 1..MAX_ENTRIES as u64 {
+        log.checkpoint(&me, i).unwrap();
+    }
+    assert_eq!(log.entries().len(), MAX_ENTRIES);
+    log.save(dir).unwrap();
+}
+
+/// « Exiger un appairage direct » that could not be turned on at start: the
+/// notification's sentence is a banner until the option is saved off.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_unapplied_direct_pairing_banner_holds_until_saved_off() {
+    let dir = tempfile::tempdir().unwrap();
+    full_solo_group(dir.path());
+    let a = start_strict("pc-a", dir.path()).await;
+    let sentence = strict_not_applied_text(LOG_FULL);
+    assert_eq!(banner_texts(&a).await, std::slice::from_ref(&sentence));
+    // Asked again from the settings: refused, still shown.
+    let mut form = form_of(&a.settings(false).await);
+    form.require_direct_pairing = true;
+    let refused = a.save_settings(form.clone()).await;
+    assert!(refused.message.unwrap().contains(&sentence));
+    assert_eq!(banner_texts(&a).await, std::slice::from_ref(&sentence));
+    // Saved off: gone.
+    form.require_direct_pairing = false;
+    assert_eq!(a.save_settings(form).await.message, None);
+    assert_eq!(banner_texts(&a).await, Vec::<String>::new());
+    a.shutdown().await;
+}
+
+/// A hostile member's 300 pending changes: three notifications and one summary,
+/// twenty rows, and an approval for everything waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_pending_changes_stays_bounded() {
+    const N: usize = 300;
+    let dir = tempfile::tempdir().unwrap();
+    let b = Identity::load_or_create(dir.path(), &PlainProtector, "pc-b").unwrap();
+    let [a, c, d] = ["pc-a", "pc-c", "pc-d"].map(Identity::generate);
+    let mut base = Membership::create_group(&a, "pc-a", 1);
+    assert!(base.set_me(a.device_id()));
+    for (who, name) in [(&b, "pc-b"), (&c, "pc-c"), (&d, "pc-d")] {
+        base.add(&a, who.device_id(), name, 2).unwrap();
+    }
+    // Removals of pc-d by pc-c, each from its own copy of the log.
+    let flood = (0..N as u64).flat_map(|i| {
+        let mut m = Membership::from_entries(base.entries());
+        assert!(m.set_me(c.device_id()));
+        m.revoke(&c, d.device_id(), 100 + i).unwrap();
+        m.entries()
+    });
+    let mut at_b = Membership::from_entries(base.entries());
+    assert!(at_b.set_me(b.device_id()));
+    at_b.join_pin(&b, a.device_id(), true, 3).unwrap();
+    at_b.merge(flood.collect());
+    at_b.save(dir.path()).unwrap();
+    let core = start_strict("pc-b", dir.path()).await;
+
+    // Read as the shell reads them.
+    let mut events = notify::subscribe(&core);
+    let mut notifier = Notifier::new();
+    let me = core.node().device_id();
+    let mut bodies = Vec::new();
+    loop {
+        match notify::next_followed(&mut events, notifier.summary_due()).await {
+            Followed::Event(Ok(event)) => bodies.extend(
+                notifier
+                    .decide(&event, false, &me, |_| String::new(), Instant::now())
+                    .map(|t| t.body),
+            ),
+            Followed::SummaryDue => {
+                let ids = core.pending_ids().await;
+                bodies.extend(notifier.summary(Instant::now(), &ids).map(|t| t.body));
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(bodies.len(), 4, "{bodies:#?}");
+    assert_eq!(
+        bodies[3],
+        "297 autres changements attendent votre approbation (page Machines)."
+    );
+
+    let view = core.group_view().await;
+    assert_eq!(view.pending.len(), 20);
+    assert_eq!(
+        view.hidden.unwrap().text,
+        "et 280 autres changements en attente."
+    );
+    core.shutdown().await;
 }
 
 /// The damaged group file banner holds until a group is created or joined.

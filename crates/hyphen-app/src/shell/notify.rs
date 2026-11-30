@@ -1,28 +1,113 @@
 //! Windows notifications (spec §6.7), sent from Rust only (the window's
 //! capability does not include the notification plugin). Bodies hold machine
 //! names, never any clipboard content.
+//!
+//! The node's events are read from its start ([`subscribe`], [`next_followed`]):
+//! those emitted before the shell follows them (a damaged group file, an option
+//! not applied, pending changes) are notified like live ones, each once.
+//!
+//! Another member can sign hundreds of changes that wait for approval, one event
+//! each, so those are bounded apart from the other security notifications: in
+//! each [`PENDING_WINDOW`] (from its first change), at most
+//! [`PENDING_INDIVIDUAL`] are notified one by one, then at most one summary
+//! counts the others, [`PENDING_SETTLE`] after the first one held back. Later
+//! ones of that window raise nothing (the window lists them); the next summary
+//! counts every change still waiting that no notification told about.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use hyphen_core::identity::DeviceId;
+use hyphen_core::membership::EntryId;
 use hyphen_core::node::NodeEvent;
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
+use tokio::sync::broadcast::{error::RecvError, Receiver};
 
 use crate::app_core::AppCore;
 use crate::deskflow;
-use crate::messages::{toast_for, ReceivedLimiter, Toast, ToastBudget, OLD_GROUP_NOTICE, TITLE};
+use crate::messages::{
+    pending_summary_text, toast_for, ReceivedLimiter, Toast, ToastBudget, OLD_GROUP_NOTICE, TITLE,
+};
 
 /// Bound on the per-run sets and caches below (the group has 10 machines).
 const MAX_TRACKED: usize = 256;
 
+/// Pending changes notified one by one in each [`PENDING_WINDOW`].
+pub const PENDING_INDIVIDUAL: usize = 3;
+/// The period the bounds on pending-change notifications hold for.
+pub const PENDING_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// From the first change held back to the summary: a burst is counted whole.
+pub const PENDING_SETTLE: Duration = Duration::from_secs(2);
+
+/// The bounds on the notifications of pending changes (module header).
+#[derive(Debug, Default)]
+struct PendingToasts {
+    window_start: Option<Instant>,
+    /// Notified one by one in the current window.
+    individual: usize,
+    /// The current window had its summary.
+    summarized: bool,
+    summary_due: Option<Instant>,
+    /// Changes a notification told about, alone or counted in a summary.
+    told: HashSet<EntryId>,
+}
+
+impl PendingToasts {
+    /// A new window once the current one is over.
+    fn roll(&mut self, now: Instant) {
+        let over = self
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= PENDING_WINDOW);
+        if over {
+            self.window_start = Some(now);
+            self.individual = 0;
+            self.summarized = false;
+        }
+    }
+
+    /// Whether change `id` is notified on its own; if not, a summary may follow.
+    fn alone(&mut self, id: EntryId, now: Instant) -> bool {
+        self.roll(now);
+        if self.individual < PENDING_INDIVIDUAL {
+            self.individual += 1;
+            self.told.insert(id);
+            return true;
+        }
+        self.summarize_later(now);
+        false
+    }
+
+    fn summarize_later(&mut self, now: Instant) {
+        self.roll(now);
+        if !self.summarized && self.summary_due.is_none() {
+            self.summary_due = Some(now + PENDING_SETTLE);
+        }
+    }
+
+    /// Once due: how many of the `waiting` changes no notification told about
+    /// (`None` when there is none, and the window's summary is not used up).
+    fn summary(&mut self, now: Instant, waiting: &[EntryId]) -> Option<usize> {
+        if !self.summary_due.is_some_and(|due| now >= due) {
+            return None;
+        }
+        self.summary_due = None;
+        let still: HashSet<&EntryId> = waiting.iter().collect();
+        self.told.retain(|id| still.contains(id));
+        let others = waiting.iter().filter(|id| self.told.insert(**id)).count();
+        self.summarized |= others > 0;
+        (others > 0).then_some(others)
+    }
+}
+
 /// What decides whether an event becomes a toast: the setting and rate limit of
-/// `Received`, once per peer for `IncompatiblePeer`, and a global budget.
+/// `Received`, once per peer for `IncompatiblePeer`, the bounds on pending
+/// changes, and a global budget.
 #[derive(Debug, Default)]
 pub struct Notifier {
     received: ReceivedLimiter,
     incompatible: HashSet<DeviceId>,
+    pending: PendingToasts,
     budget: ToastBudget,
 }
 
@@ -46,6 +131,7 @@ impl Notifier {
             NodeEvent::IncompatiblePeer(id) => {
                 self.incompatible.contains(id) || self.incompatible.len() >= MAX_TRACKED
             }
+            NodeEvent::PendingChange(change) => !self.pending.alone(change.id, now),
             _ => false,
         };
         if held_back {
@@ -61,6 +147,55 @@ impl Notifier {
             self.incompatible.insert(*id);
         }
         Some(toast)
+    }
+
+    /// When [`Notifier::summary`] is to be asked.
+    pub fn summary_due(&self) -> Option<Instant> {
+        self.pending.summary_due
+    }
+
+    /// The summary of pending changes, if due; `waiting`: those waiting now
+    /// ([`AppCore::pending_ids`]). Like the other security notifications, it
+    /// does not use the budget.
+    pub fn summary(&mut self, now: Instant, waiting: &[EntryId]) -> Option<Toast> {
+        let others = self.pending.summary(now, waiting)?;
+        Some(Toast {
+            body: pending_summary_text(others),
+        })
+    }
+
+    /// Events were lost (a reader too slow): changes may be among them.
+    pub fn missed(&mut self, now: Instant) {
+        self.pending.summarize_later(now);
+    }
+}
+
+/// The node's events from its start, for the application's one reader
+/// (`events_since_start` gives them to its first caller only).
+pub fn subscribe(core: &AppCore) -> Receiver<NodeEvent> {
+    core.node().events_since_start()
+}
+
+/// What the reader of the events does next.
+#[derive(Debug)]
+pub enum Followed {
+    Event(Result<NodeEvent, RecvError>),
+    /// [`Notifier::summary_due`] is reached.
+    SummaryDue,
+}
+
+/// The next event, or the summary once `due` (before the events queued, which
+/// could otherwise keep coming ahead of it).
+pub async fn next_followed(events: &mut Receiver<NodeEvent>, due: Option<Instant>) -> Followed {
+    let Some(due) = due else {
+        return Followed::Event(events.recv().await);
+    };
+    if due <= Instant::now() {
+        return Followed::SummaryDue;
+    }
+    match tokio::time::timeout_at(due.into(), events.recv()).await {
+        Ok(event) => Followed::Event(event),
+        Err(_) => Followed::SummaryDue,
     }
 }
 
@@ -95,7 +230,8 @@ pub fn changes_window(event: &NodeEvent) -> bool {
         | NodeEvent::GroupSaturated
         | NodeEvent::GroupOverfull
         | NodeEvent::StorageFailed
-        | NodeEvent::GroupFileCorrupt => true,
+        | NodeEvent::GroupFileCorrupt
+        | NodeEvent::StrictNotApplied { .. } => true,
         // Connections change the tray; the others change nothing the window shows.
         NodeEvent::PeerConnected(_)
         | NodeEvent::PeerDisconnected(_)
@@ -104,8 +240,7 @@ pub fn changes_window(event: &NodeEvent) -> bool {
         | NodeEvent::IncompatiblePeer(_)
         | NodeEvent::TransferFailed(_)
         | NodeEvent::ReceptionFailed { .. }
-        | NodeEvent::OutdatedPairingAttempt
-        | NodeEvent::StrictNotApplied { .. } => false,
+        | NodeEvent::OutdatedPairingAttempt => false,
     }
 }
 
@@ -187,6 +322,19 @@ pub async fn notify(
     ) else {
         return;
     };
+    show(app, &toast, kind(event));
+}
+
+/// Shows the summary of pending changes, if due and some still wait.
+pub async fn notify_summary(app: &AppHandle, core: &AppCore, notifier: &mut Notifier) {
+    let waiting = core.pending_ids().await;
+    if let Some(toast) = notifier.summary(Instant::now(), &waiting) {
+        show(app, &toast, "pending_summary");
+    }
+}
+
+/// `what`: the toast's kind for the logs. A failure is logged.
+fn show(app: &AppHandle, toast: &Toast, what: &'static str) {
     let shown = app
         .notification()
         .builder()
@@ -194,8 +342,8 @@ pub async fn notify(
         .body(&toast.body)
         .show();
     match shown {
-        Ok(()) => tracing::info!(event = kind(event), "notification shown"),
-        Err(e) => tracing::warn!(event = kind(event), error = %e, "cannot show the notification"),
+        Ok(()) => tracing::info!(event = what, "notification shown"),
+        Err(e) => tracing::warn!(event = what, error = %e, "cannot show the notification"),
     }
 }
 
@@ -268,7 +416,8 @@ pub async fn deskflow_reminder(app: AppHandle, core: AppCore) {
 mod tests {
     use super::*;
     use crate::messages::{TOAST_BURST, TOAST_WINDOW};
-    use hyphen_core::membership::{PendingChange, PendingKind};
+    use crate::settings::SettingsForm;
+    use hyphen_core::membership::{MembershipError, PendingChange, PendingKind};
     use hyphen_core::sync::SkipReason;
     use hyphen_core::transfer::FetchFailure;
     use std::time::Duration;
@@ -452,6 +601,9 @@ mod tests {
             NodeEvent::GroupOverfull,
             NodeEvent::StorageFailed,
             NodeEvent::GroupFileCorrupt,
+            NodeEvent::StrictNotApplied {
+                cause: MembershipError::LogFull,
+            },
         ] {
             assert!(changes_window(&ev), "{ev:?}");
         }
@@ -463,6 +615,176 @@ mod tests {
         ] {
             assert!(!changes_window(&ev), "{ev:?}");
         }
+    }
+
+    /// The `i`-th change of a flood.
+    fn change(i: u16) -> [u8; 32] {
+        let mut id = [0; 32];
+        id[..2].copy_from_slice(&i.to_le_bytes());
+        id
+    }
+
+    fn pending(i: u16) -> NodeEvent {
+        NodeEvent::PendingChange(PendingChange {
+            id: change(i),
+            signer: id(3),
+            kind: PendingKind::Revoke { subject: id(2) },
+            waits_for: [id(3)].into_iter().collect(),
+        })
+    }
+
+    /// The bodies raised by the changes `range`, arriving at `at`.
+    fn burst(n: &mut Notifier, range: std::ops::Range<u16>, at: Instant) -> Vec<String> {
+        range
+            .filter_map(|i| n.decide(&pending(i), false, &id(1), name, at))
+            .map(|t| t.body)
+            .collect()
+    }
+
+    /// A burst of pending changes: three notifications, then one summary of the
+    /// others once it settled; nothing more until the window ends.
+    #[test]
+    fn a_burst_of_pending_changes_is_summarised() {
+        let t0 = Instant::now();
+        let mut n = Notifier::new();
+        assert_eq!(n.summary_due(), None);
+        assert_eq!(burst(&mut n, 0..300, t0).len(), PENDING_INDIVIDUAL);
+        assert_eq!(PENDING_INDIVIDUAL, 3);
+        let due = t0 + PENDING_SETTLE;
+        assert_eq!(n.summary_due(), Some(due));
+        let all: Vec<[u8; 32]> = (0..300).map(change).collect();
+        // Not before it is due.
+        assert_eq!(n.summary(t0, &all), None);
+        assert_eq!(
+            n.summary(due, &all).unwrap().body,
+            "297 autres changements attendent votre approbation (page Machines)."
+        );
+        assert_eq!(n.summary_due(), None);
+        // Later bursts in the same window: silent.
+        let later = t0 + PENDING_WINDOW - Duration::from_millis(1);
+        assert_eq!(burst(&mut n, 300..600, later), Vec::<String>::new());
+        assert_eq!(n.summary_due(), None);
+        // The next window: three and one summary again, counting only what no
+        // notification told about yet.
+        let next = t0 + PENDING_WINDOW;
+        assert_eq!(burst(&mut n, 600..604, next).len(), 3);
+        let all: Vec<[u8; 32]> = (0..604).map(change).collect();
+        assert_eq!(
+            n.summary(next + PENDING_SETTLE, &all).unwrap().body,
+            // 300 silent ones of the first window, and the fourth of this one.
+            "301 autres changements attendent votre approbation (page Machines)."
+        );
+        // Over any length of time: at most 4 per window.
+        let mut n = Notifier::new();
+        let mut shown = 0;
+        for second in 0..3 * PENDING_WINDOW.as_secs() {
+            let at = t0 + Duration::from_secs(second);
+            let i = second as u16;
+            shown += burst(&mut n, i..i + 1, at).len();
+            let all: Vec<[u8; 32]> = (0..=i).map(change).collect();
+            shown += usize::from(n.summary(at, &all).is_some());
+        }
+        assert_eq!(shown, 3 * (PENDING_INDIVIDUAL + 1));
+    }
+
+    #[test]
+    fn a_summary_counts_only_what_still_waits() {
+        let t0 = Instant::now();
+        let due = t0 + PENDING_SETTLE;
+        // Three or fewer: no summary at all.
+        let mut n = Notifier::new();
+        assert_eq!(burst(&mut n, 0..3, t0).len(), 3);
+        assert_eq!(n.summary_due(), None);
+        // One more, still waiting: the singular.
+        let mut n = Notifier::new();
+        burst(&mut n, 0..4, t0);
+        let four: Vec<[u8; 32]> = (0..4).map(change).collect();
+        assert_eq!(
+            n.summary(due, &four).unwrap().body,
+            "1 autre changement attend votre approbation (page Machines)."
+        );
+        // Resolved before the summary: none, and the window's summary is not used.
+        let mut n = Notifier::new();
+        burst(&mut n, 0..9, t0);
+        assert_eq!(n.summary(due, &four[..3]), None);
+        assert_eq!(n.summary_due(), None);
+        burst(&mut n, 9..10, due);
+        assert!(n.summary(due + PENDING_SETTLE, &[change(9)]).is_some());
+        // Events missed by a late reader may be changes: the summary checks.
+        let mut n = Notifier::new();
+        n.missed(t0);
+        assert_eq!(n.summary_due(), Some(due));
+        assert_eq!(n.summary(due, &[]), None);
+    }
+
+    /// The events of the start go through the same reader as live ones, each
+    /// once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_events_are_followed_like_live_ones_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        start_core(dir.path()).await.shutdown().await;
+        std::fs::write(dir.path().join("group.pb"), b"damaged").unwrap();
+        let core = start_core(dir.path()).await;
+        // The node has started (and emitted) before anyone follows.
+        assert!(core.node().group_status().await.file_corrupt);
+        let mut events = subscribe(&core);
+        assert_eq!(followed(&mut events).await, NodeEvent::GroupFileCorrupt);
+        // A live one: a save that fails.
+        core.open_pairing().await.unwrap();
+        core.node().fail_next_saves(1).await;
+        let mut form = SettingsForm::from(&core.settings(false).await);
+        form.require_direct_pairing = true;
+        core.save_settings(form).await;
+        assert_eq!(followed(&mut events).await, NodeEvent::StorageFailed);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        core.shutdown().await;
+    }
+
+    /// The next event followed (bounded: a missing one fails the test).
+    async fn followed(events: &mut Receiver<NodeEvent>) -> NodeEvent {
+        let bound = Duration::from_secs(10);
+        match tokio::time::timeout(bound, next_followed(events, None)).await {
+            Ok(Followed::Event(Ok(event))) => event,
+            other => panic!("no event followed: {other:?}"),
+        }
+    }
+
+    /// A due summary is not starved by events that keep coming.
+    #[tokio::test]
+    async fn a_due_summary_comes_before_the_queued_events() {
+        let (tx, mut events) = tokio::sync::broadcast::channel(8);
+        tx.send(NodeEvent::SelfRevoked).unwrap();
+        let past = Some(Instant::now());
+        assert!(matches!(
+            next_followed(&mut events, past).await,
+            Followed::SummaryDue
+        ));
+        assert!(matches!(
+            next_followed(&mut events, None).await,
+            Followed::Event(Ok(NodeEvent::SelfRevoked))
+        ));
+        // And it comes with no event at all.
+        let soon = Some(Instant::now() + Duration::from_millis(20));
+        assert!(matches!(
+            next_followed(&mut events, soon).await,
+            Followed::SummaryDue
+        ));
+    }
+
+    async fn start_core(dir: &std::path::Path) -> AppCore {
+        AppCore::start(crate::app_core::AppOptions {
+            data_dir: dir.to_path_buf(),
+            mdns: false,
+            protector: std::sync::Arc::new(hyphen_core::store::PlainProtector),
+            clipboard: hyphen_core::clipboard::fake::FakeClipboard::new(),
+            bind_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port_override: Some(0),
+        })
+        .await
+        .unwrap()
     }
 
     #[test]
