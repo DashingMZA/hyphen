@@ -4811,6 +4811,50 @@ async fn a_skipped_write_never_lends_its_folder_to_a_later_write_of_its_id() {
     assert!(still, "the folder of the files on the clipboard was purged");
 }
 
+/// U1: writes that time out may still be performed by the clipboard later (in
+/// order). Their folders stay while that can happen: after two timed-out writes, a
+/// third placement does not purge the first one's folder, and once a later write
+/// is reported done they go as usual.
+#[tokio::test]
+async fn a_timed_out_write_keeps_its_folder_until_a_later_write_lands() {
+    let ((_a, ca, da), mut control, _keep) = serving_fixture().await;
+    let recus = da.path().join("recus");
+    let base = now_clock() + 1_000;
+    let ids = [[0x61; 16], [0x62; 16], [0x63; 16], [0x64; 16]];
+    ca.time_out_held_writes(true);
+    ca.hold_writes(true);
+    let mut first = None;
+    for (n, id) in ids[..3].iter().enumerate() {
+        hyphen_proto::write_frame(&mut control, &served_offer(id, base + n as u64))
+            .await
+            .unwrap();
+        let folder = folders_of(&recus, *id, 1).await.remove(0);
+        first.get_or_insert(folder);
+        // Its write times out at once (performed later).
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let first = first.unwrap();
+    let kept = first.exists();
+    // The clipboard performs the three writes now, in order.
+    ca.hold_writes(false);
+    ca.time_out_held_writes(false);
+    assert!(kept, "the folder of a write that may still land was purged");
+    assert!(first.exists());
+    // A later write is reported done: the earlier ones can no longer land.
+    hyphen_proto::write_frame(&mut control, &served_offer(&ids[3], base + 3))
+        .await
+        .unwrap();
+    eventually(secs(5), || async {
+        ids[..3]
+            .iter()
+            .all(|id| offer_dirs(&recus, OfferId(*id)).is_empty())
+            && offer_dirs(&recus, OfferId(ids[3])).len() == 1
+    })
+    .await;
+    let got = files_of(paste(&ca, RenderKind::Files).await);
+    assert_eq!(std::fs::read(&got[0]).unwrap(), SERVED);
+}
+
 /// C1: a write blocked in the clipboard, then two more offers of the same member
 /// under one id: while the first write may still land, its folder stays.
 #[tokio::test]

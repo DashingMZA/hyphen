@@ -332,8 +332,24 @@ impl FakeClipboard {
     /// anything: a write "in flight". Releasing lets the waiting ones go on.
     pub fn hold_writes(&self, held: bool) {
         let (lock, cv) = &self.write_hold;
-        lock.lock().unwrap().held = held;
+        let mut hold = lock.lock().unwrap();
+        hold.held = held;
+        if !held {
+            // The writes that timed out are performed now, in order, before any
+            // write that was waiting (as the Windows thread runs its requests).
+            for (offer, content, on_demand) in std::mem::take(&mut hold.late) {
+                let _ = self.apply(offer, &content, on_demand);
+            }
+        }
+        drop(hold);
         cv.notify_all();
+    }
+
+    /// While on, a remote write made while writes are held returns `TimedOut` at
+    /// once (outcome unknown) and is still performed, in order, when the hold is
+    /// released: the Windows adapter's request that outlives its timeout.
+    pub fn time_out_held_writes(&self, on: bool) {
+        self.write_hold.0.lock().unwrap().time_out = on;
     }
 
     /// Remote writes currently blocked by `hold_writes`.
@@ -356,6 +372,10 @@ impl FakeClipboard {
 struct WriteHold {
     held: bool,
     waiting: usize,
+    /// See `time_out_held_writes`.
+    time_out: bool,
+    /// Writes that timed out while held, performed in order on release.
+    late: Vec<(OfferId, ClipboardContent, Option<Stored>)>,
 }
 
 impl Clipboard for FakeClipboard {
@@ -462,7 +482,27 @@ impl FakeClipboard {
         content: &ClipboardContent,
         on_demand: Option<Stored>,
     ) -> io::Result<u32> {
+        {
+            let mut hold = self.write_hold.0.lock().unwrap();
+            if hold.held && hold.time_out {
+                hold.late.push((offer, content.clone(), on_demand));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "fake write timed out (performed later)",
+                ));
+            }
+        }
         self.wait_while_held();
+        self.apply(offer, content, on_demand)
+    }
+
+    /// The write itself (after any hold).
+    fn apply(
+        &self,
+        offer: OfferId,
+        content: &ClipboardContent,
+        on_demand: Option<Stored>,
+    ) -> io::Result<u32> {
         let mut st = self.state.lock().unwrap();
         if let Some(kind) = st.write_error {
             return Err(io::Error::new(kind, "fake write failure"));

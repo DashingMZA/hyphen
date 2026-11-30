@@ -650,8 +650,10 @@ impl OfferDir {
         if dir.as_os_str().is_empty() {
             return;
         }
-        let _ = tokio::task::spawn_blocking(move || release(dir, key, None)).await;
+        // Before the wait (which a deadline may cancel): until `release` unregisters
+        // it, the folder is protected from the purges by the live registry.
         self.forget_name();
+        let _ = tokio::task::spawn_blocking(move || release(dir, key, None)).await;
     }
 }
 
@@ -2317,6 +2319,10 @@ mod tests {
             }
             assert_eq!(count(&names), 0, "a failed attempt's name stayed");
         }
+        // A discard cancelled while it waits for the removal (a deadline).
+        let od = OfferDir::create_recorded(tmp.path(), O1, &sample(), &names).unwrap();
+        let _ = tokio::time::timeout(Duration::ZERO, od.discard()).await;
+        assert_eq!(count(&names), 0, "a cancelled discard left its name");
         let mut od = OfferDir::create_recorded(tmp.path(), O1, &sample(), &names).unwrap();
         od.write_next(&mut &b"aa"[..]).await.unwrap();
         od.write_next(&mut &b"b"[..]).await.unwrap();

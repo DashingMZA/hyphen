@@ -272,7 +272,13 @@
 //! name (`Placed`: a placement's downloads, the writes in flight, what the
 //! clipboard holds, the drained offers; at start, the folders of the offer id a
 //! previous run left on the clipboard, as found then), never by offer id: the
-//! superseded folders of a reused id are purged like any other.
+//! superseded folders of a reused id are purged like any other. A write whose
+//! outcome is unknown (timed out: the clipboard may still perform it) keeps its
+//! folders until a later write is reported done (`unknown_writes`), at most
+//! `MAX_UNKNOWN_WRITES` of them: past that, while the clipboard keeps timing out,
+//! the oldest one's folder may be purged and, should that write still land, its
+//! files can no longer be pasted (accepted risk: it keeps a clipboard that never
+//! answers from piling folders up).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -1301,6 +1307,7 @@ impl Node {
             on_clipboard,
             purge_on_write: None,
             placed: VecDeque::new(),
+            unknown_writes: VecDeque::new(),
             next_folders: folder_names(),
             served: None,
             serving_total: 0,
@@ -2431,6 +2438,8 @@ impl ClipOp {
 /// Remote writes awaiting their report remembered for `Received` (the worker skips a
 /// write superseded by a queued one, which is then never reported).
 const MAX_UNREPORTED_WRITES: usize = 8;
+/// Writes with an unknown outcome whose folders purges keep (`unknown_writes`).
+const MAX_UNKNOWN_WRITES: usize = 4;
 
 /// A target `schedule_dials` may dial, its addresses and expected identity.
 type DialCandidate = (DialTarget, Vec<SocketAddr>, Option<DeviceId>);
@@ -2657,6 +2666,11 @@ struct State {
     /// the folders their content may come from (bounded: `MAX_UNREPORTED_WRITES`).
     /// A report takes the oldest write of its offer id (the worker reports in order).
     placed: VecDeque<Placed>,
+    /// Writes reported with an unknown outcome (timed out): the clipboard may still
+    /// perform them later, so their folders stay until a later write is reported
+    /// done (the clipboard performs writes in order: an earlier one can no longer
+    /// land after it). At most `MAX_UNKNOWN_WRITES`, the oldest dropped first.
+    unknown_writes: VecDeque<Placed>,
     /// The folders of the placement the batch being fed may make (its purge keeps
     /// them before the placement exists; `place_on_demand` takes them).
     next_folders: FolderNames,
@@ -3081,6 +3095,11 @@ impl State {
                 // that very write's folders (by its token: another write may reuse
                 // the id), by name.
                 let landed = self.take_placed(write, offer);
+                // The clipboard performs writes in order: an earlier write with an
+                // unknown outcome has been performed (or never will be) and was
+                // replaced by this one. A failed or skipped write proves nothing of
+                // the kind (it does not touch the clipboard).
+                self.unknown_writes.retain(|p| p.write > write);
                 if let Some((_, folders, ticket)) = self
                     .purge_on_write
                     .take_if(|(_, f, _)| Arc::ptr_eq(f, &landed.folders))
@@ -3103,6 +3122,14 @@ impl State {
             } => {
                 self.write_reported(write, false);
                 let failed = self.take_placed(write, offer);
+                if outcome_unknown {
+                    // It may still land (the clipboard runs it later): its folders
+                    // stay until a later write is done.
+                    if self.unknown_writes.len() >= MAX_UNKNOWN_WRITES {
+                        self.unknown_writes.pop_front();
+                    }
+                    self.unknown_writes.push_back(failed.clone());
+                }
                 // The clipboard keeps what it held: so does the receive folder.
                 self.purge_on_write
                     .take_if(|(_, f, _)| Arc::ptr_eq(f, &failed.folders));
@@ -4043,9 +4070,10 @@ impl State {
     /// the worker's decision to perform or skip a write are ordered: a write with
     /// a later one queued is always skipped, so once this one is sent, every write
     /// before it that the worker has not started yet (a token above `started`) is
-    /// certainly skipped and dropped from `placed` at once. So `placed` holds at
-    /// most the write being performed (or one whose report is on its way) and this
-    /// one, whatever the clipboard does, also when a call never returns.
+    /// certainly skipped and dropped from `placed` at once. So `placed` holds the
+    /// write being performed, writes performed whose reports are still queued (a
+    /// few at most: the central task handles them in order) and this one, whatever
+    /// the clipboard does, also when a call never returns.
     fn placing(
         &mut self,
         offer: OfferId,
@@ -4201,14 +4229,19 @@ impl State {
 
     /// Removes every received folder but those named in `keep`, the drained
     /// offers' (see [`purge_keep`]) and those of every write that may still land
-    /// (`placed`: at most the one being performed and the last one sent), on the
+    /// (`placed`, and `unknown_writes`: timed out, possibly performed later), on the
     /// blocking pool, unless a newer offer was placed after `ticket` was taken
     /// (`purge_epoch`).
     fn spawn_purge(&mut self, keep: &[FolderNames], ticket: u64) {
         let root = self.recus.clone();
         let epoch = self.purge_epoch.clone();
         let mut keep = keep.to_vec();
-        keep.extend(self.placed.iter().map(|p| Arc::clone(&p.folders)));
+        keep.extend(
+            self.placed
+                .iter()
+                .chain(&self.unknown_writes)
+                .map(|p| Arc::clone(&p.folders)),
+        );
         let keep = purge_keep(&keep, &self.draining);
         self.tasks.spawn(async move {
             let purge = move || purge_except_at(&root, &keep, &epoch, ticket);
