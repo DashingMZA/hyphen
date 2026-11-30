@@ -42,7 +42,7 @@ The installer is produced in `target\release\bundle\nsis\Hyphen_<version>_x64-se
 
 The two folders are separate: **`Hyphen`** holds the program, **`HyphenData`** holds the data. Nothing is written to the roaming profile.
 
-Before each reception, Hyphen makes the `recus` folder private: only the user, `SYSTEM` and the Administrators group can access it, whatever the rights of the data folder above it (which Hyphen never changes). A `recus` folder owned by another account is refused (nothing is received). On a FAT or exFAT volume, which keeps no access rights, this is impossible: files are still received, and the logs say so.
+Hyphen creates the `recus` folder private, and makes it private again before each reception: only the user, `SYSTEM` and the Administrators group can access it, whatever the rights of the data folder above it (which Hyphen never changes). Any other permission added on `recus` (by a backup or sync agent, or for a second account) is therefore removed before the next reception: an account that can write there could change received files, or slip in files without the Mark-of-the-Web, before they are pasted. Back up or sync the received files elsewhere, or run such an agent as `SYSTEM` or an administrator. A `recus` folder owned by another account is refused (nothing is received). On a FAT or exFAT volume, which keeps no access rights, this is impossible: files are still received, and the logs say so.
 
 ## 3. Firewall rule (only once per PC)
 
