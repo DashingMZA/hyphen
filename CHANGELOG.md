@@ -43,6 +43,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A machine still on 0.2.0 receives nothing from a copy over the sender's limit, and the
   sending application no longer shows a notification for it. Update every machine.
 
+### Fixed
+
+- When the clipboard is busy, Hyphen now answers other programs while it waits to try again. A
+  program holding the clipboard may be waiting for Hyphen (File Explorer reading pasted files, for
+  example): every attempt then failed, and the clipboard kept its previous content.
+
 ### Known limitations
 
 - **Mark-of-the-Web is partial for large files:** only the files at the root of a paste are

@@ -24,6 +24,16 @@
 //! clipboard (OLE releases its reference); an application that already holds the
 //! object may keep reading it. Formats served by OLE to Win32 clients run `GetData`
 //! on this thread: they are immutable data, and a file stream is never read here.
+//!
+//! A busy clipboard is retried (`OpenClipboard`, `OleSetClipboard`), and the pause
+//! between two attempts keeps answering the messages other threads send to this one
+//! (`retry_pause`): the application holding the clipboard is often waiting for this
+//! thread to serve a format, and would hold it through every attempt if the thread
+//! slept. So the window procedure can run in the middle of an operation
+//! (`WM_RENDERFORMAT`, `WM_DESTROYCLIPBOARD`, OLE's calls on our virtual files): no
+//! lock is held while an attempt or a pause runs, and what was learnt about the
+//! clipboard before an `OpenClipboard` is checked again once it is open. Posted
+//! messages are not taken, so no request or clipboard change starts inside another.
 
 use std::time::Duration;
 
@@ -488,6 +498,7 @@ mod imp {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
+    use std::time::Instant;
 
     use ::windows::core::{w, HSTRING, PWSTR};
     use ::windows::Win32::Foundation::{
@@ -514,8 +525,9 @@ mod imp {
     };
     use ::windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowThreadProcessId, PostMessageW, PostQuitMessage, PostThreadMessageW,
-        RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+        GetWindowThreadProcessId, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG,
+        PM_NOREMOVE, PM_QS_SENDMESSAGE, QS_SENDMESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
         WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_QUIT,
         WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
     };
@@ -1154,7 +1166,7 @@ mod imp {
                 Ok(()) => return Ok(()),
                 Err(e) if e.code() == CLIPBRD_E_CANT_OPEN && attempt + 1 < OPEN_RETRIES => {
                     attempt += 1;
-                    std::thread::sleep(OPEN_RETRY_DELAY);
+                    retry_pause();
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1216,7 +1228,7 @@ mod imp {
             // SAFETY: called on the clipboard thread (OLE initialized).
             || unsafe { OleSetClipboard(None) },
             |e| e.code() == CLIPBRD_E_CANT_OPEN,
-            || std::thread::sleep(OPEN_RETRY_DELAY),
+            retry_pause,
         );
         match cleared {
             Ok(true) => {
@@ -1352,6 +1364,43 @@ mod imp {
         }
     }
 
+    /// The pause between two attempts at a busy clipboard: waits `OPEN_RETRY_DELAY`
+    /// while answering the messages other threads SEND to this one, and only those.
+    /// The application holding the clipboard may be waiting for such an answer
+    /// (`WM_RENDERFORMAT`, ours or OLE's for our virtual files;
+    /// `WM_DESTROYCLIPBOARD`): a sleeping thread never gives it, and every attempt
+    /// fails. The window procedure may therefore run inside a pause, so the caller
+    /// holds no lock across it, and a delayed render may run there, for as long as a
+    /// render may take. Posted messages (requests, `WM_CLIPBOARDUPDATE`,
+    /// `WM_CLOSE`) stay queued: no other operation starts inside this one.
+    fn retry_pause() {
+        let deadline = Instant::now() + OPEN_RETRY_DELAY;
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: this thread's queue. With `PM_QS_SENDMESSAGE` and
+            // `PM_NOREMOVE`, the pending sent messages are dispatched and nothing is
+            // taken from the queue.
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            // Woken early by the next sent message. A failed wait only makes this
+            // loop spin until the deadline.
+            // SAFETY: no handle is waited on.
+            unsafe {
+                MsgWaitForMultipleObjects(
+                    None,
+                    false,
+                    (left.as_millis() as u32).max(1),
+                    QS_SENDMESSAGE,
+                );
+            }
+        }
+    }
+
     /// Open clipboard; closed on drop.
     struct OpenGuard;
 
@@ -1360,7 +1409,7 @@ mod imp {
             let mut last = None;
             for attempt in 0..OPEN_RETRIES {
                 if attempt > 0 {
-                    std::thread::sleep(OPEN_RETRY_DELAY);
+                    retry_pause();
                 }
                 // SAFETY: our window, on its thread.
                 match unsafe { OpenClipboard(Some(hwnd)) } {
@@ -2393,6 +2442,124 @@ mod imp {
             assert_eq!(render_kind(f.png, &f), Some(RenderKind::Image));
             assert_eq!(render_kind(CF_DIBV5.0 as u32, &f), Some(RenderKind::Image));
             assert_eq!(render_kind(CF_UNICODETEXT.0 as u32, &f), None);
+        }
+    }
+
+    /// No clipboard is touched: a window of the test's own thread stands in for the
+    /// clipboard thread's.
+    #[cfg(test)]
+    mod retry_pause_tests {
+        use super::*;
+        use ::windows::Win32::UI::WindowsAndMessaging::{GetQueueStatus, SendMessageW, PM_REMOVE};
+
+        const WM_ASK: u32 = WM_APP + 0x51;
+
+        thread_local! {
+            static ANSWERED: Cell<u32> = const { Cell::new(0) };
+        }
+
+        unsafe extern "system" fn counting_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_ASK {
+                ANSWERED.set(ANSWERED.get() + 1);
+                return LRESULT(0);
+            }
+            // SAFETY: default processing.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        /// A message-only window of the calling thread that counts `WM_ASK`.
+        fn counting_window() -> HWND {
+            // SAFETY: FFI calls with valid arguments; registering the class twice is
+            // harmless.
+            unsafe {
+                let instance = GetModuleHandleW(None).unwrap();
+                let class = w!("HyphenRetryPauseTest");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(counting_wnd_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!("retry pause test"),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .unwrap()
+            }
+        }
+
+        /// The application holding a busy clipboard may be waiting for this thread
+        /// to answer it: it lets go only once answered.
+        #[test]
+        fn a_retry_pause_answers_a_message_sent_to_this_thread() {
+            let hwnd = counting_window();
+            let target = hwnd.0 as isize;
+            let holder = std::thread::spawn(move || {
+                // SAFETY: returns once the window's thread has answered.
+                unsafe { SendMessageW(HWND(target as *mut _), WM_ASK, None, None) };
+            });
+            // Until the message waits for us (this query answers nothing).
+            let started = std::time::Instant::now();
+            // SAFETY: plain FFI query.
+            while unsafe { GetQueueStatus(QS_SENDMESSAGE) } >> 16 == 0 {
+                assert!(started.elapsed() < DROP_JOIN_TIMEOUT, "nothing was sent");
+                std::thread::yield_now();
+            }
+
+            let paused = std::time::Instant::now();
+            retry_pause();
+            let waited = paused.elapsed();
+            let answered = ANSWERED.get();
+
+            // Whatever happened, let the sender return before judging.
+            let mut msg = MSG::default();
+            while !holder.is_finished() {
+                // SAFETY: this thread's queue.
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::yield_now();
+            }
+            holder.join().unwrap();
+            // SAFETY: window of this thread.
+            unsafe { DestroyWindow(hwnd).unwrap() };
+            assert_eq!(answered, 1, "the sender was left waiting through the pause");
+            assert!(waited >= OPEN_RETRY_DELAY, "shortened pause: {waited:?}");
+        }
+
+        /// Only sent messages: a posted one (a request, `WM_CLIPBOARDUPDATE`,
+        /// `WM_CLOSE`) would start another operation in the middle of this one.
+        #[test]
+        fn a_retry_pause_leaves_posted_messages_queued() {
+            let hwnd = counting_window();
+            // SAFETY: window of this thread.
+            unsafe { PostMessageW(Some(hwnd), WM_ASK, WPARAM(0), LPARAM(0)).unwrap() };
+            retry_pause();
+            assert_eq!(ANSWERED.get(), 0, "a posted message ran during the pause");
+            let mut msg = MSG::default();
+            // SAFETY: this thread's queue and window.
+            unsafe {
+                assert!(PeekMessageW(&mut msg, Some(hwnd), WM_ASK, WM_ASK, PM_REMOVE).as_bool());
+                DestroyWindow(hwnd).unwrap();
+            }
         }
     }
 
