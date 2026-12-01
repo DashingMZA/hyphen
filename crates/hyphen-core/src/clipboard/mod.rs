@@ -990,12 +990,27 @@ mod tests {
             assert!(!d.contains("s3cret") && !d.contains(&tmp), "{d}");
             assert!(!d.contains("abab") && !d.contains("171"), "{d}");
         }
+        // The virtual files: the manifest holds the name, the opener the path.
+        struct Opener(PathBuf);
+        impl OpenFile for Opener {
+            fn open(&self, _: OfferId, _: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
+                std::fs::File::open(&self.0).map_err(|_| FetchFailure::Io)?;
+                Err(FetchFailure::SourceGone)
+            }
+        }
+        let manifest = snap.files.as_ref().unwrap().as_ref().unwrap().manifest.clone();
+        assert!(format!("{:?}", manifest.files().next().unwrap().0).contains("s3cret"));
         let r = format!(
-            "{:?} {:?}",
+            "{:?} {:?} {:?}",
             Rendered::Files(vec![dir.path().join("s3cret")]),
-            OnDemand::Files(vec![dir.path().join("s3cret")])
+            OnDemand::Files(vec![dir.path().join("s3cret")]),
+            OnDemand::Virtual {
+                manifest,
+                open: Arc::new(Opener(dir.path().join("s3cret"))),
+            }
         );
-        assert!(!r.contains("s3cret"), "{r}");
+        assert!(!r.contains("s3cret") && !r.contains(&tmp), "{r}");
+        assert!(r.contains("Virtual"), "{r}");
     }
 
     #[test]
