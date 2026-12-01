@@ -11,7 +11,11 @@ all-features = true
 # RustSec advisory database. Vulnerabilities and unmaintained crates fail the check;
 # an accepted advisory goes in `ignore` with its id and the reason.
 yanked = "deny"
-ignore = []
+ignore = [
+    # Remove once spake2 moves to curve25519-dalek 5. An ignored id silences every
+    # affected version: the 5.0 ones are banned below.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3, required by spake2 0.4: affected only when built with nightly, and our builds use stable" },
+]
 
 [licenses]
 # Permissive licenses, plus MPL-2.0 (file-level copyleft, used unmodified by Tauri's
@@ -45,6 +49,7 @@ deny = [
     # rustls uses ring; aws-lc must not come back through a default feature.
     { crate = "aws-lc-rs", reason = "the crypto provider is ring" },
     { crate = "aws-lc-sys", reason = "the crypto provider is ring" },
+    { crate = "curve25519-dalek:>=5.0.0, <5.1.0", reason = "RUSTSEC-2026-0620, patched in 5.1.0" },
 ]
 
 [sources]
