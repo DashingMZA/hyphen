@@ -44,9 +44,10 @@ pub const IMMEDIATE_DEADLINE: Duration = Duration::from_secs(60);
 /// Large offers: longest a transfer may stand still, on both sides (they have no
 /// total deadline).
 pub const LARGE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Large offers: how long after its last serve of an offer ended a peer still
-/// counts as pulling it, so that a paste under way (one request per file) can go
-/// on once the offer is replaced.
+/// File offers pulled file by file (virtual files): how long after its last
+/// serve of an offer ended a peer still counts as pulling it, so that a paste
+/// under way (one request per file) can go on once the offer is replaced: the
+/// gap Explorer may leave between two files of one paste (design §5.5).
 pub const PULL_GRACE: Duration = Duration::from_secs(30);
 /// How often old received folders are swept.
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);

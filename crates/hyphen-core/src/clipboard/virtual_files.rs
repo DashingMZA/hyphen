@@ -29,9 +29,11 @@
 //!
 //! # Threads, and what may block where
 //!
-//! The objects are agile (`#[implement]`): Explorer calls them on any thread of its
-//! neutral-apartment pool, possibly in parallel, and one stream's reads may move
-//! between threads. Both are `Send + Sync`. Every format but `FileContents` is
+//! The objects are agile (`#[implement]`): another process's calls (Explorer's)
+//! reach them through COM on threads of the neutral apartment of OUR process (COM's
+//! RPC threads, not Explorer's own threads), possibly in parallel, and one stream's
+//! reads may move between threads; a call from our own process runs on its
+//! caller's thread. Both are `Send + Sync`. Every format but `FileContents` is
 //! immutable data computed once when the object is built: `GetData` takes no lock and
 //! never touches the network, because it also runs on the clipboard thread (Win32
 //! clients served by OLE, our own `on_update` and `current_origin`), which must never
@@ -44,8 +46,8 @@
 //! `Read` buffer by calling [`FileStream::read`] until it is full, the file ends or it
 //! fails (a short `Read` may be taken for the end of the file). Those calls block the
 //! caller's thread on the network; they are refused on the clipboard thread
-//! ([`mark_clipboard_thread`]) and never run on a tokio runtime thread (Explorer's
-//! threads are its own). An empty `Read` is answered here (the node's stream fails on
+//! ([`mark_clipboard_thread`]) and never run on a tokio runtime thread (COM's
+//! threads are not the runtime's). An empty `Read` is answered here (the node's stream fails on
 //! an empty buffer). `Seek` only goes to the current position or back to 0: back to 0
 //! mid-file drops the file stream at once and the next `Read` opens the file again
 //! (after the end, nothing is reopened unless read again). `Stat` gives the size and
@@ -598,6 +600,15 @@ struct ReadState {
     finished: bool,
     /// Opening or reading failed: every `Read` fails until a seek back to 0.
     failed: bool,
+    /// When the file was last opened (for the duration logged at its end).
+    opened_at: Option<std::time::Instant>,
+}
+
+impl ReadState {
+    /// Milliseconds since the file was last opened (0 if it never was).
+    fn elapsed_ms(&self) -> u128 {
+        self.opened_at.map_or(0, |t| t.elapsed().as_millis())
+    }
 }
 
 /// The `FileContents` stream of one file (see the module header).
@@ -625,7 +636,10 @@ impl FileContents {
         let mut file = match st.file.take() {
             Some(file) => file,
             None => match self.open.open(self.offer, self.index) {
-                Ok(file) => file,
+                Ok(file) => {
+                    st.opened_at = Some(std::time::Instant::now());
+                    file
+                }
                 Err(failure) => {
                     st.failed = true;
                     tracing::debug!(
@@ -646,6 +660,7 @@ impl FileContents {
                     tracing::debug!(
                         index = self.index,
                         bytes = st.pos + filled as u64,
+                        elapsed_ms = st.elapsed_ms(),
                         "virtual file read to its end"
                     );
                     st.pos += filled as u64;
@@ -659,7 +674,13 @@ impl FileContents {
                 }
                 Err(failure) => {
                     st.failed = true;
-                    tracing::debug!(index = self.index, ?failure, "virtual file read failed");
+                    tracing::debug!(
+                        index = self.index,
+                        ?failure,
+                        bytes = st.pos + filled as u64,
+                        elapsed_ms = st.elapsed_ms(),
+                        "virtual file read failed"
+                    );
                     return Err(E_FAIL);
                 }
             }

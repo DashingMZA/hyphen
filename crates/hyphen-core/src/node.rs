@@ -430,8 +430,8 @@ use crate::transfer::source::ScanLimits;
 use crate::transfer::stream::{file_stream, open_file_stream, FileStreamReader, StreamAbort};
 use crate::transfer::{
     FetchFailure, DOWNLOAD_DEADLINE, HASH_LEN, IMMEDIATE_DEADLINE, LARGE_IDLE_TIMEOUT,
-    MAX_LARGE_SERVES, MAX_LARGE_SERVES_PER_PEER, MAX_SERVES, MAX_SERVES_PER_PEER, PURGE_INTERVAL,
-    RENDER_TIMEOUT,
+    MAX_LARGE_SERVES, MAX_LARGE_SERVES_PER_PEER, MAX_SERVES, MAX_SERVES_PER_PEER, PULL_GRACE,
+    PURGE_INTERVAL, RENDER_TIMEOUT,
 };
 use crate::transport::{
     negotiated_alpn, Alpn, Incoming, Transport, TransportError, CLOSE_BUSY, CLOSE_DUPLICATE,
@@ -522,11 +522,7 @@ const MAX_NAME_BYTES: usize = 64;
 /// Fetch streams of one connection handled at once (awaiting their request or
 /// being served, of either kind); past it a new stream is reset at once.
 const MAX_FETCH_STREAMS_PER_CONN: usize = MAX_SERVES_PER_PEER + MAX_LARGE_SERVES_PER_PEER + 2;
-/// How long a member that stopped pulling a replaced large offer (its last serve
-/// of it ended) keeps it served: the gap Explorer may leave between two files of
-/// one paste (design §5.5).
-const PULL_GRACE: Duration = Duration::from_secs(30);
-/// Replaced large offers kept served at once for the members pulling them (one
+/// Replaced file offers kept served at once for the members pulling them (one
 /// per paste under way); past it the oldest is no longer served.
 const MAX_RETIRED_OFFERS: usize = 8;
 /// Age past which the periodic sweep removes a received folder: one interval short
@@ -8141,6 +8137,9 @@ async fn serve_fetch(
             #[cfg(feature = "test-util")]
             let slot = slot.with_stall(stall).with_close_stall(close_stall);
             let serve = serve_stream(send, job, limit, slot);
+            let started = Instant::now();
+            let large = cut.is_some();
+            let elapsed_ms = || started.elapsed().as_millis();
             let served = match cut {
                 // A large file: stopped when large files go off (or text-only
                 // mode on), also if that happened since the grant. Dropping the
@@ -8148,14 +8147,30 @@ async fn serve_fetch(
                 Some(mut cut) => tokio::select! {
                     served = serve => served,
                     _ = cut.changed() => {
-                        tracing::debug!(peer = %peer.short(), "large serve cut by the settings");
+                        tracing::debug!(
+                            peer = %peer.short(),
+                            elapsed_ms = elapsed_ms(),
+                            "large serve cut by the settings"
+                        );
                         return;
                     }
                 },
                 None => serve.await,
             };
-            if let Err(e) = served {
-                tracing::debug!(peer = %peer.short(), kind = ?e.kind(), "serve ended early");
+            match served {
+                Ok(()) if large => tracing::debug!(
+                    peer = %peer.short(),
+                    elapsed_ms = elapsed_ms(),
+                    "large serve finished"
+                ),
+                Ok(()) => {}
+                Err(e) => tracing::debug!(
+                    peer = %peer.short(),
+                    kind = ?e.kind(),
+                    large,
+                    elapsed_ms = elapsed_ms(),
+                    "serve ended early"
+                ),
             }
         }
         Ok(Err(status)) => {

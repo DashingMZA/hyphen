@@ -14,7 +14,8 @@
 //! A serve runs under a [`ServeLimit`] the node picks: a total deadline
 //! (`Total`: images, whole offers, files of version 1 offers), or, for a file of
 //! a large offer, streamed for as long as a paste takes, an idle bound on each
-//! step that can wait (`Idle`: open, read, write, close, ...) and no total one.
+//! step that can wait (`Idle`: open, read, write, close, ...; each write is one
+//! `CHUNK` of 256 KiB, which must go out within the bound) and no total one.
 //! Every file served is checked once more after its bytes went out: its open
 //! handle must still give the recorded size and time, else the stream is reset
 //! (never finished), so a file written while it was sent is not taken for whole.
@@ -315,7 +316,9 @@ pub enum ServeLimit {
 ///
 /// With `idle: Some(d)`, every step that can wait (the pre-check, each open,
 /// read, re-check and close, each write of a chunk or status, the shutdown)
-/// fails with `TimedOut` past `d`. That ends the serve, not a blocking job it
+/// fails with `TimedOut` past `d`. The bound is per step: each write of a
+/// `CHUNK` (256 KiB) must complete within `d`, so a receiver that takes in less
+/// than one chunk per `d` fails the serve though bytes still flow. That ends the serve, not a blocking job it
 /// started: the job keeps its clone of `slot` until it returns. With `None`, no
 /// bound: see [`serve_stream`].
 pub async fn serve<W: AsyncWrite + Unpin>(

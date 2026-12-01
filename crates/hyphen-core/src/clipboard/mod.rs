@@ -531,7 +531,9 @@ pub trait Render: Send + Sync + 'static {
 }
 
 /// One file of a virtual-file offer, read on a paste (blocking: never read it on
-/// a runtime thread). Dropping it abandons the file.
+/// a runtime thread). Dropping it abandons the file. Its `Drop` must not panic:
+/// it runs inside COM's `Release` of the stream, where no panic may unwind
+/// (there is no `catch_unwind` around a drop).
 pub trait FileStream: Send {
     /// Next bytes; `Ok(0)` only once the whole file was received and checked.
     /// An error is final.
@@ -546,7 +548,8 @@ pub trait FileStream: Send {
 ///
 /// A file may be opened any number of times, for as long as the virtual files are
 /// held, which may be after the clipboard content changed: the implementation
-/// says what may still be read.
+/// says what may still be read. Its `Drop` must not panic: the last reference may
+/// go inside COM's `Release` of the data object or of a stream.
 pub trait OpenFile: Send + Sync + 'static {
     /// `index` counts files only, in manifest order (`FileManifest::files`).
     fn open(&self, offer: OfferId, index: usize) -> Result<Box<dyn FileStream>, FetchFailure>;
