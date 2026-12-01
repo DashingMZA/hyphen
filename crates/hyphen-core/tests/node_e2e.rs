@@ -3815,6 +3815,91 @@ async fn text_only_on_the_source_drops_a_retired_offer() {
     assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(2)).await, GONE);
 }
 
+/// The protection ends with the member's last connection: once it reconnects,
+/// within the grace, the replaced offer is `Gone`.
+#[tokio::test]
+async fn the_last_connection_closing_drops_a_retired_offer() {
+    let ((a, _ca, _da), (raw, conn, identity), _offers, _src, large) =
+        retired_for_raw_member(3).await;
+    let c_id = identity.device_id();
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(1)).await, WHOLE);
+    conn.close(0u32.into(), b"");
+    eventually(secs(3), || async { !connected_to(&a, c_id).await }).await;
+    let (conn, _ctl) = raw_conn_reading(&raw, &a).await;
+    eventually(secs(3), || connected_to(&a, c_id)).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(2)).await, GONE);
+}
+
+/// At most `MAX_RETIRED_OFFERS` (8) replaced offers are kept for their pastes:
+/// a ninth drops the oldest, the others are still served.
+#[tokio::test]
+async fn only_the_newest_retired_offers_are_kept() {
+    const MAX_RETIRED_OFFERS: usize = 8;
+    let ((_a, ca, _da), (_raw, conn, _identity), mut offers) =
+        raw_member_of(small_cap("a"), 3, 0, false).await;
+    let src = tempfile::tempdir().unwrap();
+    let mut pulled = Vec::new();
+    for i in 0..=MAX_RETIRED_OFFERS {
+        // Each large offer, pulled, is replaced by the next copy.
+        let dir = src.path().join(i.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        ca.copy_files(big_files(&dir, 2));
+        let large = next_offer(&mut offers).await;
+        assert!(large.files.is_some(), "copy {i}");
+        assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(0)).await, WHOLE);
+        pulled.push(large);
+    }
+    ca.copy_text("newer");
+    let text = next_offer(&mut offers).await;
+    assert_eq!(text.text.as_deref(), Some("newer"));
+    assert_eq!(
+        raw_fetch(&conn, &pulled[0].id, Item::FileIndex(1)).await,
+        GONE
+    );
+    for (i, large) in pulled.iter().enumerate().skip(1) {
+        let got = raw_fetch(&conn, &large.id, Item::FileIndex(1)).await;
+        assert_eq!(got, WHOLE, "retired offer {i}");
+    }
+}
+
+/// The receiver's shutdown fails every virtual file being read, also one whose
+/// bytes all arrived but were not all read yet, and opens nothing afterwards.
+#[tokio::test]
+async fn shutdown_cuts_the_virtual_files_being_read() {
+    let ((a, _ca, _da), (b, _cb, _db), _src, held) = held_large_offer(small_cap("b"), |dir| {
+        let folder = dir.join("Folder");
+        std::fs::create_dir(&folder).unwrap();
+        // Over b's 1 MiB cap, within a stream's queue.
+        std::fs::write(folder.join("small.bin"), noise_bytes(1536 * 1024, 61)).unwrap();
+        huge_file(&folder);
+        folder
+    })
+    .await;
+    let index = |name: &str| {
+        held.manifest
+            .files()
+            .position(|(path, _, _)| path.last().map(String::as_str) == Some(name))
+            .unwrap()
+    };
+    let (small, huge) = (index("small.bin"), index("huge.bin"));
+    let b_id = b.device_id();
+    let huge_file = start_reading(&held, huge).await;
+    let small_file = start_reading(&held, small).await;
+    // The small file's serve is over: all its bytes went out, only the huge
+    // file's serve still waits for its reader.
+    eventually(secs(5), || async { a.serving(b_id).await == 1 }).await;
+    tokio::time::sleep(secs(1) / 2).await;
+    tokio::time::timeout(secs(10), b.shutdown())
+        .await
+        .expect("the shutdown hung");
+    assert_eq!(read_rest(small_file).await, Err(FetchFailure::SourceGone));
+    assert_eq!(read_rest(huge_file).await, Err(FetchFailure::SourceGone));
+    assert_eq!(
+        read_held(&held, small).await.err(),
+        Some(FetchFailure::SourceGone)
+    );
+}
+
 /// The receiver opens at most `MAX_LARGE_SERVES_PER_PEER` unfinished virtual
 /// streams per source, whatever the offer: one more is `Busy` at once, without
 /// asking the source (whose quota for it would still have room here).
