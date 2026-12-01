@@ -8938,7 +8938,11 @@ async fn an_offer_being_written_stops_when_its_peer_is_paused() {
     })
     .await;
     x.stall_mid_offer(h_id, false).await;
-    tokio::time::timeout(secs(3), conn.closed())
+    // X closes at once, but a peer that is still receiving can learn it only at its
+    // next keep-alive ping (5 s, `KEEP_ALIVE` in transport.rs): measured, about half of the runs
+    // report the close after 5.0 s (a `Reset`), the others after a few µs. Wait
+    // longer than that; what matters is below, that the rest of the offer never came.
+    tokio::time::timeout(secs(8), conn.closed())
         .await
         .expect("the connection carrying a cut-off offer was kept");
     tokio::time::sleep(Duration::from_millis(300)).await;
