@@ -42,6 +42,10 @@
 //! `a_held_handle_blocks_renaming_its_ancestors_only`). Nothing stays open
 //! between the scan and the serve, nor after a serve; a serve holds only the
 //! file it streams (the folders on its way are closed once it is open).
+//! A file served without a hash (a large copy) is the exception to sharing
+//! write: [`open_unchanged_with`] and [`Writers::Refused`] open it, data
+//! handle included, so that no one can write it while it is sent, and a file
+//! someone already holds for writing counts as changed.
 #![cfg(windows)]
 
 #[cfg(test)]
@@ -449,7 +453,31 @@ fn scan_with(
 /// at most `src.size` bytes from it. The identity checks are best-effort off
 /// NTFS/ReFS (see [`FileIdentity`]); for a hashed file, the receiver's BLAKE3
 /// check is what guarantees integrity.
+///
+/// The handle shares read, write and delete ([`Writers::Allowed`]); see
+/// [`open_unchanged_with`] for a file served without a hash.
 pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
+    open_unchanged_with(src, Writers::Allowed)
+}
+
+/// Whether others may open a source file for writing while a serve holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writers {
+    /// Shared read, write and delete: a hashed file, which the receiver checks.
+    Allowed,
+    /// Shared read and delete only: a file without a hash. Nothing but its
+    /// size and time tells the receiver it changed, and Windows does not
+    /// promise to update the time while a writing handle stays open, so no
+    /// writer may hold it while it is served. Already held for writing: `None`
+    /// (changed), as the open fails with a sharing violation.
+    Refused,
+}
+
+/// [`open_unchanged`] with the write sharing `writers`. With
+/// [`Writers::Refused`] the handle returned, the one that is read (the data
+/// handle of a kept reparse point included), denies write sharing for as long
+/// as it stays open.
+pub fn open_unchanged_with(src: &SourceFile, writers: Writers) -> io::Result<Option<File>> {
     let Some((name, folders)) = src.rel.split_last() else {
         return Ok(None);
     };
@@ -478,7 +506,14 @@ pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
         };
         dir = next;
     }
-    let Some(o) = open_plain(&dir, name, None)? else {
+    let opened = match open_plain(&dir, name, None, writers) {
+        Ok(o) => o,
+        Err(e) if writers == Writers::Refused && e.raw_os_error() == Some(SHARING_VIOLATION) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(o) = opened else {
         return Ok(None);
     };
     if o.size != src.size || o.modified != src.modified || o.identity != src.identity {
@@ -486,6 +521,9 @@ pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
     }
     Ok(Some(o.file))
 }
+
+/// `ERROR_SHARING_VIOLATION`.
+const SHARING_VIOLATION: i32 = 32;
 
 /// `open_unchanged` for every file, without keeping them open (pre-check before streaming).
 /// Blocking: call it on the blocking pool.
@@ -729,7 +767,7 @@ fn enter(parent: &Dir, name: &str, no_follow: Dir) -> io::Result<Option<Dir>> {
 /// [`open_plain`] for a file the walk listed: anything but a shareable file
 /// is `Unsupported`.
 fn open_listed(dir: &Dir, name: &str, opened: Option<File>) -> Result<Opened, FilesRefusal> {
-    open_plain(dir, name, opened)
+    open_plain(dir, name, opened, Writers::Allowed)
         .map_err(unsupported)?
         .ok_or(FilesRefusal::Unsupported)
 }
@@ -798,10 +836,19 @@ struct Opened {
 /// rebuilds the data, and would read the raw (possibly sparse, all-zero)
 /// stream at its logical size. That handle must be the same file (identity),
 /// still a plain file with its data on the disk and the same size; else `None`.
-fn open_plain(dir: &Dir, name: &str, opened: Option<File>) -> io::Result<Option<Opened>> {
+///
+/// With [`Writers::Refused`], both handles deny write sharing (`opened` must
+/// then be `None`), so the one that is read does.
+fn open_plain(
+    dir: &Dir,
+    name: &str,
+    opened: Option<File>,
+    writers: Writers,
+) -> io::Result<Option<Opened>> {
+    debug_assert!(opened.is_none() || writers == Writers::Allowed);
     let file = match opened {
         Some(file) => file,
-        None => dir.open_file(OsStr::new(name), false)?,
+        None => open_with(dir, name, false, writers)?,
     };
     let meta = file.metadata()?;
     let tag = attribute_tag(&file)?;
@@ -810,7 +857,7 @@ fn open_plain(dir: &Dir, name: &str, opened: Option<File>) -> io::Result<Option<
     }
     let identity = identity(&file)?;
     let file = if needs_data_handle(tag.FileAttributes) {
-        match open_data(dir, name, identity, meta.len())? {
+        match open_data(dir, name, identity, meta.len(), writers)? {
             Some(data) => data,
             None => return Ok(None),
         }
@@ -847,15 +894,24 @@ fn open_data(
     name: &str,
     identity_checked: FileIdentity,
     size: u64,
+    writers: Writers,
 ) -> io::Result<Option<File>> {
     use std::os::windows::fs::MetadataExt;
-    let data = dir.open_file(OsStr::new(name), true)?;
+    let data = open_with(dir, name, true, writers)?;
     let meta = data.metadata()?;
     let same = meta.is_file()
         && meta.len() == size
         && meta.file_attributes() & attrs::NOT_ON_DISK == 0
         && identity(&data)? == identity_checked;
     Ok(same.then_some(data))
+}
+
+/// Opens `name` of `dir` for reading with the write sharing `writers`.
+fn open_with(dir: &Dir, name: &str, follow_last: bool, writers: Writers) -> io::Result<File> {
+    match writers {
+        Writers::Allowed => dir.open_file(OsStr::new(name), follow_last),
+        Writers::Refused => dir.open_file_no_writers(OsStr::new(name), follow_last),
+    }
 }
 
 /// Pure rule for an opened file or folder, from its attributes and reparse
@@ -1002,15 +1058,17 @@ mod tests {
         fs::write(&b, b"bbbb").unwrap();
         let id_a = identity(&File::open(&a).unwrap()).unwrap();
         let dir = Dir::open_path(tmp.path()).unwrap();
-        assert!(open_data(&dir, "a", id_a, 4).unwrap().is_some());
-        assert!(
-            open_data(&dir, "b", id_a, 4).unwrap().is_none(),
-            "another file"
-        );
-        assert!(
-            open_data(&dir, "a", id_a, 5).unwrap().is_none(),
-            "another size"
-        );
+        for writers in [Writers::Allowed, Writers::Refused] {
+            assert!(open_data(&dir, "a", id_a, 4, writers).unwrap().is_some());
+            assert!(
+                open_data(&dir, "b", id_a, 4, writers).unwrap().is_none(),
+                "another file"
+            );
+            assert!(
+                open_data(&dir, "a", id_a, 5, writers).unwrap().is_none(),
+                "another size"
+            );
+        }
     }
 
     #[test]
@@ -1035,6 +1093,55 @@ mod tests {
             .read_to_end(&mut served)
             .unwrap();
         assert!(served == content, "served raw WOF data");
+    }
+
+    /// Item A: a file served without a hash is read through a handle that
+    /// refuses writers (for a WOF file too: the data handle, the one read); a
+    /// file someone holds for writing is changed (`None`).
+    #[test]
+    fn unhashed_serves_refuse_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain.txt");
+        fs::write(&plain, b"plain").unwrap();
+        let packed = tmp.path().join("packed.txt");
+        let content = b"hyphen, compressed ".repeat(40_000);
+        fs::write(&packed, &content).unwrap();
+        assert!(wof_compress(&packed), "compact /c /exe failed");
+        let large = ScanLimits {
+            hash_up_to: 0,
+            large_allowed: true,
+        };
+        let got = scan(&[plain.clone(), packed.clone()], large).unwrap();
+        assert!(got.manifest.is_large());
+        for (src, path, want) in [
+            (&got.sources[0], &plain, &b"plain"[..]),
+            (&got.sources[1], &packed, &content[..]),
+        ] {
+            let mut held = open_unchanged_with(src, Writers::Refused)
+                .unwrap()
+                .expect("unchanged");
+            let e = fs::OpenOptions::new().write(true).open(path).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(SHARING_VIOLATION));
+            // Readers are welcome, and so is a second serve.
+            assert!(fs::read(path).unwrap() == want);
+            assert!(open_unchanged_with(src, Writers::Refused)
+                .unwrap()
+                .is_some());
+            let mut served = Vec::new();
+            held.read_to_end(&mut served).unwrap();
+            assert!(served == want, "not the content");
+            drop(held);
+            // A writer holding it: changed, for a serve that refuses writers only.
+            let writer = fs::OpenOptions::new().write(true).open(path).unwrap();
+            assert!(open_unchanged_with(src, Writers::Refused)
+                .unwrap()
+                .is_none());
+            assert!(open_unchanged(src).unwrap().is_some());
+            drop(writer);
+            assert!(open_unchanged_with(src, Writers::Refused)
+                .unwrap()
+                .is_some());
+        }
     }
 
     /// An exclusive lock on the whole of a file (`LockFileEx`), held until

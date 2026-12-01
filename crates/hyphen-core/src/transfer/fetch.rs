@@ -18,6 +18,14 @@
 //! Every file served is checked once more after its bytes went out: its open
 //! handle must still give the recorded size and time, else the stream is reset
 //! (never finished), so a file written while it was sent is not taken for whole.
+//! A file without a hash (a large offer) is also opened denying write sharing
+//! ([`Writers::Refused`]), from the pre-check of its serve and, for the
+//! streaming, from before its first byte is read until after that re-check and
+//! its close: Windows does not promise to update the time while a writing
+//! handle stays open, so for such a file, which the receiver cannot check, no
+//! one may write it while it is sent. Someone already holding it for writing
+//! makes it `Changed` (before `Ok`) or resets the stream (after). A hashed
+//! file keeps sharing everything: the receiver's BLAKE3 check covers it.
 //!
 //! Blocking work of a serve (the pre-check, each open, each read, the re-check
 //! and the close of a source file) runs on the blocking pool, and every such
@@ -57,7 +65,7 @@ use tokio::task::JoinSet;
 
 use super::manifest::FileManifest;
 use super::receive::{folder_names, Finished, FolderNames, OfferDir};
-use super::source::{all_unchanged, open_unchanged, LocalFiles};
+use super::source::{all_unchanged, open_unchanged_with, LocalFiles, Writers};
 use super::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
 use crate::clipboard::image::{dimensions_allowed, png_dimensions};
 use crate::clipboard::OfferId;
@@ -299,7 +307,9 @@ pub enum ServeLimit {
 /// Once its bytes are sent, and before it is closed, its open handle must still
 /// give the recorded size and time, else Err: a file written while it was
 /// streamed never ends cleanly (for a file without a hash, this is what tells
-/// the receiver). A `File` index out of range -> `BadRequest`. The
+/// the receiver). A file without a hash is opened refusing writers, at the
+/// pre-check and for the streaming (see the module doc): one held for writing
+/// elsewhere is `Changed` at the pre-check. A `File` index out of range -> `BadRequest`. The
 /// file checks and reads run on the blocking pool, each job holding a clone of
 /// `slot` until it returns (see the module doc).
 ///
@@ -440,18 +450,24 @@ async fn serve_files<W: AsyncWrite + Unpin>(
     slot: &ServeSlot,
     idle: Option<Duration>,
 ) -> io::Result<()> {
+    // A file without a hash refuses writers while it is open (item A).
+    let writers = if files.manifest.is_large() {
+        Writers::Refused
+    } else {
+        Writers::Allowed
+    };
     let unchanged = {
         let files = files.clone();
         let range = range.clone();
         bounded(
             idle,
             blocking(slot, move || {
-                if range == (0..files.sources.len()) {
+                if range == (0..files.sources.len()) && writers == Writers::Allowed {
                     all_unchanged(&files)
                 } else {
                     files.sources[range]
                         .iter()
-                        .all(|s| matches!(open_unchanged(s), Ok(Some(_))))
+                        .all(|s| matches!(open_unchanged_with(s, writers), Ok(Some(_))))
                 }
             }),
         )
@@ -471,7 +487,7 @@ async fn serve_files<W: AsyncWrite + Unpin>(
         let mut reader = bounded(
             idle,
             blocking(slot, move || {
-                open_unchanged(&src).map(|f| {
+                open_unchanged_with(&src, writers).map(|f| {
                     f.map(|f| SourceFile {
                         file: Some(io::Read::take(f, size)),
                         slot: held,
@@ -1564,6 +1580,192 @@ mod tests {
                 assert!(!sink.shut, "a changed file ended cleanly");
             }
         }
+    }
+
+    /// The files of [`served`], listed as a large copy: no hash.
+    fn served_unhashed(tmp: &Path) -> Arc<LocalFiles> {
+        let d = tmp.join("d");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("a"), b"aaa").unwrap();
+        fs::write(tmp.join("b"), noise(300 * 1024, 3)).unwrap();
+        let limits = ScanLimits {
+            hash_up_to: 0,
+            large_allowed: true,
+        };
+        let files = Arc::new(scan(&[d, tmp.join("b")], limits).unwrap());
+        assert!(files.manifest.is_large());
+        files
+    }
+
+    /// Opens `path` for writing, as another application would; the raw OS
+    /// error if that fails (32: a sharing violation).
+    fn open_for_writing(path: &Path) -> Result<(), Option<i32>> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map(drop)
+            .map_err(|e| e.raw_os_error())
+    }
+
+    const SHARING_VIOLATION: Option<i32> = Some(32);
+
+    /// Swallows everything; at the write of exactly `data`, opens `victim` for
+    /// writing and keeps the outcome, then fails that write if `fail`.
+    struct WriterProbe {
+        victim: PathBuf,
+        data: Vec<u8>,
+        seen: Option<Result<(), Option<i32>>>,
+        fail: bool,
+    }
+
+    impl AsyncWrite for WriterProbe {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if buf == self.data.as_slice() && self.seen.is_none() {
+                self.seen = Some(open_for_writing(&self.victim));
+                if self.fail {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Item A: a file without a hash that another handle holds open for
+    /// writing cannot be served (`Changed`, before any byte); a hashed one
+    /// still is (the receiver checks its hash).
+    #[tokio::test]
+    async fn an_unhashed_file_open_for_writing_elsewhere_is_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served_unhashed(tmp.path());
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path().join("d").join("a"))
+            .unwrap();
+        let ((mut cs, mut cr), server) = pipe();
+        let srv = real_server(server, ServeJob::File(files.clone(), 0));
+        send_request(&mut cs, Some(Item::FileIndex(0))).await;
+        assert_eq!(status_of(&mut cr).await, FetchStatus::Changed as u32);
+        let mut rest = Vec::new();
+        cr.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+        srv.await.unwrap();
+        // The other file is not held: it is served.
+        let ((mut cs, mut cr), server) = pipe();
+        let srv = real_server(server, ServeJob::File(files, 1));
+        send_request(&mut cs, Some(Item::FileIndex(1))).await;
+        assert_eq!(status_of(&mut cr).await, FetchStatus::Ok as u32);
+        srv.await.unwrap();
+
+        // Hashed: unaffected by the writer.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let hashed = served(tmp2.path());
+        let writer2 = fs::OpenOptions::new()
+            .write(true)
+            .open(tmp2.path().join("d").join("a"))
+            .unwrap();
+        let ((mut cs, mut cr), server) = pipe();
+        let srv = real_server(server, ServeJob::File(hashed, 0));
+        send_request(&mut cs, Some(Item::FileIndex(0))).await;
+        assert_eq!(status_of(&mut cr).await, FetchStatus::Ok as u32);
+        let mut rest = Vec::new();
+        cr.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"aaa");
+        srv.await.unwrap();
+        drop((writer, writer2));
+    }
+
+    /// Item A: while a file without a hash is served, no one can open it for
+    /// writing; once the serve ended (finished, or failed and its detached
+    /// close done), they can again. A hashed serve never blocks a writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unhashed_serve_refuses_writers_while_it_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        for (hashed, fail) in [(false, false), (false, true), (true, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let files = if hashed {
+                served(tmp.path())
+            } else {
+                served_unhashed(tmp.path())
+            };
+            let victim = tmp.path().join("d").join("a");
+            let released = Arc::new(AtomicBool::new(false));
+            let slot = ServeSlot::new(Released(released.clone()));
+            let mut sink = WriterProbe {
+                victim: victim.clone(),
+                data: b"aaa".to_vec(),
+                seen: None,
+                fail,
+            };
+            let got = serve(&mut sink, ServeJob::File(files, 0), &slot, None).await;
+            assert_eq!(got.is_err(), fail, "hashed {hashed}, fail {fail}");
+            let want = if hashed {
+                Ok(())
+            } else {
+                Err(SHARING_VIOLATION)
+            };
+            assert_eq!(sink.seen, Some(want), "hashed {hashed}, fail {fail}");
+            drop(slot);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !released.load(SeqCst) {
+                assert!(Instant::now() < deadline, "the slot was never released");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(open_for_writing(&victim), Ok(()), "after the serve");
+        }
+    }
+
+    /// Item A: a cancelled unhashed serve whose blocking job is stuck keeps
+    /// refusing writers until that job (and the file's close) really ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_unhashed_serve_refuses_writers_until_its_job_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let tmp = tempfile::tempdir().unwrap();
+        let files = served_unhashed(tmp.path());
+        let victim = tmp.path().join("d").join("a");
+        let stall = Arc::new(IoStall::default());
+        struct Lift(Arc<IoStall>);
+        impl Drop for Lift {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _lift = Lift(Arc::clone(&stall));
+        let released = Arc::new(AtomicBool::new(false));
+        let slot = ServeSlot::new(Released(released.clone())).with_stall(Arc::clone(&stall));
+        // The file's bytes go out, then its re-check stalls with it open.
+        let mut sink = StallOnWrite {
+            stall: Some(Arc::clone(&stall)),
+            data: Some(b"aaa".to_vec()),
+        };
+        let serving = tokio::spawn(async move {
+            let _ = serve(&mut sink, ServeJob::File(files, 0), &slot, None).await;
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stall.waiting() == 0 {
+            assert!(Instant::now() < deadline, "no blocking job stalled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(open_for_writing(&victim), Err(SHARING_VIOLATION));
+        serving.abort();
+        let _ = serving.await;
+        assert_eq!(open_for_writing(&victim), Err(SHARING_VIOLATION));
+        stall.set(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released.load(SeqCst) {
+            assert!(Instant::now() < deadline, "the slot was never released");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(open_for_writing(&victim), Ok(()));
     }
 
     /// Swallows everything; turns `stall` on at the first write, or at the write of `data`.

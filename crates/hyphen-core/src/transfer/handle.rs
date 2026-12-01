@@ -10,8 +10,9 @@
 //! Every relative open is case-insensitive (`OBJ_CASE_INSENSITIVE`, as Win32
 //! opens are), synchronous (`FILE_SYNCHRONOUS_IO_NONALERT`, so the handle works
 //! as a `std::fs::File`) and shares read, write and delete, like `std` does,
-//! except a created file or stream, which others may read or delete but never
-//! write while it is open. No name holds ':' except a stream created on an
+//! except a created file or stream, and a source file opened for a serve
+//! without a hash ([`Dir::open_file_no_writers`]), which others may read or
+//! delete but never write while it is open. No name holds ':' except a stream created on an
 //! open file's handle ([`create_stream`]).
 #![cfg(windows)]
 
@@ -163,6 +164,26 @@ impl Dir {
             FILE_OPEN_REPARSE_POINT.0
         };
         self.open_relative(name, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN, options)
+    }
+
+    /// [`Dir::open_file`] denying write sharing: others may still read or
+    /// delete the file while this handle is open, but no one can open it for
+    /// writing, and the open fails with a sharing violation
+    /// (`ERROR_SHARING_VIOLATION`) if someone already holds it with write
+    /// access. For a source file served without a hash (`transfer::source`).
+    pub(crate) fn open_file_no_writers(&self, name: &OsStr, follow_last: bool) -> io::Result<File> {
+        let options = if follow_last {
+            0
+        } else {
+            FILE_OPEN_REPARSE_POINT.0
+        };
+        self.open_relative(
+            name,
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            options,
+        )
     }
 
     /// [`Dir::create_dir`] with the security descriptor `security` given in

@@ -15,6 +15,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Nothing is transferred until you paste; File Explorer then fetches the files one by one, shows
   its older "Copying" window, and writes them straight into the destination. Other applications
   have not been tested.
+- While the source sends a file of a copy over its own limit, no application can open that file
+  for writing, and a file that another application holds open for writing cannot be sent (the
+  paste fails with "the files changed on the source machine").
 - The setting **Large files: above this size, offer them for pasting in File Explorer**
   (`large_files` in `config.toml`), ticked by default, and the organization policy
   `DisableLargeFiles` (DWORD 1 under `HKLM` or `HKCU\Software\Policies\Hyphen`, read at start by
