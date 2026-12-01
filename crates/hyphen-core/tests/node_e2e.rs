@@ -3910,14 +3910,20 @@ async fn a_protected_paste_of_received_files_keeps_their_folder() {
     drop(b);
 }
 
-/// Offers up to the cap keep the version 1 rule: once replaced, `Gone`, even for
-/// the member pulling them.
-#[tokio::test]
-async fn small_offers_are_not_protected() {
-    let ((_a, ca, _da), (_raw, conn, _identity), mut offers) =
-        raw_member_of(small_cap("a"), 3, 0, false).await;
+/// `a` (started with `a_config`) shares three small notes (an ordinary, hashed
+/// offer) with a raw member `c`, which pulls file 0; then `a` copies text.
+async fn ordinary_offer_replaced(
+    a_config: Config,
+) -> (
+    Spawned,
+    (Transport, quinn::Connection, Identity),
+    TempDir,
+    Offer,
+) {
+    let ((a, ca, da), (raw, conn, identity), mut offers) =
+        raw_member_of(a_config, 3, 0, false).await;
     let src = tempfile::tempdir().unwrap();
-    let notes: Vec<PathBuf> = (0..2)
+    let notes: Vec<PathBuf> = (0..3)
         .map(|i| {
             let path = src.path().join(format!("note{i}.txt"));
             std::fs::write(&path, NOTE).unwrap();
@@ -3940,7 +3946,157 @@ async fn small_offers_are_not_protected() {
     ca.copy_text("newer");
     let text = next_offer(&mut offers).await;
     assert_eq!(text.text.as_deref(), Some("newer"));
+    ((a, ca, da), (raw, conn, identity), src, small)
+}
+
+/// Item D: an ordinary offer pulled file by file (by a receiver whose own cap
+/// makes it virtual files) is protected for that member like a large one; a
+/// request for all its files after the replacement is `Gone`, as in version 1.
+#[tokio::test]
+async fn a_per_file_puller_of_an_ordinary_offer_is_protected() {
+    let (_a, (_raw, conn, _identity), _src, small) = ordinary_offer_replaced(config("a")).await;
+    assert_eq!(
+        raw_fetch(&conn, &small.id, Item::FileIndex(1)).await,
+        (0, NOTE.len())
+    );
+    assert_eq!(
+        raw_fetch(&conn, &small.id, Item::AllFiles(true)).await,
+        GONE
+    );
+    assert_eq!(
+        raw_fetch(&conn, &small.id, Item::FileIndex(2)).await,
+        (0, NOTE.len())
+    );
+}
+
+/// Item D: the protection of an ordinary offer is for its puller only: another
+/// member reading it after the replacement gets `Gone` (`SourceGone`).
+#[tokio::test]
+async fn another_peer_cannot_use_a_retired_ordinary_offer() {
+    let [(a, ca, _da), (b, cb, _db), (c, cc, _dc)] = three_connected().await;
+    // Only the receivers have a small cap: the offer is an ordinary one for `a`.
+    for node in [&b, &c] {
+        let capped = Config {
+            file_cap_mib: 1,
+            ..node.config().await
+        };
+        node.apply_config(capped).await.unwrap();
+    }
+    let src = tempfile::tempdir().unwrap();
+    let files = big_files(src.path(), 2);
+    ca.copy_files(files.clone());
+    virtual_write(&cb, secs(5), None).await;
+    virtual_write(&cc, secs(5), None).await;
+    let held_b = Arc::new(cb.hold_virtual().expect("virtual files on b"));
+    let held_c = Arc::new(cc.hold_virtual().expect("virtual files on c"));
+    reads_as(&held_b, 0, &files[0]).await;
+    ca.copy_text("newer");
+    eventually(secs(5), || async {
+        cb.current_text().as_deref() == Some("newer")
+            && cc.current_text().as_deref() == Some("newer")
+    })
+    .await;
+    assert_eq!(
+        read_held(&held_c, 1).await.err(),
+        Some(FetchFailure::SourceGone)
+    );
+    reads_as(&held_b, 1, &files[1]).await;
+    drop(a);
+}
+
+/// Item D: with large files off on the source, the version 1 rule holds: once
+/// replaced, an offer is `Gone`, even for the member pulling it file by file.
+#[tokio::test]
+async fn large_files_off_on_the_source_protects_no_paste() {
+    let off = Config {
+        large_files: false,
+        ..config("a")
+    };
+    let (_a, (_raw, conn, _identity), _src, small) = ordinary_offer_replaced(off).await;
     assert_eq!(raw_fetch(&conn, &small.id, Item::FileIndex(1)).await, GONE);
+}
+
+/// Item D: a retired ordinary offer loses its protection when the cap is
+/// lowered below its size (as the current offer stops being served then).
+#[tokio::test]
+async fn a_lowered_cap_drops_the_protection_of_an_ordinary_offer() {
+    let ((a, ca, _da), (_raw, conn, _identity), mut offers) =
+        raw_member_of(config("a"), 3, 0, false).await;
+    let src = tempfile::tempdir().unwrap();
+    // 4 MiB in all: within the default cap, over 1 MiB.
+    ca.copy_files(big_files(src.path(), 2));
+    let ordinary = next_offer(&mut offers).await;
+    assert_eq!(
+        raw_fetch(&conn, &ordinary.id, Item::FileIndex(0)).await,
+        WHOLE
+    );
+    ca.copy_text("newer");
+    let text = next_offer(&mut offers).await;
+    assert_eq!(text.text.as_deref(), Some("newer"));
+    let capped = Config {
+        file_cap_mib: 1,
+        ..a.config().await
+    };
+    a.apply_config(capped).await.unwrap();
+    assert_eq!(
+        raw_fetch(&conn, &ordinary.id, Item::FileIndex(1)).await,
+        GONE
+    );
+}
+
+/// Item D, mixed caps: the source has the default cap, the receiver 1 MiB. A
+/// hashed offer over the receiver's cap is pasted as virtual files, byte for
+/// byte, and a copy on the receiver during a folder paste does not stop it.
+#[tokio::test]
+async fn mixed_caps_a_folder_paste_survives_a_copy_on_the_receiver() {
+    let ((_a, ca, _da), (_b, cb, _db)) = paired_with(config("a"), small_cap("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let folder = src.path().join("Folder");
+    std::fs::create_dir(&folder).unwrap();
+    let files = big_files(&folder, 3);
+    ca.copy_files(vec![folder]);
+    virtual_write(&cb, secs(5), None).await;
+    let held = Arc::new(cb.hold_virtual().expect("virtual files"));
+    assert!(
+        held.manifest.files().all(|(_, _, hash)| hash.is_some()),
+        "not a hashed offer"
+    );
+    reads_as(&held, 0, &files[0]).await;
+    cb.copy_text("mine");
+    eventually(secs(5), || async {
+        ca.current_text().as_deref() == Some("mine")
+    })
+    .await;
+    reads_as(&held, 1, &files[1]).await;
+    reads_as(&held, 2, &files[2]).await;
+}
+
+/// Item D, mixed caps: a source file rewritten with the same size and time
+/// before the paste is never presented as complete (the receiver checks the
+/// hash: `Corrupt`).
+#[tokio::test]
+async fn mixed_caps_a_file_rewritten_with_the_same_size_and_time_fails() {
+    let ((_a, ca, _da), (_b, cb, _db)) = paired_with(config("a"), small_cap("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let big = big_file(src.path());
+    ca.copy_files(vec![big.clone()]);
+    virtual_write(&cb, secs(5), None).await;
+    let modified = std::fs::metadata(&big).unwrap().modified().unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
+    std::io::Write::write_all(&mut &f, &noise_bytes(B_BIN_LEN, 77)).unwrap();
+    f.set_modified(modified).unwrap();
+    drop(f);
+    let m = std::fs::metadata(&big).unwrap();
+    assert_eq!(
+        (m.len(), m.modified().unwrap()),
+        (B_BIN_LEN as u64, modified)
+    );
+    let got = paste_virtual(&cb, 0).await;
+    assert!(
+        matches!(got, Err(FetchFailure::Corrupt) | Err(FetchFailure::Changed)),
+        "{:?}",
+        got.map(|b| b.len())
+    );
 }
 
 /// A node whose organization's policy switches large files off.

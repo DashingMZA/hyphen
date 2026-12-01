@@ -22,11 +22,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`large_files` in `config.toml`), ticked by default, and the organization policy
   `DisableLargeFiles` (DWORD 1 under `HKLM` or `HKCU\Software\Policies\Hyphen`, read at start by
   the application and by `hyphen`), which forces it off.
-- When the source's clipboard changes while a machine pastes a copy over the source's own
-  limit, the source goes on sending it to that machine, with up to 30 seconds between two files.
-  A pause, a revocation, switching sharing off or any other stop of sharing, on either machine,
-  still stops the paste. A copy within the source's limit but over the receiver's is not
-  protected in this way, and each of its files has the ordinary 60-second limit.
+- When the source's clipboard changes while a machine pastes a copy as large files, the source
+  goes on sending it to that machine, with up to 30 seconds between two files. A pause, a
+  revocation, switching sharing off or any other stop of sharing, on either machine, still stops
+  the paste. This also holds for a copy within the source's limit but over the receiver's (each of
+  its files keeps the ordinary 60-second limit), as long as large files are on at the source.
+  Ordinary pastes, which fetch the whole copy at once, are unchanged.
 
 ### Changed
 

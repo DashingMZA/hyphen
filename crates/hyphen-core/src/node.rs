@@ -254,15 +254,26 @@
 //! returned.
 //!
 //! Protected paste (design §5.5). In version 1 a replaced offer is no longer
-//! served (`Gone`), and that stays so for offers up to the cap. Explorer pastes
-//! a large offer file by file, possibly from an object the receiver's clipboard
-//! no longer offers, so a large offer replaced on the clipboard (a local copy or
-//! a received offer: `StopServing { retire: true }`) while a member pulls it is
+//! served (`Gone`), and that stays so for a whole offer (`AllFiles`, what a
+//! version 1 paste asks). Explorer pastes virtual files file by file, possibly
+//! from an object the receiver's clipboard no longer offers; a receiver places
+//! as virtual files any offer over its own cap or without hashes, so an offer
+//! within our cap may be pulled that way too. So any file offer (large or not)
+//! replaced on the clipboard (a local copy or a received offer:
+//! `StopServing { retire: true }`) while a member pulls it file by file is
 //! kept in `retired` (at most `MAX_RETIRED_OFFERS`, the oldest dropped) and
-//! served to that member only. A member pulls an offer (`pulls`, by offer and
-//! member) from the grant of one of its files: while a serve of it runs
+//! served to that member only, file by file, under the limit and quota its
+//! kind has (`Idle` and the large quota for a large offer, `Total` and the
+//! version 1 quota otherwise). A member pulls an offer (`pulls`, by offer and
+//! member) from the grant of one of its files (`Wanted::File`, only virtual-file
+//! receivers ask that), while large files are on (off: the version 1 rule, no
+//! pull is made): while a serve of it runs
 //! (`active`) and until `PULL_GRACE` after its last one ended (`last_end`); each
-//! new file prolongs it. `decide_fetch` checks the member first (`is_live` and
+//! new file prolongs it. Protection drops when the closed connection is
+//! processed by this task (`drop_pulls_of`), not before; a serve stuck in disk
+//! work keeps its pull live (its `ServeDone`, which starts the grace, comes
+//! only once that work returned), unless one of the stops below ends the
+//! protection first. `decide_fetch` checks the member first (`is_live` and
 //! `shares_with`: no retired offer bypasses it), then the current offer, then a
 //! retired one, for a file only and only with a live pull of that member (else
 //! `Gone`), the quotas last; the source file is checked as for the original
@@ -276,7 +287,9 @@
 //! paused by a pending revocation, not approved under strict mode), and all of
 //! them while sharing is stopped (pause, rotation, `StorageFailed`, a saturated
 //! or overfull group), in `cut_off_unshareable` after every such change; all of
-//! them when large files go off or text-only mode on (`use_config`); a member's
+//! them when large files go off or text-only mode on (`use_config`); a retired
+//! offer within the cap when the cap is lowered below its size (`use_config`,
+//! as `Serving::Capped` stops the current one); a member's
 //! when its last connection closes (not when a duplicate is replaced); all of
 //! them at shutdown. Received files copied again (F13) may back such an offer:
 //! every purge keeps the received folders of the current offer while it is
@@ -2222,7 +2235,7 @@ enum Msg {
     },
     /// A serve of `peer` ended (sent by its `ServeGuard`); `large`: it counted
     /// against the large-serve quota; `pull`: the pull (offer, epoch) it was
-    /// granted under, if it served a file of a large offer.
+    /// granted under, if it served a file of a file offer pulled file by file.
     ServeDone {
         peer: DeviceId,
         large: bool,
@@ -3021,12 +3034,12 @@ struct State {
     purge_on_write: Option<(OfferId, FolderNames, u64)>,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
     served: Option<Arc<Served>>,
-    /// Large offers replaced on the clipboard while a member pulled them
-    /// ("protected paste", design §5.5), oldest first, at most
+    /// File offers replaced on the clipboard while a member pulled them file by
+    /// file ("protected paste", design §5.5), oldest first, at most
     /// `MAX_RETIRED_OFFERS`: each is served only to a member with a live pull of
     /// it, and goes once none is left.
     retired: Vec<Arc<Served>>,
-    /// Members pulling the files of a large offer (current or retired), by offer
+    /// Members pulling a file offer file by file (current or retired), by offer
     /// and member: created by a grant of one of its files, ended by the grace
     /// after the last serve, or at once whenever sharing with the member stops.
     pulls: HashMap<(OfferId, DeviceId), Pull>,
@@ -4208,6 +4221,20 @@ impl State {
             self.drop_protection();
             self.large_cut.send_modify(|n| *n = n.wrapping_add(1));
         }
+        // A retired offer up to the cap stays protected only while the (lowered)
+        // cap still allows it, as the current one stops being served then
+        // (`Serving::Capped` in `sync.rs`).
+        let cap = self.config.file_cap_bytes();
+        let before = self.retired.len();
+        self.retired.retain(|r| {
+            r.large
+                || r.files
+                    .as_ref()
+                    .is_some_and(|f| f.manifest.total_bytes() <= cap)
+        });
+        if self.retired.len() != before {
+            self.prune_pulls(Instant::now());
+        }
         self.refresh_blocked(true);
     }
 
@@ -4684,11 +4711,16 @@ impl State {
         };
         let served = self.served.as_deref();
         let decision = decide_fetch(member, served, &self.retired, pull_live, request, load);
+        // Large files off: the version 1 rule, no file offer is protected.
+        let protecting = self.large_files();
         let answer = decision.map(|(job, limit, offer)| {
             let large = matches!(limit, ServeLimit::Idle(_));
-            // A file of a large offer (current or retired): the member pulls it.
-            // An existing pull is live (pruned above): it goes on, same epoch.
-            let pull = large.then(|| {
+            // A file of a file offer (current or retired, large or not): the
+            // member pulls it file by file, as only a virtual-file receiver
+            // asks (item D). An existing pull is live (pruned above): it goes
+            // on, same epoch.
+            let per_file = matches!(job, ServeJob::File(..));
+            let pull = (per_file && (large || protecting)).then(|| {
                 let epoch = &mut self.next_pull_epoch;
                 let pull = self.pulls.entry((offer, peer)).or_insert_with(|| {
                     *epoch += 1;
@@ -4741,9 +4773,9 @@ impl State {
     }
 
     /// `StopServing`: the current offer is no longer served to new requests. A
-    /// large one replaced on the clipboard (`retire`) while a member pulls it
-    /// (a live pull) is kept in `retired`, served to that member only; past
-    /// `MAX_RETIRED_OFFERS` the oldest goes.
+    /// file offer (large or not) replaced on the clipboard (`retire`) while a
+    /// member pulls it file by file (a live pull) is kept in `retired`, served
+    /// to that member only; past `MAX_RETIRED_OFFERS` the oldest goes.
     fn stop_serving(&mut self, retire: bool) {
         let now = Instant::now();
         self.prune_pulls(now);
@@ -4753,10 +4785,11 @@ impl State {
         let pulled = |pulls: &HashMap<(OfferId, DeviceId), Pull>| {
             pulls.keys().any(|(offer, _)| *offer == old.offer)
         };
-        if retire && old.large && pulled(&self.pulls) {
+        if retire && old.files.is_some() && pulled(&self.pulls) {
             tracing::debug!(
                 retired = self.retired.len() + 1,
-                "replaced large offer kept for its paste"
+                large = old.large,
+                "replaced file offer kept for its paste"
             );
             self.retired.retain(|r| r.offer != old.offer);
             self.retired.push(old);
@@ -7958,9 +7991,10 @@ fn received_folder_of(root: &Path, path: &Path) -> Option<String> {
 /// within `MAX_SERVES` / `MAX_SERVES_PER_PEER`. Each kind is checked against its
 /// own caps only (`load`), else `Busy`.
 ///
-/// A large offer replaced on the clipboard (`retired`) is served after the
-/// member check, never instead of it, and only file by file to a member pulling
-/// it (`pull_live`), else `Gone`. Returns the offer the request names with the
+/// A file offer replaced on the clipboard (`retired`, large or not) is served
+/// after the member check, never instead of it, and only file by file to a
+/// member pulling it (`pull_live`), with the limit of its kind, else `Gone` (so
+/// the whole of it, `AllFiles`, is `Gone` as in version 1). Returns the offer the request names with the
 /// job.
 fn decide_fetch(
     member: bool,
@@ -7980,7 +8014,7 @@ fn decide_fetch(
         None => {
             let retired = retired
                 .iter()
-                .find(|r| r.offer == offer && r.large)
+                .find(|r| r.offer == offer)
                 .filter(|_| matches!(wanted, Wanted::File(_)) && pull_live(offer))
                 .ok_or(FetchStatus::Gone)?;
             retired.as_ref()
@@ -10005,19 +10039,33 @@ mod tests {
             ..none
         };
         assert_eq!(ask(true, true, file(), full), Err(FetchStatus::Busy));
-        // A retired offer that is not large is never served.
+        // Item D: a retired offer that is not large is served the same way (file
+        // by file, to its puller), under the version 1 limit and quota.
         let small = [Arc::new(Served {
             large: false,
             ..(*retired[0]).clone()
         })];
-        let request = FetchRequest {
-            offer_id: old.0.to_vec(),
-            item: Some(file()),
+        let ask_small = |live: bool, item, load| {
+            let request = FetchRequest {
+                offer_id: old.0.to_vec(),
+                item: Some(item),
+            };
+            decide_fetch(true, None, &small, |_| live, &request, load)
+                .map(|(job, limit, offer)| (matches!(job, ServeJob::File(_, 0)), limit, offer))
         };
+        let total = ServeLimit::Total(IMMEDIATE_DEADLINE);
+        assert_eq!(ask_small(true, file(), none), Ok((true, total, old)));
+        assert_eq!(ask_small(false, file(), none), Err(FetchStatus::Gone));
         assert_eq!(
-            decide_fetch(true, None, &small, |_| true, &request, none).err(),
-            Some(FetchStatus::Gone)
+            ask_small(true, Item::AllFiles(true), none),
+            Err(FetchStatus::Gone)
         );
+        let v1_full = ServeLoad {
+            total: MAX_SERVES,
+            ..none
+        };
+        assert_eq!(ask_small(true, file(), v1_full), Err(FetchStatus::Busy));
+        assert!(ask_small(true, file(), full).is_ok(), "large quota used");
         // The current offer is served to anyone (who is a member), pull or not.
         let request = FetchRequest {
             offer_id: new.0.to_vec(),
