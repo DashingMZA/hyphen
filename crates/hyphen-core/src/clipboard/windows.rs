@@ -29,8 +29,9 @@
 //! between two attempts keeps answering the messages other threads send to this one
 //! (`retry_pause`): the application holding the clipboard is often waiting for this
 //! thread to serve a format, and would hold it through every attempt if the thread
-//! slept. So the window procedure can run in the middle of an operation
-//! (`WM_RENDERFORMAT`, `WM_DESTROYCLIPBOARD`, OLE's calls on our virtual files): no
+//! slept. So messages are handled in the middle of an operation (our
+//! `WM_RENDERFORMAT` and `WM_DESTROYCLIPBOARD`; OLE's `WM_RENDERFORMAT` for the
+//! formats of our virtual files that Win32 clients read): no
 //! lock is held while an attempt or a pause runs, and what was learnt about the
 //! clipboard before an `OpenClipboard` is checked again once it is open. Posted
 //! messages are not taken, so no request or clipboard change starts inside another.
@@ -51,6 +52,8 @@ pub const OPEN_RETRY_DELAY: Duration = Duration::from_millis(20);
 /// Longest wait for the clipboard thread to answer `write_remote` / `expire_text_if_origin`
 /// (and the other requests): longer than a delayed render, which holds that thread for up
 /// to `RENDER_TIMEOUT`, so a request queued behind a paste still gets its answer.
+/// A request that also serves a render inside its own pauses on a busy clipboard
+/// (`retry_pause`) can take longer, and then ends as `TimedOut`.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(RENDER_TIMEOUT.as_secs() + 2);
 
 /// Decodes `CF_UNICODETEXT` bytes: UTF-16LE cut at the first NUL, lossy. Never reads
@@ -456,6 +459,27 @@ fn clear_while_current<E>(
     }
 }
 
+/// How our delayed formats leave the clipboard: nothing unless one is still
+/// `unrendered`; else `open` the clipboard and, with it held, `empty_if_ours`.
+/// `unrendered` is asked again once open: a pause while it was busy may have
+/// rendered the last format (a paste), and nothing pasted is emptied. Returns
+/// whether it was emptied.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn empty_while_unrendered<G>(
+    unrendered: impl Fn() -> bool,
+    open: impl FnOnce() -> std::io::Result<G>,
+    empty_if_ours: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    if !unrendered() {
+        return Ok(false);
+    }
+    let _open = open()?;
+    if !unrendered() {
+        return Ok(false);
+    }
+    empty_if_ours()
+}
+
 /// Largest `CF_UNICODETEXT` block that is decoded: 2 MiB of UTF-8 is at most 4 MiB of
 /// UTF-16 (ASCII doubles), plus the terminating NUL. Larger text is reported as
 /// oversized without being decoded.
@@ -534,7 +558,6 @@ mod imp {
     use bytes::Bytes;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-    use super::clear_while_current;
     use super::{
         block_fits, decode_unicode_text, dib_block_oversized, dword_marker_set, encode_dropfiles,
         expire_plan, join_bounded, kept_png, parse_dropfiles, parse_origin, payloads,
@@ -543,6 +566,7 @@ mod imp {
         DROP_JOIN_TIMEOUT, HTML_FORMAT, MAX_HDROP_BYTES, OPEN_RETRIES, OPEN_RETRY_DELAY,
         ORIGIN_FORMAT, PNG_FORMAT, RENDER_GRACE, RENDER_TIMEOUT, RTF_FORMAT,
     };
+    use super::{clear_while_current, empty_while_unrendered};
     use crate::clipboard::html::{
         parse_cf_html, parse_rtf_block, MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES,
     };
@@ -2021,28 +2045,31 @@ mod imp {
         if clear_virtual(state, offer)? {
             return Ok(true);
         }
-        let unrendered = must_empty(
-            state
-                .deferred()
-                .as_ref()
-                .filter(|d| offer.is_none_or(|o| d.offer == o)),
-            &state.formats,
-        );
-        if !unrendered {
-            return Ok(false);
-        }
-        let _guard = OpenGuard::open(state.hwnd)?;
-        // SAFETY: plain FFI query, clipboard open by this thread.
-        let owner = unsafe { GetClipboardOwner() }.ok();
-        if owner != Some(state.hwnd) {
-            return Ok(false);
-        }
-        // SAFETY: clipboard open by this thread; the deferred lock is not held
-        // (`WM_DESTROYCLIPBOARD` drops the `Deferred`).
-        unsafe { EmptyClipboard()? };
-        *state.deferred() = None;
-        tracing::debug!("unrendered offer cleared from the clipboard");
-        Ok(true)
+        empty_while_unrendered(
+            || {
+                must_empty(
+                    state
+                        .deferred()
+                        .as_ref()
+                        .filter(|d| offer.is_none_or(|o| d.offer == o)),
+                    &state.formats,
+                )
+            },
+            || OpenGuard::open(state.hwnd),
+            || {
+                // SAFETY: plain FFI query, clipboard open by this thread.
+                let owner = unsafe { GetClipboardOwner() }.ok();
+                if owner != Some(state.hwnd) {
+                    return Ok(false);
+                }
+                // SAFETY: clipboard open by this thread; the deferred lock is not
+                // held (`WM_DESTROYCLIPBOARD` drops the `Deferred`).
+                unsafe { EmptyClipboard()? };
+                *state.deferred() = None;
+                tracing::debug!("unrendered offer cleared from the clipboard");
+                Ok(true)
+            },
+        )
     }
 
     /// Removes the text-like parts if the clipboard holds `offer` (or, with `None`, any
@@ -2518,7 +2545,11 @@ mod imp {
             let started = std::time::Instant::now();
             // SAFETY: plain FFI query.
             while unsafe { GetQueueStatus(QS_SENDMESSAGE) } >> 16 == 0 {
-                assert!(started.elapsed() < DROP_JOIN_TIMEOUT, "nothing was sent");
+                // Generous: only a loaded machine starting the thread late.
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "nothing was sent"
+                );
                 std::thread::yield_now();
             }
 
@@ -2654,6 +2685,48 @@ mod tests {
         );
         // Another error: not retried.
         assert_eq!(run(vec![true], vec![Err("denied")]), (Err("denied"), 1, 0));
+    }
+
+    /// Waiting for a busy clipboard answers other programs, so the last unrendered
+    /// format may be rendered (pasted) while it is being opened: nothing pasted is
+    /// ever emptied.
+    #[test]
+    fn delayed_formats_rendered_while_opening_are_not_emptied() {
+        use std::cell::Cell;
+        // (unrendered before opening, unrendered once open) -> result, times emptied.
+        let run = |before: bool, once_open: bool| {
+            let (unrendered, emptied) = (Cell::new(before), Cell::new(0));
+            let got = empty_while_unrendered(
+                || unrendered.get(),
+                || {
+                    unrendered.set(once_open);
+                    Ok(())
+                },
+                || {
+                    emptied.set(emptied.get() + 1);
+                    Ok(true)
+                },
+            );
+            (got.unwrap(), emptied.get())
+        };
+        assert_eq!(run(true, true), (true, 1));
+        assert_eq!(
+            run(true, false),
+            (false, 0),
+            "pasted meanwhile, then emptied"
+        );
+        assert_eq!(run(false, false), (false, 0));
+        // Nothing unrendered: the clipboard is not even opened.
+        let opened = Cell::new(false);
+        let got = empty_while_unrendered(
+            || false,
+            || {
+                opened.set(true);
+                Ok(())
+            },
+            || Ok(true),
+        );
+        assert!(!got.unwrap() && !opened.get());
     }
 
     #[test]

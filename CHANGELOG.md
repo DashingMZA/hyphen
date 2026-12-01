@@ -46,8 +46,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - When the clipboard is busy, Hyphen now answers other programs while it waits to try again. A
-  program holding the clipboard may be waiting for Hyphen (File Explorer reading pasted files, for
-  example): every attempt then failed, and the clipboard kept its previous content.
+  program holding the clipboard may be waiting for Hyphen (File Explorer reading what was copied,
+  for example): every attempt then failed, and the clipboard kept its previous content.
 
 ### Known limitations
 
