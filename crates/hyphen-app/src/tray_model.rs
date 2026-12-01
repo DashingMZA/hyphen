@@ -5,19 +5,31 @@ use hyphen_core::discovery::clean_name_chars;
 
 use crate::app_core::Status;
 use crate::settings::display_name;
+use crate::tr;
 
 /// Longest version text shown in the menu, in characters.
 const MAX_LABEL_CHARS: usize = 64;
 
-pub const MENU_ADD: &str = "Ajouter une machine…";
-pub const MENU_JOIN: &str = "Rejoindre un groupe…";
-pub const MENU_SETTINGS: &str = "Réglages…";
-pub const MENU_MACHINES: &str = "Machines connectées";
-pub const MENU_QUIT: &str = "Quitter";
+/// The labels of the menu that do not depend on the status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuLabels {
+    pub add: String,
+    pub join: String,
+    pub settings: String,
+    pub machines: String,
+    pub quit: String,
+}
 
-const PAUSE: &str = "Mettre en pause";
-const RESUME: &str = "Reprendre";
-const NO_OTHER_MACHINE: &str = "Aucune autre machine";
+/// [`MenuLabels`] in the current language.
+pub fn menu_labels() -> MenuLabels {
+    MenuLabels {
+        add: menu_text(&tr!("tray-add")),
+        join: menu_text(&tr!("tray-join")),
+        settings: menu_text(&tr!("tray-settings")),
+        machines: menu_text(&tr!("tray-machines")),
+        quit: menu_text(&tr!("tray-quit")),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {
@@ -39,10 +51,9 @@ pub fn tray_state(paused: bool, connected: usize) -> TrayState {
 
 pub fn tooltip(state: TrayState, connected: usize) -> String {
     match state {
-        TrayState::Actif if connected == 1 => "Hyphen — actif (1 machine connectée)".to_string(),
-        TrayState::Actif => format!("Hyphen — actif ({connected} machines connectées)"),
-        TrayState::EnPause => "Hyphen — en pause".to_string(),
-        TrayState::AucunPair => "Hyphen — aucune machine connectée".to_string(),
+        TrayState::Actif => tr!("tray-tooltip-active", count = connected),
+        TrayState::EnPause => tr!("tray-tooltip-paused"),
+        TrayState::AucunPair => tr!("tray-tooltip-none"),
     }
 }
 
@@ -53,30 +64,31 @@ pub struct MachineLine {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuModel {
-    pub pause_label: &'static str,
+    pub pause_label: String,
     pub machines: Vec<MachineLine>,
     /// « Installer la mise à jour {version} » when an update is ready.
     pub update: Option<String>,
 }
 
 /// A native menu label shows `&` as a mnemonic marker: `&&` shows one `&`.
+/// Applied to the whole label, translated words included.
 fn menu_text(text: &str) -> String {
     text.replace('&', "&&")
 }
 
 /// A peer-supplied name as the menu shows it: the same cleaning, length cap and
-/// « Machine <id court> » fallback as the settings window and the toasts.
+/// « Machine <id court> » fallback as the settings window and the toasts. Not yet
+/// escaped for the menu: the whole line is.
 fn member_label(raw: &str, short_id: &str) -> String {
-    menu_text(&display_name(raw, &format!("Machine {short_id}")))
+    display_name(raw, &tr!("machine-fallback-name", id = short_id))
 }
 
 /// The update version as shown: no control or bidi characters, at most 64 chars.
 fn version_label(raw: &str) -> String {
-    let clean: String = clean_name_chars(raw)
+    clean_name_chars(raw)
         .chars()
         .take(MAX_LABEL_CHARS)
-        .collect();
-    menu_text(&clean)
+        .collect()
 }
 
 pub fn menu_model(status: &Status, update_version: Option<&str>) -> MenuModel {
@@ -84,27 +96,33 @@ pub fn menu_model(status: &Status, update_version: Option<&str>) -> MenuModel {
         .members
         .iter()
         .filter(|m| !m.is_self)
-        .map(|m| MachineLine {
-            label: format!(
-                "{} — {}",
-                member_label(&m.info.name, &m.info.id.short()),
-                if m.connected {
-                    "connectée"
-                } else {
-                    "non connectée"
-                }
-            ),
+        .map(|m| {
+            let name = member_label(&m.info.name, &m.info.id.short());
+            let line = if m.connected {
+                tr!("tray-machine-connected", name = name)
+            } else {
+                tr!("tray-machine-disconnected", name = name)
+            };
+            MachineLine {
+                label: menu_text(&line),
+            }
         })
         .collect();
     if machines.is_empty() {
         machines.push(MachineLine {
-            label: NO_OTHER_MACHINE.to_string(),
+            label: menu_text(&tr!("tray-no-other-machine")),
         });
     }
+    let pause_label = if status.paused {
+        tr!("tray-resume")
+    } else {
+        tr!("tray-pause")
+    };
     MenuModel {
-        pause_label: if status.paused { RESUME } else { PAUSE },
+        pause_label: menu_text(&pause_label),
         machines,
-        update: update_version.map(|v| format!("Installer la mise à jour {}", version_label(v))),
+        update: update_version
+            .map(|v| menu_text(&tr!("tray-install-update", version = version_label(v)))),
     }
 }
 
@@ -126,6 +144,8 @@ mod tests {
             },
             connected,
             is_self,
+            paused: false,
+            unapproved: false,
         }
     }
 

@@ -97,6 +97,11 @@ impl Identity {
     /// If the stored identity cannot be used (key unreadable by the protector, wrong
     /// length, malformed or mismatched certificate), both files are quarantined
     /// (renamed `*.corrupt-<unix ms>`) and a new identity is created.
+    ///
+    /// A failed creation may leave the new key (and certificate) on disk: a write
+    /// can fail after its file was replaced (`store::replaced_unflushed`). That
+    /// identity was never used or shown to a peer; the next load uses it if both
+    /// files are there and match, else replaces it as above.
     pub fn load_or_create(
         dir: &Path,
         protector: &dyn Protector,
@@ -209,19 +214,12 @@ impl Identity {
 }
 
 /// The stored identity of a group member cannot be used and was not replaced.
-/// Its `Display` is the French message shown to the user.
 #[derive(Debug)]
 pub struct UnreadableIdentity;
 
 impl fmt::Display for UnreadableIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "identité illisible : la clé de cette machine ne peut pas être lue (autre compte \
-             Windows, ou fichiers copiés depuis un autre PC ?). Elle n'a pas été remplacée, car \
-             cette machine appartient à un groupe. Pour repartir de zéro, supprimez \
-             `membership.pb` dans le dossier des données puis relancez hyphen : une nouvelle \
-             identité sera créée et la machine devra être appairée de nouveau.",
-        )
+        f.write_str("unreadable identity: this machine's key cannot be read (another Windows account, or files copied from another PC?). It was not replaced because this machine belongs to a group. To start over, delete `group.pb` in the data folder and start hyphen again: a new identity is created and the machine must be paired again.")
     }
 }
 
@@ -418,7 +416,7 @@ mod tests {
         let err = Identity::load_or_create_strict(dir.path(), &FailingProtector, "pc-a", false)
             .unwrap_err();
         assert!(is_unreadable_identity(&err), "{err}");
-        assert!(err.to_string().contains("identité illisible"), "{err}");
+        assert!(err.to_string().contains("unreadable identity"), "{err}");
         // Nothing was renamed or replaced: the identity can still be recovered.
         assert_eq!(std::fs::read(dir.path().join("identity.key")).unwrap(), key);
         assert_eq!(quarantined(dir.path(), "identity.key"), 0);

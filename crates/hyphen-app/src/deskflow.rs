@@ -381,12 +381,7 @@ pub fn should_remind(found: &[Detection], already_shown: bool) -> bool {
 
 /// The toast body for `tool`.
 pub fn reminder_text(tool: KvmTool) -> String {
-    format!(
-        "{0} est installé sur cette machine. Désactivez son partage du presse-papiers \
-         ({0} : Réglages du serveur > décocher « Partage du presse-papiers ») pour \
-         éviter les conflits avec Hyphen. Voir la documentation Deskflow de Hyphen.",
-        tool.display_name()
-    )
+    crate::tr!("deskflow-reminder", tool = tool.display_name())
 }
 
 #[cfg(test)]

@@ -8,13 +8,11 @@ use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::app_core::{AppCore, Status};
+use crate::i18n;
 use crate::messages::TITLE;
 use crate::shell::updater::ready_version;
 use crate::shell::window::{open_page, Page, WINDOW_LABEL};
-use crate::tray_model::{
-    menu_model, tooltip, tray_state, MenuModel, TrayState, MENU_ADD, MENU_JOIN, MENU_MACHINES,
-    MENU_QUIT, MENU_SETTINGS,
-};
+use crate::tray_model::{menu_labels, menu_model, tooltip, tray_state, MenuModel, TrayState};
 
 /// Id of the one tray icon.
 pub const TRAY_ID: &str = "hyphen";
@@ -34,9 +32,18 @@ pub const STATE_EVENT: &str = "hyphen://etat";
 /// a save never writes back the defaults it showed.
 pub const SETTINGS_EVENT: &str = "hyphen://reglages";
 
+/// Event sent to the settings window when a Hyphen 0.1.x machine tried to pair.
+pub const OUTDATED_PAIRING_EVENT: &str = "hyphen://ancienne-version";
+
+/// Event sent to the settings window when the language changed: it reloads its
+/// texts.
+pub const LANGUAGE_EVENT: &str = "hyphen://langue";
+
 /// What the tray currently shows.
 #[derive(PartialEq)]
 struct Shown {
+    /// The menu's fixed labels follow it.
+    language: String,
     state: TrayState,
     tooltip: String,
     model: MenuModel,
@@ -67,13 +74,14 @@ fn build_menu(app: &AppHandle, model: &MenuModel) -> tauri::Result<Menu<tauri::W
         .iter()
         .map(|m| m as &dyn IsMenuItem<tauri::Wry>)
         .collect();
-    let machines_menu = Submenu::with_items(app, MENU_MACHINES, true, &machine_refs)?;
+    let labels = menu_labels();
+    let machines_menu = Submenu::with_items(app, &labels.machines, true, &machine_refs)?;
 
-    let pause = MenuItem::with_id(app, ID_PAUSE, model.pause_label, true, None::<&str>)?;
-    let add = MenuItem::with_id(app, ID_ADD, MENU_ADD, true, None::<&str>)?;
-    let join = MenuItem::with_id(app, ID_JOIN, MENU_JOIN, true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, ID_SETTINGS, MENU_SETTINGS, true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, ID_QUIT, MENU_QUIT, true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, ID_PAUSE, &model.pause_label, true, None::<&str>)?;
+    let add = MenuItem::with_id(app, ID_ADD, &labels.add, true, None::<&str>)?;
+    let join = MenuItem::with_id(app, ID_JOIN, &labels.join, true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, ID_SETTINGS, &labels.settings, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, ID_QUIT, &labels.quit, true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
@@ -145,13 +153,19 @@ fn on_menu_event(app: &AppHandle, core: &AppCore, event: MenuEvent) {
                             // The repaired config.toml names another port or device
                             // name: restarted as after a settings save.
                             tracing::info!("repaired settings need a restart");
-                            show_notice(&app, body);
+                            show_notice(&app, &body);
                             crate::shell::commands::restart_soon(&app, &core);
                         }
                     }
-                    Err(body) => {
-                        tracing::warn!("resume refused: config.toml still unreadable");
-                        show_notice(&app, &body);
+                    Err(refused) => {
+                        tracing::warn!(
+                            settings_reloaded = refused.settings_reloaded,
+                            "pause toggle refused"
+                        );
+                        if refused.settings_reloaded {
+                            let _ = app.emit_to(WINDOW_LABEL, SETTINGS_EVENT, ());
+                        }
+                        show_notice(&app, &refused.message);
                     }
                 }
                 refresh(&app, &core).await;
@@ -193,6 +207,7 @@ pub async fn refresh(app: &AppHandle, core: &AppCore) {
     let status = core.status().await;
     let state = tray_state(status.paused, status.connected);
     let next = Shown {
+        language: i18n::current_tag(),
         state,
         tooltip: tooltip(state, status.connected),
         model: menu_model(&status, ready_version(app).as_deref()),
@@ -201,6 +216,9 @@ pub async fn refresh(app: &AppHandle, core: &AppCore) {
     // is (rebuilding it would also close it if open).
     if shown.as_ref() == Some(&next) {
         return;
+    }
+    if shown.as_ref().is_some_and(|s| s.language != next.language) {
+        let _ = app.emit_to(WINDOW_LABEL, LANGUAGE_EVENT, ());
     }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -227,4 +245,14 @@ fn show_notice(app: &AppHandle, body: &str) {
 /// Tells the settings window, if open, to reload its state.
 pub fn notify_window(app: &AppHandle) {
     let _ = app.emit_to(WINDOW_LABEL, STATE_EVENT, ());
+}
+
+/// Tells the settings window, if open, that a Hyphen 0.1.x machine tried to pair
+/// (payload: the text, shown on the « Ajouter une machine » page).
+pub fn notify_window_outdated_pairing(app: &AppHandle) {
+    let _ = app.emit_to(
+        WINDOW_LABEL,
+        OUTDATED_PAIRING_EVENT,
+        crate::messages::outdated_pairing_attempt(),
+    );
 }

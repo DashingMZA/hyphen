@@ -2,7 +2,7 @@
 //!
 //! Starts a node with the real Windows clipboard and DPAPI-protected storage, then
 //! reads one command per line on stdin. Events are printed as they happen, in
-//! French, and never carry clipboard content.
+//! English, and never carry clipboard content.
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod command;
@@ -21,6 +21,6 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
-    eprintln!("hyphen nécessite Windows 11 : ce système n'est pas pris en charge.");
+    eprintln!("hyphen requires Windows 11: this system is not supported.");
     std::process::ExitCode::FAILURE
 }

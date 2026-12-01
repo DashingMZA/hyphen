@@ -35,13 +35,25 @@ message FetchResponse { uint32 status = 1; }
 message SignedEntry { bytes payload = 1; bytes signer = 2; bytes signature = 3; }
 message Entry {
   bytes group_id = 1;
+  // Informational (logs only): no membership rule reads it.
   uint64 created_ms = 2;
-  oneof kind { Genesis genesis = 3; Add add = 4; Revoke revoke = 5; }
+  oneof kind { Genesis genesis = 3; Add add = 4; Revoke revoke = 5; Checkpoint checkpoint = 7; }
+  // Ids of the heads the signer saw (membership.rs). Empty only for Genesis.
+  repeated bytes parents = 6;
 }
 message Genesis { string founder_name = 1; }
 message Add { bytes subject = 1; string subject_name = 2; }
-message Revoke { bytes subject = 1; repeated bytes keeps = 2; }
+// Field 2 was `keeps` (v0.1.1 rules), removed with the causal rules of 0.2.0.
+message Revoke { bytes subject = 1; reserved 2; }
+// Names its parents and changes nothing else (merging heads, a joiner's pin, a strict-mode pin).
+message Checkpoint {}
 message MembershipSync { repeated SignedEntry entries = 1; }
+
+// The payload of the local file `group.pb` (never sent): the stored entries and this
+// machine's trust for the group ("Exiger un appairage direct"). `approved` holds
+// 32-byte device ids. The file wraps it in an envelope (magic, version, length,
+// BLAKE3) checked before decoding.
+message StoredGroup { repeated SignedEntry entries = 1; bool strict = 2; repeated bytes approved = 3; }
 
 message PairStart { bytes spake = 1; string device_name = 2; }
 message PairReply { bytes spake = 1; }

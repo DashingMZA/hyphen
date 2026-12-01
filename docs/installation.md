@@ -7,14 +7,16 @@ Hyphen installs **per user**, without administrator rights. Only the firewall ru
 Run `Hyphen_<version>_x64-setup.exe` from the session of the user who will use it.
 
 - No elevation prompt (UAC) appears: the NSIS installer runs in "current user" mode.
-- The installer is in French, with no language choice.
+- The installer is in French when Windows is displayed in French, and in English otherwise. It does not ask for a language.
 - WebView2 is already present on Windows 11. If it were missing, the installer downloads and runs Microsoft's official installer, silently.
 - A "Hyphen" entry is added to the Start menu.
 
 **Checking a downloaded installer (optional).** Each installer published on the
 [Releases page](https://github.com/jchable/hyphen/releases) carries a build provenance
-attestation: it proves the file was built by this repository's release workflow, from the
-tagged commit. With the [GitHub CLI](https://cli.github.com/):
+attestation: it shows that the file was published by this repository's release workflow, in a
+run for the tagged commit. It does not show that its content is harmless (see
+[`releasing.md`](releasing.md), "What the separate jobs protect, and what they do not"). With
+the [GitHub CLI](https://cli.github.com/):
 
 ```powershell
 gh attestation verify .\Hyphen_<version>_x64-setup.exe --repo jchable/hyphen
@@ -38,19 +40,21 @@ The installer is produced in `target\release\bundle\nsis\Hyphen_<version>_x64-se
 | What | Where |
 |---|---|
 | Program | `%LOCALAPPDATA%\Hyphen\hyphen-app.exe`, with the uninstaller next to it |
-| Data | `%LOCALAPPDATA%\HyphenData\`: machine identity (private key protected by DPAPI), group log, `config.toml`, received files (`recus\`), logs (`journaux\`), WebView2 profile (`webview\`) |
+| Data | `%LOCALAPPDATA%\HyphenData\`: machine identity (private key protected by DPAPI), group log (`group.pb`, with this machine's **Require direct pairing** approvals), `config.toml`, `instance.lock`, received files (`recus\`), logs (`journaux\`), WebView2 profile (`webview\`) |
 
 The two folders are separate: **`Hyphen`** holds the program, **`HyphenData`** holds the data. Nothing is written to the roaming profile.
 
+Hyphen creates the `recus` folder private, and makes it private again before each reception: only the user, `SYSTEM` and the Administrators group can access it, whatever the rights of the data folder above it (which Hyphen never changes). Any other permission added on `recus` (by a backup or sync agent, or for a second account) is therefore removed before the next reception: an account that can write there could change received files, or slip in files without the Mark-of-the-Web, before they are pasted. Back up or sync the received files elsewhere, or run such an agent as `SYSTEM` or an administrator. A `recus` folder owned by another account is refused (nothing is received). On a FAT or exFAT volume, which keeps no access rights, this is impossible: files are still received, and the logs say so. The folder is private to your Windows account, not to Hyphen: a program running under your own account can still change received files before you paste them (accepted risk: such a program could equally change them once pasted).
+
 ## 3. Firewall rule (only once per PC)
 
-**The installer takes care of it.** At the end of the installation, if it finds no inbound rule for this program, it asks once for administrator permission (UAC) and creates the rule described below. Updates do not ask again, since the rule already exists. A silent installation (`/S`, managed deployment) does not create the rule: IT deploys it through GPO or Intune. If the user declines the prompt, or has no administrator account, the manual command below still applies.
+**The installer takes care of it.** At the end of the installation, if it finds no narrow rule for this program (an enabled inbound allow rule for UDP, not on the Public or "Any" profile, with a restricted remote address), it asks for administrator permission (UAC) and creates the rule described below. The check reads the active firewall policy (`-PolicyStore ActiveStore`), so rules deployed by Group Policy count too, not only the rules stored on the PC. Once that rule exists, updates do not ask again; while it is missing, or if the check fails, even an automatic update may show the administrator prompt. If the installer cannot complete the check, it treats the narrow rule as missing: it asks for permission and reports nothing about other rules. If it finds a [broader rule](#broad-firewall-rules), it says so but leaves that rule in place. A silent installation (`/S`, managed deployment) neither checks nor creates rules: IT deploys the rule through GPO or Intune. If the user declines the prompt, or has no administrator account, the manual command below still applies.
 
 Manual command:
 Open **PowerShell as administrator from the session of the user concerned**, so that `$env:LOCALAPPDATA` points to their profile, then run:
 
 ```powershell
-New-NetFirewallRule -DisplayName "Hyphen" -Direction Inbound -Action Allow -Protocol UDP -Program "$env:LOCALAPPDATA\Hyphen\hyphen-app.exe" -Profile Private,Domain -RemoteAddress LocalSubnet
+New-NetFirewallRule -DisplayName "Hyphen" -Direction Inbound -Action Allow -Protocol UDP -Profile Private,Domain -RemoteAddress LocalSubnet -Program "$env:LOCALAPPDATA\Hyphen\hyphen-app.exe"
 ```
 
 - The rule applies to this program only, to the Private and Domain network profiles only, and to the local subnet only.
@@ -67,6 +71,33 @@ New-NetFirewallRule -DisplayName "Hyphen" -Direction Inbound -Action Allow -Prot
 
 Without this rule, Windows blocks inbound connections. It may also show a firewall prompt on first launch, which a user without rights cannot answer.
 
+### Broad firewall rules
+
+The installer warns when an enabled inbound allow rule for Hyphen applies to the **Public** profile (or to any profile), accepts **any remote address**, or covers **any protocol**. Accepting the Windows firewall prompt can create such a rule. It matters because the Public profile, or "any remote address", exposes Hyphen's port to any network, public Wi-Fi included, instead of the local subnet of a trusted network only. Windows applies allow rules together: adding the narrow rule does not restrict a broader one. The installer never changes or deletes it. As long as it is there, an installer run by hand shows the warning at each installation or update. An automatic update (passive installation) opens no warning window, so that it does not wait for a click: it only adds a line to the installer's details. A silent installation does not check. After automatic updates, use the commands below to find such a rule.
+
+The check has limits. Only the value `Any` counts as "any remote address": a UDP rule on the Private or Domain profile that allows a keyword (such as `Internet`) or a very wide address range is not reported, and counts as the narrow rule. A rule whose program path uses a per-user environment variable (such as `%LOCALAPPDATA%`) may not be matched: the check, like the first command below, searches for the full path (the active policy shows machine-wide variables such as `%ProgramFiles%` as full paths).
+
+The check reads only whether a rule is enabled (`Enabled`), never whether Windows actually enforces it (`PrimaryStatus`, `EnforcementStatus`). When a Group Policy forbids merging local rules (*Windows Defender Firewall* > *Customize settings* > *Apply local firewall rules: No*), the rules stored on the PC still appear in the active policy, enabled but not enforced: a local narrow rule then counts as present although inbound connections stay blocked (and the installer adds none), and a local broad rule is reported although it has no effect. The same goes for a rule that applies to no active profile. On such a PC, IT must deploy the rule by GPO or Intune. To see whether a rule is enforced:
+
+```powershell
+Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName "<name>" | Format-Table DisplayName, Enabled, PrimaryStatus, EnforcementStatus, PolicyStoreSourceType
+```
+
+List the rules for the program (replace `<install path>` with the program folder, `%LOCALAPPDATA%\Hyphen` written in full, for example `C:\Users\<user>\AppData\Local\Hyphen`):
+
+```powershell
+Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program "<install path>\hyphen-app.exe" | Get-NetFirewallRule | Format-Table DisplayName, Profile, Enabled, Direction, Action
+```
+
+This table does not show the remote address or the protocol. To see them for the rules of one name:
+
+```powershell
+Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName "<name>" | Get-NetFirewallAddressFilter
+Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName "<name>" | Get-NetFirewallPortFilter
+```
+
+Remove a broad rule as administrator, either with `Remove-NetFirewallRule -DisplayName "<name>"`, or in *Windows Defender Firewall* > *Advanced settings* > *Inbound Rules*, by deleting the rule there. The command removes **every** rule with that name, in any direction and for any program. If the broad rule is also called `Hyphen`, delete only that one in the console, or run the command and then create the narrow rule again with the manual command above. A rule deployed by GPO or Intune must be changed by IT.
+
 ## 4. Private network profile
 
 On each PC: Settings > Network & internet > Wi-Fi (or Ethernet) > connected network > Network profile type: **Private**.
@@ -75,25 +106,29 @@ The rule above does not apply to the Public profile: the machines do not find ea
 
 ## 5. First launch and pairing
 
-1. Launch Hyphen from the Start menu. The icon appears in the notification area (grey: no machine connected). If the machine is in no group, the window opens on **Rejoindre un groupe** ("Join a group").
-2. On the first PC (A): icon menu > **Ajouter une machine…** ("Add a machine…"). A 6-digit code is displayed; it is valid for 2 minutes.
-3. On the second PC (B): **Rejoindre un groupe…** ("Join a group…"), choose A in the list of detected machines (or enter its address, for example `192.168.1.20` or `pc-bureau:47600`), then enter the code.
-4. **B a rejoint le groupe.** ("B joined the group.") is displayed on A. The icon turns green on both sides.
+1. Launch Hyphen from the Start menu. The icon appears in the notification area (grey: no machine connected). If the machine is in no group, the window opens on **Join a group**.
+2. On the first PC (A): icon menu > **Add a machine…**, then **Show a code**. A 6-digit code is displayed; it is valid for 2 minutes. The first code creates the group: do this on one PC only, and never on the PC being added (a PC that has a group, even alone in it, must leave it before it can join another).
+3. On the second PC (B): **Join a group…**, choose A in the list of detected machines (or enter its address, for example `192.168.1.20` or `office-pc:47600`), then enter the code.
+4. **B joined the group.** is displayed on A. The icon turns green on both sides.
 
 On subsequent launches, the machines reconnect on their own.
 
+By default the application uses the first of your preferred Windows display languages that it offers (English or French), and English if it offers none of them. To choose the language yourself, pick it in the **Language** list of the **Settings** page (**Same as Windows**, **English** or **Français**) and click **Save**: it applies at once, without a restart.
+
+Each Windows user of a PC runs their own Hyphen, with their own data folder. Two users signed in at the same time cannot share a UDP port: the second Hyphen to start shows a message naming the port in use and the `config.toml` in which to choose another one.
+
 ## 6. Updates and policy key
 
-The release version checks for updates 60 s after startup, then every 24 h. It downloads the installer, verifies its signature, then offers **Installer la mise à jour x.y.z** ("Install update x.y.z") in the icon menu. Updates can be disabled:
+The release version checks for updates 60 s after startup, then every 24 h. It downloads the installer, verifies its signature, then offers **Install update x.y.z** in the icon menu. Updates can be disabled:
 
-- by the user, with the **Installer les mises à jour automatiquement** ("Install updates automatically") checkbox in the settings;
+- by the user, with the **Install updates automatically** checkbox in the settings;
 - by IT, with the value `DisableUpdates` = 1 (DWORD) under `HKLM\Software\Policies\Hyphen`. The same value under `HKCU\Software\Policies\Hyphen`, also deployed by IT (a standard account cannot write under `Policies`), has the same effect for a single user.
 
-The commands, the exact effect and how versions are released are described in [`releasing.md`](releasing.md) (steps 5 and 4).
+The commands, the exact effect and how versions are released are described in [`releasing.md`](releasing.md) (steps 5 and 4), with one accepted risk: between the signature check and its start, the downloaded installer sits in your temporary folder, where a program already running under your account could replace it.
 
 ## 7. Automatic startup
 
-The **Lancer Hyphen à l'ouverture de session** ("Launch Hyphen at sign-in") checkbox in the settings is checked by default. It writes, for the user only, the value `Hyphen` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with the data `"<program folder>\hyphen-app.exe" --demarrage`. At session startup, the application then sits in the notification area without opening a window.
+The **Start Hyphen at sign-in** checkbox in the settings is checked by default. It writes, for the user only, the value `Hyphen` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with the data `"<program folder>\hyphen-app.exe" --demarrage`. At session startup, the application then sits in the notification area without opening a window.
 
 Check:
 
@@ -105,19 +140,23 @@ Unchecking the box and saving removes the value.
 
 ## 8. Uninstall
 
-1. Quit Hyphen (icon menu > **Quitter** ("Quit")).
+1. Quit Hyphen (icon menu > **Quit**).
 2. Settings > Apps > Installed apps > Hyphen > Uninstall (no administrator rights are requested).
 
-The uninstaller also removes the `Hyphen` automatic startup value from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (NSIS hook `crates/hyphen-app/windows/hooks.nsh`): Windows no longer tries to launch a deleted program. Check: `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` reports that the property does not exist. If an update goes through this same uninstaller, the relaunched application writes the value again at startup, as long as the **Lancer Hyphen à l'ouverture de session** checkbox is checked.
+The uninstaller also removes the `Hyphen` automatic startup value from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (NSIS hook `crates/hyphen-app/windows/hooks.nsh`): Windows no longer tries to launch a deleted program. Check: `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` reports that the property does not exist. If an update goes through this same uninstaller, the relaunched application writes the value again at startup, as long as the **Start Hyphen at sign-in** checkbox is checked.
 
-The uninstaller's **supprimer les données de l'application** ("delete the application data") checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again.
+The uninstaller's **Delete the application data** checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again (except a 0.1.x group, which 0.2.0 no longer uses: see [Upgrading from 0.1.x](../README.md#upgrading-from-01x)).
 
 To erase everything:
 
-1. before uninstalling, leave the group (**Machines** > **Avancé** ("Advanced") > **Quitter le groupe** ("Leave the group")), or revoke the machine from another one;
+1. before uninstalling, leave the group (**Machines** > **Leave the group**), or revoke the machine from another one;
 2. after uninstalling, delete the `%LOCALAPPDATA%\HyphenData` folder;
 3. as administrator, remove the firewall rule (`Remove-NetFirewallRule -DisplayName "Hyphen"`).
 
 ## 9. `hyphen`, the diagnostic tool
 
 `hyphen.exe` (command line, see the [README](../README.md)) is **not installed**: it is a diagnostic and development tool, built with `cargo build --release -p hyphen-cli`. It uses the same data folder as the application and cannot run at the same time as it, except with another folder (`hyphen --data-dir <folder> --port <other port>`). Launched from another folder, it needs its own firewall rule (see the README).
+
+## 10. Rich formats (HTML, RTF)
+
+Hyphen passes HTML and RTF on as they were copied: it does not filter their content. They can contain links to external images or pages (loaded by the application that pastes, which reveals your address to the site concerned) and, for RTF, objects or fields that some word processors interpret. A compromised machine of the group could take advantage of this. If you often paste into applications that interpret these formats, or if you trust one member of the group less, turn on **Text only** in the settings: only plain text is then sent and accepted.

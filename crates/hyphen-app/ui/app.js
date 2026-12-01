@@ -15,29 +15,120 @@
     listMembers: () => invoke("list_members"),
     setSharing: (id, enabled) => invoke("set_sharing", { id, enabled }),
     revoke: (id) => invoke("revoke", { id }),
+    // { banners: [{ kind, error, text }], pending: [{ id, text, approve: [device] }],
+    //   hidden: { text, approve: [device] } | null }, device: { id, short, name, confirm }
+    groupState: () => invoke("group_state"),
+    approveSigner: (id) => invoke("approve_signer", { id }),
     openPairing: () => invoke("open_pairing"),
     nearby: () => invoke("nearby"),
     // target: { kind: "nearby", index, id } | { kind: "address", text }
     join: (target, code) => invoke("join", { target, code }),
     leaveGroup: () => invoke("leave_group"),
-    resetIdentity: () => invoke("reset_identity"),
+    // The confirmation of "New identity" (Hyphen words it for the group):
+    // { confirm, retire }.
+    identityRotationInfo: () => invoke("identity_rotation_info"),
+    // Retires the old identity first when it can. question: what was confirmed
+    // ({ retire, group }: for that group only).
+    // Answers { banner } once done, or { again: { confirm, retire } } when the
+    // retirement confirmed is no longer possible (nothing done: ask again).
+    resetIdentity: (question) =>
+      invoke("reset_identity", { retire: question.retire, group: question.group }),
+    oldGroupClosed: () => invoke("old_group_closed"),
     appInfo: () => invoke("app_info"),
+    // { language, texts: { "ui-…": text with {name} placeholders },
+    //   languages: [{ tag, name }] }
+    uiStrings: () => invoke("ui_strings"),
   };
   const EVENT_PAGE = "hyphen://page";
   const EVENT_ETAT = "hyphen://etat";
   // The settings in use were replaced (a resume read the repaired config.toml).
   const EVENT_REGLAGES = "hyphen://reglages";
+  // A Hyphen 0.1.x machine tried to pair (payload: the text to show).
+  const EVENT_ANCIENNE_VERSION = "hyphen://ancienne-version";
+  // The language changed: the texts are read again.
+  const EVENT_LANGUE = "hyphen://langue";
 
   const SECTIONS = ["reglages", "machines", "ajouter", "rejoindre", "a-propos"];
   const NEARBY_EVERY_MS = 3000;
+  // Hyphen reports no event when some states of the group end (the group is saved
+  // again): they are read again while the window is open (closing it destroys it,
+  // and this timer with it).
+  const GROUP_EVERY_MS = 3000;
 
   const $ = (id) => document.getElementById(id);
 
-  /** A rejected invoke as French text (commands reject with a String). */
+  // ---- Texts: all of them come from Hyphen, in its current language. ----
+
+  let texts = {};
+  let languages = [];
+  // Settled once the first texts are read (or could not be): pages are drawn
+  // after it.
+  let textsRead = Promise.resolve();
+
+  /**
+   * The text `key`, its {name} placeholders filled from `values`. One pass: a
+   * value that looks like a placeholder is not filled in turn.
+   */
+  function t(key, values) {
+    const text = Object.hasOwn(texts, key) ? texts[key] : key;
+    if (!values) return text;
+    return text.replace(/\{([a-z_]+)\}/g, (all, name) =>
+      Object.hasOwn(values, name) ? String(values[name]) : all);
+  }
+
+  /** The language list, its selected value kept. */
+  function fillLanguages() {
+    const select = $("language");
+    const chosen = select.value;
+    select.replaceChildren(
+      el("option", { value: "", text: t("ui-language-system") }),
+      ...languages.map((l) => el("option", { value: l.tag, text: l.name })));
+    select.value = chosen;
+  }
+
+  function applyTexts() {
+    for (const node of document.querySelectorAll("[data-i18n]")) node.textContent = t(node.dataset.i18n);
+    for (const node of document.querySelectorAll("[data-i18n-label]")) {
+      node.setAttribute("aria-label", t(node.dataset.i18nLabel));
+    }
+    for (const node of document.querySelectorAll("[data-i18n-placeholder]")) {
+      node.placeholder = t(node.dataset.i18nPlaceholder);
+    }
+    fillLanguages();
+  }
+
+  let textsAsked = 0;
+  let latestTexts = null;
+
+  /**
+   * Answers can come back out of order (a save and the language event both read
+   * the texts): only the newest read is applied. An overtaken one, failed or not,
+   * ends with the newest, so its caller goes on once the texts in use are in.
+   */
+  function loadTexts() {
+    latestTexts = readTexts(++textsAsked);
+    return latestTexts;
+  }
+
+  async function readTexts(asked) {
+    let strings;
+    try {
+      strings = await api.uiStrings();
+    } catch (e) {
+      if (asked === textsAsked) throw e;
+    }
+    if (asked !== textsAsked) return latestTexts;
+    texts = strings.texts;
+    languages = strings.languages;
+    document.documentElement.lang = strings.language;
+    applyTexts();
+  }
+
+  /** A rejected invoke as text (commands reject with a String or a message). */
   function errorText(e) {
     if (typeof e === "string") return e;
     if (e && typeof e.message === "string") return e.message;
-    return "Erreur inattendue.";
+    return t("ui-unexpected-error");
   }
 
   /**
@@ -72,6 +163,58 @@
     return node;
   }
 
+  /**
+   * Something read from Hyphen again and again. One read at a time: whatever is
+   * asked while it is under way (events can come by the hundred) makes it read
+   * once more afterwards, so an older answer never replaces a newer one.
+   * `render(value)` runs only when the value changed since it was last shown (a
+   * control keeps the focus, a click is not lost). `forget()` makes the next
+   * answer shown again: a control then holds what the user did, which Hyphen may
+   * not have done.
+   */
+  function live(read, render) {
+    let shown = null;
+    let running = null;
+    let again = false;
+    async function run() {
+      try {
+        do {
+          again = false;
+          const value = await read();
+          const signature = JSON.stringify(value);
+          if (signature !== shown) {
+            render(value);
+            shown = signature;
+          }
+        } while (again);
+      } finally {
+        running = null;
+      }
+    }
+    return {
+      refresh() {
+        // Started after `running` is set, so that `run` can clear it.
+        if (running === null) running = Promise.resolve().then(run);
+        else again = true;
+        return running;
+      },
+      forget() { shown = null; },
+    };
+  }
+
+  /**
+   * `redraw` replaces what is in `scope`. A focused control with a `data-key`
+   * gives the focus to the new control of the same key, else to `fallback`.
+   */
+  function keepingFocus(scope, fallback, redraw) {
+    const focused = document.activeElement;
+    const key = focused && scope.contains(focused) ? focused.dataset.key : undefined;
+    redraw();
+    if (key === undefined) return;
+    const again = Array.from(scope.querySelectorAll("[data-key]")).find((n) => n.dataset.key === key);
+    (again || fallback).focus({ preventScroll: true });
+  }
+
   // ---- Navigation ----
 
   let current = null;
@@ -98,18 +241,21 @@
   }
 
   function fromHash() {
-    // Anchors are plain ASCII: anything else falls back to Réglages.
+    // Anchors are plain ASCII: anything else falls back to the settings page.
     show(location.hash.replace(/^#/, ""));
   }
 
-  // ---- Réglages ----
+  // ---- Settings ----
 
   const FIELDS = [
     "deviceName", "port", "fileCapMib", "textExpiryEnabled", "textExpirySecs", "excludedApps",
     "fileTransfer", "autostart", "textOnly", "requireDirectPairing", "notifyReceived", "updatesEnabled",
+    "language",
   ];
   const CHECKBOXES = ["textExpiryEnabled", "autostart", "textOnly", "requireDirectPairing", "notifyReceived", "updatesEnabled"];
   let settingsLoaded = false;
+  // Counts the loads of the form: a save checks that the form it read is current.
+  let settingsGeneration = 0;
 
   function clearFieldErrors() {
     for (const f of FIELDS) {
@@ -143,6 +289,7 @@
   }
 
   function fillSettings(v) {
+    $("language").value = v.language;
     $("deviceName").value = v.deviceName;
     $("deviceName").readOnly = !v.nameEditable;
     $("deviceName-aide").hidden = v.nameEditable;
@@ -170,6 +317,7 @@
       textExpirySecs: Number($("textExpirySecs").value),
       excludedApps: $("excludedApps").value.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== ""),
       fileTransfer: $("fileTransfer-immediat").checked ? "immediat" : "differe",
+      language: $("language").value,
     };
     for (const c of CHECKBOXES) form[c] = $(c).checked;
     return form;
@@ -178,10 +326,22 @@
   async function loadSettings() {
     clearFieldErrors();
     try {
+      // The language list must hold its options before one is selected.
+      await textsRead;
       fillSettings(await api.getSettings());
+      settingsGeneration += 1;
       settingsLoaded = true;
     } catch (e) {
       banner("reglages-banniere", errorText(e), "erreur");
+    }
+  }
+
+  /** "Require direct pairing" as Hyphen now uses it (after a refused save). */
+  async function showStrictInUse() {
+    try {
+      $("requireDirectPairing").checked = !!(await api.getSettings()).requireDirectPairing;
+    } catch (e) {
+      // Left as it is: the banner says the save failed.
     }
   }
 
@@ -190,7 +350,7 @@
     banner("reglages-banniere", "");
     clearFieldErrors();
     if (!settingsLoaded) {
-      banner("reglages-banniere", "Les réglages n'ont pas pu être lus : rouvrez la fenêtre.", "erreur");
+      banner("reglages-banniere", t("ui-settings-not-loaded"), "erreur");
       return;
     }
     const formEl = $("reglages-form");
@@ -202,20 +362,45 @@
     const button = $("reglages-enregistrer");
     button.disabled = true;
     try {
-      const result = await api.saveSettings(readForm());
+      const generation = settingsGeneration;
+      const form = readForm();
+      if (!form.requireDirectPairing) {
+        // Turning the option off applies every waiting change here. Read now:
+        // changes may have arrived since the page was shown.
+        const group = await api.groupState();
+        // config.toml read again meanwhile: the form shows it now; never saved over.
+        if (generation !== settingsGeneration || !settingsLoaded) {
+          banner("reglages-banniere", t("ui-settings-reloaded-check"), "info");
+          return;
+        }
+        if (group.strictOffConfirm && !window.confirm(group.strictOffConfirm)) {
+          $("requireDirectPairing").checked = true;
+          return;
+        }
+      }
+      const result = await api.saveSettings(form);
+      // The language may have changed: the texts first, then everything shown
+      // with them.
+      await reloadTexts();
+      // The direct pairing option changes what waits and what can be saved.
+      refreshStates();
       const errors = result.errors || [];
       if (errors.length > 0) {
         // Every message also in the banner (one announcement; unknown fields still shown).
-        const lines = ["Réglages non enregistrés : corrigez les champs signalés."];
+        const lines = [t("ui-settings-invalid")];
         for (const e of errors) lines.push(e.message);
         banner("reglages-banniere", lines.join("\n"), "erreur");
         showFieldErrors(errors);
+      } else if (result.message && !result.restart) {
+        // Refused (a rotation waits, a full log...): the option as Hyphen uses it.
+        banner("reglages-banniere", result.message, "info");
+        await showStrictInUse();
       } else if (result.message) {
         banner("reglages-banniere", result.message, "info");
       } else if (result.restart) {
-        banner("reglages-banniere", "Redémarrez Hyphen pour appliquer les changements.", "info");
+        banner("reglages-banniere", t("ui-settings-restart"), "info");
       } else {
-        banner("reglages-banniere", "Réglages enregistrés.", "ok");
+        banner("reglages-banniere", t("ui-settings-saved"), "ok");
       }
     } catch (e) {
       banner("reglages-banniere", errorText(e), "erreur");
@@ -233,49 +418,177 @@
 
   // ---- Machines ----
 
-  function memberRow(m) {
+  /** One row, and for a paused machine a second one saying why. */
+  function memberRows(m) {
     const nameCell = el("td", { className: "nom" }, [
       el("span", { text: m.name }),
       el("span", { className: "court", text: m.short }),
     ]);
     if (m.introducerRevoked) {
-      nameCell.append(el("span", { className: "alerte", text: "introduite par une machine révoquée : à vérifier" }));
+      nameCell.append(el("span", { className: "alerte", text: t("ui-introducer-revoked") }));
     }
     let state;
-    if (m.isSelf) state = "cette machine";
-    else state = m.connected ? "connectée" : "déconnectée";
+    if (m.isSelf) state = t("ui-this-machine");
+    else state = m.connected ? t("ui-connected") : t("ui-disconnected");
+    if (m.paused) state = t("ui-sharing-paused", { state });
 
     const sharingCell = el("td");
     const actionCell = el("td");
+    let detail = null;
     if (!m.isSelf) {
       const box = el("input", { type: "checkbox", checked: !!m.sharing });
-      box.setAttribute("aria-label", "Partager le presse-papiers avec " + m.name);
+      box.setAttribute("aria-label", t("ui-share-with", { name: m.name }));
+      box.dataset.key = "partage:" + m.id;
       box.addEventListener("change", () => toggleSharing(m, box));
       sharingCell.append(box);
-      const revoke = el("button", { type: "button", className: "danger", text: "Révoquer" });
-      revoke.setAttribute("aria-label", "Révoquer " + m.name);
-      revoke.addEventListener("click", () => revokeMember(m));
-      actionCell.append(revoke);
+      if (m.pausedText) {
+        // The switch can be on while nothing is shared: said right under it, on
+        // the width of the last three columns.
+        const why = el("p", { className: "suspendu", id: "suspendu-" + m.id, text: m.pausedText });
+        box.setAttribute("aria-describedby", why.id);
+        detail = el("tr", { className: "detail" }, [el("td"), el("td", { colSpan: 3 }, [why])]);
+      }
+      if (m.revocable) {
+        const revoke = el("button", { type: "button", className: "danger", text: t("ui-revoke") });
+        revoke.setAttribute("aria-label", t("ui-revoke-name", { name: m.name }));
+        revoke.dataset.key = "revoquer:" + m.id;
+        revoke.addEventListener("click", () => revokeMember(m));
+        actionCell.append(revoke);
+      }
     }
-    return el("tr", null, [nameCell, el("td", { text: state }), sharingCell, actionCell]);
+    const row = el("tr", null, [nameCell, el("td", { text: state }), sharingCell, actionCell]);
+    if (detail === null) return [row];
+    row.className = "avec-detail";
+    return [row, detail];
   }
+
+  // What the pages show depends on whether this machine has a group (also one it
+  // is alone in) and on how many other machines the list holds.
+  let inGroup = false;
+  let otherMachines = 0;
+
+  function showMembership() {
+    $("quitter-groupe").hidden = !inGroup;
+    $("machines-vide").textContent = inGroup ? t("ui-alone-in-group") : t("ui-not-in-group");
+    $("machines-vide").hidden = otherMachines > 0;
+    // A machine with a group cannot join another: said before anything is typed.
+    $("rejoindre-deja").hidden = !inGroup;
+    $("rejoindre-form").hidden = inGroup;
+  }
+
+  function renderMembers(members) {
+    const others = members.filter((m) => !m.isSelf);
+    keepingFocus($("machines-liste"), $("titre-machines"),
+      () => $("machines-liste").replaceChildren(...members.flatMap(memberRows)));
+    $("machines-table").hidden = others.length === 0;
+    otherMachines = others.length;
+    showMembership();
+    // Other machines, none revocable: a group of two. Says what to do instead.
+    $("machines-deux").hidden = others.length === 0 || others.some((m) => m.revocable);
+  }
+
+  const membersShown = live(api.listMembers, renderMembers);
 
   async function loadMembers() {
     try {
-      const members = await api.listMembers();
-      const others = members.filter((m) => !m.isSelf);
-      $("machines-liste").replaceChildren(...members.map(memberRow));
-      $("machines-table").hidden = others.length === 0;
-      $("machines-vide").hidden = others.length > 0;
+      await membersShown.refresh();
     } catch (e) {
       banner("machines-banniere", errorText(e), "erreur");
     }
+  }
+
+  // ---- The states of the group (every page) and the pending changes ----
+
+  async function approve(device, button) {
+    if (!window.confirm(device.confirm)) return;
+    button.disabled = true;
+    try {
+      await api.approveSigner(device.id);
+      banner("machines-banniere", t("ui-approved", { name: device.name }), "ok");
+    } catch (e) {
+      banner("machines-banniere", errorText(e), "erreur");
+    }
+    // The answer may be far above the button in a long list.
+    $("machines-banniere").scrollIntoView({ block: "nearest" });
+    // Shown again even if nothing changed: the button is enabled again.
+    groupShown.forget();
+    refreshStates();
+    loadMembers();
+  }
+
+  /** A device to approve; `scope` tells apart its buttons across redraws. */
+  function approvalItem(device, scope) {
+    const button = el("button", { type: "button", text: t("ui-approve") });
+    button.setAttribute("aria-label", t("ui-approve-name", { name: device.name, short: device.short }));
+    button.dataset.key = scope + ":" + device.id;
+    button.addEventListener("click", () => approve(device, button));
+    // The short id tells apart machines that chose the same name.
+    const who = el("span", { className: "nom" }, [
+      el("span", { text: device.name }),
+      el("span", { className: "court", text: device.short }),
+    ]);
+    return el("li", null, [who, button]);
+  }
+
+  function pendingItem(change) {
+    return el("li", null, [
+      el("p", { text: change.text }),
+      el("ul", { className: "approbations" }, change.approve.map((d) => approvalItem(d, change.id))),
+    ]);
+  }
+
+  /** The banners are not announced again: the notifications of Hyphen say it. */
+  function renderGroup(group) {
+    inGroup = group.inGroup;
+    showMembership();
+    $("bannieres-groupe").replaceChildren(...group.banners.map((b) =>
+      el("p", { className: b.error ? "banner erreur" : "banner", text: b.text })));
+    const hidden = group.hidden;
+    keepingFocus($("attente"), $("titre-machines"), () => {
+      $("attente-liste").replaceChildren(...group.pending.map(pendingItem));
+      $("attente-reste").textContent = hidden ? hidden.text : "";
+      $("attente-reste").hidden = !hidden;
+      $("attente-autres").replaceChildren(
+        ...(hidden ? hidden.approve : []).map((d) => approvalItem(d, "reste")));
+      $("attente").hidden = group.pending.length === 0;
+    });
+  }
+
+  const groupShown = live(api.groupState, renderGroup);
+
+  async function refreshGroup() {
+    try {
+      await groupShown.refresh();
+    } catch (e) {
+      // Left as it is: asked again at the next poll.
+    }
+  }
+
+  function pollGroup() {
+    refreshGroup();
+    // A pause begins and ends with these states.
+    if (current === "machines") loadMembers();
+  }
+
+  /** What every page shows about the group. */
+  function refreshStates() {
+    refreshGroup();
+    refreshOldGroup();
   }
 
   async function toggleSharing(m, box) {
     const wanted = box.checked;
     box.disabled = true;
     try {
+      if (wanted) {
+        // Switching sharing on approves the machine. Read now: changes may wait
+        // for it since the row was shown.
+        const now = (await api.listMembers()).find((x) => x.id === m.id);
+        if (now && now.approveConfirm && !window.confirm(now.approveConfirm)) {
+          box.checked = false;
+          return;
+        }
+      }
       await api.setSharing(m.id, wanted);
       banner("machines-banniere", "");
     } catch (e) {
@@ -283,44 +596,75 @@
       banner("machines-banniere", errorText(e), "erreur");
     } finally {
       box.disabled = false;
+      // What Hyphen did, whatever it answered: the switch of a paused machine
+      // stays on, and switching sharing on approves the machine.
+      membersShown.forget();
+      loadMembers();
+      refreshGroup();
     }
   }
 
   async function revokeMember(m) {
-    if (!window.confirm("Révoquer " + m.name + " ? Elle ne pourra plus se connecter au groupe.")) return;
+    if (!window.confirm(t("ui-revoke-confirm", { name: m.name }))) return;
     try {
       await api.revoke(m.id);
-      banner("machines-banniere", m.name + " a été révoquée.", "ok");
+      banner("machines-banniere", t("ui-revoked", { name: m.name }), "ok");
     } catch (e) {
       banner("machines-banniere", errorText(e), "erreur");
     }
     loadMembers();
+    refreshGroup();
   }
 
   async function leaveGroup() {
-    if (!window.confirm("Quitter le groupe ? Cette machine ne partagera plus le presse-papiers avec les autres.")) return;
+    if (!window.confirm(t("ui-leave-confirm"))) return;
     try {
       await api.leaveGroup();
-      banner("machines-banniere", "Cette machine a quitté le groupe.", "ok");
+      banner("machines-banniere", t("ui-left-group"), "ok");
     } catch (e) {
       banner("machines-banniere", errorText(e), "erreur");
     }
     loadMembers();
+    refreshStates();
   }
 
+  // The old identity is retired first: this can take a few seconds (Hyphen waits
+  // for another machine to confirm), and runs once at a time.
+  let rotating = false;
+
   async function resetIdentity() {
-    if (!window.confirm("Créer une nouvelle identité ? Cette machine quittera le groupe, les autres ne la reconnaîtront plus et Hyphen redémarrera.")) return;
+    if (rotating) return;
+    rotating = true;
+    const button = $("nouvelle-identite");
+    button.disabled = true;
     try {
-      await api.resetIdentity();
-      banner("machines-banniere", "Nouvelle identité créée : Hyphen redémarre.", "ok");
+      // Read at the click: whether the old identity can be retired now, and how.
+      let question = await api.identityRotationInfo();
+      for (;;) {
+        if (!window.confirm(question.confirm)) return;
+        banner("machines-banniere", t("ui-rotating"), "info");
+        const answer = await api.resetIdentity(question);
+        if (answer.again) {
+          // Nothing was done: the retirement confirmed is no longer possible.
+          banner("machines-banniere", "");
+          question = answer.again;
+          continue;
+        }
+        banner("machines-banniere", answer.banner, "ok");
+        return;
+      }
     } catch (e) {
       banner("machines-banniere", errorText(e), "erreur");
+    } finally {
+      rotating = false;
+      button.disabled = false;
     }
   }
 
   onShow.machines = () => {
     banner("machines-banniere", "");
     loadMembers();
+    refreshGroup();
   };
 
   // ---- Ajouter une machine ----
@@ -343,17 +687,22 @@
     $("ajouter-code-bloc").hidden = true;
   }
 
+  /** No code: the button that asks for one. */
+  function offerCode() {
+    $("nouveau-code").hidden = false;
+  }
+
   function tickPairing() {
     const left = Math.max(0, Math.ceil((pairingDeadline - Date.now()) / 1000));
     if (left === 0) {
       clearCode();
       $("ajouter-expire").hidden = false;
-      $("nouveau-code").hidden = false;
+      offerCode();
       return;
     }
     const min = Math.floor(left / 60);
     const sec = String(left % 60).padStart(2, "0");
-    $("ajouter-decompte").textContent = "Code valable encore " + min + " min " + sec + " s.";
+    $("ajouter-decompte").textContent = t("ui-code-countdown", { minutes: min, seconds: sec });
   }
 
   async function startPairing() {
@@ -376,6 +725,9 @@
     knownMembers = known;
     try {
       const p = await api.openPairing();
+      // A group may have just been created: the old group and a damaged file are
+      // forgotten.
+      refreshStates();
       if (stale()) return;
       $("ajouter-code").textContent = p.code;
       pairingDeadline = Date.now() + p.expiresInSecs * 1000;
@@ -386,7 +738,7 @@
     } catch (e) {
       if (stale()) return;
       banner("ajouter-banniere", errorText(e), "erreur");
-      $("nouveau-code").hidden = false;
+      offerCode();
     }
   }
 
@@ -398,10 +750,10 @@
       const arrived = members.filter((m) => !m.isSelf && !knownMembers.has(m.id));
       for (const m of members) knownMembers.add(m.id);
       if (arrived.length > 0) {
-        banner("ajouter-banniere", arrived.map((m) => m.name + " a rejoint le groupe.").join("\n"), "ok");
+        banner("ajouter-banniere", arrived.map((m) => t("ui-member-joined", { name: m.name })).join("\n"), "ok");
         // The code has been used: another machine needs a new one.
         clearCode();
-        $("nouveau-code").hidden = false;
+        offerCode();
       }
     } catch (e) {
       banner("ajouter-banniere", errorText(e), "erreur");
@@ -411,7 +763,11 @@
   onShow.ajouter = (again) => {
     // Shown again while a code is still counting down: keep that code.
     if (again && pairingTimer !== null) return;
-    startPairing();
+    // Nothing is asked of Hyphen yet: a pairing creates a group when there is
+    // none, and a machine with a group cannot join another.
+    banner("ajouter-banniere", "");
+    $("ajouter-expire").hidden = true;
+    offerCode();
   };
   onHide.ajouter = () => {
     pairingGeneration++;
@@ -460,9 +816,9 @@
       if (again) again.focus();
       else $("cible-adresse").focus();
     }
-    $("proches-vide").textContent = list.length === 0
-      ? "Aucune machine proche détectée pour l'instant. Vous pouvez saisir son adresse."
-      : "";
+    // Its text is no longer « searching » from the first list on.
+    delete $("proches-vide").dataset.i18n;
+    $("proches-vide").textContent = list.length === 0 ? t("ui-nearby-none") : "";
     $("proches-vide").hidden = list.length > 0;
   }
 
@@ -480,38 +836,41 @@
     banner("rejoindre-banniere", "");
     const target = selectedTarget();
     if (target === null) {
-      banner("rejoindre-banniere", "Choisissez une machine proche ou saisissez une adresse.", "erreur");
+      banner("rejoindre-banniere", t("ui-join-no-target"), "erreur");
       return;
     }
     if (target.kind === "address" && target.text === "") {
-      banner("rejoindre-banniere", "Saisissez l'adresse de l'autre machine.", "erreur");
+      banner("rejoindre-banniere", t("ui-join-no-address"), "erreur");
       $("adresse").focus();
       return;
     }
     const code = $("code").value.replace(/\s+/g, "");
     if (!/^[0-9]{6}$/.test(code)) {
-      banner("rejoindre-banniere", "Le code compte 6 chiffres.", "erreur");
+      banner("rejoindre-banniere", t("ui-join-bad-code"), "erreur");
       $("code").focus();
       return;
     }
     const button = $("rejoindre-bouton");
     button.disabled = true;
-    banner("rejoindre-banniere", "Connexion en cours…", "info");
+    banner("rejoindre-banniere", t("ui-joining"), "info");
     try {
       await api.join(target, code);
+      refreshStates();
       $("code").value = "";
-      banner("rejoindre-banniere", "Cette machine a rejoint le groupe.", "ok");
+      banner("rejoindre-banniere", t("ui-joined"), "ok");
     } catch (e) {
-      const text = errorText(e);
       // A refused or unknown code cannot be retried: clear it for a new one.
-      if (/code/i.test(text)) $("code").value = "";
-      banner("rejoindre-banniere", text, "erreur");
+      if (e && e.newCode) $("code").value = "";
+      banner("rejoindre-banniere", errorText(e), "erreur");
     } finally {
       button.disabled = false;
     }
   }
 
-  onShow.rejoindre = () => {
+  onShow.rejoindre = (again) => {
+    // An earlier result must not pass for the state of now.
+    if (!again) banner("rejoindre-banniere", "");
+    refreshGroup();
     if (nearbyTimer === null) {
       refreshNearby();
       nearbyTimer = setInterval(refreshNearby, NEARBY_EVERY_MS);
@@ -523,7 +882,7 @@
     nearbyShown = null;
   };
 
-  // ---- À propos ----
+  // ---- About ----
 
   onShow["a-propos"] = async () => {
     try {
@@ -542,13 +901,71 @@
   async function onReglages() {
     // Until reloaded, a save is refused (the form holds the old values).
     settingsLoaded = false;
+    // The repaired file may name another language: its texts first.
+    await onLangue();
     await loadSettings();
-    if (settingsLoaded) banner("reglages-banniere", "Réglages relus depuis config.toml.", "info");
+    if (settingsLoaded) banner("reglages-banniere", t("ui-settings-reloaded"), "info");
+  }
+
+  /** The old-group banner, shown while the node says so (not announced again). */
+  const oldGroupShown = live(api.oldGroupClosed, (closed) => {
+    const box = $("ancien-groupe");
+    // Shown while a 0.1.x group is set aside and no new group exists.
+    box.textContent = closed ? t("ui-old-group-banner") : "";
+    box.hidden = !closed;
+  });
+
+  async function refreshOldGroup() {
+    try {
+      await oldGroupShown.refresh();
+    } catch (e) {
+      // Leave the banner as it is: the next state change asks again.
+    }
   }
 
   function onEtat() {
+    refreshStates();
     if (current === "machines") loadMembers();
     else if (current === "ajouter") checkNewMembers();
+  }
+
+  function onAncienneVersion(event) {
+    if (current === "ajouter") banner("ajouter-banniere", String(event.payload), "erreur");
+  }
+
+  let shownLanguage = null;
+  const BANNERS = SECTIONS.map((s) => s + "-banniere");
+
+  /**
+   * Reads the texts again; when the language changed, redraws what was written
+   * with the old ones.
+   */
+  async function reloadTexts() {
+    await loadTexts();
+    // Compared once the texts are here: of two reads under way at once, only one
+    // redraws, and neither clears what was written after it.
+    const before = shownLanguage;
+    shownLanguage = document.documentElement.lang;
+    if (before === null || before === shownLanguage) return;
+    // A result written in the old language is not kept.
+    for (const id of BANNERS) banner(id, "");
+    membersShown.forget();
+    groupShown.forget();
+    oldGroupShown.forget();
+    nearbyShown = null;
+    refreshStates();
+    if (current === "machines") loadMembers();
+    else if (current === "rejoindre") refreshNearby();
+    else if (current === "a-propos") onShow["a-propos"]();
+  }
+
+  /** The language changed outside a save: a repaired config.toml was read. */
+  async function onLangue() {
+    try {
+      await reloadTexts();
+    } catch (e) {
+      banner("reglages-banniere", errorText(e), "erreur");
+    }
   }
 
   function start() {
@@ -556,6 +973,8 @@
       $("sans-tauri").hidden = false;
       return;
     }
+    // Without texts the page is blank: say why.
+    textsRead = reloadTexts().catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
     $("reglages-form").addEventListener("submit", saveSettings);
     $("textExpiryEnabled").addEventListener("change", syncExpiry);
     $("quitter-groupe").addEventListener("click", leaveGroup);
@@ -576,7 +995,13 @@
     }).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
     T.event.listen(EVENT_ETAT, onEtat).catch((e) => banner("machines-banniere", errorText(e), "erreur"));
     T.event.listen(EVENT_REGLAGES, onReglages).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
-    fromHash();
+    T.event.listen(EVENT_ANCIENNE_VERSION, onAncienneVersion).catch((e) => banner("ajouter-banniere", errorText(e), "erreur"));
+    T.event.listen(EVENT_LANGUE, onLangue).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
+    textsRead.then(() => {
+      refreshStates();
+      setInterval(pollGroup, GROUP_EVERY_MS);
+      fromHash();
+    });
   }
 
   start();

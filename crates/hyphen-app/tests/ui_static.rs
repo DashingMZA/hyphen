@@ -207,6 +207,416 @@ fn the_window_reloads_settings_replaced_from_outside() {
     assert!(tray.contains(r#"pub const SETTINGS_EVENT: &str = "hyphen://reglages";"#));
 }
 
+/// A 0.1.x group set aside: the window asks the node and shows the banner text,
+/// and shows on its pairing page the text the shell sends when a 0.1.x machine
+/// tried to pair.
+#[test]
+fn the_window_reports_the_old_group_and_old_joiners() {
+    let js = read("ui/app.js");
+    assert!(js.contains(r#"invoke("old_group_closed")"#));
+    assert!(js.contains(r#"t("ui-old-group-banner")"#));
+    assert!(js.contains(r#"const EVENT_ANCIENNE_VERSION = "hyphen://ancienne-version";"#));
+    assert!(js.contains("T.event.listen(EVENT_ANCIENNE_VERSION, onAncienneVersion)"));
+    let tray = read("src/shell/tray.rs");
+    assert!(
+        tray.contains(r#"pub const OUTDATED_PAIRING_EVENT: &str = "hyphen://ancienne-version";"#)
+    );
+    assert!(read("ui/index.html").contains(r#"<p id="ancien-groupe" class="banner" hidden></p>"#));
+}
+
+/// The states of the group: asked from the node, again while the window is open
+/// (the node reports no event when some of them end), shown above the old-group
+/// banner on every page; their texts stay in Rust (`messages.rs`), and an
+/// approval is confirmed with that text before it is sent.
+#[test]
+fn the_window_shows_the_group_states() {
+    let js = read("ui/app.js");
+    assert!(js.contains(r#"invoke("group_state")"#));
+    assert!(js.contains("setInterval(pollGroup, GROUP_EVERY_MS)"));
+    let html = read("ui/index.html");
+    let banners = html
+        .find(r#"<div id="bannieres-groupe"></div>"#)
+        .expect("no container for the group banners");
+    assert!(banners < html.find(r#"id="ancien-groupe""#).unwrap());
+    assert!(banners < html.find("<section ").unwrap());
+    for id in [
+        "attente",
+        "attente-liste",
+        "attente-reste",
+        "attente-autres",
+    ] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    let confirm = js
+        .find("if (!window.confirm(device.confirm)) return;")
+        .expect("no confirmation before an approval");
+    assert_eq!(js.matches("api.approveSigner(").count(), 1);
+    assert!(confirm < js.find("api.approveSigner(").unwrap());
+    // The shell tells the window at once about the events that change these states.
+    let shell = read("src/shell/mod.rs");
+    assert!(shell.contains("notify::changes_window(&event)"));
+}
+
+/// Switching sharing on approves the machine: when a pending change waits for it,
+/// the window asks with the text Hyphen gives, from a list read at the click, and
+/// sends nothing if refused.
+#[test]
+fn the_sharing_switch_asks_before_an_approval() {
+    let js = read("ui/app.js");
+    let toggle = &js[js.find("async function toggleSharing(").unwrap()..];
+    let toggle = &toggle[..toggle.find("async function revokeMember(").unwrap()];
+    let read_at = toggle
+        .find("await api.listMembers()")
+        .expect("no fresh read");
+    let asked = toggle
+        .find("window.confirm(now.approveConfirm)")
+        .expect("no confirmation");
+    let sent = toggle.find("api.setSharing(").unwrap();
+    assert!(read_at < asked && asked < sent);
+    assert_eq!(js.matches("api.setSharing(").count(), 1);
+}
+
+/// Turning « Exiger un appairage direct » off applies every waiting change: when
+/// one waits, the window asks with the text Hyphen gives, from a state read at the
+/// click, and on a refusal puts the option back on and saves nothing.
+#[test]
+fn turning_strict_off_asks_when_changes_wait() {
+    let js = read("ui/app.js");
+    let save = &js[js.find("async function saveSettings(").unwrap()..];
+    let save = &save[..save.find("onShow.reglages").unwrap()];
+    let read_at = save.find("await api.groupState()").expect("no fresh read");
+    let asked = save
+        .find("window.confirm(group.strictOffConfirm)")
+        .expect("no confirmation");
+    let kept_on = save
+        .find(r#"$("requireDirectPairing").checked = true;"#)
+        .expect("the option is not put back on");
+    let sent = save.find("api.saveSettings(").unwrap();
+    assert!(read_at < asked && asked < kept_on && kept_on < sent);
+    assert!(js.contains("window.confirm(group.strictOffConfirm)"));
+    // `config.toml` read again during the wait: the form read before is stale and
+    // is not saved over it (the reload shows the new values; the user saves again).
+    let generation = save
+        .find("const generation = settingsGeneration;")
+        .expect("no generation taken with the form");
+    let stale = save
+        .find("if (generation !== settingsGeneration || !settingsLoaded)")
+        .expect("no check that the form is still current");
+    assert!(generation < read_at && read_at < stale && stale < asked);
+    let load = &js[js.find("async function loadSettings(").unwrap()..];
+    let load = &load[..load.find("async function saveSettings(").unwrap()];
+    assert!(load.contains("settingsGeneration += 1;"));
+    // A save Hyphen refused (a rotation waits, a full log...) leaves the option as
+    // Hyphen uses it, read again, never as the refused form had it.
+    let refused = save
+        .find("} else if (result.message && !result.restart) {")
+        .expect("no refused branch");
+    assert!(save[refused..].contains("await showStrictInUse();"));
+    assert!(js.contains("async function showStrictInUse()"));
+}
+
+/// « Nouvelle identité » (Task 13): the window asks Hyphen, at the click, how the
+/// old identity can be retired, confirms with that text, and only then rotates;
+/// the confirmation and banner texts stay in Rust (`messages.rs`), never copied
+/// into the page.
+#[test]
+fn the_identity_rotation_is_confirmed_with_hyphens_text() {
+    let js = read("ui/app.js");
+    let rotate = &js[js.find("async function resetIdentity(").unwrap()..];
+    let rotate = &rotate[..rotate.find("onShow.machines").unwrap()];
+    let asked = rotate
+        .find("await api.identityRotationInfo()")
+        .expect("the confirmation is not read from Hyphen");
+    let confirmed = rotate
+        .find("if (!window.confirm(question.confirm)) return;")
+        .expect("no confirmation");
+    let sent = rotate
+        .find("api.resetIdentity(question)")
+        .expect("no rotation, or not with what was confirmed");
+    assert!(asked < confirmed && confirmed < sent);
+    assert!(rotate.contains("banner(\"machines-banniere\", answer.banner, \"ok\")"));
+    // When the retirement confirmed is no longer possible, the new question is asked.
+    let again = rotate
+        .find("question = answer.again;")
+        .expect("no new question");
+    assert!(sent < again && again < rotate.find("continue;").unwrap());
+    assert_eq!(js.matches("api.resetIdentity(").count(), 1);
+    assert_eq!(js.matches("api.identityRotationInfo(").count(), 1);
+    assert!(js.contains(r#"invoke("identity_rotation_info")"#));
+    assert!(js.contains(
+        r#"invoke("reset_identity", { retire: question.retire, group: question.group })"#
+    ));
+}
+
+/// Every text of the window comes from the catalogs: none is copied in the page
+/// or its script, in any language.
+#[test]
+fn the_window_holds_no_copy_of_a_catalog_text() {
+    let page = format!("{}\n{}", read("ui/index.html"), read("ui/app.js"));
+    // The one text shown when Hyphen cannot be asked for any.
+    let page = page.replace("This page only works in the Hyphen window.", "");
+    let mut checked = 0;
+    for language in hyphen_app::i18n::offered() {
+        // The literal parts of every message, those with variables included.
+        for (key, text) in hyphen_app::i18n::literal_texts(&language.tag) {
+            // Short words (« Machines ») also appear as identifiers or comments.
+            if text.chars().count() >= 24 {
+                checked += 1;
+                assert!(
+                    !page.contains(&text),
+                    "{}: the window copies {key}",
+                    language.tag
+                );
+            }
+        }
+    }
+    assert!(checked > 200, "{checked}");
+    // The check sees inside a message with variables.
+    assert!(hyphen_app::i18n::literal_texts("fr")
+        .iter()
+        .any(|(key, text)| key == "rotation-reachable" && text.contains("Hyphen retirera")));
+    // Nor through an attribute: those come from `data-i18n-…` only.
+    let html = read("ui/index.html");
+    for attribute in ["aria-label", "placeholder", "title", "alt"] {
+        assert!(
+            attribute_values(&html, attribute).is_empty(),
+            "index.html writes a {attribute}"
+        );
+    }
+}
+
+/// The page itself holds no visible text: only `data-i18n` references.
+#[test]
+fn the_page_has_no_text_of_its_own() {
+    let html = read("ui/index.html");
+    let mut rest = html.as_str();
+    let mut texts = Vec::new();
+    while let Some(open) = rest.find('<') {
+        let text = rest[..open].trim();
+        if !text.is_empty() {
+            texts.push(text.to_string());
+        }
+        rest = &rest[open..];
+        let end = if rest.starts_with("<!--") {
+            rest.find("-->").expect("unterminated comment") + 3
+        } else {
+            rest.find('>').expect("unterminated tag") + 1
+        };
+        rest = &rest[end..];
+    }
+    // « … » stands for a value not read yet.
+    texts.retain(|text| text != "…");
+    assert_eq!(
+        texts,
+        ["Hyphen", "This page only works in the Hyphen window."]
+    );
+}
+
+/// The keys the window asks for: `data-i18n…` attributes and `t("…")` calls.
+fn window_keys(html: &str, js: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for attribute in ["data-i18n", "data-i18n-label", "data-i18n-placeholder"] {
+        keys.extend(attribute_values(html, attribute));
+    }
+    for args in call_arguments(js, "t") {
+        if let Some(literal) = args.strip_prefix('"') {
+            keys.push(literal[..literal.find('"').expect("unterminated key")].to_string());
+        }
+    }
+    keys
+}
+
+#[test]
+fn every_text_the_window_asks_for_exists_and_every_one_is_used() {
+    let html = read("ui/index.html");
+    let js = read("ui/app.js");
+    let keys = window_keys(&html, &js);
+    assert!(keys.len() > 60);
+    let known = hyphen_app::i18n::ui_texts(&hyphen_app::i18n::load("en"));
+    for key in &keys {
+        assert!(known.contains_key(key), "unknown text {key}");
+    }
+    // `t(condition ? "a" : "b")` is not used: every key is a direct literal.
+    for key in known.keys() {
+        assert!(keys.contains(key), "text {key} is never shown");
+    }
+}
+
+/// The placeholders of a window text are the ones its call fills.
+#[test]
+fn every_placeholder_of_a_window_text_is_filled() {
+    let js = read("ui/app.js");
+    for (key, text) in hyphen_app::i18n::ui_texts(&hyphen_app::i18n::load("en")) {
+        let names: Vec<&str> = text
+            .split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once('}').map(|(name, _)| name))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let call = js
+            .find(&format!("t(\"{key}\", {{"))
+            .unwrap_or_else(|| panic!("{key} has placeholders but is not filled"));
+        let values = &js[call..];
+        let values = &values[..values.find('}').expect("unterminated values")];
+        for name in names {
+            assert!(
+                values.contains(&format!(" {name}")),
+                "{key}: {{{name}}} is not filled"
+            );
+        }
+    }
+}
+
+/// A machine the core would refuse to revoke has no button; a group of two says
+/// what to do instead.
+#[test]
+fn the_window_offers_no_revocation_the_core_would_refuse() {
+    let js = read("ui/app.js");
+    let rows = &js[js.find("function memberRows(").unwrap()..];
+    let rows = &rows[..rows.find("function renderMembers(").unwrap()];
+    let guard = rows.find("if (m.revocable) {").expect("button not guarded");
+    assert!(guard < rows.find(r#"text: t("ui-revoke")"#).unwrap());
+    let render = &js[js.find("function renderMembers(").unwrap()..];
+    let render = &render[..render.find("const membersShown").unwrap()];
+    assert!(render.contains(
+        r#"$("machines-deux").hidden = others.length === 0 || others.some((m) => m.revocable);"#
+    ));
+    assert!(read("ui/index.html")
+        .contains(r#"<p id="machines-deux" class="aide" data-i18n="ui-two-machines" hidden></p>"#));
+}
+
+/// The text of the function or handler of `app.js` that starts at `from` and ends
+/// before `to`.
+fn between<'a>(js: &'a str, from: &str, to: &str) -> &'a str {
+    let tail = &js[js.find(from).unwrap_or_else(|| panic!("{from}"))..];
+    &tail[..tail.find(to).unwrap_or_else(|| panic!("{to}"))]
+}
+
+/// The group's buttons are on the page (no collapsed section), and « Quitter le
+/// groupe » only while there is a group to leave.
+#[test]
+fn leaving_is_offered_only_in_a_group() {
+    let html = read("ui/index.html");
+    assert!(!html.contains("<details"), "the buttons are folded away");
+    assert!(html.contains(
+        r#"<button id="quitter-groupe" type="button" class="danger" data-i18n="ui-leave-group" hidden></button>"#
+    ));
+    assert!(html.contains(
+        r#"<button id="nouvelle-identite" type="button" class="danger" data-i18n="ui-new-identity"></button>"#
+    ));
+    let js = read("ui/app.js");
+    let show = between(&js, "function showMembership(", "function renderMembers(");
+    assert!(show.contains(r#"$("quitter-groupe").hidden = !inGroup;"#));
+    assert!(show.contains(r#"inGroup ? t("ui-alone-in-group") : t("ui-not-in-group")"#));
+    let group = between(&js, "function renderGroup(", "const groupShown");
+    assert!(group.contains("inGroup = group.inGroup;"));
+    assert!(group.contains("showMembership();"));
+}
+
+/// Opening a pairing creates a group when there is none, and a machine with a
+/// group cannot join another: only the button asks for a code, never the page.
+#[test]
+fn opening_the_add_page_creates_no_group() {
+    let js = read("ui/app.js");
+    let shown = between(&js, "onShow.ajouter = ", "onHide.ajouter = ");
+    assert!(!shown.contains("startPairing") && !shown.contains("openPairing"));
+    assert_eq!(
+        js.matches("startPairing").count(),
+        2,
+        "defined, and one caller"
+    );
+    assert!(js.contains(r#"$("nouveau-code").addEventListener("click", startPairing);"#));
+    assert_eq!(js.matches("api.openPairing(").count(), 1);
+    let html = read("ui/index.html");
+    assert!(html
+        .contains(r#"<button id="nouveau-code" type="button" data-i18n="ui-show-code"></button>"#));
+    assert!(html.contains(r#"data-i18n="ui-add-intro""#));
+}
+
+/// A machine with a group is told so as soon as the join page is shown, not after
+/// a code was typed; and the page keeps no earlier result.
+#[test]
+fn the_join_page_says_at_once_that_the_group_must_be_left() {
+    let js = read("ui/app.js");
+    let show = between(&js, "function showMembership(", "function renderMembers(");
+    assert!(show.contains(r#"$("rejoindre-deja").hidden = !inGroup;"#));
+    assert!(show.contains(r#"$("rejoindre-form").hidden = inGroup;"#));
+    let shown = between(&js, "onShow.rejoindre = ", "onHide.rejoindre = ");
+    assert!(shown.contains(r#"banner("rejoindre-banniere", "");"#));
+    assert!(shown.contains("refreshGroup();"));
+    assert!(read("ui/index.html").contains(
+        r#"<p id="rejoindre-deja" class="aide" data-i18n="ui-join-in-group" hidden></p>"#
+    ));
+}
+
+/// A reload of the settings reads the texts first, so that what it then says is in
+/// the new language; a change of language drops the banners written before it.
+#[test]
+fn banners_do_not_outlive_their_language() {
+    let js = read("ui/app.js");
+    let reload = &js[js.find("async function onReglages(").unwrap()..];
+    let reload = &reload[..reload.find("const oldGroupShown").unwrap()];
+    let texts = reload.find("await onLangue();").expect("texts not read");
+    assert!(texts < reload.find("await loadSettings();").unwrap());
+    assert!(js.contains(r#"for (const id of BANNERS) banner(id, "");"#));
+}
+
+/// Two reads of the texts can answer out of order: an overtaken one is left
+/// before anything of it is applied, and ends with the newest.
+#[test]
+fn an_overtaken_read_of_the_texts_is_not_applied() {
+    let js = read("ui/app.js");
+    let load = between(&js, "function loadTexts() {", "function errorText(");
+    assert!(load.contains("latestTexts = readTexts(++textsAsked);"));
+    let dropped = load
+        .find("if (asked !== textsAsked) return latestTexts;")
+        .expect("an old answer is applied");
+    for applied in [
+        "texts = strings.texts;",
+        "languages = strings.languages;",
+        "document.documentElement.lang = strings.language;",
+        "applyTexts();",
+    ] {
+        assert!(dropped < load.find(applied).unwrap(), "{applied}");
+    }
+}
+
+/// A language chosen elsewhere (a repaired config.toml) reaches the open window.
+#[test]
+fn the_window_follows_the_language() {
+    let js = read("ui/app.js");
+    assert!(js.contains(r#"const EVENT_LANGUE = "hyphen://langue";"#));
+    assert!(js.contains("T.event.listen(EVENT_LANGUE, onLangue)"));
+    assert!(js.contains(r#"invoke("ui_strings")"#));
+    let tray = read("src/shell/tray.rs");
+    assert!(tray.contains(r#"pub const LANGUAGE_EVENT: &str = "hyphen://langue";"#));
+    // A save reads the texts again before it shows its result.
+    let save = &js[js.find("async function saveSettings(").unwrap()..];
+    let reload = save
+        .find("await reloadTexts();")
+        .expect("no reload on save");
+    assert!(save.find("api.saveSettings(").unwrap() < reload);
+    assert!(reload < save.find(r#"t("ui-settings-saved")"#).unwrap());
+}
+
+/// The shell follows the events from the start of the node, through the reader
+/// that also wakes it for the summary of pending changes.
+#[test]
+fn the_shell_follows_the_events_since_start() {
+    let shell = read("src/shell/mod.rs");
+    assert!(shell.contains("notify::subscribe(&core)"));
+    assert!(shell.contains("notify::next_followed(&mut events, notifier.summary_due())"));
+    assert!(shell.contains("notify::notify_summary("));
+    // After lost events, once the rest is read: the states they may have told.
+    assert!(shell.contains("states_to_check && events.is_empty()"));
+    assert!(shell.contains("notify::notify_untold_states("));
+    assert!(!shell.contains(".events()"));
+    let notify = read("src/shell/notify.rs");
+    assert!(notify.contains("events_since_start()"));
+}
+
 #[test]
 fn scanners_catch_what_they_should() {
     assert_eq!(

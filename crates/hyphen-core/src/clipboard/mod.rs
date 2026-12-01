@@ -578,6 +578,10 @@ pub trait Clipboard: Send + Sync + 'static {
     /// Like `clear_unrendered`, only if the clipboard still holds `offer` (a withdrawn
     /// received offer): another offer, or a local copy, is never touched.
     fn clear_unrendered_if_origin(&self, offer: OfferId) -> io::Result<bool>;
+    /// The origin tag of the current content: the offer we wrote there, possibly in
+    /// a previous run (its received files may still be pasted). `None` for anything
+    /// else (a local copy, an empty clipboard, a malformed tag).
+    fn current_origin(&self) -> io::Result<Option<OfferId>>;
     /// The source cap on raw images this adapter honours, if any: the node releases
     /// it once each raw image it received is gone.
     fn image_gate(&self) -> Option<Arc<ImageGate>> {

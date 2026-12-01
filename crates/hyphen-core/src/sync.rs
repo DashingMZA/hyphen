@@ -196,8 +196,51 @@ pub enum SkipReason {
     /// A local file copy was not shared: a link, a name or path that cannot be sent,
     /// or an unreadable file.
     FilesUnsupported,
+    /// A local copy is not shared yet: the cap on preparations is reached (a disk or
+    /// a network share does not answer). Raised by the node, never by the engine.
+    SourceUnresponsive,
     RateLimited(DeviceId),
     Malformed(DeviceId),
+}
+
+/// What the local-copy filters look at in a snapshot, also before it is prepared.
+/// Metadata only.
+pub(crate) struct LocalCopy {
+    owner_exe: Option<String>,
+    /// It carries a privacy marker.
+    marked: bool,
+    /// It holds a file list, scanned or not.
+    files: bool,
+    /// It holds a text, possibly one too large to be shared.
+    text: bool,
+    /// Its text is too large to be shared.
+    oversized: bool,
+}
+
+impl LocalCopy {
+    pub(crate) fn of(snapshot: &ClipboardSnapshot) -> LocalCopy {
+        LocalCopy {
+            owner_exe: snapshot.owner_exe.clone(),
+            marked: snapshot.markers.any(),
+            files: snapshot.files.is_some() || snapshot.file_drop.is_some(),
+            text: snapshot.oversized
+                || snapshot
+                    .content
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty()),
+            oversized: snapshot.oversized,
+        }
+    }
+}
+
+/// What the filters decide about a local copy.
+enum LocalFilter {
+    Pass,
+    /// Not shared, and nothing is said.
+    Silent,
+    /// Not shared: nothing of it that text-only mode lets through.
+    TextOnly,
 }
 
 /// Current logical content. `(clock, author, id)` is a total order used to resolve
@@ -573,6 +616,27 @@ impl SyncEngine {
         }
     }
 
+    /// The filters of a local copy: pause, privacy markers, excluded application,
+    /// text-only mode.
+    fn filter_local(&self, copy: &LocalCopy) -> LocalFilter {
+        let excluded = |exe: &str| self.is_excluded(exe);
+        if self.paused || copy.marked || copy.owner_exe.as_deref().is_some_and(excluded) {
+            LocalFilter::Silent
+        } else if self.cfg.text_only && (copy.files || !copy.text) {
+            LocalFilter::TextOnly
+        } else {
+            LocalFilter::Pass
+        }
+    }
+
+    /// Whether this local copy would be shared once prepared, as far as can be told
+    /// before: it passes the filters, and no oversized text drops it (a file list
+    /// goes before the text). What only the preparation tells (sizes, unreadable
+    /// files) is not known yet.
+    pub(crate) fn would_share(&self, copy: &LocalCopy) -> bool {
+        matches!(self.filter_local(copy), LocalFilter::Pass) && (copy.files || !copy.oversized)
+    }
+
     fn is_excluded(&self, exe: &str) -> bool {
         self.cfg
             .excluded_apps
@@ -612,26 +676,12 @@ impl SyncEngine {
     /// The local-copy rules after the echo check: filters, then files, then the inline
     /// budget with an on-demand image.
     fn share_local(&mut self, mut snapshot: ClipboardSnapshot, wall_ms: u64) -> Vec<SyncEffect> {
-        if self.paused {
-            return vec![];
-        }
-        if snapshot.markers.any() {
-            return vec![];
-        }
-        if snapshot
-            .owner_exe
-            .as_deref()
-            .is_some_and(|exe| self.is_excluded(exe))
-        {
-            return vec![];
+        match self.filter_local(&LocalCopy::of(&snapshot)) {
+            LocalFilter::Pass => {}
+            LocalFilter::Silent => return vec![],
+            LocalFilter::TextOnly => return vec![SyncEffect::Notify(SkipReason::TextOnly)],
         }
         if self.cfg.text_only {
-            if snapshot.files.is_some() || snapshot.file_drop.is_some() {
-                return vec![SyncEffect::Notify(SkipReason::TextOnly)];
-            }
-            if !snapshot.oversized && snapshot.content.text.as_deref().is_none_or(str::is_empty) {
-                return vec![SyncEffect::Notify(SkipReason::TextOnly)];
-            }
             // Only the text is offered: every other part is wiped now.
             let content = &mut snapshot.content;
             drop(ClipboardContent {
@@ -3399,6 +3449,60 @@ mod tests {
             manifest: FileManifest::new(vec![file_entry(&["a.bin"], size)]).unwrap(),
             sources: vec![],
         }
+    }
+
+    /// What the node asks before it says that a copy waiting to be prepared will
+    /// be shared.
+    #[test]
+    fn would_share_follows_the_local_filters() {
+        let files = || ClipboardSnapshot {
+            file_drop: Some(crate::clipboard::FileDrop {
+                paths: vec!["a".into()],
+                truncated: false,
+            }),
+            ..Default::default()
+        };
+        let image = || ClipboardSnapshot {
+            image: Some(crate::clipboard::RawImage::Dib(vec![0; 4])),
+            ..Default::default()
+        };
+        let image_and_text = || ClipboardSnapshot {
+            content: ClipboardContent::from_text("t"),
+            ..image()
+        };
+        let oversized = |mut s: ClipboardSnapshot| {
+            s.oversized = true;
+            s
+        };
+        let owned_by = |exe: &str, mut s: ClipboardSnapshot| {
+            s.owner_exe = Some(exe.to_string());
+            s
+        };
+        let marked = || {
+            let mut s = files();
+            s.markers.exclude_monitor = true;
+            s
+        };
+        let would = |e: &SyncEngine, s: ClipboardSnapshot| e.would_share(&LocalCopy::of(&s));
+
+        let mut e = engine_with(|c| c.excluded_apps = vec!["KeePass.exe".into()]);
+        assert!(would(&e, files()));
+        assert!(would(&e, image()));
+        assert!(would(&e, owned_by("other.exe", files())));
+        assert!(!would(&e, owned_by("keepass.EXE", files())));
+        assert!(!would(&e, marked()));
+        // An oversized text drops the whole copy, unless it holds files.
+        assert!(!would(&e, oversized(image())));
+        assert!(would(&e, oversized(files())));
+        e.handle(SyncInput::SetPaused(true), t0(), WALL);
+        assert!(!would(&e, files()));
+        assert!(!would(&e, image()));
+
+        let e = text_only_engine();
+        assert!(!would(&e, files()));
+        assert!(!would(&e, image()));
+        assert!(would(&e, image_and_text()));
+        assert!(!would(&e, oversized(image())));
     }
 
     #[test]

@@ -59,13 +59,13 @@ pub(crate) fn server_config(
     Ok(config)
 }
 
-/// Client configuration for one connection attempt.
+/// Client configuration for one connection attempt, offering `alpns` in order.
 ///
 /// The returned flag is set by the verifier when the server presented a valid
 /// certificate whose device id differs from `expected`.
 pub(crate) fn client_config(
     key: Arc<CertifiedKey>,
-    alpn: &[u8],
+    alpns: &[&[u8]],
     expected: Option<DeviceId>,
 ) -> Result<(rustls::ClientConfig, Arc<AtomicBool>), Error> {
     let provider = provider();
@@ -80,7 +80,7 @@ pub(crate) fn client_config(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
-    config.alpn_protocols = vec![alpn.to_vec()];
+    config.alpn_protocols = alpns.iter().map(|a| a.to_vec()).collect();
     Ok((config, mismatch))
 }
 
@@ -261,7 +261,7 @@ pub(crate) mod tests {
         (cert.der().to_vec(), subject.serialize_der())
     }
 
-    /// Client configuration (ALPN `hyphen/1`, any valid server) that presents `key`,
+    /// Client configuration (ALPN `hyphen/2`, any valid server) that presents `key`,
     /// or no certificate at all when `None`: lets tests play a misbehaving client.
     pub(crate) fn raw_client_config(key: Option<Arc<CertifiedKey>>) -> rustls::ClientConfig {
         let provider = provider();
@@ -279,7 +279,7 @@ pub(crate) mod tests {
             Some(key) => builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(key))),
             None => builder.with_no_client_auth(),
         };
-        config.alpn_protocols = vec![b"hyphen/1".to_vec()];
+        config.alpn_protocols = vec![crate::transport::ALPN_SYNC.to_vec()];
         config
     }
 

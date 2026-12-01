@@ -1,25 +1,31 @@
 //! Signed automatic updates: a check `CHECK_DELAY` after start then every
 //! `CHECK_INTERVAL`, download and signature verification in the background, and an
 //! install only on a click on the tray item (the clipboard owner is never restarted
-//! silently). A build without an update source never contacts anything.
+//! silently). A build without an update source never contacts anything. The manifest
+//! and the installer are requested here, with size and time limits
+//! ([`crate::download`]); the plugin reads the manifest (platform, version
+//! comparison), verifies the package and installs it. Neither its `check` nor its
+//! `download` is called: both keep an unbounded answer in memory.
 
+use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Error, Update, Updater, UpdaterExt};
 
 use crate::app_core::AppCore;
+use crate::download::{
+    client, client_builder, fetch_bounded, fetch_manifest, read_capped, remove_stale_downloads,
+    FetchError, Timeouts, MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, STALE_DOWNLOAD_AGE,
+};
 use crate::shell::{message_box, tray};
 use crate::update::{
-    build_source, current_policy, gated_download, is_https, policy_disables, ready_toast,
-    status_text, GateOutcome, UpdatePolicy, UpdateSource, CHECK_DELAY, CHECK_INTERVAL,
-    DOWNLOAD_FAILED, INSTALL_FAILED,
+    build_source, current_policy, download_failed, gated_download, install_failed, is_https,
+    policy_disables, ready_toast, status_text, GateOutcome, UpdatePolicy, UpdateSource,
+    CHECK_DELAY, CHECK_INTERVAL,
 };
 
-/// Bound on each request (manifest, then installer).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const TITLE: &str = "Hyphen";
 
 /// The updater plugin. Its configuration (`tauri.conf.json`) has an empty key and
@@ -36,9 +42,29 @@ pub fn updater_for<R: Runtime>(app: &AppHandle<R>, src: &UpdateSource) -> Result
     app.updater_builder()
         .pubkey(src.pubkey.clone())
         .endpoints(vec![src.endpoint.parse::<tauri::Url>()?])?
-        .timeout(REQUEST_TIMEOUT)
         .on_before_exit(move || handle.cleanup_before_exit())
         .build()
+}
+
+/// What the plugin's `check` does, with the manifest requested here: at most
+/// [`MAX_MANIFEST_BYTES`], within [`Timeouts::MANIFEST`], under the redirect policy
+/// of the downloads. `204 No Content` offers nothing. The plugin then judges the
+/// manifest with `restore_update`, the last step of its own `check` (platform entry,
+/// « newer than this version »), which also requires the signed version whatever the
+/// configuration says. The address is used as it is: unlike `check`, no
+/// `{{target}}`-style variable is replaced in it.
+pub async fn check_update<R: Runtime>(
+    app: &AppHandle<R>,
+    src: &UpdateSource,
+) -> Result<Option<Update>, UpdateFailure> {
+    // Built first: it refuses an address that is not https (release builds).
+    let updater = updater_for(app, src)?;
+    let client = client(Timeouts::MANIFEST).map_err(FetchError::from)?;
+    let Some(body) = fetch_manifest(&client, &src.endpoint, MAX_MANIFEST_BYTES).await? else {
+        return Ok(None);
+    };
+    let manifest = serde_json::from_slice(&body).map_err(Error::from)?;
+    Ok(updater.restore_update(manifest)?)
 }
 
 /// The installer must come over https too: the manifest's `url` is not signed
@@ -65,6 +91,19 @@ pub fn error_detail(error: &Error) -> String {
         ),
         // The plugin's own texts for these can quote the URL.
         Error::UrlParse(_) => "invalid url".to_string(),
+        // serde's text quotes the manifest (an unexpected value or field name):
+        // only the error class and the position.
+        Error::Serialization(e) => format!(
+            "invalid json ({}) at line {}, column {}",
+            match e.classify() {
+                serde_json::error::Category::Io => "io",
+                serde_json::error::Category::Syntax => "syntax",
+                serde_json::error::Category::Data => "data",
+                serde_json::error::Category::Eof => "eof",
+            },
+            e.line(),
+            e.column()
+        ),
         e => e.to_string(),
     }
 }
@@ -88,6 +127,61 @@ pub fn error_kind(error: &Error) -> &'static str {
             "configuration"
         }
         _ => "other",
+    }
+}
+
+/// Why the manifest or the package was not obtained.
+#[derive(Debug)]
+pub enum UpdateFailure {
+    /// The plugin refused the manifest, the package (signature) or its configuration.
+    Plugin(Error),
+    /// A request failed or its answer was over the size cap.
+    Fetch(FetchError),
+}
+
+impl From<Error> for UpdateFailure {
+    fn from(e: Error) -> Self {
+        Self::Plugin(e)
+    }
+}
+
+impl From<FetchError> for UpdateFailure {
+    fn from(e: FetchError) -> Self {
+        Self::Fetch(e)
+    }
+}
+
+/// What failed, for the logs: « size » (over a size cap), else the kinds of
+/// [`error_kind`].
+pub fn failure_kind(failure: &UpdateFailure) -> &'static str {
+    match failure {
+        UpdateFailure::Fetch(FetchError::TooLarge { .. }) => "size",
+        UpdateFailure::Fetch(FetchError::Status(_) | FetchError::Http(_) | FetchError::Io(_)) => {
+            "network"
+        }
+        UpdateFailure::Plugin(e) => error_kind(e),
+    }
+}
+
+/// Details for the logs, without any URL or path.
+pub fn failure_detail(failure: &UpdateFailure) -> String {
+    match failure {
+        UpdateFailure::Fetch(FetchError::TooLarge {
+            announced: Some(length),
+        }) => format!("announced size {length} over the cap"),
+        UpdateFailure::Fetch(FetchError::TooLarge { announced: None }) => {
+            "received bytes over the cap".to_string()
+        }
+        UpdateFailure::Fetch(FetchError::Status(status)) => format!("http status {status}"),
+        UpdateFailure::Fetch(FetchError::Http(e)) => format!(
+            "timeout {}, connect {}, redirect {}",
+            e.is_timeout(),
+            e.is_connect(),
+            e.is_redirect()
+        ),
+        // The error's own text can quote the temporary path (the user's name).
+        UpdateFailure::Fetch(FetchError::Io(e)) => format!("io error: {:?}", e.kind()),
+        UpdateFailure::Plugin(e) => error_detail(e),
     }
 }
 
@@ -176,12 +270,48 @@ pub fn drop_ready(app: &AppHandle) -> bool {
     dropped
 }
 
+/// The client of one installer download: [`client_builder`], plus what the update
+/// says about its requests (headers, proxy), as the plugin's own download applies it.
+fn download_client(update: &Update) -> Result<reqwest::Client, FetchError> {
+    // The plugin leaves `Update::timeout` unset (its own download then has no time
+    // limit): this one is bounded all the same.
+    let mut timeouts = Timeouts::INSTALLER;
+    if let Some(total) = update.timeout {
+        timeouts.total = total;
+    }
+    // On a redirect to another host the HTTP library drops only `Authorization`,
+    // `Cookie`, `Proxy-Authorization` and `WWW-Authenticate`: any other header
+    // here follows to the redirect's target (as with the plugin's own download).
+    // The application sets none; a secret must never be put in one.
+    let mut builder = client_builder(timeouts).default_headers(update.headers.clone());
+    if update.no_proxy {
+        builder = builder.no_proxy();
+    } else if let Some(proxy) = &update.proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy.as_str())?);
+    }
+    Ok(builder.build()?)
+}
+
 /// Downloads the package of `update` and verifies it against the trusted key (the
 /// plugin refuses a package that does not match its signature, or a signature
-/// that does not carry the announced version). Used at each check, the bytes then
-/// dropped, and again at the click, just before installing.
-pub async fn download_verified(update: &Update) -> Result<Vec<u8>, Error> {
-    update.download(|_, _| {}, || {}).await
+/// that does not carry the announced version). The download stops past
+/// [`MAX_INSTALLER_BYTES`]; the plugin's own `download`, unbounded, is not used.
+/// Used at each check, the bytes then dropped, and again at the click, just before
+/// installing.
+pub async fn download_verified(update: &Update) -> Result<Vec<u8>, UpdateFailure> {
+    download_verified_in(update, &std::env::temp_dir()).await
+}
+
+/// [`download_verified`] through a temporary file in `dir`, removed before returning
+/// whatever the outcome.
+pub async fn download_verified_in(update: &Update, dir: &Path) -> Result<Vec<u8>, UpdateFailure> {
+    let client = download_client(update)?;
+    let url = update.download_url.as_str();
+    let (mut file, _) = fetch_bounded(&client, url, MAX_INSTALLER_BYTES, dir).await?;
+    let bytes = read_capped(file.as_file_mut(), MAX_INSTALLER_BYTES)?;
+    drop(file);
+    update.verify(&bytes)?;
+    Ok(bytes)
 }
 
 /// Whether the window must lock the « mises à jour » setting.
@@ -202,8 +332,15 @@ fn toast(app: &AppHandle, body: &str) {
     }
 }
 
-/// Starts the check loop, unless this build has no update source.
+/// Starts the check loop, unless this build has no update source. Also removes, in
+/// the background, the temporary files that interrupted downloads left behind.
 pub fn spawn(app: AppHandle, core: AppCore) {
+    tauri::async_runtime::spawn_blocking(|| {
+        let removed = remove_stale_downloads(&std::env::temp_dir(), STALE_DOWNLOAD_AGE);
+        if removed > 0 {
+            tracing::info!(removed, "left-over update downloads removed");
+        }
+    });
     let Some(src) = build_source() else {
         tracing::info!("updates not configured for this build");
         return;
@@ -232,11 +369,7 @@ async fn check_round(app: &AppHandle, core: &AppCore, src: &UpdateSource) {
     {
         return;
     }
-    let found = match updater_for(app, src) {
-        Ok(updater) => updater.check().await,
-        Err(e) => Err(e),
-    };
-    let update = match found {
+    let update = match check_update(app, src).await {
         Ok(Some(update)) => update,
         Ok(None) => {
             tracing::info!("no update available");
@@ -244,8 +377,8 @@ async fn check_round(app: &AppHandle, core: &AppCore, src: &UpdateSource) {
         }
         Err(e) => {
             tracing::warn!(
-                kind = error_kind(&e),
-                detail = %error_detail(&e),
+                kind = failure_kind(&e),
+                detail = %failure_detail(&e),
                 "update check failed"
             );
             return;
@@ -283,10 +416,10 @@ async fn check_round(app: &AppHandle, core: &AppCore, src: &UpdateSource) {
     tray::refresh(app, core).await;
 }
 
-fn log_refused(e: &Error, version: &str) {
+fn log_refused(failure: &UpdateFailure, version: &str) {
     tracing::warn!(
-        kind = error_kind(e),
-        detail = %error_detail(e),
+        kind = failure_kind(failure),
+        detail = %failure_detail(failure),
         version,
         "update download refused"
     );
@@ -327,12 +460,12 @@ pub async fn install(app: &AppHandle, core: &AppCore) {
         Err(GateOutcome::Refused(text)) => {
             tracing::info!(policy = text.is_some(), "update install refused");
             if let Some(text) = text {
-                toast(app, text);
+                toast(app, &text);
             }
             return;
         }
         Err(GateOutcome::Failed(())) => {
-            toast(app, DOWNLOAD_FAILED);
+            toast(app, &download_failed());
             return;
         }
     };
@@ -350,7 +483,7 @@ pub async fn install(app: &AppHandle, core: &AppCore) {
             );
             // Modal: kept off the async workers.
             let _ =
-                tauri::async_runtime::spawn_blocking(|| message_box(INSTALL_FAILED, true)).await;
+                tauri::async_runtime::spawn_blocking(|| message_box(&install_failed(), true)).await;
             crate::shell::restart(app, core).await;
         }
     }

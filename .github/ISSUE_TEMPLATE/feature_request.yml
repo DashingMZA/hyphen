@@ -22,4 +22,4 @@ body:
   - type: markdown
     attributes:
       value: |
-        Hyphen is deliberately limited to Windows 11, the local network and small groups (see the README, "Current limitations"). Requests outside that scope are welcome but need a discussion first.
+        Hyphen is deliberately limited to Windows 11, the local network and small groups (see the README, "Current limits"). Requests outside that scope are welcome but need a discussion first.

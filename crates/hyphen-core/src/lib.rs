@@ -2,6 +2,7 @@
 //! the signed group-membership log, the QUIC transport with mutual TLS, pairing,
 //! discovery, clipboard sync and the node runtime that assembles them.
 
+pub(crate) mod budget;
 pub mod clipboard;
 pub mod config;
 pub mod discovery;
