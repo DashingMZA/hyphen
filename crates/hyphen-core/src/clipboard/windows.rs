@@ -17,7 +17,9 @@
 //! procedure back, so no lock is held across it, as for `EmptyClipboard`. The thread
 //! keeps the object it put; `clear_unrendered*` and the end of the thread remove it
 //! with `OleSetClipboard(NULL)` only while `OleIsCurrentClipboard` says it is still
-//! there, and never call `OleFlushClipboard` (that would render, that is download,
+//! there, checked again before each retry of a busy clipboard (`clear_while_current`:
+//! another application's copy made in between is never emptied), and never call
+//! `OleFlushClipboard` (that would render, that is download,
 //! every file). A later write, ours or another application's, replaces it on the
 //! clipboard (OLE releases its reference); an application that already holds the
 //! object may keep reading it. Formats served by OLE to Win32 clients run `GetData`
@@ -413,6 +415,37 @@ fn should_clear(wanted: Option<super::OfferId>, present: Option<Option<super::Of
     }
 }
 
+/// How our virtual files leave the clipboard: `set_null` (`OleSetClipboard(NULL)`)
+/// while `is_current` (`OleIsCurrentClipboard`) says our object is still there,
+/// checked before EVERY attempt: another application may copy between two, and
+/// `OleSetClipboard(NULL)` would empty its content. A busy clipboard (`busy`) is
+/// retried, at most `OPEN_RETRIES` attempts with `pause` between two (about
+/// 100 ms in all, well within the node's `FINAL_CLEAR_TIMEOUT`). `Ok(true)`:
+/// cleared; `Ok(false)`: our object is no longer the clipboard's, nothing more
+/// was attempted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clear_while_current<E>(
+    mut is_current: impl FnMut() -> bool,
+    mut set_null: impl FnMut() -> Result<(), E>,
+    busy: impl Fn(&E) -> bool,
+    mut pause: impl FnMut(),
+) -> Result<bool, E> {
+    let mut attempt = 0;
+    loop {
+        if !is_current() {
+            return Ok(false);
+        }
+        match set_null() {
+            Ok(()) => return Ok(true),
+            Err(e) if busy(&e) && attempt + 1 < OPEN_RETRIES => {
+                attempt += 1;
+                pause();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Largest `CF_UNICODETEXT` block that is decoded: 2 MiB of UTF-8 is at most 4 MiB of
 /// UTF-16 (ASCII doubles), plus the terminating NUL. Larger text is reported as
 /// oversized without being decoded.
@@ -489,6 +522,7 @@ mod imp {
     use bytes::Bytes;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+    use super::clear_while_current;
     use super::{
         block_fits, decode_unicode_text, dib_block_oversized, dword_marker_set, encode_dropfiles,
         expire_plan, join_bounded, kept_png, parse_dropfiles, parse_origin, payloads,
@@ -1108,18 +1142,14 @@ mod imp {
         }
     }
 
-    /// `OleSetClipboard`, retried like `OpenClipboard` while the clipboard is busy.
-    fn ole_set_clipboard(obj: Option<&IDataObject>) -> io::Result<()> {
+    /// `OleSetClipboard(obj)`, retried like `OpenClipboard` while the clipboard is
+    /// busy. (Clearing, `OleSetClipboard(NULL)`, is `clear_virtual`'s.)
+    fn ole_set_clipboard(obj: &IDataObject) -> io::Result<()> {
         let mut attempt = 0;
         loop {
             // SAFETY: called on the clipboard thread (OLE initialized); `obj` is a valid
             // data object, which OLE references for as long as it keeps it.
-            let result = unsafe {
-                match obj {
-                    Some(obj) => OleSetClipboard(obj),
-                    None => OleSetClipboard(None),
-                }
-            };
+            let result = unsafe { OleSetClipboard(obj) };
             match result {
                 Ok(()) => return Ok(()),
                 Err(e) if e.code() == CLIPBRD_E_CANT_OPEN && attempt + 1 < OPEN_RETRIES => {
@@ -1150,7 +1180,7 @@ mod imp {
         open: Arc<dyn OpenFile>,
     ) -> io::Result<u32> {
         let obj = virtual_files::data_object(offer, manifest, open, &state.virtual_formats);
-        ole_set_clipboard(Some(&obj))?;
+        ole_set_clipboard(&obj)?;
         // SAFETY: plain FFI query.
         let seq = unsafe { GetClipboardSequenceNumber() };
         // The previous object (replaced by this one) is released outside the cell.
@@ -1179,14 +1209,25 @@ mod imp {
             state.virtual_current.set(Some((held, obj)));
             return Ok(false);
         }
-        match ole_set_clipboard(None) {
-            Ok(()) => {
+        // Checked again before every attempt: another application may copy
+        // between two, and its content must never be emptied.
+        let cleared = clear_while_current(
+            || is_current_clipboard(&obj),
+            // SAFETY: called on the clipboard thread (OLE initialized).
+            || unsafe { OleSetClipboard(None) },
+            |e| e.code() == CLIPBRD_E_CANT_OPEN,
+            || std::thread::sleep(OPEN_RETRY_DELAY),
+        );
+        match cleared {
+            Ok(true) => {
                 tracing::debug!("virtual files cleared from the clipboard");
                 Ok(true)
             }
+            // Replaced meanwhile: forgotten, as above.
+            Ok(false) => Ok(false),
             Err(e) => {
                 state.virtual_current.set(Some((held, obj)));
-                Err(e)
+                Err(e.into())
             }
         }
     }
@@ -2401,6 +2442,51 @@ mod tests {
 
     fn le(units: &[u16]) -> Vec<u8> {
         units.iter().flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    /// Item C: the clear of our virtual files checks that our object is still
+    /// the clipboard's before every attempt, so another application's copy
+    /// made between two attempts is never emptied.
+    #[test]
+    fn clearing_virtual_files_rechecks_before_every_attempt() {
+        use std::cell::{Cell, RefCell};
+        const BUSY: &str = "busy";
+        // (current before each check, outcome of each attempt) -> result,
+        // attempts made, pauses.
+        let run = |current: Vec<bool>, attempts: Vec<Result<(), &'static str>>| {
+            let checks = RefCell::new(current.into_iter());
+            let outcomes = RefCell::new(attempts.into_iter());
+            let (made, pauses) = (Cell::new(0), Cell::new(0));
+            let got = clear_while_current(
+                || checks.borrow_mut().next().expect("checked once too often"),
+                || {
+                    made.set(made.get() + 1);
+                    outcomes.borrow_mut().next().expect("one attempt too many")
+                },
+                |e| *e == BUSY,
+                || pauses.set(pauses.get() + 1),
+            );
+            (got, made.get(), pauses.get())
+        };
+        // Not ours from the start: nothing attempted.
+        assert_eq!(run(vec![false], vec![]), (Ok(false), 0, 0));
+        // Ours: cleared at once.
+        assert_eq!(run(vec![true], vec![Ok(())]), (Ok(true), 1, 0));
+        // Busy, then another application copied: no second attempt.
+        assert_eq!(run(vec![true, false], vec![Err(BUSY)]), (Ok(false), 1, 1));
+        // Busy, still ours: retried and cleared.
+        assert_eq!(
+            run(vec![true, true, true], vec![Err(BUSY), Err(BUSY), Ok(())]),
+            (Ok(true), 3, 2)
+        );
+        // Busy every time: given up after `OPEN_RETRIES` attempts.
+        let n = OPEN_RETRIES as usize;
+        assert_eq!(
+            run(vec![true; n], vec![Err(BUSY); n]),
+            (Err(BUSY), n, n - 1)
+        );
+        // Another error: not retried.
+        assert_eq!(run(vec![true], vec![Err("denied")]), (Err("denied"), 1, 0));
     }
 
     #[test]
