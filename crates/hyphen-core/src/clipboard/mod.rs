@@ -998,7 +998,10 @@ mod tests {
                 Err(FetchFailure::SourceGone)
             }
         }
-        let manifest = snap.files.as_ref().unwrap().as_ref().unwrap().manifest.clone();
+        let Some(Ok(local)) = &snap.files else {
+            panic!("not scanned")
+        };
+        let manifest = local.manifest.clone();
         assert!(format!("{:?}", manifest.files().next().unwrap().0).contains("s3cret"));
         let r = format!(
             "{:?} {:?} {:?}",
