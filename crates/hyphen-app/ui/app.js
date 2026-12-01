@@ -497,6 +497,8 @@
   /** The free place of the map: a way to the page that adds a machine. */
   function addNode(place) {
     const link = el("a", { href: "#ajouter" }, [icon("modele-plus"), el("span", { text: t("ui-page-add") })]);
+    // Redrawn with the list: the keyboard focus on it comes back to the new link.
+    link.dataset.key = "ajouter";
     return el("li", { className: "noeud vide place-" + place }, [link]);
   }
 
@@ -509,8 +511,12 @@
       // The namespace of the page's own <svg>: no URL written here.
       const line = document.createElementNS(svg.namespaceURI, "path");
       line.setAttribute("d", MAP_LINKS[i]);
-      if (!m.connected) line.setAttribute("class", "lien-coupe");
-      else line.setAttribute("class", m.paused ? "lien-pause" : "lien-actif");
+      // The dashes run only while the clipboard can pass: connected, shared, not paused.
+      let kind = "lien-actif";
+      if (!m.connected) kind = "lien-coupe";
+      else if (m.paused) kind = "lien-pause";
+      else if (!m.sharing) kind = "lien-arret";
+      line.setAttribute("class", kind);
       svg.append(line);
     });
   }

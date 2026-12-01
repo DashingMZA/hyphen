@@ -570,6 +570,102 @@ fn the_map_has_a_place_and_a_line_for_each_machine() {
     }
 }
 
+/// The colors of the window's text and of the backgrounds it sits on, in both themes,
+/// keep a contrast of at least 4.5:1 (WCAG AA for normal text).
+#[test]
+fn the_text_colors_keep_their_contrast_in_both_themes() {
+    fn tokens(block: &str) -> std::collections::HashMap<String, String> {
+        let block = &block[..block.find('}').expect("unterminated block")];
+        block
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.trim().strip_prefix("--")?.split_once(':')?;
+                let value = value.trim().trim_end_matches(';');
+                value
+                    .starts_with('#')
+                    .then(|| (name.to_string(), value.to_string()))
+            })
+            .collect()
+    }
+    fn luminance(hex: &str) -> f64 {
+        let channel = |i: usize| {
+            let c = f64::from(u8::from_str_radix(&hex[1 + 2 * i..3 + 2 * i], 16).unwrap()) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(0) + 0.7152 * channel(1) + 0.0722 * channel(2)
+    }
+    fn ratio(a: &str, b: &str) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    let css = read("ui/app.css");
+    let light = &css[css.find(":root {").expect("no light theme") + ":root {".len()..];
+    let dark_at = css
+        .find("@media (prefers-color-scheme: dark) {")
+        .expect("no dark theme");
+    let dark = &css[dark_at..];
+    let dark = &dark[dark.find(":root {").expect("no dark :root") + ":root {".len()..];
+
+    // (text, background): every pair the stylesheet draws.
+    let pairs = [
+        ("encre", "carte"),
+        ("encre", "papier"),
+        ("muet", "carte"),
+        ("muet", "papier"),
+        ("lien", "carte"),
+        ("lien", "papier"),
+        ("sur-lien", "lien"),
+        ("erreur", "carte"),
+        ("erreur", "papier"),
+        ("erreur", "erreur-fond"),
+        ("attente", "carte"),
+        ("encre", "info-fond"),
+        ("encre", "ok-fond"),
+    ];
+    for (theme, block) in [("light", light), ("dark", dark)] {
+        let colors = tokens(block);
+        for (text, background) in pairs {
+            let (a, b) = (&colors[text], &colors[background]);
+            let contrast = ratio(a, b);
+            assert!(
+                contrast >= 4.5,
+                "{theme}: {text} {a} on {background} {b} is only {contrast:.2}:1"
+            );
+        }
+    }
+}
+
+/// The reduced-motion block is the last of the stylesheet and the only one: a rule
+/// written after it could bring a transition or an animation back (the ring of the dial
+/// changes every second).
+#[test]
+fn reduced_motion_has_the_last_word() {
+    let css = read("ui/app.css");
+    let at = css
+        .find("@media (prefers-reduced-motion: reduce)")
+        .expect("no reduced-motion block");
+    let (before, block) = css.split_at(at);
+    assert!(
+        !before.contains("prefers-reduced-motion"),
+        "more than one block"
+    );
+    assert_eq!(
+        block.matches("@media").count(),
+        1,
+        "something follows the block"
+    );
+    // Every motion of the stylesheet is switched off in it.
+    for rule in [".lien-actif", ".radar::before", ".anneau .reste"] {
+        assert!(block.contains(rule), "{rule} is not switched off");
+    }
+    assert!(before.contains("animation:") && before.contains("transition:"));
+}
+
 /// The text of the function or handler of `app.js` that starts at `from` and ends
 /// before `to`.
 fn between<'a>(js: &'a str, from: &str, to: &str) -> &'a str {
