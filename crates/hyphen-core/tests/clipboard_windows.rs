@@ -1345,6 +1345,95 @@ async fn virtual_files_with_content_are_refused_without_touching_the_clipboard()
     assert_eq!(seq(), before);
 }
 
+/// An application that got the data object (`OleGetClipboard`) keeps reading it,
+/// descriptor and the next files, after the adapter wrote text over it, and after
+/// another application emptied the clipboard with a Win32 write (design §5.3:
+/// a paste under way survives a newer copy on the receiver).
+#[tokio::test]
+#[ignore]
+async fn a_held_virtual_object_stays_readable_after_newer_writes() {
+    use std::sync::mpsc::channel;
+    let cb = WindowsClipboard::start().unwrap();
+    let source = virtual_source();
+    let o = OfferId([0x39; 16]);
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    // The pasting application: reads, waits for each newer write, reads on.
+    let (go_tx, go_rx) = channel::<()>();
+    let (read_tx, read_rx) = channel::<(usize, Vec<u8>)>();
+    let reader = std::thread::spawn(move || unsafe {
+        OleInitialize(None).unwrap();
+        {
+            let obj = OleGetClipboard().unwrap();
+            let descriptor = || ole_bytes(&obj, ole_format("FileGroupDescriptorW")).unwrap();
+            let first = parse_descriptor(&descriptor());
+            read_tx.send((0, ole_file(&obj, 1))).unwrap();
+            for (index, lindex) in [(1, 2), (2, 3)] {
+                go_rx.recv().unwrap();
+                assert_eq!(parse_descriptor(&descriptor()), first, "descriptor changed");
+                read_tx.send((index, ole_file(&obj, lindex))).unwrap();
+            }
+        }
+        OleUninitialize();
+    });
+    let (index, bytes) = read_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((index, bytes == virtual_content(0)), (0, true));
+
+    // The adapter writes text over it.
+    let newer = OfferId([0x3a; 16]);
+    cb.write_remote(newer, &ClipboardContent::from_text("newer"))
+        .unwrap();
+    assert!(origin_is(newer));
+    go_tx.send(()).unwrap();
+    let (index, bytes) = read_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((index, bytes == virtual_content(1)), (1, true));
+
+    // Another application empties the clipboard and writes its own text.
+    set_text_raw("foreign", &[]);
+    assert_eq!(cb.current_origin().unwrap(), None);
+    go_tx.send(()).unwrap();
+    let (index, bytes) = read_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((index, bytes == virtual_content(2)), (2, true));
+    reader.join().unwrap();
+    assert_eq!(source.opened.load(Ordering::SeqCst), 3);
+    // The foreign text was left alone.
+    let text = read_raw(Format::Std(CF_UNICODETEXT.0 as u32)).expect("foreign copy kept");
+    assert!(text.starts_with(&[b'f', 0]));
+}
+
+/// The clipboard thread never reads a file: a Win32 read of `FileContents`
+/// (which OLE would serve on that thread) gets nothing and opens nothing, also
+/// when descriptor entry 0 is a file (a folder there would be refused anyway).
+#[tokio::test]
+#[ignore]
+async fn a_win32_read_of_file_contents_opens_nothing_when_entry_0_is_a_file() {
+    let cb = WindowsClipboard::start().unwrap();
+    let source = virtual_source();
+    let manifest = FileManifest::new(vec![FileEntry {
+        path: vec!["seul.bin".into()],
+        kind: EntryKind::File {
+            size: VIRTUAL_SIZES[0] as u64,
+            hash: None,
+        },
+    }])
+    .unwrap();
+    let o = OfferId([0x3b; 16]);
+    let open: Arc<dyn OpenFile> = source.clone();
+    cb.write_remote_on_demand(
+        o,
+        &ClipboardContent::default(),
+        OnDemand::Virtual { manifest, open },
+    )
+    .unwrap();
+    assert!(origin_is(o));
+    assert_eq!(read_raw(Format::named("FileContents")), None);
+    assert_eq!(source.opened.load(Ordering::SeqCst), 0, "a file was opened");
+    // Through OLE, on another thread, the file reads as usual.
+    let bytes = with_ole_clipboard(|obj| unsafe { ole_file(obj, 0) });
+    assert!(bytes == virtual_content(0));
+    assert!(cb.clear_unrendered_if_origin(o).unwrap());
+}
+
 /// F4, rendered case: a PNG rendered before the expiry is put back with its data.
 #[tokio::test]
 #[ignore]

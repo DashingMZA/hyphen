@@ -3798,6 +3798,91 @@ async fn large_files_off_on_the_source_drops_a_retired_offer() {
     assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(2)).await, GONE);
 }
 
+/// Text-only mode on the source ends the protection too: switched back off
+/// within the grace, the replaced offer is `Gone`.
+#[tokio::test]
+async fn text_only_on_the_source_drops_a_retired_offer() {
+    let ((a, _ca, _da), (_raw, conn, _identity), _offers, _src, large) =
+        retired_for_raw_member(3).await;
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(1)).await, WHOLE);
+    for on in [true, false] {
+        let changed = Config {
+            text_only: on,
+            ..a.config().await
+        };
+        a.apply_config(changed).await.unwrap();
+    }
+    assert_eq!(raw_fetch(&conn, &large.id, Item::FileIndex(2)).await, GONE);
+}
+
+/// The receiver opens at most `MAX_LARGE_SERVES_PER_PEER` unfinished virtual
+/// streams per source, whatever the offer: one more is `Busy` at once, without
+/// asking the source (whose quota for it would still have room here).
+#[tokio::test]
+async fn the_receiver_caps_its_virtual_streams_per_source() {
+    use hyphen_core::transfer::MAX_LARGE_SERVES_PER_PEER;
+    const _: () = assert!(MAX_LARGE_SERVES_PER_PEER == 2);
+    // Within `a`'s cap, over `b`'s: an ordinary offer for `a` (version 1 quota),
+    // virtual files for `b`.
+    let ((a, ca, _da), (b, cb, _db)) = paired_with(config("a"), small_cap("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let folder = src.path().join("Huge");
+    std::fs::create_dir(&folder).unwrap();
+    for i in 0..2 {
+        let path = folder.join(format!("huge{i}.bin"));
+        std::fs::write(&path, noise_bytes(16 * 1024 * 1024, 40 + i)).unwrap();
+    }
+    ca.copy_files(vec![folder]);
+    let first_offer = virtual_write(&cb, secs(10), None).await;
+    let held = Arc::new(cb.hold_virtual().expect("virtual files"));
+    let first = start_reading(&held, 0).await;
+    let second = start_reading(&held, 1).await;
+    let b_id = b.device_id();
+    eventually(secs(3), || async { a.serving(b_id).await == 2 }).await;
+
+    // A large offer of `a` now (its cap lowered): the source's large quota is
+    // free, but the receiver already reads two streams of `a`.
+    let capped = Config {
+        file_cap_mib: 1,
+        ..a.config().await
+    };
+    a.apply_config(capped).await.unwrap();
+    ca.copy_files(vec![big_file(src.path())]);
+    virtual_write(&cb, secs(5), Some(first_offer)).await;
+    let large = Arc::new(cb.hold_virtual().expect("virtual files"));
+    let asked = a.serves_started().await;
+    assert_eq!(read_held(&large, 0).await.err(), Some(FetchFailure::Busy));
+    assert_eq!(a.serves_started().await, asked, "the source was asked");
+    // One ends: room for another.
+    drop(first);
+    eventually(secs(5), || async { a.serving(b_id).await == 1 }).await;
+    reads_as(&large, 0, &src.path().join("big.bin")).await;
+    drop(second);
+}
+
+/// Virtual files an application holds belong to the group they were placed in:
+/// after the receiver left it and paired with the source again, they open
+/// nothing (`SourceGone`) and nothing is asked of the source.
+#[tokio::test]
+async fn a_held_virtual_object_is_refused_after_leaving_and_rejoining() {
+    let ((a, _ca, _da), (b, _cb, _db), _src, held) =
+        held_large_offer(small_cap("b"), big_file).await;
+    let b_id = b.device_id();
+    b.leave_group().await.unwrap();
+    eventually(secs(3), || async { !connected_to(&a, b_id).await }).await;
+    pair(&a, &b).await;
+    eventually(secs(3), || async {
+        connected_to(&a, b_id).await && connected_to(&b, a.device_id()).await
+    })
+    .await;
+    let before = a.serves_started().await;
+    assert_eq!(
+        read_held(&held, 0).await.err(),
+        Some(FetchFailure::SourceGone)
+    );
+    assert_eq!(a.serves_started().await, before);
+}
+
 /// A serve cancelled while its file close hangs reports its end late: by then
 /// its member pulls again (a new pull), and that late end neither ends nor
 /// shortens the new pull's protection.
