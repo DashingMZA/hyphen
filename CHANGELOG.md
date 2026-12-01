@@ -35,7 +35,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (MiB, 1 to 50)**. For images, it still applies only to those sent on demand (a PNG over 2 MiB,
   or one that does not fit in the 2 MiB together with the text and formatting copied with it).
 - The **as soon as received** transfer mode applies only to images sent on demand and to copies
-  of files within the limits of both machines: large files are always transferred on paste.
+  of files within the limits of both machines: large files are always transferred on paste. Its
+  label now says so: **as soon as received (large files stay on demand)**.
 - The notifications for a refused copy now mention large files. With large files off, a received
   copy that is too large or has too many items may now show a notification where 0.2.0 stayed
   silent.

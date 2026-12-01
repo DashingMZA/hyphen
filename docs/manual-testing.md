@@ -9,7 +9,7 @@ The application is available in English and French. Menu labels, buttons and mes
 Conventions:
 
 - **A** is the source machine (where you copy), **B** the destination machine (where you paste). Both run Windows 11, are in the same group, on a network with the Private profile, with the firewall rule from [`installation.md`](installation.md) §3.
-- "deferred" and "immediate" are the two values of the **Pasting files** setting, shown as **on demand (recommended)** and **as soon as received** (`file_transfer = "differe"` or `"immediat"` in `config.toml`).
+- "deferred" and "immediate" are the two values of the **Pasting files** setting, shown as **on demand (recommended)** and **as soon as received (large files stay on demand)** (`file_transfer = "differe"` or `"immediat"` in `config.toml`).
 - The application log is `%LOCALAPPDATA%\HyphenData\journaux\hyphen-app.log.<date>`. For the detailed log (`debug` lines, including "render"), run the diagnostic tool `hyphen --verbose` instead of the application (see the [README](../README.md)).
 - In PowerShell, add `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"` if `cargo` is not found.
 

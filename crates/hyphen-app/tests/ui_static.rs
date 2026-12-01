@@ -804,3 +804,33 @@ fn registered_handler_is_the_command_list() {
         ["a", "b", "c"]
     );
 }
+
+/// The immediate transfer mode never applies to large files: its label says so,
+/// in every catalog.
+#[test]
+fn the_immediate_mode_label_says_large_files_stay_on_demand() {
+    let label = |tag: &str| hyphen_app::i18n::load(tag).get("ui-file-transfer-immediate");
+    assert_eq!(
+        label("en"),
+        "as soon as received (large files stay on demand)"
+    );
+    assert_eq!(
+        label("fr"),
+        "dès la réception (les gros fichiers restent à la demande)"
+    );
+}
+
+/// The application's node gets the organization's policy read at start, never a
+/// fixed value (as the CLI's own check does for `hyphen`).
+#[test]
+fn the_app_node_gets_the_large_files_policy() {
+    let shell = read("src/shell/mod.rs");
+    let fixed = ["large_files_blocked: ", "false"].concat();
+    assert!(!shell.contains(&fixed));
+    let policy = [
+        "large_files_blocked: ",
+        "crate::update::large_files_blocked(),",
+    ]
+    .concat();
+    assert_eq!(shell.matches(&policy).count(), 1);
+}
