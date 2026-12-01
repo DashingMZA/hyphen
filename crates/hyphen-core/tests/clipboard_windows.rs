@@ -1081,13 +1081,27 @@ fn virtual_source() -> Arc<VirtualSource> {
     })
 }
 
+/// `OleGetClipboard`, retrying for up to 1 s like `open_clipboard`: clipboard
+/// watchers (Explorer, remote desktop, input tools) hold it open right after a change.
+/// The calling thread must have initialized OLE.
+unsafe fn ole_clipboard() -> IDataObject {
+    for _ in 0..100 {
+        // SAFETY: OLE is initialized on this thread (caller's contract).
+        if let Ok(obj) = unsafe { OleGetClipboard() } {
+            return obj;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("test helper could not get the clipboard's data object");
+}
+
 /// Runs `f` with the clipboard's data object (`OleGetClipboard`) on a separate OLE
 /// thread, as a pasting application would.
 fn with_ole_clipboard<T: Send + 'static>(f: impl FnOnce(&IDataObject) -> T + Send + 'static) -> T {
     std::thread::spawn(move || unsafe {
         OleInitialize(None).unwrap();
         let result = {
-            let obj = OleGetClipboard().unwrap();
+            let obj = ole_clipboard();
             f(&obj)
         };
         OleUninitialize();
@@ -1364,7 +1378,7 @@ async fn a_held_virtual_object_stays_readable_after_newer_writes() {
     let reader = std::thread::spawn(move || unsafe {
         OleInitialize(None).unwrap();
         {
-            let obj = OleGetClipboard().unwrap();
+            let obj = ole_clipboard();
             let descriptor = || ole_bytes(&obj, ole_format("FileGroupDescriptorW")).unwrap();
             let first = parse_descriptor(&descriptor());
             read_tx.send((0, ole_file(&obj, 1))).unwrap();
