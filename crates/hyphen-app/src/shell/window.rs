@@ -14,8 +14,8 @@ pub const WINDOW_LABEL: &str = "principale";
 pub const PAGE_EVENT: &str = "hyphen://page";
 
 const TITLE: &str = "Hyphen";
-const WIDTH: f64 = 720.0;
-const HEIGHT: f64 = 560.0;
+const WIDTH: f64 = 920.0;
+const HEIGHT: f64 = 640.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -57,7 +57,7 @@ pub fn webview_data_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("webview")
 }
 
-/// Creates the window on `index.html#<anchor>` (title « Hyphen », 720×560,
+/// Creates the window on `index.html#<anchor>` (title « Hyphen », 920×640,
 /// resizable, centered) or, if it exists, emits `hyphen://page` with the anchor,
 /// unminimizes and focuses it.
 pub fn open_page<R: Runtime>(app: &AppHandle<R>, page: Page) -> tauri::Result<()> {

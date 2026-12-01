@@ -54,6 +54,17 @@
   // again): they are read again while the window is open (closing it destroys it,
   // and this timer with it).
   const GROUP_EVERY_MS = 3000;
+  // The group is drawn as a map up to this many other machines (the places
+  // `.place-1` … in app.css, the lines below), as a list beyond. Each line runs from
+  // the middle of the map (this machine) to its place, in the 1000 × 480 box of the
+  // page's SVG.
+  const MAP_LINKS = [
+    "M500 240 C 360 240, 290 101, 150 101",
+    "M500 240 C 640 240, 710 101, 850 101",
+    "M500 240 C 360 240, 290 379, 150 379",
+    "M500 240 C 640 240, 710 379, 850 379",
+  ];
+  const MAP_MAX_OTHERS = MAP_LINKS.length;
 
   const $ = (id) => document.getElementById(id);
 
@@ -420,48 +431,88 @@
 
   // ---- Machines ----
 
-  /** One row, and for a paused machine a second one saying why. */
-  function memberRows(m) {
-    const nameCell = el("td", { className: "nom" }, [
-      el("span", { text: m.name }),
-      el("span", { className: "court", text: m.short }),
-    ]);
-    if (m.introducerRevoked) {
-      nameCell.append(el("span", { className: "alerte", text: t("ui-introducer-revoked") }));
-    }
+  /** A copy of an icon the page draws once (a <template> of index.html). */
+  function icon(template) {
+    return $(template).content.firstElementChild.cloneNode(true);
+  }
+
+  /**
+   * One machine of the group: a node of the map, or a card of the list. `place`
+   * (1 …) is where it sits around this machine, which is in the middle.
+   */
+  function memberRows(m, place) {
     let state;
     if (m.isSelf) state = t("ui-this-machine");
     else state = m.connected ? t("ui-connected") : t("ui-disconnected");
     if (m.paused) state = t("ui-sharing-paused", { state });
 
-    const sharingCell = el("td");
-    const actionCell = el("td");
-    let detail = null;
+    const classes = ["noeud"];
+    if (m.isSelf) classes.push("moi");
+    else {
+      classes.push("place-" + place);
+      if (!m.connected) classes.push("hors");
+      else if (m.paused) classes.push("pause");
+    }
+    // The dot is not the only sign of the state: it is written next to it.
+    const status = el("p", { className: "etat" }, m.isSelf ? [state] : [el("span", { className: "voyant" }), state]);
+    // The short id tells apart machines that chose the same name.
+    const who = el("div", null, [
+      el("p", { className: "nom", text: m.name }),
+      status,
+      el("span", { className: "court", text: m.short }),
+    ]);
+    if (m.introducerRevoked) {
+      who.append(el("span", { className: "alerte", text: t("ui-introducer-revoked") }));
+    }
+    const head = el("div", { className: "tete" }, [el("span", { className: "pic" }, [icon("modele-machine")]), who]);
+    const node = el("li", { className: classes.join(" ") }, [head]);
+
     if (!m.isSelf) {
-      const box = el("input", { type: "checkbox", checked: !!m.sharing });
+      const id = "partage-" + m.id;
+      const box = el("input", { type: "checkbox", id, checked: !!m.sharing });
+      box.setAttribute("role", "switch");
       box.setAttribute("aria-label", t("ui-share-with", { name: m.name }));
       box.dataset.key = "partage:" + m.id;
       box.addEventListener("change", () => toggleSharing(m, box));
-      sharingCell.append(box);
+      const label = el("label", { text: t("ui-share") });
+      label.htmlFor = id;
+      node.append(el("div", { className: "partage" }, [label, box]));
       if (m.pausedText) {
-        // The switch can be on while nothing is shared: said right under it, on
-        // the width of the last three columns.
+        // The switch can be on while nothing is shared: said right under it.
         const why = el("p", { className: "suspendu", id: "suspendu-" + m.id, text: m.pausedText });
         box.setAttribute("aria-describedby", why.id);
-        detail = el("tr", { className: "detail" }, [el("td"), el("td", { colSpan: 3 }, [why])]);
+        node.append(why);
       }
       if (m.revocable) {
-        const revoke = el("button", { type: "button", className: "danger", text: t("ui-revoke") });
+        const revoke = el("button", { type: "button", className: "revoquer", text: t("ui-revoke") });
         revoke.setAttribute("aria-label", t("ui-revoke-name", { name: m.name }));
         revoke.dataset.key = "revoquer:" + m.id;
         revoke.addEventListener("click", () => revokeMember(m));
-        actionCell.append(revoke);
+        node.append(revoke);
       }
     }
-    const row = el("tr", null, [nameCell, el("td", { text: state }), sharingCell, actionCell]);
-    if (detail === null) return [row];
-    row.className = "avec-detail";
-    return [row, detail];
+    return [node];
+  }
+
+  /** The free place of the map: a way to the page that adds a machine. */
+  function addNode(place) {
+    const link = el("a", { href: "#ajouter" }, [icon("modele-plus"), el("span", { text: t("ui-page-add") })]);
+    return el("li", { className: "noeud vide place-" + place }, [link]);
+  }
+
+  /** One line of dashes from this machine to each other one (none in the list). */
+  function drawLinks(others, asMap) {
+    const svg = $("machines-liens");
+    svg.replaceChildren();
+    if (!asMap) return;
+    others.forEach((m, i) => {
+      // The namespace of the page's own <svg>: no URL written here.
+      const line = document.createElementNS(svg.namespaceURI, "path");
+      line.setAttribute("d", MAP_LINKS[i]);
+      if (!m.connected) line.setAttribute("class", "lien-coupe");
+      else line.setAttribute("class", m.paused ? "lien-pause" : "lien-actif");
+      svg.append(line);
+    });
   }
 
   // What the pages show depends on whether this machine has a group (also one it
@@ -480,9 +531,18 @@
 
   function renderMembers(members) {
     const others = members.filter((m) => !m.isSelf);
-    keepingFocus($("machines-liste"), $("titre-machines"),
-      () => $("machines-liste").replaceChildren(...members.flatMap(memberRows)));
-    $("machines-table").hidden = others.length === 0;
+    // This machine first: it is the middle of the map.
+    const ordered = [...members.filter((m) => m.isSelf), ...others];
+    const asMap = others.length <= MAP_MAX_OTHERS;
+    let place = 0;
+    const nodes = ordered.flatMap((m) => memberRows(m, m.isSelf ? 0 : ++place));
+    if (asMap && others.length < MAP_MAX_OTHERS) nodes.push(addNode(others.length + 1));
+    keepingFocus($("machines-liste"), $("titre-machines"), () => {
+      $("machines-liste").replaceChildren(...nodes);
+      drawLinks(others, asMap);
+    });
+    $("machines-carte").classList.toggle("en-carte", asMap);
+    $("machines-carte").hidden = others.length === 0;
     otherMachines = others.length;
     showMembership();
     // Other machines, none revocable: a group of two. Says what to do instead.
@@ -673,6 +733,7 @@
 
   let pairingTimer = null;
   let pairingDeadline = 0;
+  let pairingTotal = 1; // seconds a code lasts: the ring of the dial empties over it
   let pairingGeneration = 0; // bumped by every start and by leaving the page
   let knownMembers = null; // Set of ids before the code was shown
 
@@ -687,6 +748,9 @@
     $("ajouter-code").textContent = "";
     $("ajouter-decompte").textContent = "";
     $("ajouter-code-bloc").hidden = true;
+    $("ajouter-aide").hidden = true;
+    $("ajouter-cadran").classList.remove("actif");
+    $("ajouter-cadran").style.setProperty("--p", "0");
   }
 
   /** No code: the button that asks for one. */
@@ -705,6 +769,7 @@
     const min = Math.floor(left / 60);
     const sec = String(left % 60).padStart(2, "0");
     $("ajouter-decompte").textContent = t("ui-code-countdown", { minutes: min, seconds: sec });
+    $("ajouter-cadran").style.setProperty("--p", String(left / pairingTotal));
   }
 
   async function startPairing() {
@@ -731,9 +796,13 @@
       // forgotten.
       refreshStates();
       if (stale()) return;
-      $("ajouter-code").textContent = p.code;
+      // In two groups of three: easier to read out and to type (spaces are ignored).
+      $("ajouter-code").textContent = String(p.code).replace(/(\d{3})(?=\d)/, "$1 ");
+      pairingTotal = Math.max(1, p.expiresInSecs);
       pairingDeadline = Date.now() + p.expiresInSecs * 1000;
       $("ajouter-code-bloc").hidden = false;
+      $("ajouter-aide").hidden = false;
+      $("ajouter-cadran").classList.add("actif");
       tickPairing();
       stopPairingTimer();
       pairingTimer = setInterval(tickPairing, 1000);
@@ -810,7 +879,7 @@
       radio.addEventListener("change", () => { nearbyKey = key; });
       const label = el("label", { className: "en-ligne", text: p.name + " (" + p.addr + ")" });
       label.htmlFor = id;
-      return el("div", null, [radio, label]);
+      return el("div", { className: "tuile" }, [radio, icon("modele-machine"), label]);
     });
     $("proches-liste").replaceChildren(...rows);
     if (focusedKey !== null) {

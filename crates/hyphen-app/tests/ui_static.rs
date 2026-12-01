@@ -475,15 +475,17 @@ fn every_placeholder_of_a_window_text_is_filled() {
 #[test]
 fn ui_has_the_large_files_field() {
     let html = read("ui/index.html").replace("\r\n", "\n");
+    // The row of the box: the box, its label, the policy paragraph it points to, and
+    // the place of its error, in this order (a row of the sharing group).
     assert!(html.contains(concat!(
-        "    <div class=\"champ\">\n",
-        "      <input id=\"largeFiles\" name=\"largeFiles\" type=\"checkbox\" ",
+        "      <div class=\"champ rang\">\n",
+        "        <input id=\"largeFiles\" name=\"largeFiles\" type=\"checkbox\" role=\"switch\" ",
         "aria-describedby=\"large-files-verrou\">\n",
-        "      <label for=\"largeFiles\" class=\"en-ligne\" data-i18n=\"ui-large-files\"></label>\n",
-        "      <p id=\"large-files-verrou\" class=\"aide\" hidden ",
+        "        <label for=\"largeFiles\" class=\"en-ligne\" data-i18n=\"ui-large-files\"></label>\n",
+        "        <p id=\"large-files-verrou\" class=\"aide\" hidden ",
         "data-i18n=\"ui-large-files-locked\"></p>\n",
-        "      <p id=\"err-largeFiles\" class=\"erreur-champ\" hidden></p>\n",
-        "    </div>\n",
+        "        <p id=\"err-largeFiles\" class=\"erreur-champ\" hidden></p>\n",
+        "      </div>\n",
     )));
     let at = |id: &str| {
         html.find(&format!("id=\"{id}\""))
@@ -534,6 +536,38 @@ fn the_window_offers_no_revocation_the_core_would_refuse() {
     ));
     assert!(read("ui/index.html")
         .contains(r#"<p id="machines-deux" class="aide" data-i18n="ui-two-machines" hidden></p>"#));
+}
+
+/// The map of the group: a place in the stylesheet (`.place-N`) and a line in the
+/// script (`MAP_LINKS`) for each of the machines it holds, and no place beyond (that
+/// machine would sit on top of this one); the icons the script copies are in the page.
+#[test]
+fn the_map_has_a_place_and_a_line_for_each_machine() {
+    let js = read("ui/app.js");
+    let lines = between(&js, "const MAP_LINKS = [", "];")
+        .matches("\"M")
+        .count();
+    assert!(lines >= 2, "{lines}");
+    assert!(js.contains("const MAP_MAX_OTHERS = MAP_LINKS.length;"));
+    let css = read("ui/app.css");
+    for place in 1..=lines {
+        assert!(
+            css.contains(&format!(".noeud.place-{place} {{")),
+            "no place {place}"
+        );
+    }
+    assert!(
+        !css.contains(&format!(".noeud.place-{} {{", lines + 1)),
+        "a place without a line"
+    );
+    let html = read("ui/index.html");
+    for template in ["modele-machine", "modele-plus"] {
+        assert!(
+            html.contains(&format!("<template id=\"{template}\">")),
+            "{template}"
+        );
+        assert!(js.contains(&format!("icon(\"{template}\")")), "{template}");
+    }
 }
 
 /// The text of the function or handler of `app.js` that starts at `from` and ends
