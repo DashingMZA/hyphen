@@ -8312,8 +8312,15 @@ async fn unfinished_frame_bodies_release_the_budget() {
         ca.current_text().map(|t| t.len()) == Some(medium.len())
     })
     .await;
-    // A large one waits until the unfinished bodies time out.
-    let big = "x".repeat(1024 * 1024 + 64 * 1024);
+    // A large one waits until the unfinished bodies time out. Just over 1 MiB, so it
+    // is a large frame, yet well inside B's send credit (the QUIC stream window,
+    // about 1.25 MB, minus what A has read but not yet announced): a frame that does
+    // not fit blocks its sender until the pool is free, and with deadlines scaled by
+    // `HYPHEN_TEST_TIME_SCALE` (6 s at 3) that is past the sender's own 5 s write
+    // timeout, which closes the connection and loses the offer (budget.rs header).
+    // At 1 MiB + 64 KiB it sat just under the size where this happens, and failed
+    // once on CI.
+    let big = "x".repeat(1024 * 1024 + 1024);
     cb.copy_text(&big);
     eventually(secs(2 + 5), || async {
         ca.current_text().map(|t| t.len()) == Some(big.len())
