@@ -62,8 +62,9 @@
 //! - Ownership: a `GetData` HGLOBAL is a fresh `GlobalAlloc` block handed to the
 //!   caller (`pUnkForRelease` NULL: the caller frees it with `ReleaseStgMedium`), freed
 //!   here if it cannot be filled; a stream medium carries the one reference of a new
-//!   stream. `SetData` releases the medium when `fRelease` is set, whatever the
-//!   outcome. `Stat`'s name is a `CoTaskMemAlloc` block owned by the caller.
+//!   stream. `SetData` takes the medium over (and releases it) only when it
+//!   succeeds with `fRelease` set; a failed `SetData` leaves it to the caller.
+//!   `Stat`'s name is a `CoTaskMemAlloc` block owned by the caller.
 //!
 //! Nothing here logs a file name, a path or file content: only counts, sizes, file
 //! indices, format ids and failure kinds.
@@ -484,8 +485,10 @@ impl IDataObject_Impl for VirtualFiles_Impl {
             }
             Ok(())
         });
-        if frelease.as_bool() && !pmedium.is_null() {
-            // SAFETY: with fRelease the medium is ours to release, exactly once.
+        // Ownership passes only on success: a failed `SetData` leaves the medium
+        // to the caller, who frees it (releasing it here too would free it twice).
+        if result.is_ok() && frelease.as_bool() && !pmedium.is_null() {
+            // SAFETY: with fRelease and S_OK the medium is ours to release, exactly once.
             unsafe { ReleaseStgMedium(pmedium as *mut STGMEDIUM) };
         }
         result
@@ -1466,6 +1469,12 @@ mod tests {
             assert!(obj
                 .SetData(std::ptr::null(), std::ptr::null(), false)
                 .is_err());
+            // Item E: a failed `SetData` takes nothing over, even with fRelease:
+            // the medium is still the caller's (here: still allocated).
+            let mut kept = get(&obj, etc(f.zone, TYMED_HGLOBAL, -1)).unwrap();
+            assert!(obj.SetData(std::ptr::null(), &kept, true).is_err());
+            assert_eq!(GlobalSize(kept.u.hGlobal), 4, "released on a failure");
+            ReleaseStgMedium(&mut kept);
         }
         // The formats are unchanged.
         assert_eq!(global_bytes(&obj, f.zone)[..4], 3u32.to_le_bytes());
