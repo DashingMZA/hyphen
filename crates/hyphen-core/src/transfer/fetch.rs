@@ -16,6 +16,8 @@
 //! a large offer, streamed for as long as a paste takes, an idle bound on each
 //! step that can wait (`Idle`: open, read, write, close, ...; each write is one
 //! `CHUNK` of 256 KiB, which must go out within the bound) and no total one.
+//! The bound thus applies per 256 KiB `write_all`: with `LARGE_IDLE_TIMEOUT`
+//! at 30 s, a receiver reading slower than about 9 KB/s times out.
 //! Every file served is checked once more after its bytes went out: its open
 //! handle must still give the recorded size and time, else the stream is reset
 //! (never finished), so a file written while it was sent is not taken for whole.
@@ -1490,22 +1492,32 @@ mod tests {
             stall: Some(Arc::clone(&stall)),
             data: None,
         };
-        let idle = Duration::from_millis(200);
+        let scale = time_scale();
+        let idle = Duration::from_millis(200) * scale;
         let started = Instant::now();
         let err = serve(&mut sink, ServeJob::File(files, 1), &slot, Some(idle))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
         assert!(started.elapsed() >= idle);
-        assert_eq!(stall.waiting(), 1);
+        // The stalled open is the one blocking job still running.
+        let deadline = Instant::now() + Duration::from_secs(5) * scale;
+        while stall.waiting() != 1 {
+            assert!(
+                Instant::now() < deadline,
+                "jobs waiting on the disk: {}",
+                stall.waiting()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         drop(slot);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100) * scale).await;
         assert!(
             !released.load(SeqCst),
             "the slot was released while its blocking job still ran"
         );
         stall.set(false);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5) * scale;
         while !released.load(SeqCst) {
             assert!(Instant::now() < deadline, "the slot was never released");
             tokio::time::sleep(Duration::from_millis(5)).await;
