@@ -9514,6 +9514,15 @@ mod tests {
         data_dir: PathBuf,
         config: Config,
     ) -> (NodeHandle, Arc<crate::clipboard::fake::FakeClipboard>) {
+        lone_node_with_policy(data_dir, config, false).await
+    }
+
+    /// [`lone_node`], with large files blocked by policy or not.
+    async fn lone_node_with_policy(
+        data_dir: PathBuf,
+        config: Config,
+        large_files_blocked: bool,
+    ) -> (NodeHandle, Arc<crate::clipboard::fake::FakeClipboard>) {
         let clipboard = crate::clipboard::fake::FakeClipboard::new();
         let node = Node::start(NodeOptions {
             data_dir,
@@ -9523,7 +9532,7 @@ mod tests {
             },
             bind: "127.0.0.1:0".parse().unwrap(),
             port_overridden: false,
-            large_files_blocked: false,
+            large_files_blocked,
             mdns: false,
             protector: Arc::new(crate::store::PlainProtector),
             clipboard: clipboard.clone(),
@@ -9575,6 +9584,78 @@ mod tests {
         expect_told(&mut events).await;
         drop(release);
         node.shutdown().await;
+    }
+
+    /// A copy over `MAX_TRANSFER_BYTES` (a 60 MiB file, unwritten) followed by
+    /// a folder whose scan blocks: only a scan that allows large copies goes on
+    /// past the file to the folder.
+    fn large_then_stuck(root: &Path, seq: u32) -> ClipboardSnapshot {
+        let mut snapshot = stuck_snapshot(root, seq);
+        let big = root.join(seq.to_string()).join("big.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(60 * 1024 * 1024).unwrap();
+        let files = snapshot.file_drop.as_mut().unwrap();
+        files.paths.insert(0, big);
+        snapshot
+    }
+
+    /// The organization's policy reaches the scan of local copies, at start and
+    /// after a settings change: a large copy is refused as soon as it passes
+    /// `MAX_TRANSFER_BYTES`, not listed to its end.
+    #[tokio::test]
+    async fn the_policy_reaches_the_scan_limits() {
+        use crate::transfer::source::{release_stuck, stuck_scans};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("copied");
+        let release = ReleaseStuck(root.clone());
+        let refused = |e: &NodeEvent| *e == NodeEvent::Skipped(SkipReason::FilesTooLarge);
+
+        // Without the policy, the same copy is listed on to the folder.
+        let (node, clipboard) =
+            lone_node_with_policy(tmp.path().join("free"), Config::default(), false).await;
+        clipboard.copy(large_then_stuck(&root, 1));
+        until("the scan never reached the folder", || {
+            stuck_scans(&root.join("1")) == 1
+        })
+        .await;
+        release_stuck(&root.join("1"));
+        node.shutdown().await;
+
+        let (node, clipboard) =
+            lone_node_with_policy(tmp.path().join("blocked"), Config::default(), true).await;
+        let mut events = node.events();
+        clipboard.copy(large_then_stuck(&root, 2));
+        expect_skipped(&mut events, refused).await;
+        assert_eq!(stuck_scans(&root.join("2")), 0, "listed past the cap");
+        // A change of settings, the user's switch on: still refused at the scan.
+        let on = Config {
+            large_files: true,
+            notify_received: true,
+            ..node.config().await
+        };
+        node.apply_config(on).await.unwrap();
+        clipboard.copy(large_then_stuck(&root, 3));
+        expect_skipped(&mut events, refused).await;
+        assert_eq!(stuck_scans(&root.join("3")), 0, "listed past the cap");
+        drop(release);
+        node.shutdown().await;
+    }
+
+    /// Waits for an event `want` accepts, skipping the others.
+    async fn expect_skipped(
+        events: &mut broadcast::Receiver<NodeEvent>,
+        want: impl Fn(&NodeEvent) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + scaled(Duration::from_secs(5));
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("no such event")
+                .unwrap();
+            if want(&event) {
+                return;
+            }
+        }
     }
 
     // In the three tests below, the notice held back must not use up the episode:
