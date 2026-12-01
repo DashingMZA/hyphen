@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyphen_app::app_core::{
-    AppCore, AppOptions, Rotated, RotationOutcome, RotationQuestion, Toggled,
+    AppCore, AppOptions, Refused, Rotated, RotationOutcome, RotationQuestion, Toggled,
 };
 use hyphen_app::messages::{
     approve_confirm_text, config_paused, group_file_corrupt, group_not_saved, group_overfull,
@@ -146,7 +146,10 @@ async fn resuming_reads_the_repaired_config() {
     let (a, _ca) = start_in(dir.path()).await;
     assert_eq!(
         a.toggle_pause().await,
-        Err(hyphen_app::messages::config_still_paused())
+        Err(Refused {
+            message: hyphen_app::messages::config_still_paused(),
+            settings_reloaded: false
+        })
     );
     assert!(a.status().await.paused);
     std::fs::write(&path, "text_only = true\n").unwrap();

@@ -119,8 +119,8 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
 ### Added
 
 - The application is available in English as well as French: tray menu and tooltip,
-  notifications, message boxes, settings window and error messages. It follows the Windows
-  display language, with English as the fallback; the new **Language** list in the settings
+  notifications, message boxes, settings window and error messages. It uses the first preferred
+  Windows display language it offers, else English; the new **Language** list in the settings
   (**Same as Windows**, **English**, **Français**; `language` in `config.toml`) overrides it and
   applies on save, without a restart. `CONTRIBUTING.md` explains how to add a language.
 - The installer is in English as well as French, following the Windows language, without

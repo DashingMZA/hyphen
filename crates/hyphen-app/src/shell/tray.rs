@@ -157,9 +157,15 @@ fn on_menu_event(app: &AppHandle, core: &AppCore, event: MenuEvent) {
                             crate::shell::commands::restart_soon(&app, &core);
                         }
                     }
-                    Err(body) => {
-                        tracing::warn!("resume refused: config.toml still unreadable");
-                        show_notice(&app, &body);
+                    Err(refused) => {
+                        tracing::warn!(
+                            settings_reloaded = refused.settings_reloaded,
+                            "pause toggle refused"
+                        );
+                        if refused.settings_reloaded {
+                            let _ = app.emit_to(WINDOW_LABEL, SETTINGS_EVENT, ());
+                        }
+                        show_notice(&app, &refused.message);
                     }
                 }
                 refresh(&app, &core).await;

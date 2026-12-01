@@ -11,7 +11,7 @@ Hyphen shares the clipboard between several Windows PCs on the same local networ
 
 **Status:** early version (0.2.x), Windows 11 only.
 
-The application and its installer are available in English and French. They follow the Windows display language, with English as the fallback, and the **Language** list in the application's settings can override it for the application. To add a language, see [Translating Hyphen](CONTRIBUTING.md#translating-hyphen). This document quotes the English labels and messages.
+The application and its installer are available in English and French. By default the application uses the first of your preferred Windows display languages that it offers, and the installer follows the Windows display language; both fall back to English. The **Language** list in the application's settings can override the choice for the application. To add a language, see [Translating Hyphen](CONTRIBUTING.md#translating-hyphen). This document quotes the English labels and messages.
 
 The **Hyphen** application (`hyphen-app.exe`, an icon in the notification area plus a settings window) is the normal way to use it. The `hyphen` command-line tool described below is a diagnostic and development tool; it is not installed.
 
