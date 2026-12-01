@@ -76,6 +76,16 @@ pub struct Toggled {
     pub restart: Option<String>,
 }
 
+/// A pause or resume [`AppCore::toggle_pause`] could not do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// What to tell the user.
+    pub message: String,
+    /// The repaired `config.toml` was put in use all the same (its strict pairing
+    /// option could not be saved or applied): a settings window must reload.
+    pub settings_reloaded: bool,
+}
+
 struct Shared {
     node: NodeHandle,
     data_dir: PathBuf,
@@ -203,22 +213,26 @@ impl AppCore {
 
     /// Returns the new paused state (the node's, never a copy of it), and whether a
     /// resume read a repaired `config.toml` again. A resume the node refuses
-    /// (`config.toml` still unreadable: sharing stays paused) -> `Err` with the
-    /// message to show.
-    pub async fn toggle_pause(&self) -> Result<Toggled, String> {
+    /// (`config.toml` still unreadable, or its strict pairing option not saved or
+    /// applied: sharing stays paused) -> `Err`.
+    pub async fn toggle_pause(&self) -> Result<Toggled, Refused> {
         let _toggling = self.shared.toggling.lock().await;
         let new = !self.shared.node.is_paused().await;
-        let language = self.shared.node.config().await.language;
-        let applied = self
-            .shared
-            .node
-            .set_paused(new)
-            .await
-            .map_err(|e| describe_error(&e))?;
-        // A repaired config.toml may name another language: used from here on.
-        if applied.is_some() {
-            self.follow_language(&language).await;
-        }
+        let before = self.shared.node.config().await;
+        let result = self.shared.node.set_paused(new).await;
+        // A repaired config.toml may name another language: used from here on, also
+        // when the resume is refused after the file was put in use.
+        self.follow_language(&before.language).await;
+        let applied = match result {
+            Ok(applied) => applied,
+            Err(e) => {
+                let invalid = self.shared.node.config().await.invalid_on_disk;
+                return Err(Refused {
+                    message: describe_error(&e),
+                    settings_reloaded: before.invalid_on_disk && !invalid,
+                });
+            }
+        };
         let mut restart = None;
         if applied.is_some_and(|a| a.restart_required) {
             let port = self.shared.node.config().await.port;

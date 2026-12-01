@@ -113,7 +113,7 @@ The rule above does not apply to the Public profile: the machines do not find ea
 
 On subsequent launches, the machines reconnect on their own.
 
-The application follows the Windows display language: English or French, with English as the fallback. To choose the language yourself, pick it in the **Language** list of the **Settings** page (**Same as Windows**, **English** or **Français**) and click **Save**: it applies at once, without a restart.
+By default the application uses the first of your preferred Windows display languages that it offers (English or French), and English if it offers none of them. To choose the language yourself, pick it in the **Language** list of the **Settings** page (**Same as Windows**, **English** or **Français**) and click **Save**: it applies at once, without a restart.
 
 Each Windows user of a PC runs their own Hyphen, with their own data folder. Two users signed in at the same time cannot share a UDP port: the second Hyphen to start shows a message naming the port in use and the `config.toml` in which to choose another one.
 

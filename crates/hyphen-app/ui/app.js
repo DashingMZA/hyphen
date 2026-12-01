@@ -97,8 +97,27 @@
     fillLanguages();
   }
 
-  async function loadTexts() {
-    const strings = await api.uiStrings();
+  let textsAsked = 0;
+  let latestTexts = null;
+
+  /**
+   * Answers can come back out of order (a save and the language event both read
+   * the texts): only the newest read is applied. An overtaken one, failed or not,
+   * ends with the newest, so its caller goes on once the texts in use are in.
+   */
+  function loadTexts() {
+    latestTexts = readTexts(++textsAsked);
+    return latestTexts;
+  }
+
+  async function readTexts(asked) {
+    let strings;
+    try {
+      strings = await api.uiStrings();
+    } catch (e) {
+      if (asked === textsAsked) throw e;
+    }
+    if (asked !== textsAsked) return latestTexts;
     texts = strings.texts;
     languages = strings.languages;
     document.documentElement.lang = strings.language;

@@ -612,6 +612,26 @@ fn banners_do_not_outlive_their_language() {
     assert!(js.contains(r#"for (const id of BANNERS) banner(id, "");"#));
 }
 
+/// Two reads of the texts can answer out of order: an overtaken one is left
+/// before anything of it is applied, and ends with the newest.
+#[test]
+fn an_overtaken_read_of_the_texts_is_not_applied() {
+    let js = read("ui/app.js");
+    let load = between(&js, "function loadTexts() {", "function errorText(");
+    assert!(load.contains("latestTexts = readTexts(++textsAsked);"));
+    let dropped = load
+        .find("if (asked !== textsAsked) return latestTexts;")
+        .expect("an old answer is applied");
+    for applied in [
+        "texts = strings.texts;",
+        "languages = strings.languages;",
+        "document.documentElement.lang = strings.language;",
+        "applyTexts();",
+    ] {
+        assert!(dropped < load.find(applied).unwrap(), "{applied}");
+    }
+}
+
 /// A language chosen elsewhere (a repaired config.toml) reaches the open window.
 #[test]
 fn the_window_follows_the_language() {

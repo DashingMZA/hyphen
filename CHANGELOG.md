@@ -58,7 +58,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in progress on the old one fails, and File Explorer deletes the partial file.
 - When one file of a pasted folder fails, the files already completed can remain.
 
-## [0.2.0] - 2026-11-30
+## [0.2.0] - 2026-12-01
 
 **Read this before updating.** Installed 0.1.x copies are offered this version automatically
 (unless updates are turned off); it installs only when you click the update item in the icon
@@ -170,8 +170,8 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
 ### Added
 
 - The application is available in English as well as French: tray menu and tooltip,
-  notifications, message boxes, settings window and error messages. It follows the Windows
-  display language, with English as the fallback; the new **Language** list in the settings
+  notifications, message boxes, settings window and error messages. It uses the first preferred
+  Windows display language it offers, else English; the new **Language** list in the settings
   (**Same as Windows**, **English**, **Français**; `language` in `config.toml`) overrides it and
   applies on save, without a restart. `CONTRIBUTING.md` explains how to add a language.
 - The installer is in English as well as French, following the Windows language, without
