@@ -25,6 +25,12 @@
 //! no size cap (only `MAX_ENTRIES`): a lowered user cap does not touch one
 //! already served or received, while switching large files off stops serving it
 //! and withdraws it. On-demand images are never large.
+//!
+//! A received manifest without hashes that breaks only a size rule (more than
+//! `MAX_ENTRIES` entries, a total past a `u64`) is `TooLarge`, and a valid one
+//! with large files off is `OverUserCap`: both show a notice, where version 1
+//! took any manifest without hashes for a silent `Malformed`. Accepted: a member
+//! could already cause these notices with hashed offers.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
