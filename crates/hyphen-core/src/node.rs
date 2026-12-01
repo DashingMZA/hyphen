@@ -278,7 +278,11 @@
 //! or overfull group), in `cut_off_unshareable` after every such change; all of
 //! them when large files go off or text-only mode on (`use_config`); a member's
 //! when its last connection closes (not when a duplicate is replaced); all of
-//! them at shutdown.
+//! them at shutdown. Received files copied again (F13) may back such an offer:
+//! every purge keeps the received folders of the current offer while it is
+//! pulled and of every retired offer (`pulled_folders`, pulls pruned first), so
+//! a protected paste never loses its files to our own purge; once the
+//! protection is over, the next purge may take them.
 //!
 //! Received on-demand parts are downloaded into one receive folder
 //! (`<data_dir>\recus`, computed once): on paste through the clipboard's render
@@ -4598,7 +4602,8 @@ impl State {
     }
 
     /// Removes every received folder but those named in `keep`, the drained
-    /// offers' (see [`purge_keep`]) and those of every write that may still land
+    /// offers' (see [`purge_keep`]), those a protected paste reads from
+    /// ([`State::pulled_folders`]) and those of every write that may still land
     /// (`placed`, and `unknown_writes`: timed out, possibly performed later), on the
     /// blocking pool, unless a newer offer was placed after `ticket` was taken
     /// (`purge_epoch`).
@@ -4612,6 +4617,10 @@ impl State {
                 .chain(&self.unknown_writes)
                 .map(|p| Arc::clone(&p.folders)),
         );
+        let pulled = self.pulled_folders();
+        if !pulled.is_empty() {
+            keep.push(folder_names_of(pulled));
+        }
         let keep = purge_keep(&keep, &self.draining);
         self.tasks.spawn(async move {
             let purge = move || purge_except_at(&root, &keep, &epoch, ticket);
@@ -4620,6 +4629,30 @@ impl State {
                 Err(e) => tracing::warn!(error = %e, "purge task failed"),
             }
         });
+    }
+
+    /// The received folders (F13: received files copied again) that the files
+    /// of an offer pulled file by file come from: the current offer while a
+    /// member pulls it (a purge `feed` schedules runs before the `StopServing`
+    /// that may retire it), and every retired offer, each of which a member
+    /// pulls. A serve under way keeps its pull live. Pulls that ended are pruned
+    /// first, so once a protection is over, its folders are purgeable again.
+    fn pulled_folders(&mut self) -> Vec<String> {
+        self.prune_pulls(Instant::now());
+        let pulls = &self.pulls;
+        let pulled = |s: &&Arc<Served>| pulls.keys().any(|(offer, _)| *offer == s.offer);
+        let mut names: Vec<String> = self
+            .served
+            .iter()
+            .filter(pulled)
+            .chain(&self.retired)
+            .filter_map(|s| s.files.as_ref())
+            .flat_map(|files| files.sources.iter())
+            .filter_map(|s| received_folder_of(&self.recus, &s.path))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// A fetch stream's request: what to serve, decided from our own state only.

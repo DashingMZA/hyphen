@@ -3855,6 +3855,61 @@ async fn a_late_serve_done_does_not_shorten_a_new_pull() {
     assert_eq!(got, (WHOLE, WHOLE));
 }
 
+/// Item B: received files copied again as a large offer are served from the
+/// receive folder; a local copy and a received offer replacing it while a member
+/// pulls it purge received folders, but not that one, while the protection
+/// lasts. Once it ended, the next purge removes it.
+#[tokio::test]
+async fn a_protected_paste_of_received_files_keeps_their_folder() {
+    let s = time_scale();
+    let ((a, ca, da), (b, cb, _db)) = paired(config("b")).await;
+    let src = tempfile::tempdir().unwrap();
+    let files = big_files(src.path(), 3);
+    // Through the version 1 path first: within both caps, hashed, downloaded.
+    cb.copy_files(files.clone());
+    let offer = deferred_write(&ca, secs(5), None).await;
+    let got = files_of(paste(&ca, RenderKind::Files).await);
+    let folder = received_folder(&da, offer);
+    assert!(got.iter().all(|p| p.starts_with(&folder)));
+
+    // `a` lowers its cap and copies the received files again: a large offer.
+    let capped = Config {
+        file_cap_mib: 1,
+        ..a.config().await
+    };
+    a.apply_config(capped).await.unwrap();
+    let grace = secs(2) * s;
+    a.set_pull_grace(grace).await;
+    ca.copy_files(got.clone());
+    virtual_write(&cb, secs(5), None).await;
+    let held = Arc::new(cb.hold_virtual().expect("virtual files"));
+    reads_as(&held, 0, &files[0]).await;
+
+    // A local copy on `a`, then a received one (from `b`): each purges.
+    ca.copy_text("newer");
+    eventually(secs(5), || async {
+        cb.current_text().as_deref() == Some("newer")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(folder.exists(), "purged under a protected paste");
+    reads_as(&held, 1, &files[1]).await;
+    cb.copy_text("mine");
+    eventually(secs(5), || async {
+        ca.current_text().as_deref() == Some("mine")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(folder.exists(), "purged under a protected paste");
+    reads_as(&held, 2, &files[2]).await;
+
+    // The protection ends with the grace: the next purge takes the folder.
+    tokio::time::sleep(grace + secs(1)).await;
+    ca.copy_text("later");
+    eventually(secs(5), || async { !folder.exists() }).await;
+    drop(b);
+}
+
 /// Offers up to the cap keep the version 1 rule: once replaced, `Gone`, even for
 /// the member pulling them.
 #[tokio::test]
