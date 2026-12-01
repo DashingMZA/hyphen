@@ -18,7 +18,10 @@
 //! keeps the object it put; `clear_unrendered*` and the end of the thread remove it
 //! with `OleSetClipboard(NULL)` only while `OleIsCurrentClipboard` says it is still
 //! there, checked again before each retry of a busy clipboard (`clear_while_current`:
-//! another application's copy made in between is never emptied), and never call
+//! another application's copy made between two attempts is not emptied; OLE offers no
+//! compare-and-clear, so a copy made between the last check and the call itself, a gap of
+//! microseconds that matters only when Hyphen is paused or quits, can still be emptied:
+//! accepted), and never call
 //! `OleFlushClipboard` (that would render, that is download,
 //! every file). A later write, ours or another application's, replaces it on the
 //! clipboard (OLE releases its reference); an application that already holds the
