@@ -469,6 +469,55 @@ fn every_placeholder_of_a_window_text_is_filled() {
     }
 }
 
+/// The large-files box: in the page with its policy paragraph, read and filled by
+/// the script (a box missing from `CHECKBOXES` would make every save fail), and
+/// greyed out under the policy, whose stored choice a save then keeps.
+#[test]
+fn ui_has_the_large_files_field() {
+    let html = read("ui/index.html").replace("\r\n", "\n");
+    assert!(html.contains(concat!(
+        "    <div class=\"champ\">\n",
+        "      <input id=\"largeFiles\" name=\"largeFiles\" type=\"checkbox\" ",
+        "aria-describedby=\"large-files-verrou\">\n",
+        "      <label for=\"largeFiles\" class=\"en-ligne\" data-i18n=\"ui-large-files\"></label>\n",
+        "      <p id=\"large-files-verrou\" class=\"aide\" hidden ",
+        "data-i18n=\"ui-large-files-locked\"></p>\n",
+        "      <p id=\"err-largeFiles\" class=\"erreur-champ\" hidden></p>\n",
+        "    </div>\n",
+    )));
+    let at = |id: &str| {
+        html.find(&format!("id=\"{id}\""))
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    // After the cap it refers to, before the next setting.
+    assert!(at("err-fileCapMib") < at("largeFiles"));
+    assert!(at("err-largeFiles") < at("textExpiryEnabled"));
+
+    let js = read("ui/app.js");
+    for list in ["const FIELDS = [", "const CHECKBOXES = ["] {
+        let items = between(&js, list, "];");
+        assert!(items.contains(r#""largeFiles""#), "{list}");
+    }
+    let fill = between(&js, "function fillSettings(", "function syncExpiry(");
+    assert!(fill.contains(r#"$("largeFiles").disabled = !!v.largeFilesLocked;"#));
+    assert!(fill.contains(r#"$("large-files-verrou").hidden = !v.largeFilesLocked;"#));
+
+    let commands = read("src/shell/commands.rs");
+    let save = between(
+        &commands,
+        "pub async fn save_settings(",
+        "pub async fn list_members(",
+    );
+    let guard = save
+        .find("if core.large_files_blocked()")
+        .expect("the policy is not applied to a save");
+    let kept = save
+        .find("form.keep_stored_large_files(")
+        .expect("the stored choice is not kept under the policy");
+    assert!(guard < kept);
+    assert!(kept < save.find("core.save_settings(form)").unwrap());
+}
+
 /// A machine the core would refuse to revoke has no button; a group of two says
 /// what to do instead.
 #[test]
@@ -774,4 +823,34 @@ fn registered_handler_is_the_command_list() {
         handler_identifiers("x generate_handler![a,\n b , c,\n] y"),
         ["a", "b", "c"]
     );
+}
+
+/// The immediate transfer mode never applies to large files: its label says so,
+/// in every catalog.
+#[test]
+fn the_immediate_mode_label_says_large_files_stay_on_demand() {
+    let label = |tag: &str| hyphen_app::i18n::load(tag).get("ui-file-transfer-immediate");
+    assert_eq!(
+        label("en"),
+        "as soon as received (large files stay on demand)"
+    );
+    assert_eq!(
+        label("fr"),
+        "dès la réception (les gros fichiers restent à la demande)"
+    );
+}
+
+/// The application's node gets the organization's policy read at start, never a
+/// fixed value (as the CLI's own check does for `hyphen`).
+#[test]
+fn the_app_node_gets_the_large_files_policy() {
+    let shell = read("src/shell/mod.rs");
+    let fixed = ["large_files_blocked: ", "false"].concat();
+    assert!(!shell.contains(&fixed));
+    let policy = [
+        "large_files_blocked: ",
+        "crate::update::large_files_blocked(),",
+    ]
+    .concat();
+    assert_eq!(shell.matches(&policy).count(), 1);
 }

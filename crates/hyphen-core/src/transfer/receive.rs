@@ -500,7 +500,8 @@ impl OfferDir {
     /// creates it exclusively relative to its folder's handle, writes its
     /// `Zone.Identifier` stream on it before any data byte, then the data, and checks
     /// BLAKE3. Short read or hash mismatch -> `Corrupt`; any I/O error (the mark included,
-    /// or a folder found replaced) -> `Io`.
+    /// or a folder found replaced) -> `Io`. A file without a hash (a large manifest)
+    /// cannot be checked here: `Corrupt`, before anything is made or read.
     ///
     /// Never reads more than `size` bytes from `bytes`: with one stream for all the files,
     /// the caller checks the end of the stream after the last one. No file left -> `Corrupt`.
@@ -516,7 +517,7 @@ impl OfferDir {
             .manifest
             .files()
             .nth(self.next)
-            .map(|(p, s, h)| (p.to_vec(), s, *h))
+            .and_then(|(p, s, h)| Some((p.to_vec(), s, *h?)))
         else {
             self.failed = true;
             return Err(FetchFailure::Corrupt);
@@ -1347,7 +1348,7 @@ mod tests {
             path: path.iter().map(|s| s.to_string()).collect(),
             kind: EntryKind::File {
                 size: data.len() as u64,
-                hash: *blake3::hash(data).as_bytes(),
+                hash: Some(*blake3::hash(data).as_bytes()),
             },
         }
     }
@@ -1948,6 +1949,29 @@ mod tests {
         assert_eq!(stream, b"XYZ");
         // A third file does not exist.
         assert_eq!(od.write_next(&mut stream).await, Err(FetchFailure::Corrupt));
+    }
+
+    /// A manifest without hashes (a large offer) cannot be checked here: refused
+    /// before any file is made, whatever the bytes.
+    #[tokio::test]
+    async fn a_file_without_a_hash_is_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unhashed = FileEntry {
+            path: vec!["a".to_string()],
+            kind: EntryKind::File {
+                size: 2,
+                hash: None,
+            },
+        };
+        let m = FileManifest::new(vec![unhashed]).unwrap();
+        let mut od = OfferDir::create(tmp.path(), O1, &m).unwrap();
+        let base = od.shown.clone();
+        let mut stream = &b"aa"[..];
+        assert_eq!(od.write_next(&mut stream).await, Err(FetchFailure::Corrupt));
+        assert_eq!(stream, b"aa", "nothing was read");
+        assert!(!base.join("a").exists(), "no file was made");
+        assert_eq!(od.finish(), Err(FetchFailure::Corrupt));
+        assert!(wait_gone(&base).await);
     }
 
     #[tokio::test]

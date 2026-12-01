@@ -7,6 +7,37 @@
 //! `WM_APP` message and block until it answers.
 //!
 //! Clipboard text is never logged; temporary UTF-16 buffers are wiped after use.
+//!
+//! The thread is initialized for OLE (`OleInitialize`, a single-threaded apartment;
+//! a failure fails `start`, `OleUninitialize` runs when it stops). Everything above
+//! uses the Win32 clipboard API as before. Virtual files (`OnDemand::Virtual`) are the
+//! one exception: their data object (`virtual_files.rs`) is built on this thread
+//! from the Rust parts of the request and put with `OleSetClipboard`, which opens and
+//! empties the clipboard itself (no `OpenClipboard` here) and calls our window
+//! procedure back, so no lock is held across it, as for `EmptyClipboard`. The thread
+//! keeps the object it put; `clear_unrendered*` and the end of the thread remove it
+//! with `OleSetClipboard(NULL)` only while `OleIsCurrentClipboard` says it is still
+//! there, checked again before each retry of a busy clipboard (`clear_while_current`:
+//! another application's copy made between two attempts is not emptied; OLE offers no
+//! compare-and-clear, so a copy made between the last check and the call itself, a gap of
+//! microseconds that matters only when Hyphen is paused or quits, can still be emptied:
+//! accepted), and never call
+//! `OleFlushClipboard` (that would render, that is download,
+//! every file). A later write, ours or another application's, replaces it on the
+//! clipboard (OLE releases its reference); an application that already holds the
+//! object may keep reading it. Formats served by OLE to Win32 clients run `GetData`
+//! on this thread: they are immutable data, and a file stream is never read here.
+//!
+//! A busy clipboard is retried (`OpenClipboard`, `OleSetClipboard`), and the pause
+//! between two attempts keeps answering the messages other threads send to this one
+//! (`retry_pause`): the application holding the clipboard is often waiting for this
+//! thread to serve a format, and would hold it through every attempt if the thread
+//! slept. So messages are handled in the middle of an operation (our
+//! `WM_RENDERFORMAT` and `WM_DESTROYCLIPBOARD`; OLE's `WM_RENDERFORMAT` for the
+//! formats of our virtual files that Win32 clients read): no
+//! lock is held while an attempt or a pause runs, and what was learnt about the
+//! clipboard before an `OpenClipboard` is checked again once it is open. Posted
+//! messages are not taken, so no request or clipboard change starts inside another.
 
 use std::time::Duration;
 
@@ -24,6 +55,8 @@ pub const OPEN_RETRY_DELAY: Duration = Duration::from_millis(20);
 /// Longest wait for the clipboard thread to answer `write_remote` / `expire_text_if_origin`
 /// (and the other requests): longer than a delayed render, which holds that thread for up
 /// to `RENDER_TIMEOUT`, so a request queued behind a paste still gets its answer.
+/// A request that also serves a render inside its own pauses on a busy clipboard
+/// (`retry_pause`) can take longer, and then ends as `TimedOut`.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(RENDER_TIMEOUT.as_secs() + 2);
 
 /// Decodes `CF_UNICODETEXT` bytes: UTF-16LE cut at the first NUL, lossy. Never reads
@@ -398,6 +431,73 @@ fn should_clear(wanted: Option<super::OfferId>, present: Option<Option<super::Of
     }
 }
 
+/// How our virtual files leave the clipboard: `set_null` (`OleSetClipboard(NULL)`)
+/// while `is_current` (`OleIsCurrentClipboard`) says our object is still there,
+/// checked before EVERY attempt: another application may copy between two, and
+/// `OleSetClipboard(NULL)` would empty its content. A busy clipboard (`busy`) is
+/// retried, at most `OPEN_RETRIES` attempts with `pause` between two (about
+/// 100 ms in all, well within the node's `FINAL_CLEAR_TIMEOUT`). `Ok(true)`:
+/// cleared; `Ok(false)`: our object is no longer the clipboard's, nothing more
+/// was attempted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clear_while_current<E>(
+    mut is_current: impl FnMut() -> bool,
+    mut set_null: impl FnMut() -> Result<(), E>,
+    busy: impl Fn(&E) -> bool,
+    mut pause: impl FnMut(),
+) -> Result<bool, E> {
+    let mut attempt = 0;
+    loop {
+        if !is_current() {
+            return Ok(false);
+        }
+        match set_null() {
+            Ok(()) => return Ok(true),
+            Err(e) if busy(&e) && attempt + 1 < OPEN_RETRIES => {
+                attempt += 1;
+                pause();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The sequence number to report for an OLE write (`OleSetClipboard` closes the
+/// clipboard before returning, so another application may copy before it is read):
+/// the one read `after` the write if our object was still the clipboard's once it
+/// was read (`still_ours` is asked after the read), else the one read `before` the
+/// write, which covers the snapshots read earlier and no newer copy.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_seq(before: u32, after: impl FnOnce() -> u32, still_ours: impl FnOnce() -> bool) -> u32 {
+    let after = after();
+    if still_ours() {
+        after
+    } else {
+        before
+    }
+}
+
+/// How our delayed formats leave the clipboard: nothing unless one is still
+/// `unrendered`; else `open` the clipboard and, with it held, `empty_if_ours`.
+/// `unrendered` is asked again once open: a pause while it was busy may have
+/// rendered the last format (a paste), and nothing pasted is emptied. Returns
+/// whether it was emptied.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn empty_while_unrendered<G>(
+    unrendered: impl Fn() -> bool,
+    open: impl FnOnce() -> std::io::Result<G>,
+    empty_if_ours: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    if !unrendered() {
+        return Ok(false);
+    }
+    let _open = open()?;
+    if !unrendered() {
+        return Ok(false);
+    }
+    empty_if_ours()
+}
+
 /// Largest `CF_UNICODETEXT` block that is decoded: 2 MiB of UTF-8 is at most 4 MiB of
 /// UTF-16 (ASCII doubles), plus the terminating NUL. Larger text is reported as
 /// oversized without being decoded.
@@ -440,12 +540,15 @@ mod imp {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
+    use std::time::Instant;
 
     use ::windows::core::{w, HSTRING, PWSTR};
     use ::windows::Win32::Foundation::{
         CloseHandle, GlobalFree, SetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WIN32_ERROR,
         WPARAM,
     };
+    use ::windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, S_OK};
+    use ::windows::Win32::System::Com::IDataObject;
     use ::windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
         GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -455,15 +558,18 @@ mod imp {
     use ::windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
-    use ::windows::Win32::System::Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+    use ::windows::Win32::System::Ole::{
+        OleInitialize, OleSetClipboard, OleUninitialize, CF_DIBV5, CF_HDROP, CF_UNICODETEXT,
+    };
     use ::windows::Win32::System::Threading::{
         GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use ::windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowThreadProcessId, PostMessageW, PostQuitMessage, PostThreadMessageW,
-        RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+        GetWindowThreadProcessId, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG,
+        PM_NOREMOVE, PM_QS_SENDMESSAGE, QS_SENDMESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
         WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_QUIT,
         WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
     };
@@ -478,13 +584,16 @@ mod imp {
         DROP_JOIN_TIMEOUT, HTML_FORMAT, MAX_HDROP_BYTES, OPEN_RETRIES, OPEN_RETRY_DELAY,
         ORIGIN_FORMAT, PNG_FORMAT, RENDER_GRACE, RENDER_TIMEOUT, RTF_FORMAT,
     };
+    use super::{clear_while_current, empty_while_unrendered, write_seq};
     use crate::clipboard::html::{
         parse_cf_html, parse_rtf_block, MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES,
     };
+    use crate::clipboard::virtual_files::{self, VirtualFormats};
     use crate::clipboard::{
         Clipboard, ClipboardContent, ClipboardSnapshot, FileDrop, Html, ImageGate, Markers,
-        OfferId, OnDemand, RawImage, Render, RenderKind, Rendered,
+        OfferId, OnDemand, OpenFile, RawImage, Render, RenderKind, Rendered,
     };
+    use crate::transfer::manifest::FileManifest;
     use crate::transfer::FetchFailure;
 
     /// Posted to the window when a request is waiting in the channel.
@@ -504,6 +613,14 @@ mod imp {
             offer: OfferId,
             payloads: WipedPayloads,
             delayed: Option<DelayedSpec>,
+            reply: mpsc::Sender<io::Result<u32>>,
+        },
+        /// Virtual files: the data object is built on the clipboard thread (it is not
+        /// `Send`) from these parts.
+        WriteVirtual {
+            offer: OfferId,
+            manifest: FileManifest,
+            open: Arc<dyn OpenFile>,
             reply: mpsc::Sender<io::Result<u32>>,
         },
         /// `offer: None` clears whatever offer the origin format names.
@@ -583,14 +700,19 @@ mod imp {
         })
     }
 
-    /// What `write_remote_on_demand` hands to the clipboard thread: the inline payloads,
-    /// plus `Preferred DropEffect` and CF_HDROP for immediate files (the drop effect
-    /// alone for delayed files: CF_HDROP is declared), and the delayed kinds. A delayed
-    /// image replaces any inline one. Nothing at all: `InvalidData`.
-    fn on_demand_parts(
-        content: &ClipboardContent,
-        on_demand: OnDemand,
-    ) -> io::Result<(WipedPayloads, Option<DelayedSpec>)> {
+    /// What `write_remote_on_demand` hands to the clipboard thread.
+    enum Parts {
+        /// Win32 writes: inline payloads and delayed formats.
+        Win32(WipedPayloads, Option<DelayedSpec>),
+        /// An OLE data object of virtual files.
+        Virtual(FileManifest, Arc<dyn OpenFile>),
+    }
+
+    /// The inline payloads, plus `Preferred DropEffect` and CF_HDROP for immediate
+    /// files (the drop effect alone for delayed files: CF_HDROP is declared), and the
+    /// delayed kinds. A delayed image replaces any inline one. Nothing at all:
+    /// `InvalidData`. Virtual files carry nothing else: with any content, `InvalidData`.
+    fn on_demand_parts(content: &ClipboardContent, on_demand: OnDemand) -> io::Result<Parts> {
         let mut payloads = WipedPayloads(payloads(content));
         let drop_effect = || (Slot::DropEffect, DROPEFFECT_COPY.to_le_bytes().to_vec());
         let delayed = match on_demand {
@@ -626,6 +748,15 @@ mod imp {
                     render,
                 })
             }
+            OnDemand::Virtual { manifest, open } => {
+                if !content.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "virtual files carry no other content",
+                    ));
+                }
+                return Ok(Parts::Virtual(manifest, open));
+            }
         };
         if payloads.0.is_empty() && delayed.is_none() {
             return Err(io::Error::new(
@@ -633,7 +764,7 @@ mod imp {
                 "nothing to write to the clipboard",
             ));
         }
-        Ok((payloads, delayed))
+        Ok(Parts::Win32(payloads, delayed))
     }
 
     /// The kind a delayed format renders from.
@@ -716,6 +847,12 @@ mod imp {
         /// Never locked across a Win32 call (it may re-enter the window procedure,
         /// e.g. `EmptyClipboard` sends `WM_DESTROYCLIPBOARD`) nor across `render`.
         deferred: Mutex<Option<Deferred>>,
+        virtual_formats: VirtualFormats,
+        /// The virtual-file object we last put with `OleSetClipboard`, and its offer;
+        /// possibly replaced on the clipboard since (checked with
+        /// `OleIsCurrentClipboard`). A `Cell` (taken, then set back): nothing is
+        /// borrowed across an OLE call, which may re-enter the window procedure.
+        virtual_current: Cell<Option<(OfferId, IDataObject)>>,
     }
 
     impl ThreadState {
@@ -911,24 +1048,35 @@ mod imp {
         /// `Files` or the delayed formats for `Deferred` (declared with no data; Windows
         /// asks for them with `WM_RENDERFORMAT` on the first paste), and
         /// `Preferred DropEffect = DROPEFFECT_COPY` whenever CF_HDROP is written or
-        /// declared. Nothing to write at all (`InvalidData`) leaves the clipboard untouched.
+        /// declared. `Virtual` is put as an OLE data object of virtual files (see the
+        /// module header), never with CF_HDROP; it must come with no content. Nothing to
+        /// write at all, or virtual files with content (`InvalidData`), leaves the
+        /// clipboard untouched.
         fn write_remote_on_demand(
             &self,
             offer: OfferId,
             content: &ClipboardContent,
             on_demand: OnDemand,
         ) -> io::Result<u32> {
-            let (payloads, delayed) = on_demand_parts(content, on_demand)?;
-            self.call(|reply| Request::Write {
-                offer,
-                payloads,
-                delayed,
-                reply,
-            })
+            match on_demand_parts(content, on_demand)? {
+                Parts::Win32(payloads, delayed) => self.call(|reply| Request::Write {
+                    offer,
+                    payloads,
+                    delayed,
+                    reply,
+                }),
+                Parts::Virtual(manifest, open) => self.call(|reply| Request::WriteVirtual {
+                    offer,
+                    manifest,
+                    open,
+                    reply,
+                }),
+            }
         }
 
         /// Empties the clipboard if it holds our offer with a declared delayed format
-        /// not rendered yet (and we still own it); never renders.
+        /// not rendered yet (and we still own it), or our virtual files (removed with
+        /// `OleSetClipboard(NULL)`); never renders, opens no file.
         fn clear_unrendered(&self) -> io::Result<bool> {
             self.call(|reply| Request::ClearUnrendered { offer: None, reply })
         }
@@ -960,6 +1108,13 @@ mod imp {
         gate: Arc<ImageGate>,
         hook_window: HookWindow,
     ) {
+        // SAFETY: first call on this new thread, balanced by `OleGuard` on every path.
+        if let Err(e) = unsafe { OleInitialize(None) } {
+            let _ = init.send(Err(e.into()));
+            return;
+        }
+        let _ole = OleGuard;
+        virtual_files::mark_clipboard_thread();
         let hwnd = match create_window() {
             Ok(hwnd) => hwnd,
             Err(e) => {
@@ -967,7 +1122,9 @@ mod imp {
                 return;
             }
         };
-        let formats = match Formats::register() {
+        let registered =
+            Formats::register().and_then(|f| VirtualFormats::register().map(|v| (f, v)));
+        let (formats, virtual_formats) = match registered {
             Ok(f) => f,
             Err(e) => {
                 // SAFETY: window created on this thread.
@@ -988,6 +1145,8 @@ mod imp {
                 hook_window: hook_window.clone(),
                 last_complete_seq: Cell::new(None),
                 deferred: Mutex::new(None),
+                virtual_formats,
+                virtual_current: Cell::new(None),
             });
         });
         // SAFETY: window created on this thread.
@@ -1013,7 +1172,126 @@ mod imp {
         }
         // Normally already reset in WM_DESTROY (an error can also end the loop).
         *hook_window.lock().unwrap_or_else(PoisonError::into_inner) = 0;
+        // Virtual files still on the clipboard are removed before OLE stops (never
+        // flushed: that would download them). Our reference goes too, before
+        // `OleUninitialize`.
+        STATE.with(|s| {
+            if let Some(state) = s.get() {
+                if let Err(e) = clear_virtual(state, None) {
+                    tracing::warn!(error = %e, "virtual files could not be cleared at shutdown");
+                }
+                drop(state.virtual_current.take());
+            }
+        });
         tracing::debug!("clipboard thread stopped");
+    }
+
+    /// `OleUninitialize` when the clipboard thread ends.
+    struct OleGuard;
+
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            // SAFETY: balances the successful `OleInitialize` of this thread.
+            unsafe { OleUninitialize() };
+        }
+    }
+
+    /// `OleSetClipboard(obj)`, retried like `OpenClipboard` while the clipboard is
+    /// busy. (Clearing, `OleSetClipboard(NULL)`, is `clear_virtual`'s.)
+    fn ole_set_clipboard(obj: &IDataObject) -> io::Result<()> {
+        let mut attempt = 0;
+        loop {
+            // SAFETY: called on the clipboard thread (OLE initialized); `obj` is a valid
+            // data object, which OLE references for as long as it keeps it.
+            let result = unsafe { OleSetClipboard(obj) };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) if e.code() == CLIPBRD_E_CANT_OPEN && attempt + 1 < OPEN_RETRIES => {
+                    attempt += 1;
+                    retry_pause();
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Whether `obj` is still the clipboard's data object. A raw call: the binding
+    /// maps `S_FALSE` (not current) to `Ok` like `S_OK`.
+    fn is_current_clipboard(obj: &IDataObject) -> bool {
+        ::windows::core::link!("ole32.dll" "system" fn OleIsCurrentClipboard(pdataobj: *mut core::ffi::c_void) -> ::windows::core::HRESULT);
+        // SAFETY: a valid interface pointer, only queried.
+        unsafe { OleIsCurrentClipboard(::windows::core::Interface::as_raw(obj)) == S_OK }
+    }
+
+    /// Puts virtual files on the clipboard: their data object, built here, with
+    /// `OleSetClipboard` (which opens and empties the clipboard itself; no lock is
+    /// held across it). Returns the sequence number read just after (`write_seq`: the one
+    /// read before, if another application copied in between); the echo is told by its
+    /// origin format, as for Win32 writes.
+    fn write_virtual(
+        state: &ThreadState,
+        offer: OfferId,
+        manifest: &FileManifest,
+        open: Arc<dyn OpenFile>,
+    ) -> io::Result<u32> {
+        let obj = virtual_files::data_object(offer, manifest, open, &state.virtual_formats);
+        // SAFETY: plain FFI queries.
+        let before = unsafe { GetClipboardSequenceNumber() };
+        ole_set_clipboard(&obj)?;
+        // The clipboard is closed again: another application may have copied since.
+        let seq = write_seq(
+            before,
+            // SAFETY: plain FFI query.
+            || unsafe { GetClipboardSequenceNumber() },
+            || is_current_clipboard(&obj),
+        );
+        // The previous object (replaced by this one) is released outside the cell.
+        drop(state.virtual_current.replace(Some((offer, obj))));
+        tracing::debug!(
+            seq,
+            entries = manifest.entries().len(),
+            files = manifest.files().count(),
+            total_bytes = manifest.total_bytes(),
+            "virtual files written to clipboard"
+        );
+        Ok(seq)
+    }
+
+    /// Removes our virtual files from the clipboard with `OleSetClipboard(NULL)` if they
+    /// are still there (and are `offer`'s, when given). Returns whether it did. An object
+    /// no longer on the clipboard is forgotten (an application may still hold it).
+    fn clear_virtual(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
+        let Some((held, obj)) = state.virtual_current.take() else {
+            return Ok(false);
+        };
+        if !is_current_clipboard(&obj) {
+            return Ok(false);
+        }
+        if offer.is_some_and(|o| o != held) {
+            state.virtual_current.set(Some((held, obj)));
+            return Ok(false);
+        }
+        // Checked again before every attempt: another application may copy
+        // between two, and its content must never be emptied.
+        let cleared = clear_while_current(
+            || is_current_clipboard(&obj),
+            // SAFETY: called on the clipboard thread (OLE initialized).
+            || unsafe { OleSetClipboard(None) },
+            |e| e.code() == CLIPBRD_E_CANT_OPEN,
+            retry_pause,
+        );
+        match cleared {
+            Ok(true) => {
+                tracing::debug!("virtual files cleared from the clipboard");
+                Ok(true)
+            }
+            // Replaced meanwhile: forgotten, as above.
+            Ok(false) => Ok(false),
+            Err(e) => {
+                state.virtual_current.set(Some((held, obj)));
+                Err(e.into())
+            }
+        }
     }
 
     fn create_window() -> io::Result<HWND> {
@@ -1136,6 +1414,43 @@ mod imp {
         }
     }
 
+    /// The pause between two attempts at a busy clipboard: waits `OPEN_RETRY_DELAY`
+    /// while answering the messages other threads SEND to this one, and only those.
+    /// The application holding the clipboard may be waiting for such an answer
+    /// (`WM_RENDERFORMAT`, ours or OLE's for our virtual files;
+    /// `WM_DESTROYCLIPBOARD`): a sleeping thread never gives it, and every attempt
+    /// fails. The window procedure may therefore run inside a pause, so the caller
+    /// holds no lock across it, and a delayed render may run there, for as long as a
+    /// render may take. Posted messages (requests, `WM_CLIPBOARDUPDATE`,
+    /// `WM_CLOSE`) stay queued: no other operation starts inside this one.
+    fn retry_pause() {
+        let deadline = Instant::now() + OPEN_RETRY_DELAY;
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: this thread's queue. With `PM_QS_SENDMESSAGE` and
+            // `PM_NOREMOVE`, the pending sent messages are dispatched and nothing is
+            // taken from the queue.
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            // Woken early by the next sent message. A failed wait only makes this
+            // loop spin until the deadline.
+            // SAFETY: no handle is waited on.
+            unsafe {
+                MsgWaitForMultipleObjects(
+                    None,
+                    false,
+                    (left.as_millis() as u32).max(1),
+                    QS_SENDMESSAGE,
+                );
+            }
+        }
+    }
+
     /// Open clipboard; closed on drop.
     struct OpenGuard;
 
@@ -1144,7 +1459,7 @@ mod imp {
             let mut last = None;
             for attempt in 0..OPEN_RETRIES {
                 if attempt > 0 {
-                    std::thread::sleep(OPEN_RETRY_DELAY);
+                    retry_pause();
                 }
                 // SAFETY: our window, on its thread.
                 match unsafe { OpenClipboard(Some(hwnd)) } {
@@ -1443,6 +1758,14 @@ mod imp {
                 drop(payloads); // wipes the text-like buffers before answering
                 let _ = reply.send(result);
             }
+            Request::WriteVirtual {
+                offer,
+                manifest,
+                open,
+                reply,
+            } => {
+                let _ = reply.send(write_virtual(state, offer, &manifest, open));
+            }
             Request::Clear { offer, reply } => {
                 let _ = reply.send(expire_if_origin(state, offer));
             }
@@ -1565,6 +1888,8 @@ mod imp {
             // SAFETY: plain FFI query, the clipboard still open by this thread.
             unsafe { GetClipboardSequenceNumber() }
         };
+        // Our `EmptyClipboard` replaced any virtual files of ours (OLE released them).
+        drop(state.virtual_current.take());
         tracing::debug!(
             seq,
             formats = payloads.len(),
@@ -1736,33 +2061,41 @@ mod imp {
         }
     }
 
-    /// `WM_RENDERALLFORMATS` / `clear_unrendered`: if a declared format of our offer is
-    /// still unrendered and we still own the clipboard, empties it (never renders).
-    /// With `offer`, only if the delayed formats are that offer's (they are dropped
-    /// whenever the clipboard content is replaced). Returns whether it did.
+    /// `WM_RENDERALLFORMATS` / `clear_unrendered`: if our virtual files are still on
+    /// the clipboard (never rendered: their bytes only come through this process),
+    /// removes them; else, if a declared format of our offer is still unrendered and we
+    /// still own the clipboard, empties it (never renders). With `offer`, only if the
+    /// virtual files or the delayed formats are that offer's (the delayed formats are
+    /// dropped whenever the clipboard content is replaced). Returns whether it did.
     fn empty_if_unrendered(state: &ThreadState, offer: Option<OfferId>) -> io::Result<bool> {
-        let unrendered = must_empty(
-            state
-                .deferred()
-                .as_ref()
-                .filter(|d| offer.is_none_or(|o| d.offer == o)),
-            &state.formats,
-        );
-        if !unrendered {
-            return Ok(false);
+        if clear_virtual(state, offer)? {
+            return Ok(true);
         }
-        let _guard = OpenGuard::open(state.hwnd)?;
-        // SAFETY: plain FFI query, clipboard open by this thread.
-        let owner = unsafe { GetClipboardOwner() }.ok();
-        if owner != Some(state.hwnd) {
-            return Ok(false);
-        }
-        // SAFETY: clipboard open by this thread; the deferred lock is not held
-        // (`WM_DESTROYCLIPBOARD` drops the `Deferred`).
-        unsafe { EmptyClipboard()? };
-        *state.deferred() = None;
-        tracing::debug!("unrendered offer cleared from the clipboard");
-        Ok(true)
+        empty_while_unrendered(
+            || {
+                must_empty(
+                    state
+                        .deferred()
+                        .as_ref()
+                        .filter(|d| offer.is_none_or(|o| d.offer == o)),
+                    &state.formats,
+                )
+            },
+            || OpenGuard::open(state.hwnd),
+            || {
+                // SAFETY: plain FFI query, clipboard open by this thread.
+                let owner = unsafe { GetClipboardOwner() }.ok();
+                if owner != Some(state.hwnd) {
+                    return Ok(false);
+                }
+                // SAFETY: clipboard open by this thread; the deferred lock is not
+                // held (`WM_DESTROYCLIPBOARD` drops the `Deferred`).
+                unsafe { EmptyClipboard()? };
+                *state.deferred() = None;
+                tracing::debug!("unrendered offer cleared from the clipboard");
+                Ok(true)
+            },
+        )
     }
 
     /// Removes the text-like parts if the clipboard holds `offer` (or, with `None`, any
@@ -1976,8 +2309,20 @@ mod imp {
             assert!(!must_empty(Some(&deferred(false, false, vec![])), &f));
         }
 
+        /// The Win32 parts of `on_demand_parts`.
+        fn win32_parts(
+            content: &ClipboardContent,
+            on_demand: OnDemand,
+        ) -> io::Result<(WipedPayloads, Option<DelayedSpec>)> {
+            match on_demand_parts(content, on_demand)? {
+                Parts::Win32(p, d) => Ok((p, d)),
+                Parts::Virtual(..) => panic!("Win32 parts expected"),
+            }
+        }
+
         #[test]
         fn on_demand_parts_add_the_drop_effect_with_cf_hdrop() {
+            let on_demand_parts = win32_parts;
             let slots = |p: &WipedPayloads| p.0.iter().map(|(s, _)| *s).collect::<Vec<_>>();
             let deferred = |files, image| OnDemand::Deferred {
                 files,
@@ -2014,6 +2359,38 @@ mod imp {
                 let err = on_demand_parts(&empty, nothing).err().unwrap();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             }
+        }
+
+        #[test]
+        fn virtual_files_go_to_ole_and_carry_nothing_else() {
+            use crate::clipboard::FileStream;
+            use crate::transfer::manifest::{EntryKind, FileEntry};
+            struct NoFile;
+            impl OpenFile for NoFile {
+                fn open(&self, _: OfferId, _: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
+                    Err(FetchFailure::SourceGone)
+                }
+            }
+            let manifest = FileManifest::new(vec![FileEntry {
+                path: vec!["a".into()],
+                kind: EntryKind::File {
+                    size: 1,
+                    hash: None,
+                },
+            }])
+            .unwrap();
+            let files = || OnDemand::Virtual {
+                manifest: manifest.clone(),
+                open: Arc::new(NoFile),
+            };
+            match on_demand_parts(&ClipboardContent::default(), files()).unwrap() {
+                Parts::Virtual(m, _) => assert_eq!(m, manifest),
+                Parts::Win32(..) => panic!("virtual files are put by OLE"),
+            }
+            let err = on_demand_parts(&ClipboardContent::from_text("t"), files())
+                .err()
+                .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
 
         fn tiny_png() -> Bytes {
@@ -2121,6 +2498,128 @@ mod imp {
         }
     }
 
+    /// No clipboard is touched: a window of the test's own thread stands in for the
+    /// clipboard thread's.
+    #[cfg(test)]
+    mod retry_pause_tests {
+        use super::*;
+        use ::windows::Win32::UI::WindowsAndMessaging::{GetQueueStatus, SendMessageW, PM_REMOVE};
+
+        const WM_ASK: u32 = WM_APP + 0x51;
+
+        thread_local! {
+            static ANSWERED: Cell<u32> = const { Cell::new(0) };
+        }
+
+        unsafe extern "system" fn counting_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_ASK {
+                ANSWERED.set(ANSWERED.get() + 1);
+                return LRESULT(0);
+            }
+            // SAFETY: default processing.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        /// A message-only window of the calling thread that counts `WM_ASK`.
+        fn counting_window() -> HWND {
+            // SAFETY: FFI calls with valid arguments; registering the class twice is
+            // harmless.
+            unsafe {
+                let instance = GetModuleHandleW(None).unwrap();
+                let class = w!("HyphenRetryPauseTest");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(counting_wnd_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!("retry pause test"),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .unwrap()
+            }
+        }
+
+        /// The application holding a busy clipboard may be waiting for this thread
+        /// to answer it: it lets go only once answered.
+        #[test]
+        fn a_retry_pause_answers_a_message_sent_to_this_thread() {
+            let hwnd = counting_window();
+            let target = hwnd.0 as isize;
+            let holder = std::thread::spawn(move || {
+                // SAFETY: returns once the window's thread has answered.
+                unsafe { SendMessageW(HWND(target as *mut _), WM_ASK, None, None) };
+            });
+            // Until the message waits for us (this query answers nothing).
+            let started = std::time::Instant::now();
+            // SAFETY: plain FFI query.
+            while unsafe { GetQueueStatus(QS_SENDMESSAGE) } >> 16 == 0 {
+                // Generous: only a loaded machine starting the thread late.
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "nothing was sent"
+                );
+                std::thread::yield_now();
+            }
+
+            let paused = std::time::Instant::now();
+            retry_pause();
+            let waited = paused.elapsed();
+            let answered = ANSWERED.get();
+
+            // Whatever happened, let the sender return before judging.
+            let mut msg = MSG::default();
+            while !holder.is_finished() {
+                // SAFETY: this thread's queue.
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::yield_now();
+            }
+            holder.join().unwrap();
+            // SAFETY: window of this thread.
+            unsafe { DestroyWindow(hwnd).unwrap() };
+            assert_eq!(answered, 1, "the sender was left waiting through the pause");
+            assert!(waited >= OPEN_RETRY_DELAY, "shortened pause: {waited:?}");
+        }
+
+        /// Only sent messages: a posted one (a request, `WM_CLIPBOARDUPDATE`,
+        /// `WM_CLOSE`) would start another operation in the middle of this one.
+        #[test]
+        fn a_retry_pause_leaves_posted_messages_queued() {
+            let hwnd = counting_window();
+            // SAFETY: window of this thread.
+            unsafe { PostMessageW(Some(hwnd), WM_ASK, WPARAM(0), LPARAM(0)).unwrap() };
+            retry_pause();
+            assert_eq!(ANSWERED.get(), 0, "a posted message ran during the pause");
+            let mut msg = MSG::default();
+            // SAFETY: this thread's queue and window.
+            unsafe {
+                assert!(PeekMessageW(&mut msg, Some(hwnd), WM_ASK, WM_ASK, PM_REMOVE).as_bool());
+                DestroyWindow(hwnd).unwrap();
+            }
+        }
+    }
+
     #[cfg(test)]
     mod hook_tests {
         use super::*;
@@ -2167,6 +2666,121 @@ mod tests {
 
     fn le(units: &[u16]) -> Vec<u8> {
         units.iter().flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    /// Item C: the clear of our virtual files checks that our object is still
+    /// the clipboard's before every attempt, so another application's copy
+    /// made between two attempts is never emptied.
+    #[test]
+    fn clearing_virtual_files_rechecks_before_every_attempt() {
+        use std::cell::{Cell, RefCell};
+        const BUSY: &str = "busy";
+        // (current before each check, outcome of each attempt) -> result,
+        // attempts made, pauses.
+        let run = |current: Vec<bool>, attempts: Vec<Result<(), &'static str>>| {
+            let checks = RefCell::new(current.into_iter());
+            let outcomes = RefCell::new(attempts.into_iter());
+            let (made, pauses) = (Cell::new(0), Cell::new(0));
+            let got = clear_while_current(
+                || checks.borrow_mut().next().expect("checked once too often"),
+                || {
+                    made.set(made.get() + 1);
+                    outcomes.borrow_mut().next().expect("one attempt too many")
+                },
+                |e| *e == BUSY,
+                || pauses.set(pauses.get() + 1),
+            );
+            (got, made.get(), pauses.get())
+        };
+        // Not ours from the start: nothing attempted.
+        assert_eq!(run(vec![false], vec![]), (Ok(false), 0, 0));
+        // Ours: cleared at once.
+        assert_eq!(run(vec![true], vec![Ok(())]), (Ok(true), 1, 0));
+        // Busy, then another application copied: no second attempt.
+        assert_eq!(run(vec![true, false], vec![Err(BUSY)]), (Ok(false), 1, 1));
+        // Busy, still ours: retried and cleared.
+        assert_eq!(
+            run(vec![true, true, true], vec![Err(BUSY), Err(BUSY), Ok(())]),
+            (Ok(true), 3, 2)
+        );
+        // Busy every time: given up after `OPEN_RETRIES` attempts.
+        let n = OPEN_RETRIES as usize;
+        assert_eq!(
+            run(vec![true; n], vec![Err(BUSY); n]),
+            (Err(BUSY), n, n - 1)
+        );
+        // Another error: not retried.
+        assert_eq!(run(vec![true], vec![Err("denied")]), (Err("denied"), 1, 0));
+    }
+
+    /// The sequence number reported for an OLE write is the one read after it only if
+    /// our object was still the clipboard's once that number was read: another
+    /// application copying in between would otherwise have its newer copy taken for
+    /// our write and never shared. Else the number read before the write is reported:
+    /// it covers what was read before the write and no later copy.
+    #[test]
+    fn a_write_replaced_before_its_sequence_is_read_reports_the_earlier_one() {
+        use std::cell::RefCell;
+        let run = |ours: bool| {
+            let order = RefCell::new(Vec::new());
+            let got = write_seq(
+                10,
+                || {
+                    order.borrow_mut().push("read");
+                    12
+                },
+                || {
+                    order.borrow_mut().push("check");
+                    ours
+                },
+            );
+            (got, order.into_inner())
+        };
+        // The check comes after the read: a copy between the two is seen.
+        assert_eq!(run(true), (12, vec!["read", "check"]));
+        assert_eq!(run(false), (10, vec!["read", "check"]));
+    }
+
+    /// Waiting for a busy clipboard answers other programs, so the last unrendered
+    /// format may be rendered (pasted) while it is being opened: nothing pasted is
+    /// ever emptied.
+    #[test]
+    fn delayed_formats_rendered_while_opening_are_not_emptied() {
+        use std::cell::Cell;
+        // (unrendered before opening, unrendered once open) -> result, times emptied.
+        let run = |before: bool, once_open: bool| {
+            let (unrendered, emptied) = (Cell::new(before), Cell::new(0));
+            let got = empty_while_unrendered(
+                || unrendered.get(),
+                || {
+                    unrendered.set(once_open);
+                    Ok(())
+                },
+                || {
+                    emptied.set(emptied.get() + 1);
+                    Ok(true)
+                },
+            );
+            (got.unwrap(), emptied.get())
+        };
+        assert_eq!(run(true, true), (true, 1));
+        assert_eq!(
+            run(true, false),
+            (false, 0),
+            "pasted meanwhile, then emptied"
+        );
+        assert_eq!(run(false, false), (false, 0));
+        // Nothing unrendered: the clipboard is not even opened.
+        let opened = Cell::new(false);
+        let got = empty_while_unrendered(
+            || false,
+            || {
+                opened.set(true);
+                Ok(())
+            },
+            || Ok(true),
+        );
+        assert!(!got.unwrap() && !opened.get());
     }
 
     #[test]

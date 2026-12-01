@@ -3,6 +3,34 @@
 //! The engine performs no I/O and never reads the clock: time only comes from the
 //! `now` argument. The single side effect is drawing random offer ids (if the OS
 //! generator fails, the local copy is not shared and a warning is logged).
+//!
+//! ## File offers: the version 1 way, or large
+//!
+//! Each side decides with its own user cap (`max_transfer_bytes`) and its own
+//! large-files switch (`large_files`: the setting and the organization's
+//! policy). The version 1 way (hashed files, one checked download within the
+//! cap) takes a manifest whose files carry hashes and whose total is within the
+//! cap. Anything else is a large offer, taken only with large files on:
+//! - a local copy over the cap, or listed without hashes (at any total: files
+//!   that shrank during the scan can leave such a manifest within the cap), is
+//!   broadcast as scanned (a manifest hashed under an older, higher cap keeps its
+//!   hashes) and served as large (`Served::large`); with large files off it is
+//!   not shared (`FilesTooLarge`);
+//! - a received offer over the cap, or without hashes, is to be placed as large
+//!   (`RemoteParts::large`); with large files off it is ignored
+//!   (`OverUserCap`).
+//!
+//! So a manifest without hashes never takes the version 1 way, on either side,
+//! and with large files off the rules are those of version 1. A large offer has
+//! no size cap (only `MAX_ENTRIES`): a lowered user cap does not touch one
+//! already served or received, while switching large files off stops serving it
+//! and withdraws it. On-demand images are never large.
+//!
+//! A received manifest without hashes that breaks only a size rule (more than
+//! `MAX_ENTRIES` entries, a total past a `u64`) is `TooLarge`, and a valid one
+//! with large files off is `OverUserCap`: both show a notice, where version 1
+//! took any manifest without hashes for a silent `Malformed`. Accepted: a member
+//! could already cause these notices with hashed offers.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -47,12 +75,16 @@ pub struct SyncConfig {
     pub text_only: bool,
     /// Files and on-demand images above this are refused on both sides (<= MAX_TRANSFER_BYTES).
     pub max_transfer_bytes: u64,
+    /// Large files are on (`Config::large_files_on`: the setting and the
+    /// organization's policy).
+    pub large_files: bool,
     /// Offers from these peers are ignored entirely (no effect, no clock change).
     pub disabled_peers: HashSet<DeviceId>,
 }
 
 impl SyncConfig {
-    pub fn from_config(me: DeviceId, c: &Config) -> SyncConfig {
+    /// `large_files_blocked`: the organization's policy switches large files off.
+    pub fn from_config(me: DeviceId, c: &Config, large_files_blocked: bool) -> SyncConfig {
         SyncConfig {
             me,
             text_expiry: c.text_expiry(),
@@ -60,6 +92,7 @@ impl SyncConfig {
             immediate_transfers: c.file_transfer == FileTransfer::Immediat,
             text_only: c.text_only,
             max_transfer_bytes: c.file_cap_bytes(),
+            large_files: c.large_files_on(large_files_blocked),
             disabled_peers: c.disabled_peer_ids(),
         }
     }
@@ -116,8 +149,12 @@ pub enum SyncEffect {
     Notify(SkipReason),
     /// Our new current offer has on-demand parts (replaces any previous `Served`).
     Serve(Served),
-    /// The served offer is no longer our current clipboard content.
-    StopServing,
+    /// What was served is no longer to be served to new requests. `retire`: newer
+    /// content (a local copy or a received offer) replaced it on the clipboard;
+    /// `false`: its sharing stops (pause, new settings).
+    StopServing {
+        retire: bool,
+    },
     /// Like `Write`, for an offer with on-demand parts (`content` holds its inline
     /// parts, possibly none).
     WriteOnDemand {
@@ -127,8 +164,9 @@ pub enum SyncEffect {
         parts: RemoteParts,
     },
     /// Emitted by `reconfigure` only: the live received offer `offer` had on-demand
-    /// parts (files or image) and is no longer accepted (its author was disabled, or
-    /// text-only mode was switched on). The engine forgot it as current; the node
+    /// parts (files or image) and is no longer accepted (its author was disabled,
+    /// text-only mode was switched on, or it was large and large files were
+    /// switched off). The engine forgot it as current; the node
     /// removes its parts not yet rendered (`clear_unrendered`, nothing pasted is
     /// touched) and aborts its download (`immediat`). Its text, if any, is left to
     /// its expiry; a write already in flight is still reported as usual.
@@ -141,6 +179,9 @@ pub enum SyncEffect {
 #[derive(Clone, PartialEq)]
 pub struct Served {
     pub offer: OfferId,
+    /// A large offer: its files are served one at a time, with no total
+    /// deadline (their manifest may carry hashes all the same).
+    pub large: bool,
     pub files: Option<Arc<LocalFiles>>,
     pub png: Option<Bytes>,
     pub image: Option<ImageRef>,
@@ -149,6 +190,7 @@ pub struct Served {
 impl fmt::Debug for Served {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Served")
+            .field("large", &self.large)
             .field("files", &self.files)
             .field("png_len", &self.png.as_ref().map(Bytes::len))
             .field("image", &self.image)
@@ -161,6 +203,9 @@ impl fmt::Debug for Served {
 pub struct RemoteParts {
     pub files: Option<FileManifest>,
     pub image: Option<ImageRef>,
+    /// The files are a large offer, to be placed as virtual files: never by the
+    /// download that needs hashes and the user cap.
+    pub large: bool,
 }
 
 impl RemoteParts {
@@ -172,6 +217,7 @@ impl RemoteParts {
 impl fmt::Debug for RemoteParts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteParts")
+            .field("large", &self.large)
             .field("files", &self.files)
             .field("image", &self.image)
             .finish()
@@ -253,8 +299,20 @@ struct Current {
     live: bool,
     /// A received offer with on-demand parts (files or image reference).
     on_demand: bool,
+    /// A received large file offer (`RemoteParts::large`).
+    large: bool,
     /// A received offer with text-like parts (its text expiry, if any, was armed).
     text_like: bool,
+}
+
+/// What bounds the offer being served, as far as `reconfigure` needs it.
+#[derive(Clone, Copy)]
+enum Serving {
+    /// An image or a version 1 file offer: bound by the user cap. Holds its size
+    /// (image size or file list total).
+    Capped(u64),
+    /// A large file offer: bound by the large-files switch, not by the cap.
+    Large,
 }
 
 #[derive(Default)]
@@ -294,12 +352,9 @@ pub struct SyncEngine {
     /// the current offer: an expiry already armed still runs, one never armed never
     /// comes.
     written: Option<OfferId>,
-    /// Our offer whose on-demand parts the node serves (last `Serve` not yet
-    /// followed by `StopServing`).
-    serving: Option<OfferId>,
-    /// Size of what `serving` serves (file list total or image size), checked
-    /// against a lowered user cap by `reconfigure`.
-    serving_bytes: u64,
+    /// Set while the node serves the on-demand parts of our offer (last `Serve`
+    /// not yet followed by `StopServing`).
+    serving: Option<Serving>,
     /// `immediat`: the received offer whose text expiry is armed by `WriteStarting`.
     expiry_on_write: Option<OfferId>,
     /// A received offer withdrawn by `reconfigure` whose text expiry may still be due
@@ -347,7 +402,6 @@ impl SyncEngine {
             unsettled: None,
             written: None,
             serving: None,
-            serving_bytes: 0,
             expiry_on_write: None,
             withdrawn: None,
             early_expiries: VecDeque::new(),
@@ -462,7 +516,7 @@ impl SyncEngine {
                 self.paused = paused;
                 // Pausing stops sharing, including serving our current offer.
                 if paused {
-                    self.stop_serving().into_iter().collect()
+                    self.stop_serving(false).into_iter().collect()
                 } else {
                     vec![]
                 }
@@ -478,10 +532,12 @@ impl SyncEngine {
 
     /// Replaces the settings, keeps clock, current offer, rate windows and serving state,
     /// then applies the new settings to what is shared now:
-    /// - `StopServing` when we serve an offer and text-only mode is on, or what we
-    ///   serve exceeds the (lowered) user cap;
+    /// - `StopServing` (not retiring) when we serve an offer and text-only mode is
+    ///   on, or what we serve is no longer allowed: a large offer with large files
+    ///   off, anything else over the (lowered) user cap;
     /// - `WithdrawRemote` when the live received offer has on-demand parts and its
-    ///   author is now disabled, or text-only mode is on.
+    ///   author is now disabled, or text-only mode is on, or it is large and large
+    ///   files are off.
     ///
     /// Panics in debug if `cfg.me` differs.
     pub fn reconfigure(&mut self, cfg: SyncConfig) -> Vec<SyncEffect> {
@@ -492,13 +548,20 @@ impl SyncEngine {
         let expiry_was_on = self.cfg.text_expiry.is_some();
         self.cfg = checked(cfg);
         let mut effects = Vec::new();
-        if self.serving.is_some()
-            && (self.cfg.text_only || self.serving_bytes > self.cfg.max_transfer_bytes)
-        {
-            effects.extend(self.stop_serving());
+        let serving_refused = self.serving.is_some_and(|serving| {
+            self.cfg.text_only
+                || match serving {
+                    Serving::Capped(bytes) => bytes > self.cfg.max_transfer_bytes,
+                    Serving::Large => !self.cfg.large_files,
+                }
+        });
+        if serving_refused {
+            effects.extend(self.stop_serving(false));
         }
         let withdraw = self.current.as_ref().and_then(|c| {
-            let refused = self.cfg.text_only || self.cfg.disabled_peers.contains(&c.author);
+            let refused = self.cfg.text_only
+                || self.cfg.disabled_peers.contains(&c.author)
+                || (c.large && !self.cfg.large_files);
             (c.live && c.on_demand && c.author != self.cfg.me && refused)
                 .then_some((OfferId(c.id), c.text_like))
         });
@@ -663,14 +726,16 @@ impl SyncEngine {
         // and our served offer (if any) is no longer what sits on it.
         self.forget_current_offer();
         self.written = None;
-        let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
+        let mut effects: Vec<SyncEffect> = self.stop_serving(true).into_iter().collect();
         effects.extend(self.share_local(snapshot, wall_ms));
         effects
     }
 
-    /// `StopServing` if something is served (once).
-    fn stop_serving(&mut self) -> Option<SyncEffect> {
-        self.serving.take().map(|_| SyncEffect::StopServing)
+    /// `StopServing` if something is served (once); `retire` as in the effect.
+    fn stop_serving(&mut self, retire: bool) -> Option<SyncEffect> {
+        self.serving
+            .take()
+            .map(|_| SyncEffect::StopServing { retire })
     }
 
     /// The local-copy rules after the echo check: filters, then files, then the inline
@@ -694,9 +759,6 @@ impl SyncEngine {
             snapshot.image_oversized = false;
         }
         match snapshot.files.take() {
-            Some(Ok(local)) if local.manifest.total_bytes() > self.cfg.max_transfer_bytes => {
-                return vec![SyncEffect::Notify(SkipReason::FilesTooLarge)];
-            }
             Some(Err(FilesRefusal::TooLarge)) => {
                 return vec![SyncEffect::Notify(SkipReason::FilesTooLarge)];
             }
@@ -704,13 +766,20 @@ impl SyncEngine {
                 return vec![SyncEffect::Notify(SkipReason::FilesUnsupported)];
             }
             Some(Ok(local)) => {
+                let large = is_large_offer(&local.manifest, self.cfg.max_transfer_bytes);
+                if large && !self.cfg.large_files {
+                    return vec![SyncEffect::Notify(SkipReason::FilesTooLarge)];
+                }
                 // An offer with files carries nothing else: the other parts of the
                 // snapshot are wiped with it.
                 let Some(id) = self.next_local_offer(wall_ms) else {
                     return vec![];
                 };
-                self.serving = Some(id);
-                self.serving_bytes = local.manifest.total_bytes();
+                self.serving = Some(if large {
+                    Serving::Large
+                } else {
+                    Serving::Capped(local.manifest.total_bytes())
+                });
                 return vec![
                     SyncEffect::Broadcast(Offer {
                         id: id.0.to_vec(),
@@ -720,6 +789,7 @@ impl SyncEngine {
                     }),
                     SyncEffect::Serve(Served {
                         offer: id,
+                        large,
                         files: Some(Arc::new(local)),
                         png: None,
                         image: None,
@@ -777,10 +847,10 @@ impl SyncEngine {
             ..Default::default()
         })];
         if let Some(LargePng { png, image }) = on_demand {
-            self.serving = Some(id);
-            self.serving_bytes = image.size;
+            self.serving = Some(Serving::Capped(image.size));
             effects.push(SyncEffect::Serve(Served {
                 offer: id,
+                large: false,
                 files: None,
                 png: Some(png),
                 image: Some(image),
@@ -808,6 +878,7 @@ impl SyncEngine {
             id: id.0,
             live: true,
             on_demand: false,
+            large: false,
             text_like: false,
         });
         Some(id)
@@ -830,7 +901,15 @@ impl SyncEngine {
             let reduced = downgrade_offer(&offer);
             let content = content_from_offer(&mut offer);
             if reduced.is_none()
-                && validate_remote(from, &offer, &content, MAX_TRANSFER_BYTES, wall_ms).is_ok()
+                && validate_remote(
+                    from,
+                    &offer,
+                    &content,
+                    MAX_TRANSFER_BYTES,
+                    self.cfg.large_files,
+                    wall_ms,
+                )
+                .is_ok()
             {
                 // Nothing we share: ignored silently, but a well-formed, in-bound
                 // offer still orders our next copy (a malformed one does not).
@@ -846,8 +925,9 @@ impl SyncEngine {
         // wipes them. The PNG stays in the wire offer until the offer is accepted: it
         // is checked in place and copied only to be written.
         let mut content = content_from_offer(&mut offer);
-        let cap = self.cfg.max_transfer_bytes;
-        let (id, parts) = match validate_remote(from, &offer, &content, cap, wall_ms) {
+        let (cap, large_files) = (self.cfg.max_transfer_bytes, self.cfg.large_files);
+        let valid = validate_remote(from, &offer, &content, cap, large_files, wall_ms);
+        let (id, parts) = match valid {
             Ok(valid) => valid,
             Err(reason) => {
                 wipe_content(content);
@@ -889,19 +969,20 @@ impl SyncEngine {
         content.png = offer.png.take().map(Vec::from);
         let text_like = content.has_text_like();
         let offer_id = OfferId(id);
-        let on_demand = !parts.is_empty();
+        let (on_demand, large) = (!parts.is_empty(), parts.large);
         self.current = Some(Current {
             clock: offer.clock,
             author: from,
             id,
             live: true,
             on_demand,
+            large,
             text_like,
         });
         self.pending_before = self.pending_write.replace(offer_id);
         self.sent(offer_id);
         // Our served offer is replaced on the clipboard.
-        let mut effects: Vec<SyncEffect> = self.stop_serving().into_iter().collect();
+        let mut effects: Vec<SyncEffect> = self.stop_serving(true).into_iter().collect();
         effects.push(if !on_demand {
             SyncEffect::Write {
                 offer: offer_id,
@@ -1008,14 +1089,18 @@ pub fn downgrade_offer(offer: &Offer) -> Option<Offer> {
 /// Structural checks on a remote offer whose text, HTML and RTF were moved into
 /// `content` (the PNG is still in `offer` and is checked in place, without a copy).
 /// Returns the id and the validated on-demand parts. An offer with files carries
-/// nothing else, and a PNG excludes an image reference. Every `Malformed` check comes
-/// before the size checks; on-demand parts over the user `cap` (but within the
-/// protocol cap) are `OverUserCap`.
+/// nothing else, and a PNG excludes an image reference. Every `Malformed` check
+/// comes before the size checks (a manifest mixing files with and without hashes
+/// is one: `ManifestError::Invalid`). Then the files are classified (see the
+/// module header): hashed and within the user `cap`, the version 1 way; anything
+/// else is a large offer with `large_files`, and `OverUserCap` without, as is an
+/// image over the cap.
 fn validate_remote(
     from: DeviceId,
     offer: &Offer,
     content: &ClipboardContent,
     cap: u64,
+    large_files: bool,
     wall_ms: u64,
 ) -> Result<([u8; 16], RemoteParts), SkipReason> {
     let malformed = SkipReason::Malformed(from);
@@ -1045,12 +1130,25 @@ fn validate_remote(
         Some(Err(_)) => return Err(SkipReason::TooLarge),
         None => None,
     };
-    if files.as_ref().is_some_and(|m| m.total_bytes() > cap)
-        || image.as_ref().is_some_and(|i| i.size > cap)
-    {
+    let large = files.as_ref().is_some_and(|m| is_large_offer(m, cap));
+    if (large && !large_files) || image.as_ref().is_some_and(|i| i.size > cap) {
         return Err(SkipReason::OverUserCap);
     }
-    Ok((id, RemoteParts { files, image }))
+    Ok((
+        id,
+        RemoteParts {
+            files,
+            image,
+            large,
+        },
+    ))
+}
+
+/// Whether the files of `manifest` make a large offer for a machine whose user
+/// cap is `cap`: the version 1 way takes only hashed files within it, so a
+/// manifest without hashes is large whatever its total.
+fn is_large_offer(manifest: &FileManifest, cap: u64) -> bool {
+    manifest.is_large() || manifest.total_bytes() > cap
 }
 
 /// Valid signature and IHDR, dimensions within bounds (the pixels are not decoded).
@@ -2857,7 +2955,7 @@ mod tests {
     use crate::clipboard::LargePng;
     use crate::transfer::manifest::{EntryKind, FileEntry, FileManifest};
     use crate::transfer::source::{FilesRefusal, LocalFiles};
-    use crate::transfer::{ImageRef, MAX_TRANSFER_BYTES};
+    use crate::transfer::{ImageRef, MAX_ENTRIES, MAX_TRANSFER_BYTES};
     use hyphen_proto::v1::{FileEntry as WireEntry, FileList, ImageRef as WireImage};
 
     const MIB: usize = 1024 * 1024;
@@ -2867,7 +2965,7 @@ mod tests {
             path: path.iter().map(|c| c.to_string()).collect(),
             kind: EntryKind::File {
                 size,
-                hash: [3; 32],
+                hash: Some([3; 32]),
             },
         }
     }
@@ -3086,7 +3184,7 @@ mod tests {
         };
         assert_eq!(
             e.handle(SyncInput::Local(marked), t0(), WALL),
-            vec![SyncEffect::StopServing]
+            vec![SyncEffect::StopServing { retire: true }]
         );
         let fx = e.handle(SyncInput::Local(local(3, "plain")), t0(), WALL);
         assert!(matches!(&fx[..], [SyncEffect::Broadcast(_)]), "{fx:?}");
@@ -3096,7 +3194,13 @@ mod tests {
         e.handle(SyncInput::Local(large(1, 3 * MIB)), t0(), WALL);
         let fx = e.handle(SyncInput::Local(local(2, "plain")), t0(), WALL);
         assert!(
-            matches!(&fx[..], [SyncEffect::StopServing, SyncEffect::Broadcast(_)]),
+            matches!(
+                &fx[..],
+                [
+                    SyncEffect::StopServing { retire: true },
+                    SyncEffect::Broadcast(_)
+                ]
+            ),
             "{fx:?}"
         );
 
@@ -3112,7 +3216,7 @@ mod tests {
             matches!(
                 &fx[..],
                 [
-                    SyncEffect::StopServing,
+                    SyncEffect::StopServing { retire: true },
                     SyncEffect::Write { .. },
                     SyncEffect::ArmExpiry { .. }
                 ]
@@ -3134,7 +3238,7 @@ mod tests {
         e.handle(SyncInput::Local(large(1, 3 * MIB)), t0(), WALL);
         assert_eq!(
             e.handle(SyncInput::SetPaused(true), t0(), WALL),
-            vec![SyncEffect::StopServing]
+            vec![SyncEffect::StopServing { retire: false }]
         );
         assert_eq!(e.handle(SyncInput::SetPaused(true), t0(), WALL), vec![]);
         assert_eq!(e.handle(SyncInput::SetPaused(false), t0(), WALL), vec![]);
@@ -3395,6 +3499,137 @@ mod tests {
         );
     }
 
+    /// A file without a hash is accepted as a large offer only, with large files
+    /// on; whatever else is wrong with such an offer, it is still refused and does
+    /// not move our clock.
+    #[test]
+    fn remote_files_without_a_hash_are_only_accepted_as_large_offers() {
+        let many = (0..=MAX_ENTRIES)
+            .map(|i| wire_file(&[&format!("f{i:05}")], 0, 0))
+            .collect();
+        let alone = |list| remote_files(7, list);
+        let small = || alone(vec![wire_file(&["a"], 1, 0)]);
+        let mut with_text = small();
+        with_text.text = Some("t".into());
+        let mut with_image = small();
+        with_image.image = Some(wire_image(10, 1));
+        let mut with_png = small();
+        with_png.png = Some(Bytes::from(tiny_png()));
+        let mut short_id = small();
+        short_id.id.truncate(3);
+        let hashed_dir = WireEntry {
+            blake3: vec![3; 32],
+            ..wire_dir(&["d"])
+        };
+        let malformed = SkipReason::Malformed(PEER_LO);
+        let refused = [
+            (
+                "mixed",
+                alone(vec![wire_file(&["a"], 1, 32), wire_file(&["b"], 1, 0)]),
+                malformed.clone(),
+            ),
+            (
+                "empty and short hashes",
+                alone(vec![wire_file(&["a"], 1, 0), wire_file(&["b"], 1, 31)]),
+                malformed.clone(),
+            ),
+            (
+                "hashed folder",
+                alone(vec![hashed_dir, wire_file(&["d", "a"], 1, 0)]),
+                malformed.clone(),
+            ),
+            (
+                "bad name",
+                alone(vec![wire_file(&[".."], 1, 0)]),
+                malformed.clone(),
+            ),
+            (
+                "orphan",
+                alone(vec![wire_file(&["d", "a"], 1, 0)]),
+                malformed.clone(),
+            ),
+            (
+                "clock too far",
+                remote_files(u64::MAX, vec![wire_file(&["a"], 1, 0)]),
+                malformed.clone(),
+            ),
+            ("short id", short_id, malformed.clone()),
+            ("with an image", with_image, malformed.clone()),
+            ("with a PNG", with_png, malformed.clone()),
+            (
+                "total overflow",
+                alone(vec![
+                    wire_file(&["a"], u64::MAX, 0),
+                    wire_file(&["b"], 1, 0),
+                ]),
+                SkipReason::TooLarge,
+            ),
+            ("too many entries", alone(many), SkipReason::TooLarge),
+        ];
+        for large_files in [false, true] {
+            for text_only in [false, true] {
+                let fresh = || {
+                    engine_with(|c| {
+                        c.large_files = large_files;
+                        c.text_only = text_only;
+                    })
+                };
+                let case = format!("large_files {large_files}, text_only {text_only}");
+                for (name, offer, reason) in &refused {
+                    let mut e = fresh();
+                    let fx = remote_from(&mut e, PEER_LO, offer.clone());
+                    // In text-only mode an offer without text is dropped in silence.
+                    let want = if text_only {
+                        vec![]
+                    } else {
+                        vec![SyncEffect::Notify(reason.clone())]
+                    };
+                    assert_eq!(fx, want, "{name}, {case}");
+                    assert_eq!(e.current_key(), None, "{name}, {case}");
+                    assert_eq!(e.clock, 0, "{name}, {case}");
+                }
+                // Text beside unhashed files: refused whole (in text-only mode
+                // the text alone is taken, as from any offer reduced to its text).
+                let mut e = fresh();
+                let fx = remote_from(&mut e, PEER_LO, with_text.clone());
+                if text_only {
+                    assert!(matches!(&fx[0], SyncEffect::Write { .. }), "{fx:?}");
+                } else {
+                    assert_eq!(fx, vec![SyncEffect::Notify(malformed.clone())], "{case}");
+                    assert_eq!((e.current_key(), e.clock), (None, 0), "{case}");
+                }
+
+                for (name, list) in [
+                    ("one small file", vec![wire_file(&["a"], 1, 0)]),
+                    (
+                        "in a folder",
+                        vec![wire_dir(&["d"]), wire_file(&["d", "a"], 6 << 30, 0)],
+                    ),
+                ] {
+                    let name = format!("{name}, {case}");
+                    let mut e = fresh();
+                    let fx = remote_from(&mut e, PEER_LO, remote_files(7, list));
+                    if text_only {
+                        assert_eq!(fx, vec![], "{name}");
+                        assert_eq!(e.current_key(), None, "{name}");
+                        // Well formed with large files on: it orders our next copy.
+                        assert_eq!(e.clock, if large_files { 7 } else { 0 }, "{name}");
+                    } else if large_files {
+                        assert!(
+                            matches!(&fx[..], [SyncEffect::WriteOnDemand { parts, .. }] if parts.large),
+                            "{name}: {fx:?}"
+                        );
+                        assert_eq!(e.clock, 7, "{name}");
+                    } else {
+                        let over = vec![SyncEffect::Notify(SkipReason::OverUserCap)];
+                        assert_eq!(fx, over, "{name}");
+                        assert_eq!((e.current_key(), e.clock), (None, 0), "{name}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn offer_for_minor_strips_what_older_peers_cannot_read() {
         let files_only = remote_files(7, vec![wire_file(&["a"], 1, 32)]);
@@ -3420,6 +3655,274 @@ mod tests {
         assert_eq!(offer_for_minor(&image_only, 2), None);
     }
 
+    // --- Large file offers ---
+
+    const SMALL_CAP: u64 = MIB as u64;
+
+    /// A 1 MiB user cap, large files on or off.
+    fn small_cap_config(large_files: bool) -> SyncConfig {
+        config_with(|c| {
+            c.max_transfer_bytes = SMALL_CAP;
+            c.large_files = large_files;
+        })
+    }
+
+    fn small_cap_engine(large_files: bool) -> SyncEngine {
+        SyncEngine::new(small_cap_config(large_files))
+    }
+
+    /// A local manifest of one file without a hash, as a large copy is scanned.
+    fn unhashed_files_of(size: u64) -> LocalFiles {
+        let file = FileEntry {
+            path: vec!["a.bin".to_string()],
+            kind: EntryKind::File { size, hash: None },
+        };
+        LocalFiles {
+            manifest: FileManifest::new(vec![file]).unwrap(),
+            sources: vec![],
+        }
+    }
+
+    /// The parts of the lone `WriteOnDemand` of `fx`.
+    fn placed_parts(fx: &[SyncEffect]) -> &RemoteParts {
+        match fx {
+            [SyncEffect::WriteOnDemand { parts, .. }] => parts,
+            _ => panic!("expected a lone WriteOnDemand: {fx:?}"),
+        }
+    }
+
+    fn copy_files(e: &mut SyncEngine, local: LocalFiles) -> Vec<SyncEffect> {
+        e.handle(SyncInput::Local(files_snapshot(1, Ok(local))), t0(), WALL)
+    }
+
+    /// `fx` shares `local` whole: its manifest broadcast as scanned, then served,
+    /// as a large offer or not.
+    fn assert_shared(fx: &[SyncEffect], local: &LocalFiles, large: bool) {
+        let [SyncEffect::Broadcast(o), SyncEffect::Serve(s)] = fx else {
+            panic!("expected Broadcast + Serve: {fx:?}")
+        };
+        assert_eq!(o.files, Some(local.manifest.to_proto()));
+        assert_eq!(s.offer.0[..], o.id[..]);
+        assert_eq!(s.files.as_deref(), Some(local));
+        assert_eq!(s.large, large);
+    }
+
+    #[test]
+    fn hashed_offer_within_cap_is_classic() {
+        for large_files in [false, true] {
+            for list in [
+                vec![wire_file(&["a"], SMALL_CAP, 32)],
+                // Folders alone have no file without a hash.
+                vec![wire_dir(&["d"])],
+            ] {
+                let mut e = small_cap_engine(large_files);
+                let fx = remote_from(&mut e, PEER_LO, remote_files(1, list));
+                let parts = placed_parts(&fx);
+                assert!(parts.files.is_some() && !parts.large, "{large_files}");
+            }
+        }
+        // An on-demand image is never large.
+        let image_of = |size| {
+            let mut offer = remote_rich(1, None, None, None, None);
+            offer.image = Some(wire_image(size, 1));
+            offer
+        };
+        let fx = remote_from(&mut small_cap_engine(true), PEER_LO, image_of(SMALL_CAP));
+        assert!(!placed_parts(&fx).large);
+        // And one over the cap is still refused, large files or not.
+        assert_eq!(
+            remote_from(
+                &mut small_cap_engine(true),
+                PEER_LO,
+                image_of(SMALL_CAP + 1)
+            ),
+            vec![SyncEffect::Notify(SkipReason::OverUserCap)]
+        );
+    }
+
+    #[test]
+    fn hashed_offer_over_receiver_cap_is_virtual() {
+        for size in [SMALL_CAP + 1, 2 * SMALL_CAP] {
+            let list = vec![wire_file(&["a"], size, 32)];
+            let fx = remote_from(&mut small_cap_engine(true), PEER_LO, remote_files(1, list));
+            let parts = placed_parts(&fx);
+            assert!(parts.large, "{size}");
+            // Its hashes are kept, to be checked.
+            let files = parts.files.as_ref().expect("files");
+            assert!(!files.is_large());
+            assert_eq!(files.total_bytes(), size);
+        }
+    }
+
+    #[test]
+    fn unhashed_offer_under_receiver_cap_is_virtual() {
+        for size in [0, 1, SMALL_CAP, 6 << 30] {
+            let list = vec![wire_file(&["a"], size, 0)];
+            let fx = remote_from(&mut small_cap_engine(true), PEER_LO, remote_files(1, list));
+            assert!(placed_parts(&fx).large, "{size}");
+        }
+    }
+
+    #[test]
+    fn large_offer_refused_when_large_files_off() {
+        let over = vec![SyncEffect::Notify(SkipReason::OverUserCap)];
+        for (name, file) in [
+            ("hashed over the cap", wire_file(&["a"], SMALL_CAP + 1, 32)),
+            ("unhashed under the cap", wire_file(&["a"], 1, 0)),
+            ("unhashed over the cap", wire_file(&["a"], 6 << 30, 0)),
+        ] {
+            let mut e = small_cap_engine(false);
+            let fx = remote_from(&mut e, PEER_LO, remote_files(1, vec![file]));
+            assert_eq!(fx, over, "{name}");
+            assert_eq!((e.current_key(), e.clock), (None, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn local_large_copy_is_broadcast_and_served_large() {
+        // Over the cap, and (files that shrank during the scan) at or under it:
+        // without hashes there is no version 1 way.
+        for size in [6 << 30, SMALL_CAP + 1, SMALL_CAP, 1, 0] {
+            let local = unhashed_files_of(size);
+            let fx = copy_files(&mut small_cap_engine(true), local.clone());
+            assert_shared(&fx, &local, true);
+            let SyncEffect::Broadcast(o) = &fx[0] else {
+                unreachable!("checked above")
+            };
+            let wire = o.files.as_ref().expect("files");
+            assert!(wire.entries.iter().all(|f| f.blake3.is_empty()), "{size}");
+        }
+        // Within the cap and hashed: version 1.
+        let local = files_of(SMALL_CAP);
+        let fx = copy_files(&mut small_cap_engine(true), local.clone());
+        assert_shared(&fx, &local, false);
+        // An on-demand image is never served large.
+        let snapshot = large(1, SMALL_CAP as usize);
+        let fx = small_cap_engine(true).handle(SyncInput::Local(snapshot), t0(), WALL);
+        assert!(served(&fx).is_some_and(|s| !s.large), "{fx:?}");
+    }
+
+    #[test]
+    fn local_large_copy_refused_when_off() {
+        for (name, local) in [
+            ("hashed over the cap", files_of(SMALL_CAP + 1)),
+            ("unhashed over the cap", unhashed_files_of(6 << 30)),
+            ("unhashed under the cap", unhashed_files_of(1)),
+        ] {
+            assert_eq!(
+                copy_files(&mut small_cap_engine(false), local),
+                vec![SyncEffect::Notify(SkipReason::FilesTooLarge)],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn hashed_copy_over_a_lowered_cap_is_broadcast_large() {
+        // Scanned under an older, higher cap: sent as it is, hashes included.
+        let local = files_of(2 * SMALL_CAP);
+        let fx = copy_files(&mut small_cap_engine(true), local.clone());
+        assert!(!local.manifest.is_large());
+        assert_shared(&fx, &local, true);
+    }
+
+    /// An engine serving a large offer.
+    fn serving_large() -> SyncEngine {
+        let mut e = small_cap_engine(true);
+        let fx = copy_files(&mut e, unhashed_files_of(6 << 30));
+        assert!(served(&fx).is_some_and(|s| s.large));
+        e
+    }
+
+    #[test]
+    fn replaced_offer_stops_serving_with_retire() {
+        // A local copy.
+        let fx = serving_large().handle(SyncInput::Local(local(2, "plain")), t0(), WALL);
+        assert!(
+            matches!(
+                &fx[..],
+                [
+                    SyncEffect::StopServing { retire: true },
+                    SyncEffect::Broadcast(_)
+                ]
+            ),
+            "{fx:?}"
+        );
+        // A received offer.
+        let fx = remote_from(&mut serving_large(), PEER_LO, remote(WALL + 1, "yo"));
+        assert!(
+            matches!(
+                &fx[..],
+                [
+                    SyncEffect::StopServing { retire: true },
+                    SyncEffect::Write { .. },
+                    SyncEffect::ArmExpiry { .. }
+                ]
+            ),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn pause_stops_serving_without_retire() {
+        assert_eq!(
+            serving_large().handle(SyncInput::SetPaused(true), t0(), WALL),
+            vec![SyncEffect::StopServing { retire: false }]
+        );
+    }
+
+    #[test]
+    fn switching_large_files_off_stops_serving_a_large_offer() {
+        let stopped = vec![SyncEffect::StopServing { retire: false }];
+        for local in [unhashed_files_of(6 << 30), files_of(2 * SMALL_CAP)] {
+            let mut e = small_cap_engine(true);
+            assert!(served(&copy_files(&mut e, local)).is_some_and(|s| s.large));
+            // A lowered cap says nothing about a large offer.
+            let lower = config_with(|c| c.max_transfer_bytes = 1);
+            assert_eq!(e.reconfigure(lower), vec![]);
+            assert_eq!(e.reconfigure(small_cap_config(false)), stopped);
+            assert_eq!(e.reconfigure(small_cap_config(false)), vec![]);
+        }
+        // Text-only mode stops it too.
+        let mut e = serving_large();
+        assert_eq!(e.reconfigure(config_with(|c| c.text_only = true)), stopped);
+        // A version 1 offer and an image go on.
+        let mut e = small_cap_engine(true);
+        assert!(served(&copy_files(&mut e, files_of(SMALL_CAP))).is_some());
+        assert_eq!(e.reconfigure(small_cap_config(false)), vec![]);
+        let mut e = small_cap_engine(true);
+        let image = SyncInput::Local(large(1, SMALL_CAP as usize));
+        assert!(served(&e.handle(image, t0(), WALL)).is_some());
+        assert_eq!(e.reconfigure(small_cap_config(false)), vec![]);
+    }
+
+    #[test]
+    fn switching_large_files_off_withdraws_a_received_large_offer() {
+        for file in [
+            wire_file(&["a"], 2 * SMALL_CAP, 32),
+            wire_file(&["a"], 1, 0),
+        ] {
+            let mut e = small_cap_engine(true);
+            let fx = remote_from(&mut e, PEER_LO, remote_files(1, vec![file]));
+            let offer = on_demand_offer(&fx);
+            e.handle(SyncInput::WriteDone { offer, seq: 1 }, t0(), WALL);
+            // Still on: kept.
+            assert_eq!(e.reconfigure(small_cap_config(true)), vec![]);
+            assert_eq!(
+                e.reconfigure(small_cap_config(false)),
+                vec![SyncEffect::WithdrawRemote { offer }]
+            );
+            assert_eq!(e.live_remote_offer(), None);
+            assert_eq!(e.reconfigure(small_cap_config(false)), vec![]);
+        }
+        // A version 1 offer stays.
+        let mut e = small_cap_engine(true);
+        let list = vec![wire_file(&["a"], SMALL_CAP, 32)];
+        let offer = on_demand_offer(&remote_from(&mut e, PEER_LO, remote_files(1, list)));
+        assert_eq!(e.reconfigure(small_cap_config(false)), vec![]);
+        assert_eq!(e.live_remote_offer(), Some(offer));
+    }
+
     // --- Plan 4 settings ---
 
     fn config_with(f: impl FnOnce(&mut SyncConfig)) -> SyncConfig {
@@ -3430,6 +3933,7 @@ mod tests {
             immediate_transfers: false,
             text_only: false,
             max_transfer_bytes: MAX_TRANSFER_BYTES,
+            large_files: true,
             disabled_peers: HashSet::new(),
         };
         f(&mut cfg);
@@ -3619,7 +4123,7 @@ mod tests {
             assert!(served(&fx).is_some());
             assert_eq!(
                 e.reconfigure(config_with(|c| c.text_only = true)),
-                vec![SyncEffect::StopServing]
+                vec![SyncEffect::StopServing { retire: false }]
             );
             assert_eq!(e.reconfigure(config_with(|c| c.text_only = true)), vec![]);
             assert_eq!(
@@ -3651,7 +4155,7 @@ mod tests {
             // Below it: stopped, once.
             assert_eq!(
                 e.reconfigure(config_with(|c| c.max_transfer_bytes = CAP)),
-                vec![SyncEffect::StopServing]
+                vec![SyncEffect::StopServing { retire: false }]
             );
             assert_eq!(
                 e.reconfigure(config_with(|c| c.max_transfer_bytes = 1)),
@@ -3986,10 +4490,17 @@ mod tests {
         assert_eq!(e.clock(), WALL + 10);
     }
 
+    /// With large files off, the version 1 rules: over the cap, refused on both
+    /// sides.
     #[test]
     fn user_cap_applies_on_both_sides() {
         const CAP: u64 = 10 * MIB as u64;
-        let capped = || engine_with(|c| c.max_transfer_bytes = CAP);
+        let capped = || {
+            engine_with(|c| {
+                c.max_transfer_bytes = CAP;
+                c.large_files = false;
+            })
+        };
         let local_on = |e: &mut SyncEngine, snap| e.handle(SyncInput::Local(snap), t0(), WALL);
 
         // Local files.
@@ -4159,7 +4670,7 @@ mod tests {
         e.reconfigure(config_with(|_| {}));
         assert_eq!(
             e.handle(SyncInput::SetPaused(true), t0(), WALL),
-            vec![SyncEffect::StopServing],
+            vec![SyncEffect::StopServing { retire: false }],
             "still serving"
         );
     }
@@ -4181,15 +4692,23 @@ mod tests {
             ..Config::default()
         };
         c.disabled_peers = vec![PEER_LO.to_hex(), "not hex".into()];
-        let s = SyncConfig::from_config(ME, &c);
+        let s = SyncConfig::from_config(ME, &c, false);
         assert_eq!(s.me, ME);
         assert_eq!(s.text_expiry, c.text_expiry());
         assert_eq!(s.excluded_apps, vec!["a.exe".to_string()]);
         assert!(s.immediate_transfers && s.text_only);
         assert_eq!(s.max_transfer_bytes, 10 * MIB as u64);
         assert_eq!(s.disabled_peers, HashSet::from([PEER_LO]));
-        let d = SyncConfig::from_config(ME, &Config::default());
+        let d = SyncConfig::from_config(ME, &Config::default(), false);
         assert!(!d.immediate_transfers && !d.text_only);
+        // Large files: the setting, unless the policy blocks them.
+        assert!(d.large_files);
+        assert!(!SyncConfig::from_config(ME, &Config::default(), true).large_files);
+        let off = Config {
+            large_files: false,
+            ..Config::default()
+        };
+        assert!(!SyncConfig::from_config(ME, &off, false).large_files);
         assert_eq!(d.max_transfer_bytes, MAX_TRANSFER_BYTES);
         assert!(d.disabled_peers.is_empty());
     }

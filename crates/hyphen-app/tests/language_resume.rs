@@ -20,6 +20,7 @@ async fn start(data_dir: &Path) -> AppCore {
         clipboard: FakeClipboard::new(),
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port_override: Some(0),
+        large_files_blocked: false,
     })
     .await
     .unwrap()

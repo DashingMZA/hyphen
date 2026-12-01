@@ -36,6 +36,7 @@ async fn a_saved_language_is_used_even_when_the_save_reports_a_failure() {
         clipboard: FakeClipboard::new(),
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port_override: Some(0),
+        large_files_blocked: false,
     })
     .await
     .unwrap();

@@ -1,4 +1,9 @@
 //! In-memory clipboard for tests (feature `test-util`).
+//!
+//! It also plays the application that pastes: [`FakeClipboard::paste`] for file
+//! lists and images, and for virtual files [`FakeClipboard::hold_virtual`], the
+//! object File Explorer takes from the clipboard and may read after the content
+//! changed ([`FakeClipboard::paste_virtual`] takes it and reads one file).
 
 use std::io;
 use std::path::PathBuf;
@@ -7,9 +12,10 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use super::{
-    wiped_bytes, Clipboard, ClipboardContent, ClipboardSnapshot, FileDrop, ImageGate, Markers,
-    OfferId, OnDemand, Render, RenderKind, Rendered,
+    wiped_bytes, Clipboard, ClipboardContent, ClipboardSnapshot, FileDrop, FileStream, ImageGate,
+    Markers, OfferId, OnDemand, OpenFile, Render, RenderKind, Rendered,
 };
+use crate::transfer::manifest::FileManifest;
 use crate::transfer::FetchFailure;
 
 /// The on-demand parts of the current content (written by `write_remote_on_demand`).
@@ -23,12 +29,18 @@ enum Stored {
         files_done: Option<Rendered>,
         image_done: Option<Rendered>,
     },
+    Virtual {
+        manifest: FileManifest,
+        open: Arc<dyn OpenFile>,
+    },
 }
 
 impl Stored {
     fn unrendered(&self) -> bool {
         match self {
             Stored::Files(_) => false,
+            // Reading a virtual file leaves nothing of it on the clipboard.
+            Stored::Virtual { .. } => true,
             Stored::Deferred {
                 files,
                 image,
@@ -165,7 +177,8 @@ impl FakeClipboard {
     /// Simulates a paste of `kind` by another application. A delayed format is
     /// rendered through its `Render` (called without holding the lock) the first
     /// time, then the rendered data is returned again; immediate files are returned
-    /// as written; an image is the stored `content.png`. Anything else: `SourceGone`.
+    /// as written; an image is the stored `content.png`. Anything else (virtual
+    /// files are not a file list: see `paste_virtual`): `SourceGone`.
     pub fn paste(&self, kind: RenderKind) -> Result<Rendered, FetchFailure> {
         let (offer, render, gen) = {
             let st = self.state.lock().unwrap();
@@ -224,11 +237,35 @@ impl FakeClipboard {
         Ok(rendered)
     }
 
-    /// `"files"`, `"deferred"` or `None`: the kind of on-demand parts the clipboard holds.
+    /// The virtual files on the clipboard, as an application that pastes takes
+    /// them: what is returned stays readable whatever the clipboard holds next.
+    pub fn hold_virtual(&self) -> Option<FakeVirtual> {
+        let st = self.state.lock().unwrap();
+        match (&st.on_demand, st.origin) {
+            (Some(Stored::Virtual { manifest, open }), Some(offer)) => Some(FakeVirtual {
+                offer,
+                manifest: manifest.clone(),
+                open: Arc::clone(open),
+            }),
+            _ => None,
+        }
+    }
+
+    /// `hold_virtual` then `read`; `SourceGone` without virtual files. Blocking
+    /// (see [`FakeVirtual::read`]).
+    pub fn paste_virtual(&self, index: usize) -> Result<Vec<u8>, FetchFailure> {
+        self.hold_virtual()
+            .ok_or(FetchFailure::SourceGone)?
+            .read(index)
+    }
+
+    /// `"files"`, `"deferred"`, `"virtual"` or `None`: the kind of on-demand parts
+    /// the clipboard holds.
     pub fn on_demand_kind(&self) -> Option<&'static str> {
         match self.state.lock().unwrap().on_demand {
             Some(Stored::Files(_)) => Some("files"),
             Some(Stored::Deferred { .. }) => Some("deferred"),
+            Some(Stored::Virtual { .. }) => Some("virtual"),
             None => None,
         }
     }
@@ -368,6 +405,31 @@ impl FakeClipboard {
     }
 }
 
+/// Virtual files held by a pasting application (see [`FakeClipboard::hold_virtual`]).
+pub struct FakeVirtual {
+    pub offer: OfferId,
+    pub manifest: FileManifest,
+    pub open: Arc<dyn OpenFile>,
+}
+
+impl FakeVirtual {
+    /// Opens file `index` (files only, manifest order) and reads it to its end.
+    ///
+    /// Blocking, as [`OpenFile`] and [`FileStream`] are: an async test calls it
+    /// through `spawn_blocking`.
+    pub fn read(&self, index: usize) -> Result<Vec<u8>, FetchFailure> {
+        let mut file: Box<dyn FileStream> = self.open.open(self.offer, index)?;
+        let mut bytes = Vec::new();
+        let mut block = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut block)? {
+                0 => return Ok(bytes),
+                n => bytes.extend_from_slice(&block[..n]),
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct WriteHold {
     held: bool,
@@ -411,12 +473,24 @@ impl Clipboard for FakeClipboard {
                 files_done: None,
                 image_done: None,
             },
+            OnDemand::Virtual { manifest, open } => {
+                // Refused before any hold, as the Windows adapter checks its
+                // parts on the calling thread.
+                if !content.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "virtual files carry no other content",
+                    ));
+                }
+                Stored::Virtual { manifest, open }
+            }
         };
         self.write(offer, content, Some(stored))
     }
 
     /// Empties the clipboard when it holds one of our offers with a declared delayed
-    /// kind not rendered yet (an emptying is a change: watchers get an empty snapshot).
+    /// kind not rendered yet, or virtual files (an emptying is a change: watchers get
+    /// an empty snapshot).
     fn clear_unrendered(&self) -> io::Result<bool> {
         self.clear_unrendered_of(None)
     }
@@ -528,18 +602,22 @@ impl FakeClipboard {
     /// Check and mutation under one lock. `offer`: `Some` requires that origin, `None`
     /// accepts any.
     ///
-    /// On-demand parts: immediate files (`OnDemand::Files`, an offer that carries no
-    /// text) are never touched (`false`). With delayed formats, the text-like parts
-    /// expire and the delayed formats stay, rendered or not, with the origin and the
-    /// no-history / no-cloud markers; with no text-like part, nothing is touched. The
-    /// stored on-demand parts are cleared only when the clipboard is emptied.
+    /// On-demand parts: immediate files (`OnDemand::Files`) and virtual files, offers
+    /// that carry no text, are never touched (`false`). With delayed formats, the
+    /// text-like parts expire and the delayed formats stay, rendered or not, with the
+    /// origin and the no-history / no-cloud markers; with no text-like part, nothing is
+    /// touched. The stored on-demand parts are cleared only when the clipboard is
+    /// emptied.
     fn expire_text(&self, offer: Option<OfferId>) -> io::Result<bool> {
         let mut st = self.state.lock().unwrap();
         let origin_ok = match offer {
             Some(o) => st.origin == Some(o),
             None => st.origin.is_some(),
         };
-        if matches!(st.on_demand, Some(Stored::Files(_))) {
+        if matches!(
+            st.on_demand,
+            Some(Stored::Files(_) | Stored::Virtual { .. })
+        ) {
             debug_assert!(
                 !st.content.has_text_like(),
                 "an offer with files carries nothing else"
@@ -578,6 +656,7 @@ impl FakeClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transfer::manifest::{EntryKind, FileEntry};
 
     fn text_and_png(text: &str, png: &[u8]) -> ClipboardContent {
         ClipboardContent {
@@ -1041,6 +1120,201 @@ mod tests {
         assert!(fake.expire_text_if_any_origin().unwrap());
         assert!(fake.clear_unrendered().unwrap());
         assert_eq!((fake.origin(), fake.on_demand_kind()), (None, None));
+    }
+
+    /// The files of `virtual_manifest`, in manifest order (files only).
+    const VIRTUAL_FILES: [&[u8]; 2] = [b"first file", b"and the second one"];
+
+    /// A folder, a file inside it and a file next to it, without hashes.
+    fn virtual_manifest() -> FileManifest {
+        let entry = |path: &[&str], kind| FileEntry {
+            path: path.iter().map(|c| c.to_string()).collect(),
+            kind,
+        };
+        let file = |bytes: &[u8]| EntryKind::File {
+            size: bytes.len() as u64,
+            hash: None,
+        };
+        FileManifest::new(vec![
+            entry(&["d"], EntryKind::Dir),
+            entry(&["d", "a.bin"], file(VIRTUAL_FILES[0])),
+            entry(&["b.bin"], file(VIRTUAL_FILES[1])),
+        ])
+        .unwrap()
+    }
+
+    /// Serves `VIRTUAL_FILES` a few bytes at a time and records what was opened.
+    /// An index with no file is `SourceGone`.
+    #[derive(Default)]
+    struct Source {
+        opened: Mutex<Vec<(OfferId, usize)>>,
+        /// Every stream fails with this once its bytes are out, instead of ending.
+        cut: Option<FetchFailure>,
+    }
+
+    impl OpenFile for Source {
+        fn open(&self, offer: OfferId, index: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
+            self.opened.lock().unwrap().push((offer, index));
+            let left = VIRTUAL_FILES.get(index).ok_or(FetchFailure::SourceGone)?;
+            Ok(Box::new(Pieces {
+                left,
+                cut: self.cut,
+            }))
+        }
+    }
+
+    struct Pieces {
+        left: &'static [u8],
+        cut: Option<FetchFailure>,
+    }
+
+    impl FileStream for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, FetchFailure> {
+            assert!(!buf.is_empty(), "an empty read of a file stream");
+            let n = buf.len().min(self.left.len()).min(3);
+            if n == 0 {
+                return self.cut.map_or(Ok(0), Err);
+            }
+            buf[..n].copy_from_slice(&self.left[..n]);
+            self.left = &self.left[n..];
+            Ok(n)
+        }
+    }
+
+    fn virtual_files(source: &Arc<Source>) -> OnDemand {
+        OnDemand::Virtual {
+            manifest: virtual_manifest(),
+            open: source.clone(),
+        }
+    }
+
+    #[test]
+    fn virtual_offer_is_read_through_open_file() {
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        assert!(fake.hold_virtual().is_none());
+        assert_eq!(fake.paste_virtual(0), Err(FetchFailure::SourceGone));
+
+        let source = Arc::new(Source::default());
+        let o = OfferId([10; 16]);
+        let seq = fake
+            .write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+            .unwrap();
+        let snap = rx.try_recv().unwrap();
+        assert_eq!((snap.seq, snap.origin), (seq, Some(o)));
+        assert!(snap.content.is_empty() && snap.file_drop.is_none());
+        assert_eq!(
+            (fake.remote_writes(), fake.on_demand_kind()),
+            (1, Some("virtual"))
+        );
+        assert_eq!(fake.current_origin().unwrap(), Some(o));
+        // Declaring the files opens none of them.
+        assert!(source.opened.lock().unwrap().is_empty());
+
+        let held = fake.hold_virtual().unwrap();
+        assert_eq!((held.offer, held.manifest), (o, virtual_manifest()));
+        // The index counts files only: the folder has none.
+        assert_eq!(fake.paste_virtual(1), Ok(VIRTUAL_FILES[1].to_vec()));
+        assert_eq!(fake.paste_virtual(0), Ok(VIRTUAL_FILES[0].to_vec()));
+        // Every paste opens the file again.
+        assert_eq!(fake.paste_virtual(0), Ok(VIRTUAL_FILES[0].to_vec()));
+        assert_eq!(*source.opened.lock().unwrap(), [(o, 1), (o, 0), (o, 0)]);
+        assert_eq!(fake.paste_virtual(2), Err(FetchFailure::SourceGone));
+        // Virtual files are not a file list, nor an image.
+        assert_eq!(fake.paste(RenderKind::Files), Err(FetchFailure::SourceGone));
+        assert_eq!(fake.paste(RenderKind::Image), Err(FetchFailure::SourceGone));
+        // A files-only offer is never expired.
+        assert!(!fake.expire_text_if_origin(o).unwrap());
+        assert!(!fake.expire_text_if_any_origin().unwrap());
+        assert_eq!((fake.seq(), fake.origin()), (seq, Some(o)));
+        assert_eq!(fake.on_demand_kind(), Some("virtual"));
+        assert!(rx.try_recv().is_err());
+
+        // A stream that fails never reads as a shorter file.
+        let cut = Arc::new(Source {
+            cut: Some(FetchFailure::Corrupt),
+            ..Default::default()
+        });
+        fake.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&cut))
+            .unwrap();
+        assert_eq!(fake.paste_virtual(0), Err(FetchFailure::Corrupt));
+    }
+
+    #[test]
+    fn held_virtual_offer_survives_a_new_copy() {
+        let fake = FakeClipboard::new();
+        let source = Arc::new(Source::default());
+        let o = OfferId([11; 16]);
+        fake.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+            .unwrap();
+        let held = fake.hold_virtual().unwrap();
+
+        fake.copy_text("local");
+        assert_eq!(fake.on_demand_kind(), None);
+        assert!(fake.hold_virtual().is_none());
+        assert_eq!(fake.paste_virtual(0), Err(FetchFailure::SourceGone));
+        // Whether the offer may still be read is for `OpenFile` to say.
+        assert_eq!(held.read(0), Ok(VIRTUAL_FILES[0].to_vec()));
+
+        // Another received offer, and an emptied clipboard, change nothing either.
+        fake.write_remote(OfferId([12; 16]), &ClipboardContent::from_text("t"))
+            .unwrap();
+        assert_eq!(held.read(1), Ok(VIRTUAL_FILES[1].to_vec()));
+        fake.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+            .unwrap();
+        assert!(fake.clear_unrendered().unwrap());
+        assert_eq!(held.read(0), Ok(VIRTUAL_FILES[0].to_vec()));
+        assert_eq!(*source.opened.lock().unwrap(), [(o, 0), (o, 1), (o, 0)]);
+    }
+
+    #[test]
+    fn virtual_offer_is_cleared_as_unrendered() {
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        let source = Arc::new(Source::default());
+        let (o, other) = (OfferId([13; 16]), OfferId([14; 16]));
+        for if_origin in [false, true] {
+            fake.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+                .unwrap();
+            // Read to the end or not, the files only ever come through us.
+            for index in 0..VIRTUAL_FILES.len() {
+                assert!(fake.paste_virtual(index).is_ok());
+            }
+            while rx.try_recv().is_ok() {}
+            assert!(!fake.clear_unrendered_if_origin(other).unwrap());
+            assert_eq!(fake.current_origin().unwrap(), Some(o));
+            let cleared = if if_origin {
+                fake.clear_unrendered_if_origin(o)
+            } else {
+                fake.clear_unrendered()
+            };
+            assert!(cleared.unwrap());
+            assert_eq!((fake.origin(), fake.on_demand_kind()), (None, None));
+            assert_eq!(fake.current_origin().unwrap(), None);
+            let emptied = rx.try_recv().unwrap();
+            assert!(emptied.content.is_empty() && emptied.origin.is_none());
+            assert!(!fake.clear_unrendered().unwrap());
+        }
+    }
+
+    #[test]
+    fn virtual_offer_with_content_is_refused() {
+        let fake = FakeClipboard::new();
+        let mut rx = fake.watch();
+        fake.copy_text("local");
+        let _ = rx.try_recv().unwrap();
+        let source = Arc::new(Source::default());
+        for content in [ClipboardContent::from_text("caption"), png_only(b"img")] {
+            let err = fake
+                .write_remote_on_demand(OfferId([15; 16]), &content, virtual_files(&source))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        // Nothing was touched.
+        assert_eq!(fake.current_text().as_deref(), Some("local"));
+        assert_eq!((fake.remote_writes(), fake.seq()), (0, 1));
+        assert_eq!((fake.origin(), fake.on_demand_kind()), (None, None));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

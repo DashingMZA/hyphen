@@ -434,6 +434,7 @@ fn setup(
         clipboard: clipboard as Arc<dyn Clipboard>,
         bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         port_override: None,
+        large_files_blocked: crate::update::large_files_blocked(),
     }))
     .map_err(|e| {
         // The window wording hides details: the cause goes to the logs.

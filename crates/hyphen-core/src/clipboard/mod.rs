@@ -1,4 +1,12 @@
 //! Clipboard model types and the platform-independent `Clipboard` trait.
+//!
+//! The parts of a received offer that are not inline ([`OnDemand`]) are written
+//! as files already on disk, as delayed formats that [`Render`] supplies on the
+//! first paste, or as virtual files: only their list is on the clipboard, and
+//! the pasting application reads each one through [`OpenFile`] and
+//! [`FileStream`]. It may keep them and read them after the clipboard content
+//! changed, so the clipboard content does not say what may still be read:
+//! [`OpenFile`] does.
 
 use std::fmt;
 use std::io;
@@ -11,13 +19,16 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use zeroize::Zeroize;
 
 use crate::config::MAX_INLINE_BYTES;
-use crate::transfer::source::{scan_cancellable, FilesRefusal, LocalFiles};
+use crate::transfer::manifest::FileManifest;
+use crate::transfer::source::{scan_cancellable, FilesRefusal, LocalFiles, ScanLimits};
 use crate::transfer::{FetchFailure, ImageRef, MAX_TRANSFER_BYTES};
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
 pub mod html;
 pub mod image;
+#[cfg(windows)]
+mod virtual_files;
 pub mod windows;
 
 /// Identifier of an offer (16 random bytes).
@@ -374,10 +385,11 @@ impl ClipboardSnapshot {
             && !self.markers.any()
     }
 
-    /// `normalize_image`, then the file scan: `file_drop` -> `files` (`truncated` ->
-    /// `Err(TooLarge)`). Tagged or marked snapshots are neither normalized nor scanned
-    /// (the raw image and the file list are just dropped). Returns the image error, if
-    /// any, for logging. Blocking: call it on the blocking pool.
+    /// `normalize_image`, then the file scan under [`ScanLimits::V1`]: `file_drop` ->
+    /// `files` (`truncated` -> `Err(TooLarge)`). Tagged or marked snapshots are
+    /// neither normalized nor scanned (the raw image and the file list are just
+    /// dropped). Returns the image error, if any, for logging. Blocking: call it on
+    /// the blocking pool.
     ///
     /// The node does not call it for shareable content: it runs the two halves itself,
     /// [`normalize_image_with`](Self::normalize_image_with) then
@@ -386,7 +398,7 @@ impl ClipboardSnapshot {
     pub fn prepare(&mut self) -> Result<(), image::ImageError> {
         let no_cancel = AtomicBool::new(false);
         let result = self.normalize_image_with(&no_cancel);
-        self.scan_files_with(&no_cancel);
+        self.scan_files_with(&no_cancel, ScanLimits::V1);
         result
     }
 
@@ -395,13 +407,14 @@ impl ClipboardSnapshot {
     #[cfg(test)]
     pub fn prepare_with(&mut self, cancel: &AtomicBool) -> Result<(), image::ImageError> {
         let result = self.normalize_image_with(cancel);
-        self.scan_files_with(cancel);
+        self.scan_files_with(cancel, ScanLimits::V1);
         result
     }
 
-    /// The file part of [`prepare`](Self::prepare): `file_drop` -> `files`.
-    /// Stops soon after `cancel` is set, leaving `files` at `None`.
-    pub fn scan_files_with(&mut self, cancel: &AtomicBool) {
+    /// The file part of [`prepare`](Self::prepare): `file_drop` -> `files`,
+    /// scanned under `limits` (a truncated list is `Err(TooLarge)` whatever
+    /// they say). Stops soon after `cancel` is set, leaving `files` at `None`.
+    pub fn scan_files_with(&mut self, cancel: &AtomicBool, limits: ScanLimits) {
         let shareable = self.origin.is_none() && !self.markers.any();
         let Some(drop) = self.file_drop.take() else {
             return;
@@ -412,12 +425,11 @@ impl ClipboardSnapshot {
         self.files = if drop.truncated {
             Some(Err(FilesRefusal::TooLarge))
         } else {
-            std::panic::catch_unwind(|| scan_cancellable(&drop.paths, cancel)).unwrap_or_else(
-                |_| {
+            std::panic::catch_unwind(|| scan_cancellable(&drop.paths, limits, cancel))
+                .unwrap_or_else(|_| {
                     tracing::error!("local file scan panicked; files not shared");
                     Some(Err(FilesRefusal::Unsupported))
-                },
-            )
+                })
         };
     }
 
@@ -518,6 +530,31 @@ pub trait Render: Send + Sync + 'static {
     fn render(&self, offer: OfferId, kind: RenderKind) -> Result<Rendered, FetchFailure>;
 }
 
+/// One file of a virtual-file offer, read on a paste (blocking: never read it on
+/// a runtime thread). Dropping it abandons the file. Its `Drop` must not panic:
+/// it runs inside COM's `Release` of the stream, where no panic may unwind
+/// (there is no `catch_unwind` around a drop).
+pub trait FileStream: Send {
+    /// Next bytes; `Ok(0)` only once the whole file was received and checked.
+    /// An error is final.
+    ///
+    /// `buf` must not be empty: since `Ok(0)` says that the file is complete, an
+    /// empty read before that may fail the stream. A caller whose own callers may
+    /// ask for nothing answers them itself.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, FetchFailure>;
+}
+
+/// Opens the files of a virtual-file offer (supplied by the node). Blocking, bounded.
+///
+/// A file may be opened any number of times, for as long as the virtual files are
+/// held, which may be after the clipboard content changed: the implementation
+/// says what may still be read. Its `Drop` must not panic: the last reference may
+/// go inside COM's `Release` of the data object or of a stream.
+pub trait OpenFile: Send + Sync + 'static {
+    /// `index` counts files only, in manifest order (`FileManifest::files`).
+    fn open(&self, offer: OfferId, index: usize) -> Result<Box<dyn FileStream>, FetchFailure>;
+}
+
 /// The on-demand parts of a received offer.
 pub enum OnDemand {
     /// `immediat`: files already downloaded; top-level paths for CF_HDROP.
@@ -527,6 +564,13 @@ pub enum OnDemand {
         files: bool,
         image: bool,
         render: Arc<dyn Render>,
+    },
+    /// Virtual files: the clipboard holds the list in `manifest` (no path, no
+    /// CF_HDROP), and the pasting application gets each file's bytes from `open`
+    /// when it reads it.
+    Virtual {
+        manifest: FileManifest,
+        open: Arc<dyn OpenFile>,
     },
 }
 
@@ -538,6 +582,11 @@ impl fmt::Debug for OnDemand {
                 .debug_struct("Deferred")
                 .field("files", files)
                 .field("image", image)
+                .finish_non_exhaustive(),
+            // The manifest prints no name (counts and sizes only).
+            OnDemand::Virtual { manifest, .. } => f
+                .debug_struct("Virtual")
+                .field("manifest", manifest)
                 .finish_non_exhaustive(),
         }
     }
@@ -566,6 +615,10 @@ pub trait Clipboard: Send + Sync + 'static {
     /// CF_HDROP. Expiring such an offer (`expire_text_*`) removes its text-like parts
     /// only: the on-demand formats stay (rendered or still delayed) with the origin and
     /// markers; an offer with no text-like part is left untouched (`false`).
+    ///
+    /// With `OnDemand::Virtual`, `content` must be empty (a file offer carries nothing
+    /// but files), so an expiry never touches it; otherwise `InvalidData`, and the
+    /// clipboard is untouched. Writing opens no file.
     fn write_remote_on_demand(
         &self,
         offer: OfferId,
@@ -573,7 +626,9 @@ pub trait Clipboard: Send + Sync + 'static {
         on_demand: OnDemand,
     ) -> io::Result<u32>;
     /// If the clipboard holds one of our offers with a delayed format still unrendered,
-    /// empties it (never renders). Returns whether it did.
+    /// or virtual files (never counted as rendered, even once read: their bytes only
+    /// come through this process), empties it (never renders, opens no file). Returns
+    /// whether it did.
     fn clear_unrendered(&self) -> io::Result<bool>;
     /// Like `clear_unrendered`, only if the clipboard still holds `offer` (a withdrawn
     /// received offer): another offer, or a local copy, is never touched.
@@ -890,6 +945,24 @@ mod tests {
     }
 
     #[test]
+    fn the_file_scan_follows_its_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let scanned = |large_allowed| {
+            let mut snap = dropped(vec![file.clone()], false);
+            let limits = ScanLimits {
+                hash_up_to: 4,
+                large_allowed,
+            };
+            snap.scan_files_with(&AtomicBool::new(false), limits);
+            snap.files.unwrap()
+        };
+        assert_eq!(scanned(false), Err(FilesRefusal::TooLarge));
+        assert!(scanned(true).unwrap().manifest.is_large());
+    }
+
+    #[test]
     fn new_snapshot_fields_never_print_paths() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("s3cret-name.txt");
@@ -917,12 +990,30 @@ mod tests {
             assert!(!d.contains("s3cret") && !d.contains(&tmp), "{d}");
             assert!(!d.contains("abab") && !d.contains("171"), "{d}");
         }
+        // The virtual files: the manifest holds the name, the opener the path.
+        struct Opener(PathBuf);
+        impl OpenFile for Opener {
+            fn open(&self, _: OfferId, _: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
+                std::fs::File::open(&self.0).map_err(|_| FetchFailure::Io)?;
+                Err(FetchFailure::SourceGone)
+            }
+        }
+        let Some(Ok(local)) = &snap.files else {
+            panic!("not scanned")
+        };
+        let manifest = local.manifest.clone();
+        assert!(format!("{:?}", manifest.files().next().unwrap().0).contains("s3cret"));
         let r = format!(
-            "{:?} {:?}",
+            "{:?} {:?} {:?}",
             Rendered::Files(vec![dir.path().join("s3cret")]),
-            OnDemand::Files(vec![dir.path().join("s3cret")])
+            OnDemand::Files(vec![dir.path().join("s3cret")]),
+            OnDemand::Virtual {
+                manifest,
+                open: Arc::new(Opener(dir.path().join("s3cret"))),
+            }
         );
-        assert!(!r.contains("s3cret"), "{r}");
+        assert!(!r.contains("s3cret") && !r.contains(&tmp), "{r}");
+        assert!(r.contains("Virtual"), "{r}");
     }
 
     #[test]

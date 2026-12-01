@@ -309,7 +309,8 @@ fn hostile_files() -> impl Strategy<Value = FileList> {
 }
 
 /// A pre-order tree (each entry under an earlier folder or at the root), with
-/// occasional case twins, bad names, sizes and hashes: often valid.
+/// occasional case twins, bad names, sizes and hashes: often valid. One tree in
+/// four is a large one (files without a hash), where the odd hashes make mixes.
 fn tree_files() -> impl Strategy<Value = FileList> {
     let item = || {
         (
@@ -324,11 +325,12 @@ fn tree_files() -> impl Strategy<Value = FileList> {
             prop_oneof![24 => Just(None), 1 => any_hash().prop_map(Some)],
         )
     };
-    prop_oneof![
+    let items = prop_oneof![
         3 => prop::collection::vec(item(), 1..=6),
         1 => prop::collection::vec(item(), 1..=40),
-    ]
-    .prop_map(|items| {
+    ];
+    (items, prop::bool::weighted(0.25)).prop_map(|(items, large)| {
+        let file_hash = if large { vec![] } else { vec![7; HASH_LEN] };
         let mut dirs: Vec<Vec<String>> = vec![vec![]];
         let mut entries = Vec::new();
         for (parent, name, dir, size, hash) in items {
@@ -341,7 +343,7 @@ fn tree_files() -> impl Strategy<Value = FileList> {
                 path,
                 dir,
                 size: if dir && hash.is_none() { 0 } else { size },
-                blake3: hash.unwrap_or_else(|| if dir { vec![] } else { vec![7; HASH_LEN] }),
+                blake3: hash.unwrap_or_else(|| if dir { vec![] } else { file_hash.clone() }),
             });
         }
         FileList { entries }
@@ -479,14 +481,20 @@ fn bounded<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 's
 const CASE_BOUND: Duration = Duration::from_secs(5);
 
 /// A fresh engine with text expiry on; only the varied fields are named.
-fn engine(immediate_transfers: bool, text_only: bool, max_transfer_bytes: u64) -> SyncEngine {
+fn engine(
+    immediate_transfers: bool,
+    text_only: bool,
+    max_transfer_bytes: u64,
+    large_files: bool,
+) -> SyncEngine {
     let me = DeviceId([0xAA; 32]);
     SyncEngine::new(SyncConfig {
         text_expiry: Some(Duration::from_secs(60)),
         immediate_transfers,
         text_only,
         max_transfer_bytes,
-        ..SyncConfig::from_config(me, &hyphen_core::config::Config::default())
+        large_files,
+        ..SyncConfig::from_config(me, &hyphen_core::config::Config::default(), false)
     })
 }
 
@@ -610,7 +618,7 @@ fn envelope_bytes() -> impl Strategy<Value = Vec<u8>> {
 // 4. FileManifest::from_proto: independent model of the structure rules
 // ---------------------------------------------------------------------------
 
-/// The plan-3 rules, re-checked without the production code (names use
+/// The manifest rules, re-checked without the production code (names use
 /// `name_allowed`, which property 3 and the manifest unit tests cover).
 fn model_accepts(list: &FileList) -> bool {
     let entries = &list.entries;
@@ -618,6 +626,8 @@ fn model_accepts(list: &FileList) -> bool {
         return false;
     }
     let mut total: u64 = 0;
+    // Files with a full hash, and without one: never both.
+    let (mut hashed, mut unhashed) = (0usize, 0usize);
     for (i, e) in entries.iter().enumerate() {
         if e.path.is_empty() || e.path.len() > MAX_DEPTH {
             return false;
@@ -639,8 +649,10 @@ fn model_accepts(list: &FileList) -> bool {
             return false;
         }
         if !e.dir {
-            if e.blake3.len() != HASH_LEN {
-                return false;
+            match e.blake3.len() {
+                0 => unhashed += 1,
+                HASH_LEN => hashed += 1,
+                _ => return false,
             }
             total = match total.checked_add(e.size) {
                 Some(t) => t,
@@ -663,7 +675,12 @@ fn model_accepts(list: &FileList) -> bool {
             return false;
         }
     }
-    total <= MAX_TRANSFER_BYTES
+    // Without hashes, any total a u64 holds (checked above) is fine.
+    match (hashed, unhashed) {
+        (_, 0) => total <= MAX_TRANSFER_BYTES,
+        (0, _) => true,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -828,16 +845,19 @@ proptest! {
         })?;
     }
 
-    /// 3. Whatever a remote offer holds, every write respects the caps.
+    /// 3. Whatever a remote offer holds, every write respects the caps: files over
+    /// the user cap or without hashes only ever as a large offer, with large
+    /// files on.
     #[test]
     fn remote_offers_only_write_what_is_within_caps(
         offers in prop::collection::vec(any_offer(), 1..=3),
         immediate in any::<bool>(),
         text_only in prop::bool::weighted(0.2),
+        large_files in any::<bool>(),
         cap in prop_oneof![3 => Just(MAX_TRANSFER_BYTES), 1 => Just(1024 * 1024u64)],
     ) {
         bounded(CASE_BOUND, move || -> Result<(), TestCaseError> {
-            let mut engine = engine(immediate, text_only, cap);
+            let mut engine = engine(immediate, text_only, cap, large_files);
             let now = Instant::now();
             for (i, offer) in offers.into_iter().enumerate() {
                 let from = DeviceId([i as u8 + 1; 32]);
@@ -866,8 +886,14 @@ proptest! {
                     }
                     let Some(parts) = parts else { continue };
                     prop_assert!(parts.files.is_some() || parts.image.is_some());
+                    prop_assert!(large_files || !parts.large, "large files are off");
+                    prop_assert!(parts.files.is_some() || !parts.large, "only files are large");
                     if let Some(m) = &parts.files {
                         prop_assert!(content.is_empty(), "files carry nothing else");
+                        // The version 1 way is for hashed files within the cap,
+                        // and for them alone.
+                        prop_assert_eq!(parts.large, m.is_large() || m.total_bytes() > cap);
+                        prop_assert!(m.is_large() || m.total_bytes() <= MAX_TRANSFER_BYTES);
                         prop_assert!(!m.entries().is_empty() && m.entries().len() <= MAX_ENTRIES);
                         for e in m.entries() {
                             prop_assert!(!e.path.is_empty() && e.path.len() <= MAX_DEPTH);
@@ -875,7 +901,6 @@ proptest! {
                         }
                         let sum: u64 = m.files().map(|(_, size, _)| size).sum();
                         prop_assert_eq!(sum, m.total_bytes());
-                        prop_assert!(m.total_bytes() <= cap);
                     }
                     if let Some(img) = &parts.image {
                         prop_assert!(dimensions_allowed(img.width, img.height));
@@ -904,9 +929,15 @@ proptest! {
                         EntryKind::File { size, hash } => {
                             prop_assert!(!wire.dir);
                             prop_assert_eq!(*size, wire.size);
-                            prop_assert_eq!(&hash[..], &wire.blake3[..]);
+                            // No hash is the empty one on the wire.
+                            let hash = hash.as_ref().map_or(&[][..], |h| &h[..]);
+                            prop_assert_eq!(hash, &wire.blake3[..]);
+                            prop_assert_eq!(m.is_large(), wire.blake3.is_empty());
                         }
                     }
+                }
+                if !m.is_large() {
+                    prop_assert!(m.total_bytes() <= MAX_TRANSFER_BYTES);
                 }
                 prop_assert_eq!(m.to_proto(), list);
             }
@@ -1095,9 +1126,13 @@ fn generators_reach_the_accepting_paths() {
         let l = any_files().new_tree(r).unwrap().current();
         FileManifest::from_proto(&l).is_ok()
     });
+    let large = rate("large manifest ok", 200, &mut |r| {
+        let l = any_files().new_tree(r).unwrap().current();
+        FileManifest::from_proto(&l).is_ok_and(|m| m.is_large())
+    });
     let writes = rate("offer written", 200, &mut |r| {
         let o = any_offer().new_tree(r).unwrap().current();
-        let mut e = engine(false, false, MAX_TRANSFER_BYTES);
+        let mut e = engine(false, false, MAX_TRANSFER_BYTES, true);
         e.handle(
             SyncInput::Remote {
                 from: DeviceId([1; 32]),
@@ -1116,7 +1151,7 @@ fn generators_reach_the_accepting_paths() {
     });
     let on_demand = rate("offer on demand", 200, &mut |r| {
         let o = any_offer().new_tree(r).unwrap().current();
-        let mut e = engine(false, false, MAX_TRANSFER_BYTES);
+        let mut e = engine(false, false, MAX_TRANSFER_BYTES, true);
         e.handle(
             SyncInput::Remote {
                 from: DeviceId([1; 32]),
@@ -1158,8 +1193,34 @@ fn generators_reach_the_accepting_paths() {
     let code = rate("pairing code some", 200, &mut |r| {
         PairingCode::parse(&typed_code().new_tree(r).unwrap().current()).is_some()
     });
+    // Last, so that the draws of the rates above stay as they were.
+    let large_placed = rate("large offer placed", 400, &mut |r| {
+        let files = any_files().new_tree(r).unwrap().current();
+        let offer = Offer {
+            id: vec![1; 16],
+            clock: 1,
+            files: Some(files),
+            ..Default::default()
+        };
+        let from = DeviceId([1; 32]);
+        engine(false, false, 1024 * 1024, true)
+            .handle(SyncInput::Remote { from, offer }, Instant::now(), WALL_MS)
+            .iter()
+            .any(|x| matches!(x, SyncEffect::WriteOnDemand { parts, .. } if parts.large))
+    });
     for hits in [
-        files, writes, on_demand, env, html, png, dib, image, peer, code,
+        files,
+        large,
+        writes,
+        on_demand,
+        env,
+        html,
+        png,
+        dib,
+        image,
+        peer,
+        code,
+        large_placed,
     ] {
         assert!(hits >= 10, "{hits}");
     }

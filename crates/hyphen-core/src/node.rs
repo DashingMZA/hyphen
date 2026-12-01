@@ -171,17 +171,19 @@
 //! partial frame ends the stream), received offers and clocks (while the user's
 //! pause alone stops sharing, a member's offers are dropped but their clock still
 //! orders our next copy: `observes_clock_of`), fetch requests (`Gone`), downloads
-//! (`start_download`), and the late results: `on_download_done`,
-//! `finish_immediate`, the deferred render (`on_render`) and `place_on_demand`.
+//! (`start_download`), opens of virtual files (`open_virtual`), and the late
+//! results: `on_download_done`, `finish_immediate`, the deferred render
+//! (`on_render`) and `place_on_demand`.
 //! The user's pause stops sharing only: logs, group changes and pairing go on.
 //! After every change of membership, trust, settings, pause or storage state
 //! (`refresh_blocked`), `cut_off_unshareable` applies it
 //! to what is running, whatever the reason a peer stopped being shareable: the
 //! engine is reconfigured (its `WithdrawRemote` aborts the live download of that
 //! peer's offer), every serve to it is aborted, its offer on the clipboard and the
-//! drained ones are dropped (downloads aborted, pastes answered `SourceGone`), its
-//! connections cut off offers. Fire-and-forget: nothing waits for those tasks on
-//! this task. Turning strict mode off keeps the members it kept off switched off
+//! drained ones are dropped (downloads aborted, pastes answered `SourceGone`), the
+//! virtual files read from it are cut (`SourceGone`), its protected pastes end
+//! (every one while sharing is stopped), its connections cut off offers.
+//! Fire-and-forget: nothing waits for those tasks on this task. Turning strict mode off keeps the members it kept off switched off
 //! (written to `disabled_peers`).
 //!
 //! «Exiger un appairage direct» lives in `group.pb` (membership.rs, local
@@ -228,20 +230,80 @@
 //!
 //! Files and large images (on demand): after its control stream, a peer may open
 //! fetch streams on the same connection. Each is served only for our own current
-//! offer, to the live connection of an active member, for an item we captured
-//! (else `Gone`), within `MAX_SERVES` / `MAX_SERVES_PER_PEER` (else `Busy`); a
-//! serve runs under `IMMEDIATE_DEADLINE` and is aborted when its connection closes
-//! or its peer is revoked or blocked. Its slot (`ServeGuard`) is held by the serve
-//! and by each blocking job it starts (`fetch::ServeSlot`), so it is freed only once
-//! the serve is over and its file checks or reads have really returned: a source
-//! file on a share that stopped answering keeps the slot of a cancelled serve, and
-//! a member reconnecting and asking again is answered `Busy` instead of piling up
-//! detached jobs on the blocking pool (C3). Received on-demand parts are downloaded into one receive
-//! folder (`<data_dir>\recus`, computed once): on paste through the clipboard's
-//! render callback (`differe`), or at once (`immediat`).
+//! offer (or a protected one, below), to the live connection of an active
+//! member, for an item we captured
+//! (else `Gone`; the whole of a manifest without hashes is a `BadRequest`: it is
+//! pulled file by file). The central task also picks the serve's limit
+//! (`fetch::ServeLimit`): a file of an offer served as large (`Served::large`)
+//! runs under `LARGE_IDLE_TIMEOUT` between steps and no total deadline, and
+//! counts within `MAX_LARGE_SERVES` / `MAX_LARGE_SERVES_PER_PEER`; every other
+//! serve (the whole of a hashed large offer included, for a receiver whose cap
+//! allows it) runs under `IMMEDIATE_DEADLINE` and counts within `MAX_SERVES` /
+//! `MAX_SERVES_PER_PEER` (past its caps: `Busy`). The two quotas are apart, so
+//! long pastes never make a v1 serve `Busy`. A serve is aborted when its
+//! connection closes or its peer is revoked or blocked; a large file's serve
+//! also when large files go off or text-only mode on (`large_cut`, a `watch`
+//! whose receiver each such grant carries: the peer stays shareable, so
+//! `abort_serves` is not the tool). Its slot (`ServeGuard`)
+//! is held by the serve and by each blocking job it starts (`fetch::ServeSlot`),
+//! so it is freed only once the serve is over and its file checks or reads have
+//! really returned: a source file on a share that stopped answering keeps the
+//! slot of a cancelled serve, and a member reconnecting and asking again is
+//! answered `Busy` instead of piling up detached jobs on the blocking pool (C3).
+//! The slot's `ServeDone` is sent only then, after the source file's close
+//! returned.
+//!
+//! Protected paste (design §5.5). In version 1 a replaced offer is no longer
+//! served (`Gone`), and that stays so for a whole offer (`AllFiles`, what a
+//! version 1 paste asks). Explorer pastes virtual files file by file, possibly
+//! from an object the receiver's clipboard no longer offers; a receiver places
+//! as virtual files any offer over its own cap or without hashes, so an offer
+//! within our cap may be pulled that way too. So any file offer (large or not)
+//! replaced on the clipboard (a local copy or a received offer:
+//! `StopServing { retire: true }`) while a member pulls it file by file is
+//! kept in `retired` (at most `MAX_RETIRED_OFFERS`, the oldest dropped) and
+//! served to that member only, file by file, under the limit and quota its
+//! kind has (`Idle` and the large quota for a large offer, `Total` and the
+//! version 1 quota otherwise). A member pulls an offer (`pulls`, by offer and
+//! member) from the grant of one of its files (`Wanted::File`, only virtual-file
+//! receivers ask that), while large files are on (off: the version 1 rule, no
+//! pull is made): while a serve of it runs
+//! (`active`) and until `PULL_GRACE` after its last one ended (`last_end`); each
+//! new file prolongs it. Protection drops when the closed connection is
+//! processed by this task (`drop_pulls_of`), not before; a serve stuck in disk
+//! work keeps its pull live (its `ServeDone`, which starts the grace, comes
+//! only once that work returned), unless one of the stops below ends the
+//! protection first. `decide_fetch` checks the member first (`is_live` and
+//! `shares_with`: no retired offer bypasses it), then the current offer, then a
+//! retired one, for a file only and only with a live pull of that member (else
+//! `Gone`), the quotas last; the source file is checked as for the original
+//! offer. Each pull has an epoch, carried by the grant's `ServeGuard`: a
+//! `ServeDone` updates a pull only if it still has that epoch, so the late end
+//! of a serve whose disk work hung (its pull cleared meanwhile) neither revives
+//! a protection nor shortens a newer pull of the same member. Pulls that ended
+//! and retired offers nobody pulls are dropped at each request and each
+//! `ServeDone`. Every protection ends at once, and never comes back when sharing
+//! resumes: those of a member no longer `shares_with` (switched off, revoked,
+//! paused by a pending revocation, not approved under strict mode), and all of
+//! them while sharing is stopped (pause, rotation, `StorageFailed`, a saturated
+//! or overfull group), in `cut_off_unshareable` after every such change; all of
+//! them when large files go off or text-only mode on (`use_config`); a retired
+//! offer within the cap when the cap is lowered below its size (`use_config`,
+//! as `Serving::Capped` stops the current one); a member's
+//! when its last connection closes (not when a duplicate is replaced); all of
+//! them at shutdown. Received files copied again (F13) may back such an offer:
+//! every purge keeps the received folders of the current offer while it is
+//! pulled and of every retired offer (`pulled_folders`, pulls pruned first), so
+//! a protected paste never loses its files to our own purge; once the
+//! protection is over, the next purge may take them.
+//!
+//! Received on-demand parts are downloaded into one receive folder
+//! (`<data_dir>\recus`, computed once): on paste through the clipboard's render
+//! callback (`differe`), or at once (`immediat`).
 //!
 //! Blocking-pool work a peer can cause, and its bound: serves (above, at most
-//! `MAX_SERVES` jobs, `MAX_SERVES_PER_PEER` per peer, even when cancelled); merges
+//! `MAX_SERVES` + `MAX_LARGE_SERVES` jobs, `MAX_SERVES_PER_PEER` +
+//! `MAX_LARGE_SERVES_PER_PEER` per peer, even when cancelled); merges
 //! of logs and presentations (one job at a time, `MergeQueue`); downloads (the
 //! current remote offer and at most `MAX_DRAINING` drained ones, each with at most
 //! one blocking job at a time: folder creation, a file creation, the final check,
@@ -252,6 +314,40 @@
 //! (`RATE_LIMIT_OFFERS` per `RATE_LIMIT_WINDOW`), as are the purges a placement
 //! starts. A peer cannot make those jobs wait on a disk it controls. Local copies'
 //! preparations are bounded by `MAX_PREPARATIONS`; clipboard calls run one at a time.
+//! A local file copy is scanned under the `ScanLimits` in force when its
+//! preparation starts (a `watch` channel `use_config` updates): files are hashed
+//! up to the user's cap; a copy over it is listed without being read when large
+//! files are on, and refused without being read when they are off.
+//!
+//! Large files are on when `config.large_files` is, unless the organization's
+//! policy (`NodeOptions::large_files_blocked`, fixed for the run) switches them
+//! off: `State::large_files`, which the scan limits and the engine's settings
+//! follow. What is then a large offer, on each side, is the engine's rule
+//! (`sync.rs`).
+//!
+//! A received large offer is placed as virtual files (`place_virtual`), in both
+//! transfer modes: only its manifest goes to the clipboard, nothing is
+//! downloaded, and `virtual_placed` remembers it (its author counts among the
+//! offer sources, so that it is withdrawn like any offer of an author that stops
+//! being a member, connected or not). An application reads each file through
+//! [`NodeOpenFile`], which may outlive the clipboard content: Explorer can hold
+//! a replaced object and go on opening its files (design §5.3), so an open never
+//! depends on the offer now placed. It runs on the application's thread, never
+//! touches the runtime or a connection, and waits at most `REQUEST_TIMEOUT`
+//! (`SourceGone` at once while the node stops). The central task decides each
+//! open (`open_virtual`): only in the group it was placed in, while it
+//! `shares_with` the author, large files are on and text-only mode off, and a
+//! connection of the author is in use (else `SourceGone`); at most
+//! `MAX_LARGE_SERVES_PER_PEER` unfinished streams per source (else `Busy`, rather
+//! than a reset by the source). The stream (`transfer::stream`) runs among the
+//! node's tasks and is kept in `virtual_streams`; it is cut with `SourceGone` by
+//! `cut_off_unshareable` when its source stops being shareable (any reason
+//! above, the user's pause included), by `use_config` when large files go off or
+//! text-only mode on, and at shutdown. The first failed read of a stream raises
+//! `TransferFailed` (`ReportingStream`); dropping one is not a failure. Known
+//! limit: replacing a duplicate connection (a reconnection after a network
+//! blip) closes the old one, and a long paste reading over it fails (Explorer
+//! then deletes the partial file).
 //!
 //! Offer ids are chosen by peers, and a member may reuse the id of an offer it
 //! received (with a higher clock). So nothing a task reports about a received
@@ -294,7 +390,7 @@ use hyphen_proto::v1::envelope::Body;
 use hyphen_proto::v1::{Envelope, FetchRequest, Hello, MembershipSync, Offer, SignedEntry};
 use hyphen_proto::{versions_compatible, write_frame, FrameError, PROTO_MAJOR, PROTO_MINOR};
 use quinn::{Connection, SendStream};
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::budget::{
@@ -303,8 +399,8 @@ use crate::budget::{
     LARGE_INBOUND_BYTES, MAX_SATURATED_SENDS, RESERVE_INBOUND_BYTES,
 };
 use crate::clipboard::{
-    Clipboard, ClipboardContent, ClipboardSnapshot, ImageGate, OfferId, OnDemand, Render,
-    RenderKind, Rendered,
+    Clipboard, ClipboardContent, ClipboardSnapshot, FileStream, ImageGate, OfferId, OnDemand,
+    OpenFile, Render, RenderKind, Rendered,
 };
 use crate::config::{Config, FileTransfer};
 use crate::discovery::{DiscoveredPeer, Discovery};
@@ -322,14 +418,19 @@ use crate::sync::{
 use crate::transfer::fetch::IoStall;
 use crate::transfer::fetch::{
     fetch_files, fetch_image, parse_request, read_request, refuse, serve_stream, FetchStatus,
-    ServeJob, ServeSlot, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT, RESET_CODE,
+    ServeJob, ServeLimit, ServeSlot, ServeTasks, Wanted, FETCH_PRIORITY, REQUEST_TIMEOUT,
+    RESET_CODE,
 };
+use crate::transfer::manifest::FileManifest;
 use crate::transfer::receive::{
     folder_names, folder_names_of, offer_dir_names, purge_except_at, purge_older_than, FolderNames,
     PurgeEpoch, PURGE_AGE, RECEIVED_DIR,
 };
+use crate::transfer::source::ScanLimits;
+use crate::transfer::stream::{file_stream, open_file_stream, FileStreamReader, StreamAbort};
 use crate::transfer::{
-    FetchFailure, DOWNLOAD_DEADLINE, IMMEDIATE_DEADLINE, MAX_SERVES, MAX_SERVES_PER_PEER,
+    FetchFailure, DOWNLOAD_DEADLINE, HASH_LEN, IMMEDIATE_DEADLINE, LARGE_IDLE_TIMEOUT,
+    MAX_LARGE_SERVES, MAX_LARGE_SERVES_PER_PEER, MAX_SERVES, MAX_SERVES_PER_PEER, PULL_GRACE,
     PURGE_INTERVAL, RENDER_TIMEOUT,
 };
 use crate::transport::{
@@ -419,8 +520,11 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const FINAL_CLEAR_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NAME_BYTES: usize = 64;
 /// Fetch streams of one connection handled at once (awaiting their request or
-/// being served); past it a new stream is reset at once.
-const MAX_FETCH_STREAMS_PER_CONN: usize = MAX_SERVES_PER_PEER + 2;
+/// being served, of either kind); past it a new stream is reset at once.
+const MAX_FETCH_STREAMS_PER_CONN: usize = MAX_SERVES_PER_PEER + MAX_LARGE_SERVES_PER_PEER + 2;
+/// Replaced file offers kept served at once for the members pulling them (one
+/// per paste under way); past it the oldest is no longer served.
+const MAX_RETIRED_OFFERS: usize = 8;
 /// Age past which the periodic sweep removes a received folder: one interval short
 /// of `PURGE_AGE`, so none outlives it (F14).
 const SWEEP_AGE: Duration = PURGE_AGE.saturating_sub(PURGE_INTERVAL);
@@ -433,6 +537,10 @@ pub struct NodeOptions {
     /// from `config.port`: a restart keeps it, so a port change in the settings
     /// never makes `restart_required`.
     pub port_overridden: bool,
+    /// The organization's policy switches large files off (`DisableLargeFiles`,
+    /// read by the front end at start): `config.large_files` then has no effect
+    /// for this run, whatever the settings become.
+    pub large_files_blocked: bool,
     pub mdns: bool,
     pub protector: Arc<dyn Protector>,
     pub clipboard: Arc<dyn Clipboard>,
@@ -1063,6 +1171,7 @@ impl Node {
             config,
             bind,
             port_overridden,
+            large_files_blocked,
             mdns,
             protector,
             clipboard,
@@ -1176,7 +1285,7 @@ impl Node {
         // Kept for `events_since_start`: the events of the start (a damaged group
         // file, a saturated or overfull group) are emitted before anyone subscribes.
         let (events, first_events) = broadcast::channel(EVENT_CAPACITY);
-        let mut engine = SyncEngine::new(SyncConfig::from_config(me, &config));
+        let mut engine = SyncEngine::new(SyncConfig::from_config(me, &config, large_files_blocked));
         if paused {
             // Nothing is served or offered yet: no effect to carry out.
             let _ = engine.handle(SyncInput::SetPaused(true), Instant::now(), now_ms());
@@ -1185,12 +1294,15 @@ impl Node {
         let mut tasks = JoinSet::new();
         tasks.spawn(accept_loop(Arc::clone(&transport), msg_tx.clone()));
         let delivering = Arc::new(AtomicUsize::new(0));
+        let large_files = config.large_files_on(large_files_blocked);
+        let scan_limits = watch::channel(scan_limits_of(&config, large_files)).0;
         tasks.spawn(forward_clipboard(
             snapshots,
             msg_tx.clone(),
             clipboard.image_gate(),
             Arc::clone(&delivering),
             PREPARATIONS_NOTICE_DELAY,
+            scan_limits.subscribe(),
         ));
         let write_gate: WriteGate = Arc::new(Mutex::new(0));
         tasks.spawn(clipboard_worker(
@@ -1250,6 +1362,8 @@ impl Node {
             disabled: config.disabled_peer_ids(),
             blocked: config.disabled_peer_ids(),
             blocked_besides_stop: config.disabled_peer_ids(),
+            scan_limits,
+            large_files_blocked,
             config,
             paused,
             joining: false,
@@ -1304,11 +1418,20 @@ impl Node {
             unknown_writes: VecDeque::new(),
             next_folders: folder_names(),
             served: None,
+            retired: Vec::new(),
+            pulls: HashMap::new(),
+            next_pull_epoch: 0,
+            pull_grace: PULL_GRACE,
+            large_cut: watch::channel(0).0,
             serving_total: 0,
             serving_by_peer: HashMap::new(),
+            large_serving_total: 0,
+            large_serving_by_peer: HashMap::new(),
             serves_started: 0,
             remote: None,
             draining: Vec::new(),
+            virtual_placed: None,
+            virtual_streams: Vec::new(),
             stopping: Arc::new(AtomicBool::new(false)),
             delivering,
             downloads_done: 0,
@@ -1521,7 +1644,8 @@ impl NodeHandle {
         self.inner.serve_close_stall.waiting()
     }
 
-    /// Test helper: serves of `peer` running now (`serving_by_peer`).
+    /// Test helper: serves of `peer` running now, of both quotas
+    /// (`serving_by_peer` and `large_serving_by_peer`).
     #[cfg(feature = "test-util")]
     pub async fn serving(&self, peer: DeviceId) -> usize {
         self.request(|reply| Cmd::Serving(peer, reply))
@@ -1826,6 +1950,13 @@ impl NodeHandle {
             .await;
     }
 
+    /// Test helper: replaces `PULL_GRACE`, how long a member that stopped pulling
+    /// a replaced large offer keeps it served (pulls under way too).
+    #[cfg(feature = "test-util")]
+    pub async fn set_pull_grace(&self, grace: Duration) {
+        self.request(|reply| Cmd::SetPullGrace(grace, reply)).await;
+    }
+
     /// Test helper: replaces `JOIN_TIMEOUT` for the joins started afterwards.
     #[cfg(feature = "test-util")]
     pub async fn set_join_timeout(&self, timeout: Duration) {
@@ -1984,6 +2115,8 @@ enum Cmd {
     #[cfg(feature = "test-util")]
     SetStandbyTimeout(Duration, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
+    SetPullGrace(Duration, oneshot::Sender<()>),
+    #[cfg(feature = "test-util")]
     SetJoinTimeout(Duration, oneshot::Sender<()>),
     #[cfg(feature = "test-util")]
     DownloadsDone(oneshot::Sender<usize>),
@@ -2088,16 +2221,21 @@ enum Msg {
     /// A rotation's `RETIRE_WAIT` is over (see `node/rotation.rs`).
     RetireTimeout,
     /// A fetch stream of connection `gen` sent its request: answered with what to
-    /// stream (and the guard holding its serve slot), or a refusal status.
+    /// stream, under which limit (and the guard holding its serve slot), or a
+    /// refusal status.
     FetchRequest {
         peer: DeviceId,
         gen: u64,
         request: FetchRequest,
-        reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
+        reply: oneshot::Sender<Result<Grant, FetchStatus>>,
     },
-    /// A serve of `peer` ended (sent by its `ServeGuard`).
+    /// A serve of `peer` ended (sent by its `ServeGuard`); `large`: it counted
+    /// against the large-serve quota; `pull`: the pull (offer, epoch) it was
+    /// granted under, if it served a file of a file offer pulled file by file.
     ServeDone {
         peer: DeviceId,
+        large: bool,
+        pull: Option<(OfferId, u64)>,
     },
     /// The clipboard asks for a delayed format (from `NodeRender`, clipboard thread)
     /// of the placement `placement` (its local token: an offer id is chosen by a
@@ -2122,6 +2260,21 @@ enum Msg {
         peer: DeviceId,
         gen: u64,
     },
+    /// A pasting application opens file `index` (`size` bytes, checked against
+    /// `hash` if any) of the virtual files of `offer` by `from`, placed in the
+    /// group `group_gen` (from `NodeOpenFile`, on the application's thread).
+    OpenVirtual {
+        offer: OfferId,
+        from: DeviceId,
+        group_gen: u64,
+        index: usize,
+        size: u64,
+        hash: Option<[u8; HASH_LEN]>,
+        reply: std::sync::mpsc::Sender<Result<FileStreamReader, FetchFailure>>,
+    },
+    /// A read of a virtual file failed (sent once per stream by its
+    /// `ReportingStream`).
+    StreamFailed(FetchFailure),
 }
 
 /// A member's log `log`, received from `from` with reception number `seq`, merged
@@ -2208,6 +2361,10 @@ impl Drop for JoinGuard {
 struct ServeGuard {
     tx: mpsc::UnboundedSender<Msg>,
     peer: DeviceId,
+    /// The slot is one of the large-serve quota (`ServeLimit::Idle`).
+    large: bool,
+    /// The pull (offer, epoch) this serve counts in (`State::pulls`).
+    pull: Option<(OfferId, u64)>,
     /// Test hook (`hold_serves`): the serve waits while it reads `true`.
     #[cfg(feature = "test-util")]
     hold: tokio::sync::watch::Receiver<bool>,
@@ -2221,8 +2378,54 @@ struct ServeGuard {
 
 impl Drop for ServeGuard {
     fn drop(&mut self) {
-        let _ = self.tx.send(Msg::ServeDone { peer: self.peer });
+        let _ = self.tx.send(Msg::ServeDone {
+            peer: self.peer,
+            large: self.large,
+            pull: self.pull,
+        });
     }
+}
+
+/// What the central task grants a fetch request: the job, its limit, the guard
+/// of its slot and, for a file of a large offer, the receiver of
+/// `State::large_cut` (taken at the grant: a later bump stops the serve).
+/// `serve_fetch` takes the job, the limit and the receiver out before it wraps
+/// the guard in the serve's `ServeSlot`.
+struct Grant {
+    job: ServeJob,
+    limit: ServeLimit,
+    guard: ServeGuard,
+    cut: Option<watch::Receiver<u64>>,
+}
+
+/// A member pulling the files of a large offer (`State::pulls`). Live while one
+/// of its serves runs (`active`) or its last one ended (`last_end`) less than
+/// the grace ago. `epoch` tells it from an earlier pull of the same member and
+/// offer, which a serve stuck in its disk work may report the end of late.
+#[derive(Debug)]
+struct Pull {
+    active: usize,
+    last_end: Option<Instant>,
+    epoch: u64,
+}
+
+impl Pull {
+    fn live(&self, now: Instant, grace: Duration) -> bool {
+        self.active > 0
+            || self
+                .last_end
+                .is_some_and(|end| now.saturating_duration_since(end) < grace)
+    }
+}
+
+/// Serves running when a request comes: v1 ones (`Total`), in all and of the
+/// asking peer, and large ones (`Idle`), counted apart.
+#[derive(Clone, Copy, Debug, Default)]
+struct ServeLoad {
+    total: usize,
+    of_peer: usize,
+    large: usize,
+    large_of_peer: usize,
 }
 
 /// The node's [`Render`]: asks the central task for a delayed format and waits for
@@ -2271,6 +2474,91 @@ impl Render for NodeRender {
                 Err(RecvTimeoutError::Disconnected) => return Err(FetchFailure::SourceGone),
             }
         }
+    }
+}
+
+/// The node's [`OpenFile`] for the virtual files of one placement (`from`'s
+/// offer, `manifest`, placed in the group `group_gen`). Runs on the pasting
+/// application's threads, possibly long after the offer left the clipboard: it
+/// never calls into the runtime and never holds a connection. It asks the
+/// central task (`Msg::OpenVirtual`), which decides under its own rules and
+/// starts the stream among its tasks, and waits at most `REQUEST_TIMEOUT`,
+/// looking at `stopping` every `RENDER_POLL` as [`NodeRender`] does: once the
+/// node stops, an open is answered `SourceGone` at once.
+struct NodeOpenFile {
+    tx: mpsc::UnboundedSender<Msg>,
+    stopping: Arc<AtomicBool>,
+    from: DeviceId,
+    group_gen: u64,
+    manifest: FileManifest,
+}
+
+impl OpenFile for NodeOpenFile {
+    fn open(&self, offer: OfferId, index: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
+        use std::sync::mpsc::RecvTimeoutError;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(FetchFailure::SourceGone);
+        }
+        let Some((_, size, hash)) = self.manifest.files().nth(index) else {
+            return Err(FetchFailure::SourceGone);
+        };
+        let (reply, rx) = std::sync::mpsc::channel();
+        let open = Msg::OpenVirtual {
+            offer,
+            from: self.from,
+            group_gen: self.group_gen,
+            index,
+            size,
+            hash: hash.copied(),
+            reply,
+        };
+        if self.tx.send(open).is_err() {
+            return Err(FetchFailure::SourceGone); // the node is gone
+        }
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let reader = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // A reader sent later is dropped with `rx`: its stream stops.
+                return Err(FetchFailure::Timeout);
+            }
+            match rx.recv_timeout(left.min(RENDER_POLL)) {
+                Ok(result) => break result?,
+                Err(RecvTimeoutError::Timeout) if self.stopping.load(Ordering::SeqCst) => {
+                    return Err(FetchFailure::SourceGone);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(FetchFailure::SourceGone),
+            }
+        };
+        Ok(Box::new(ReportingStream {
+            inner: reader,
+            tx: self.tx.clone(),
+            reported: false,
+        }))
+    }
+}
+
+/// A virtual file's stream that tells the central task of its first failed read
+/// (`Msg::StreamFailed`, raising `NodeEvent::TransferFailed`). Dropping it before
+/// the end is not a failure.
+struct ReportingStream {
+    inner: FileStreamReader,
+    tx: mpsc::UnboundedSender<Msg>,
+    reported: bool,
+}
+
+impl FileStream for ReportingStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, FetchFailure> {
+        let result = self.inner.read(buf);
+        if let Err(failure) = result {
+            if !self.reported {
+                self.reported = true;
+                // The node may be gone: nobody to tell.
+                let _ = self.tx.send(Msg::StreamFailed(failure));
+            }
+        }
+        result
     }
 }
 
@@ -2576,6 +2864,11 @@ struct State {
     /// Settings in use (saved in `config.toml`); `manual_peers`, `disabled_peers`,
     /// `deskflow_reminder_shown` and `invalid_on_disk` are owned here (F3).
     config: Config,
+    /// See [`NodeOptions::large_files_blocked`].
+    large_files_blocked: bool,
+    /// `scan_limits_of` the settings in use, read by `forward_clipboard` as each
+    /// preparation starts.
+    scan_limits: watch::Sender<ScanLimits>,
     /// Device name at start (Hello, pairing): a renamed one is used after a restart.
     device_name: String,
     /// `config.port` at start (what `restart_required` compares with).
@@ -2737,9 +3030,30 @@ struct State {
     purge_on_write: Option<(OfferId, FolderNames, u64)>,
     /// What our current offer may serve (last `Serve`, until `StopServing`).
     served: Option<Arc<Served>>,
-    /// Serves running, in all and per peer.
+    /// File offers replaced on the clipboard while a member pulled them file by
+    /// file ("protected paste", design §5.5), oldest first, at most
+    /// `MAX_RETIRED_OFFERS`: each is served only to a member with a live pull of
+    /// it, and goes once none is left.
+    retired: Vec<Arc<Served>>,
+    /// Members pulling a file offer file by file (current or retired), by offer
+    /// and member: created by a grant of one of its files, ended by the grace
+    /// after the last serve, or at once whenever sharing with the member stops.
+    pulls: HashMap<(OfferId, DeviceId), Pull>,
+    /// The last epoch given to a pull: each new pull gets a fresh one, so that
+    /// the late end of a serve of an earlier pull is never counted against it.
+    next_pull_epoch: u64,
+    /// `PULL_GRACE` (shorter in tests, `set_pull_grace`).
+    pull_grace: Duration,
+    /// Bumped when large files go off or text-only mode on: every large serve
+    /// under way stops (its receiver is in its `Grant`), while v1 serves and the
+    /// peers' other rights are untouched.
+    large_cut: watch::Sender<u64>,
+    /// Serves running under a total deadline, in all and per peer.
     serving_total: usize,
     serving_by_peer: HashMap<DeviceId, usize>,
+    /// Large file serves running (idle-bounded), in all and per peer.
+    large_serving_total: usize,
+    large_serving_by_peer: HashMap<DeviceId, usize>,
     /// Serves granted since start (test helper).
     serves_started: usize,
     /// The received offer with on-demand parts last placed (see [`RemoteOffer`]).
@@ -2747,7 +3061,19 @@ struct State {
     /// Remote offers no longer on the clipboard, kept only for the pastes still
     /// waiting on their running download (M3); each goes once they are answered.
     draining: Vec<RemoteOffer>,
-    /// Set when shutdown starts; shared with every [`NodeRender`].
+    /// The received large offer last placed as virtual files, with its author,
+    /// until another placement, a local broadcast, its withdrawal or a change of
+    /// group. Its author counts among `connected_sources` (it may be neither
+    /// connected nor `remote`'s), so that the offer leaves the clipboard when the
+    /// author stops being a member.
+    virtual_placed: Option<(OfferId, DeviceId)>,
+    /// The virtual-file streams this node opened, with their source, so that they
+    /// can be cut (`cut_off_unshareable`, `use_config`, `shutdown`). Finished ones
+    /// are dropped as new ones are opened (a validated stream may still hand out
+    /// blocks it already received).
+    virtual_streams: Vec<(DeviceId, StreamAbort)>,
+    /// Set when shutdown starts; shared with every [`NodeRender`] and
+    /// [`NodeOpenFile`].
     stopping: Arc<AtomicBool>,
     /// Local snapshots taken from the adapter and not yet handled here (see
     /// [`Delivery`]): an immediate write waits for them (M9).
@@ -2993,7 +3319,10 @@ impl State {
         self.stopping.store(true, Ordering::SeqCst);
         self.remote = None;
         self.draining.clear();
+        // Every virtual file being read fails (new opens see `stopping`).
+        self.cut_virtual_streams(|_, _| true);
         self.served = None;
+        self.drop_protection();
         self.close_all(0);
         self.window = None;
         self.transport.close();
@@ -3234,12 +3563,21 @@ impl State {
                 request,
                 reply,
             } => self.on_fetch_request(peer, gen, &request, reply),
-            Msg::ServeDone { peer } => {
-                self.serving_total = self.serving_total.saturating_sub(1);
-                if let Some(n) = self.serving_by_peer.get_mut(&peer) {
+            Msg::ServeDone { peer, large, pull } => {
+                self.end_pulled_serve(peer, pull);
+                let (total, by_peer) = if large {
+                    (
+                        &mut self.large_serving_total,
+                        &mut self.large_serving_by_peer,
+                    )
+                } else {
+                    (&mut self.serving_total, &mut self.serving_by_peer)
+                };
+                *total = total.saturating_sub(1);
+                if let Some(n) = by_peer.get_mut(&peer) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
-                        self.serving_by_peer.remove(&peer);
+                        by_peer.remove(&peer);
                     }
                 }
             }
@@ -3261,6 +3599,20 @@ impl State {
                     self.emit(NodeEvent::Skipped(SkipReason::Malformed(peer)));
                 }
             }
+            Msg::OpenVirtual {
+                offer,
+                from,
+                group_gen,
+                index,
+                size,
+                hash,
+                reply,
+            } => {
+                let opened = self.open_virtual((offer, from, group_gen), index, size, hash);
+                // An open that gave up meanwhile drops the reader: its stream stops.
+                let _ = reply.send(opened);
+            }
+            Msg::StreamFailed(failure) => self.transfer_failed(failure),
         }
     }
 
@@ -3456,7 +3808,9 @@ impl State {
             }
             #[cfg(feature = "test-util")]
             Cmd::Serving(peer, reply) => {
-                let _ = reply.send(self.serving_by_peer.get(&peer).copied().unwrap_or(0));
+                let count = |by: &HashMap<DeviceId, usize>| by.get(&peer).copied().unwrap_or(0);
+                let _ =
+                    reply.send(count(&self.serving_by_peer) + count(&self.large_serving_by_peer));
             }
             #[cfg(feature = "test-util")]
             Cmd::NegotiatedAlpns(reply) => {
@@ -3520,6 +3874,11 @@ impl State {
             #[cfg(feature = "test-util")]
             Cmd::SetStandbyTimeout(timeout, reply) => {
                 self.standby_timeout = timeout;
+                let _ = reply.send(());
+            }
+            #[cfg(feature = "test-util")]
+            Cmd::SetPullGrace(grace, reply) => {
+                self.pull_grace = grace;
                 let _ = reply.send(());
             }
             #[cfg(feature = "test-util")]
@@ -3846,12 +4205,44 @@ impl State {
     fn use_config(&mut self, new: Config) {
         self.config = new;
         self.disabled = self.config.disabled_peer_ids();
+        // Before the engine is reconfigured: scans started from here on follow.
+        self.scan_limits
+            .send_replace(scan_limits_of(&self.config, self.large_files()));
+        // Virtual files are read only while large files are on and text-only mode
+        // is off: the streams under way stop now (no new one opens meanwhile).
+        if !self.large_files() || self.config.text_only {
+            self.cut_virtual_streams(|_, _| true);
+            // Nor is any large file served: the protected pastes end, and the
+            // large serves under way stop (v1 serves go on, as in version 1).
+            self.drop_protection();
+            self.large_cut.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        // A retired offer up to the cap stays protected only while the (lowered)
+        // cap still allows it, as the current one stops being served then
+        // (`Serving::Capped` in `sync.rs`).
+        let cap = self.config.file_cap_bytes();
+        let before = self.retired.len();
+        self.retired.retain(|r| {
+            r.large
+                || r.files
+                    .as_ref()
+                    .is_some_and(|f| f.manifest.total_bytes() <= cap)
+        });
+        if self.retired.len() != before {
+            self.prune_pulls(Instant::now());
+        }
         self.refresh_blocked(true);
+    }
+
+    /// Large files are on: the user's setting, unless the organization's policy
+    /// switches them off.
+    fn large_files(&self) -> bool {
+        self.config.large_files_on(self.large_files_blocked)
     }
 
     /// The sync engine's settings: `config`'s, with the blocked peers disabled.
     fn sync_config(&self) -> SyncConfig {
-        let mut c = SyncConfig::from_config(self.me, &self.config);
+        let mut c = SyncConfig::from_config(self.me, &self.config, self.large_files_blocked);
         c.disabled_peers = self.blocked.clone();
         c
     }
@@ -3994,8 +4385,13 @@ impl State {
     fn apply(&mut self, effects: Vec<SyncEffect>, from: Option<DeviceId>) {
         for effect in effects {
             match effect {
-                SyncEffect::Broadcast(offer) => self.broadcast_offer(offer),
+                SyncEffect::Broadcast(offer) => {
+                    // Our own copy replaces the virtual files on the clipboard.
+                    self.virtual_placed = None;
+                    self.broadcast_offer(offer);
+                }
                 SyncEffect::Write { offer, content } => {
+                    self.virtual_placed = None;
                     // Inline content: no received folder, but the list this batch's
                     // purge holds (its report finds that purge).
                     let folders = std::mem::replace(&mut self.next_folders, folder_names());
@@ -4024,9 +4420,15 @@ impl State {
                 SyncEffect::Notify(reason) => self.emit(NodeEvent::Skipped(reason)),
                 SyncEffect::Serve(served) => {
                     tracing::debug!(?served, "serving our offer on demand");
+                    // Never two offers under one id: the current one wins.
+                    self.retired.retain(|r| r.offer != served.offer);
                     self.served = Some(Arc::new(served));
                 }
-                SyncEffect::StopServing => self.served = None,
+                // Replaced or stopped alike: no new request is served, while
+                // the serves running go on (what cuts them is `refresh_blocked`);
+                // a large offer replaced while a member pulls it stays served
+                // to that member (`retire_served`).
+                SyncEffect::StopServing { retire } => self.stop_serving(retire),
                 SyncEffect::WriteOnDemand {
                     offer,
                     from,
@@ -4126,6 +4528,7 @@ impl State {
                 self.transfer_failed(FetchFailure::SourceGone);
             }
         }
+        self.virtual_placed.take_if(|(o, _)| *o == offer);
         // No longer announced as received.
         self.received.retain(|(_, o, _)| *o != offer);
         if self
@@ -4222,7 +4625,8 @@ impl State {
     }
 
     /// Removes every received folder but those named in `keep`, the drained
-    /// offers' (see [`purge_keep`]) and those of every write that may still land
+    /// offers' (see [`purge_keep`]), those a protected paste reads from
+    /// ([`State::pulled_folders`]) and those of every write that may still land
     /// (`placed`, and `unknown_writes`: timed out, possibly performed later), on the
     /// blocking pool, unless a newer offer was placed after `ticket` was taken
     /// (`purge_epoch`).
@@ -4236,6 +4640,10 @@ impl State {
                 .chain(&self.unknown_writes)
                 .map(|p| Arc::clone(&p.folders)),
         );
+        let pulled = self.pulled_folders();
+        if !pulled.is_empty() {
+            keep.push(folder_names_of(pulled));
+        }
         let keep = purge_keep(&keep, &self.draining);
         self.tasks.spawn(async move {
             let purge = move || purge_except_at(&root, &keep, &epoch, ticket);
@@ -4246,32 +4654,98 @@ impl State {
         });
     }
 
+    /// The received folders (F13: received files copied again) that the files
+    /// of an offer pulled file by file come from: the current offer while a
+    /// member pulls it (a purge `feed` schedules runs before the `StopServing`
+    /// that may retire it), and every retired offer, each of which a member
+    /// pulls. A serve under way keeps its pull live. Pulls that ended are pruned
+    /// first, so once a protection is over, its folders are purgeable again.
+    fn pulled_folders(&mut self) -> Vec<String> {
+        self.prune_pulls(Instant::now());
+        let pulls = &self.pulls;
+        let pulled = |s: &&Arc<Served>| pulls.keys().any(|(offer, _)| *offer == s.offer);
+        let mut names: Vec<String> = self
+            .served
+            .iter()
+            .filter(pulled)
+            .chain(&self.retired)
+            .filter_map(|s| s.files.as_ref())
+            .flat_map(|files| files.sources.iter())
+            .filter_map(|s| received_folder_of(&self.recus, &s.path))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// A fetch stream's request: what to serve, decided from our own state only.
     fn on_fetch_request(
         &mut self,
         peer: DeviceId,
         gen: u64,
         request: &FetchRequest,
-        reply: oneshot::Sender<Result<(ServeJob, ServeGuard), FetchStatus>>,
+        reply: oneshot::Sender<Result<Grant, FetchStatus>>,
     ) {
         // A blocked peer (sharing switched off, or paused), or any peer while the
         // group shares nothing, is refused like a stale offer (`Gone`); its serves
         // already running were aborted when it became blocked (`refresh_blocked`).
         let member = self.is_live(peer, gen) && self.shares_with(peer);
-        let decision = decide_fetch(
-            member,
-            self.served.as_deref(),
-            request,
-            self.serving_total,
-            self.serving_by_peer.get(&peer).copied().unwrap_or(0),
-        );
-        let answer = decision.map(|job| {
-            self.serving_total += 1;
-            *self.serving_by_peer.entry(peer).or_default() += 1;
+        let of = |by: &HashMap<DeviceId, usize>| by.get(&peer).copied().unwrap_or(0);
+        let load = ServeLoad {
+            total: self.serving_total,
+            of_peer: of(&self.serving_by_peer),
+            large: self.large_serving_total,
+            large_of_peer: of(&self.large_serving_by_peer),
+        };
+        let now = Instant::now();
+        self.prune_pulls(now);
+        let (pulls, grace) = (&self.pulls, self.pull_grace);
+        let pull_live = |offer: OfferId| {
+            pulls
+                .get(&(offer, peer))
+                .is_some_and(|p| p.live(now, grace))
+        };
+        let served = self.served.as_deref();
+        let decision = decide_fetch(member, served, &self.retired, pull_live, request, load);
+        // Large files off: the version 1 rule, no file offer is protected.
+        let protecting = self.large_files();
+        let answer = decision.map(|(job, limit, offer)| {
+            let large = matches!(limit, ServeLimit::Idle(_));
+            // A file of a file offer (current or retired, large or not): the
+            // member pulls it file by file, as only a virtual-file receiver
+            // asks (item D). An existing pull is live (pruned above): it goes
+            // on, same epoch.
+            let per_file = matches!(job, ServeJob::File(..));
+            let pull = (per_file && (large || protecting)).then(|| {
+                let epoch = &mut self.next_pull_epoch;
+                let pull = self.pulls.entry((offer, peer)).or_insert_with(|| {
+                    *epoch += 1;
+                    Pull {
+                        active: 0,
+                        last_end: None,
+                        epoch: *epoch,
+                    }
+                });
+                pull.active += 1;
+                (offer, pull.epoch)
+            });
+            let cut = large.then(|| self.large_cut.subscribe());
+            let (total, by_peer) = if large {
+                (
+                    &mut self.large_serving_total,
+                    &mut self.large_serving_by_peer,
+                )
+            } else {
+                (&mut self.serving_total, &mut self.serving_by_peer)
+            };
+            *total += 1;
+            *by_peer.entry(peer).or_default() += 1;
             self.serves_started += 1;
             let guard = ServeGuard {
                 tx: self.msg_tx.clone(),
                 peer,
+                large,
+                pull,
                 #[cfg(feature = "test-util")]
                 hold: self.serve_hold.subscribe(),
                 #[cfg(feature = "test-util")]
@@ -4279,13 +4753,93 @@ impl State {
                 #[cfg(feature = "test-util")]
                 close_stall: Arc::clone(&self.serve_close_stall),
             };
-            (job, guard)
+            Grant {
+                job,
+                limit,
+                guard,
+                cut,
+            }
         });
         if let Err(status) = &answer {
             tracing::debug!(peer = %peer.short(), ?status, "fetch refused");
         }
-        // A stream gone meanwhile drops the guard with the answer: the slot is freed.
+        // A stream gone meanwhile drops the guard with the answer: the slot is freed
+        // (and its pull's serve ended).
         let _ = reply.send(answer);
+    }
+
+    /// `StopServing`: the current offer is no longer served to new requests. A
+    /// file offer (large or not) replaced on the clipboard (`retire`) while a
+    /// member pulls it file by file (a live pull) is kept in `retired`, served
+    /// to that member only; past `MAX_RETIRED_OFFERS` the oldest goes.
+    fn stop_serving(&mut self, retire: bool) {
+        let now = Instant::now();
+        self.prune_pulls(now);
+        let Some(old) = self.served.take() else {
+            return;
+        };
+        let pulled = |pulls: &HashMap<(OfferId, DeviceId), Pull>| {
+            pulls.keys().any(|(offer, _)| *offer == old.offer)
+        };
+        if retire && old.files.is_some() && pulled(&self.pulls) {
+            tracing::debug!(
+                retired = self.retired.len() + 1,
+                large = old.large,
+                "replaced file offer kept for its paste"
+            );
+            self.retired.retain(|r| r.offer != old.offer);
+            self.retired.push(old);
+            if self.retired.len() > MAX_RETIRED_OFFERS {
+                self.retired.remove(0);
+            }
+        }
+        // The pulls of an offer neither current nor retired go.
+        self.prune_pulls(now);
+    }
+
+    /// A serve granted under `pull` (offer, epoch) to `peer` ended: the pull, if
+    /// it is still the one with that epoch, has one serve less and its grace
+    /// starts now. Never creates a pull: a pull cleared meanwhile, or replaced by
+    /// a newer one, is left as it is.
+    fn end_pulled_serve(&mut self, peer: DeviceId, pull: Option<(OfferId, u64)>) {
+        let now = Instant::now();
+        if let Some((offer, epoch)) = pull {
+            if let Some(p) = self.pulls.get_mut(&(offer, peer)) {
+                if p.epoch == epoch {
+                    p.active = p.active.saturating_sub(1);
+                    p.last_end = Some(now);
+                }
+            }
+        }
+        self.prune_pulls(now);
+    }
+
+    /// Drops the pulls that ended (no serve, grace over) or whose offer is
+    /// neither current nor retired, then the retired offers no member pulls.
+    fn prune_pulls(&mut self, now: Instant) {
+        let grace = self.pull_grace;
+        let current = self.served.as_ref().map(|s| s.offer);
+        let retired = &self.retired;
+        self.pulls.retain(|(offer, _), p| {
+            p.live(now, grace)
+                && (current == Some(*offer) || retired.iter().any(|r| r.offer == *offer))
+        });
+        let pulls = &self.pulls;
+        self.retired
+            .retain(|r| pulls.keys().any(|(offer, _)| *offer == r.offer));
+    }
+
+    /// Ends every protection: no retired offer is served any more, no pull goes
+    /// on (a serve of one still running reports its end to nobody).
+    fn drop_protection(&mut self) {
+        self.retired.clear();
+        self.pulls.clear();
+    }
+
+    /// Ends the pulls of `peer` (then the retired offers nobody pulls).
+    fn drop_pulls_of(&mut self, peer: DeviceId) {
+        self.pulls.retain(|(_, of), _| *of != peer);
+        self.prune_pulls(Instant::now());
     }
 
     /// Places a received offer with on-demand parts: `differe` writes it with
@@ -4318,6 +4872,15 @@ impl State {
             });
             return;
         }
+        // A large offer is placed as virtual files, in both modes: nothing is
+        // downloaded here, each file is streamed when an application reads it
+        // (`NodeOpenFile`, `open_virtual`). Never kept as `remote`.
+        if parts.large {
+            self.place_virtual(offer, from, content, parts);
+            return;
+        }
+        // Any other placement replaces the virtual files on the clipboard.
+        self.virtual_placed = None;
         let immediate = self.config.file_transfer == FileTransfer::Immediat;
         let (files, image) = (parts.files.is_some(), parts.image.is_some());
         let placement = self.take_token();
@@ -4522,6 +5085,126 @@ impl State {
                     let _ = reply.send(Err(failure));
                 }
             },
+        }
+    }
+
+    /// Places the large offer `offer` of `from` as virtual files (the caller
+    /// checked that it shares with `from`). The previous remote offer goes (its
+    /// pastes waiting are drained as usual); nothing is fetched until a file is
+    /// read. `content` is empty: a file offer carries nothing else.
+    fn place_virtual(
+        &mut self,
+        offer: OfferId,
+        from: DeviceId,
+        content: ClipboardContent,
+        parts: RemoteParts,
+    ) {
+        let Some(manifest) = parts.files else {
+            // Never emitted by the engine (`large` is about files).
+            tracing::warn!("large offer without files not placed");
+            self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            });
+            return;
+        };
+        tracing::debug!(
+            files = manifest.files().count(),
+            bytes = manifest.total_bytes(),
+            "large file offer placed as virtual files"
+        );
+        // The folders this batch's purge keeps (`feed`): none is made for it, but
+        // its write carries the list that purge holds (as `apply`'s `Write`).
+        let folders = std::mem::replace(&mut self.next_folders, folder_names());
+        self.set_remote(None);
+        self.virtual_placed = Some((offer, from));
+        let open = Arc::new(NodeOpenFile {
+            tx: self.msg_tx.clone(),
+            stopping: Arc::clone(&self.stopping),
+            from,
+            group_gen: self.group_gen,
+            manifest: manifest.clone(),
+        });
+        let on_demand = OnDemand::Virtual { manifest, open };
+        let sent = self.placing(offer, Some(from), folders, |write| {
+            ClipOp::WriteOnDemand(offer, write, content, on_demand)
+        });
+        if !sent {
+            self.feed(SyncInput::WriteFailed {
+                offer,
+                outcome_unknown: false,
+            });
+        }
+    }
+
+    /// An application opens file `index` (`size` bytes, `hash`) of the virtual
+    /// files of `offer` by `from`, placed in the group `group_gen`. Whatever the
+    /// clipboard holds now (a replaced object an application still holds keeps
+    /// opening its files, design §5.3), the stream is started only while the node
+    /// runs in that same group, shares with `from` (`shares_with`, the one rule of
+    /// every path), has large files on and text-only mode off, and has a
+    /// connection of `from` in use; else `SourceGone`. At most
+    /// `MAX_LARGE_SERVES_PER_PEER` unfinished streams per source (the source's own
+    /// cap: it would reset the stream), else `Busy`. The stream runs among the
+    /// node's tasks and is kept in `virtual_streams`, so that every later stop of
+    /// sharing cuts it (`SourceGone`).
+    fn open_virtual(
+        &mut self,
+        (offer, from, group_gen): (OfferId, DeviceId, u64),
+        index: usize,
+        size: u64,
+        hash: Option<[u8; HASH_LEN]>,
+    ) -> Result<FileStreamReader, FetchFailure> {
+        let allowed = !self.stopping.load(Ordering::SeqCst)
+            && group_gen == self.group_gen
+            && self.shares_with(from)
+            && self.large_files()
+            && !self.config.text_only;
+        if !allowed {
+            tracing::debug!("virtual file open refused");
+            return Err(FetchFailure::SourceGone);
+        }
+        let Some(conn) = self.peers.get(&from).map(|c| c.conn.clone()) else {
+            tracing::debug!(peer = %from.short(), "virtual file open: source not connected");
+            self.transfer_failed(FetchFailure::SourceGone);
+            return Err(FetchFailure::SourceGone);
+        };
+        self.virtual_streams
+            .retain(|(_, abort)| !abort.is_finished());
+        let running = self
+            .virtual_streams
+            .iter()
+            .filter(|(peer, _)| *peer == from)
+            .count();
+        if running >= MAX_LARGE_SERVES_PER_PEER {
+            tracing::debug!(peer = %from.short(), running, "virtual file open: busy");
+            self.transfer_failed(FetchFailure::Busy);
+            return Err(FetchFailure::Busy);
+        }
+        let connect = async move { open_file_stream(&conn).await };
+        let (reader, abort, pump) = file_stream(connect, offer, index, size, hash);
+        self.tasks.spawn(pump);
+        self.virtual_streams.push((from, abort));
+        tracing::debug!(peer = %from.short(), size, "virtual file stream started");
+        Ok(reader)
+    }
+
+    /// Cuts (`SourceGone`) the virtual-file streams `cut` selects by source.
+    fn cut_virtual_streams(&mut self, cut: impl Fn(&Self, DeviceId) -> bool) {
+        let streams = std::mem::take(&mut self.virtual_streams);
+        let mut cuts = 0usize;
+        for (from, abort) in streams {
+            if cut(self, from) {
+                if !abort.is_finished() {
+                    cuts += 1;
+                }
+                abort.abort(FetchFailure::SourceGone);
+            } else {
+                self.virtual_streams.push((from, abort));
+            }
+        }
+        if cuts > 0 {
+            tracing::debug!(cuts, "virtual file streams cut");
         }
     }
 
@@ -5231,7 +5914,11 @@ impl State {
         self.overfull_reported = false;
         self.reported_pending.clear();
         self.strict_not_applied = None;
+        // Its author still counts as a source here, so that virtual files of the
+        // group left are withdrawn (and their streams cut) like any of its offers;
+        // then they are forgotten.
         self.refresh_blocked(false);
+        self.virtual_placed = None;
         tracing::info!("left the group");
         Ok(())
     }
@@ -6013,6 +6700,7 @@ impl State {
             .map(|c| c.peer)
             .chain(self.remote.as_ref().map(|r| r.from))
             .chain(self.draining.iter().map(|r| r.from))
+            .chain(self.virtual_placed.map(|(_, from)| from))
             .collect()
     }
 
@@ -6040,8 +6728,10 @@ impl State {
     /// member, blocked, or the group shares nothing), whatever the reason: its
     /// serves are aborted, its offer on the clipboard (`remote`) and the drained
     /// ones are dropped (their downloads aborted, their pastes answered
-    /// `SourceGone`), and its connections cut off any offer queued or being
-    /// written. Idempotent; fire-and-forget (nothing waits for those tasks).
+    /// `SourceGone`), the virtual files read from it are cut (`SourceGone`), its
+    /// pulls end (every pull and retired offer while sharing is stopped), and
+    /// its connections cut off any offer queued or being written. Idempotent;
+    /// fire-and-forget (nothing waits for those tasks).
     ///
     /// One exception, for the connection only: when a pending rotation is the only
     /// reason a peer is not shareable (`node/rotation.rs`), its writer is not told
@@ -6091,6 +6781,25 @@ impl State {
             .collect();
         if self.draining.len() != before {
             self.transfer_failed(FetchFailure::SourceGone);
+        }
+        // Virtual files read from it, also of an object replaced on the clipboard
+        // that an application still holds: each read reports its own failure.
+        self.cut_virtual_streams(|state, from| !state.shares_with(from));
+        // Its protected pastes end now (all of them while sharing is stopped):
+        // sharing that comes back, even within the grace, never makes a
+        // replaced offer servable again.
+        if self.sharing_stopped() {
+            self.drop_protection();
+        } else {
+            let gone: HashSet<DeviceId> = self
+                .pulls
+                .keys()
+                .map(|(_, peer)| *peer)
+                .filter(|peer| !self.shares_with(*peer))
+                .collect();
+            for peer in gone {
+                self.drop_pulls_of(peer);
+            }
         }
     }
 
@@ -6548,14 +7257,17 @@ impl State {
             .or_else(|| self.verifying.remove(&gen));
         if let Some(c) = other {
             c.abort_serves();
-            return;
-        }
-        if self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
+        } else if self.peers.get(&peer).is_some_and(|c| c.gen == gen) {
             if let Some(c) = self.peers.remove(&peer) {
                 c.abort_serves();
                 c.conn.close(0u32.into(), b"");
             }
             self.promote_or_disconnect(peer);
+        }
+        // Its protected pastes end with its last connection (not with a
+        // duplicate replaced while another one stays).
+        if !self.peers.contains_key(&peer) {
+            self.drop_pulls_of(peer);
         }
     }
 
@@ -6916,9 +7628,20 @@ impl Notice {
     }
 }
 
+/// What the scan of a local copy takes under `config`: files are hashed up to the
+/// user's cap; over it, a copy is listed without being read with `large_files`
+/// (in force: setting and policy), else refused without being read.
+fn scan_limits_of(config: &Config, large_files: bool) -> ScanLimits {
+    ScanLimits {
+        hash_up_to: config.file_cap_bytes(),
+        large_allowed: large_files,
+    }
+}
+
 /// Hands local snapshots to the central task, in order. A local image or file list is
-/// first prepared on the blocking pool (image normalized to PNG, files scanned and
-/// hashed). Only the newest change matters (last copy wins): before a snapshot is
+/// first prepared on the blocking pool (image normalized to PNG, files scanned, and
+/// hashed or not as the `limits` in force when the preparation starts say). Only the
+/// newest change matters (last copy wins): before a snapshot is
 /// prepared, snapshots already queued behind it replace it, and one arriving during
 /// its preparation cancels it and is handled at once (the cancelled job is not
 /// awaited: it stops soon and releases its image permit itself). A deferred
@@ -6947,6 +7670,7 @@ async fn forward_clipboard(
     gate: Option<Arc<ImageGate>>,
     delivering: Arc<AtomicUsize>,
     notice_delay: Duration,
+    limits: watch::Receiver<ScanLimits>,
 ) {
     let mut snapshots = Snapshots {
         rx,
@@ -7045,11 +7769,14 @@ async fn forward_clipboard(
             let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
             let flag = Arc::clone(&cancel.0);
             let running = InFlight::start(&jobs);
+            // Read as the work starts: a copy held at the cap may have waited
+            // through a settings change.
+            let in_force = *limits.borrow();
             let mut job = tokio::task::spawn_blocking(move || {
                 let _running = running; // ends with the job, however it ends
                 let result = snapshot.normalize_image_with(&flag);
                 drop(permit); // the raw image is gone: the gate is not held while scanning
-                snapshot.scan_files_with(&flag);
+                snapshot.scan_files_with(&flag, in_force);
                 (snapshot, result)
             });
             let mut open = true;
@@ -7251,36 +7978,80 @@ fn received_folder_of(root: &Path, path: &Path) -> Option<String> {
 /// What a fetch request gets, decided by the node alone: only from our own current
 /// offer (`served`), for an authenticated active member on its live connection
 /// (`member`), for an item we captured; else `Gone` (`BadRequest` for a malformed
-/// request or a file index out of range). Within the caps, else `Busy`.
+/// request, a file index out of range, or the whole of a manifest without
+/// hashes: no honest client asks it, and it would be a serve without bound).
+///
+/// With its limit: a file of an offer served as large (`Served::large`) is served
+/// under `Idle(LARGE_IDLE_TIMEOUT)` within `MAX_LARGE_SERVES` /
+/// `MAX_LARGE_SERVES_PER_PEER`; anything else under `Total(IMMEDIATE_DEADLINE)`
+/// within `MAX_SERVES` / `MAX_SERVES_PER_PEER`. Each kind is checked against its
+/// own caps only (`load`), else `Busy`.
+///
+/// A file offer replaced on the clipboard (`retired`, large or not) is served
+/// after the member check, never instead of it, and only file by file to a
+/// member pulling it (`pull_live`), with the limit of its kind, else `Gone` (so
+/// the whole of it, `AllFiles`, is `Gone` as in version 1). Returns the offer the request names with the
+/// job.
 fn decide_fetch(
     member: bool,
     served: Option<&Served>,
+    retired: &[Arc<Served>],
+    pull_live: impl Fn(OfferId) -> bool,
     request: &FetchRequest,
-    total: usize,
-    of_peer: usize,
-) -> Result<ServeJob, FetchStatus> {
+    load: ServeLoad,
+) -> Result<(ServeJob, ServeLimit, OfferId), FetchStatus> {
+    // First, whatever the offer: a peer we do not share with gets nothing.
     if !member {
         return Err(FetchStatus::Gone);
     }
     let (offer, wanted) = parse_request(request)?;
-    let served = served
-        .filter(|s| s.offer == offer)
-        .ok_or(FetchStatus::Gone)?;
-    let job = match wanted {
-        Wanted::AllFiles => ServeJob::AllFiles(served.files.clone().ok_or(FetchStatus::Gone)?),
+    let served = match served.filter(|s| s.offer == offer) {
+        Some(current) => current,
+        None => {
+            let retired = retired
+                .iter()
+                .find(|r| r.offer == offer)
+                .filter(|_| matches!(wanted, Wanted::File(_)) && pull_live(offer))
+                .ok_or(FetchStatus::Gone)?;
+            retired.as_ref()
+        }
+    };
+    let total = ServeLimit::Total(IMMEDIATE_DEADLINE);
+    let (job, limit) = match wanted {
+        Wanted::AllFiles => {
+            let files = served.files.clone().ok_or(FetchStatus::Gone)?;
+            if files.manifest.is_large() {
+                return Err(FetchStatus::BadRequest);
+            }
+            (ServeJob::AllFiles(files), total)
+        }
         Wanted::File(i) => {
             let files = served.files.clone().ok_or(FetchStatus::Gone)?;
             if i >= files.sources.len() {
                 return Err(FetchStatus::BadRequest);
             }
-            ServeJob::File(files, i)
+            let limit = if served.large {
+                ServeLimit::Idle(LARGE_IDLE_TIMEOUT)
+            } else {
+                total
+            };
+            (ServeJob::File(files, i), limit)
         }
-        Wanted::Image => ServeJob::Image(served.png.clone().ok_or(FetchStatus::Gone)?),
+        Wanted::Image => (
+            ServeJob::Image(served.png.clone().ok_or(FetchStatus::Gone)?),
+            total,
+        ),
     };
-    if total >= MAX_SERVES || of_peer >= MAX_SERVES_PER_PEER {
+    let busy = match limit {
+        ServeLimit::Idle(_) => {
+            load.large >= MAX_LARGE_SERVES || load.large_of_peer >= MAX_LARGE_SERVES_PER_PEER
+        }
+        ServeLimit::Total(_) => load.total >= MAX_SERVES || load.of_peer >= MAX_SERVES_PER_PEER,
+    };
+    if busy {
         return Err(FetchStatus::Busy);
     }
-    Ok(job)
+    Ok((job, limit, offer))
 }
 
 /// Accepts the peer's fetch streams (after its control stream) for as long as the
@@ -7312,8 +8083,8 @@ async fn accept_fetches(
 }
 
 /// One fetch stream: reads its request (within `REQUEST_TIMEOUT`, else the stream is
-/// dropped), asks the central task, then serves (`serve_stream`: bounded by
-/// `IMMEDIATE_DEADLINE`, reset on error or abort) or refuses with a status.
+/// dropped), asks the central task, then serves (`serve_stream`: under the limit
+/// the grant carries, reset on error or abort) or refuses with a status.
 async fn serve_fetch(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -7345,7 +8116,12 @@ async fn serve_fetch(
         return;
     }
     match answer.await {
-        Ok(Ok((job, guard))) => {
+        Ok(Ok(Grant {
+            job,
+            limit,
+            guard,
+            cut,
+        })) => {
             #[cfg(feature = "test-util")]
             let mut guard = guard;
             #[cfg(feature = "test-util")]
@@ -7355,13 +8131,46 @@ async fn serve_fetch(
                 (Arc::clone(&guard.io_stall), Arc::clone(&guard.close_stall));
             // The serve slot is held by this serve and by every blocking job it
             // starts: one stuck on a hung read keeps it after the serve is
-            // cancelled, so detached jobs never exceed `MAX_SERVES` /
-            // `MAX_SERVES_PER_PEER` (C3).
+            // cancelled (by an idle bound too), so detached jobs never exceed
+            // the caps of the slot's quota (C3).
             let slot = ServeSlot::new(guard);
             #[cfg(feature = "test-util")]
             let slot = slot.with_stall(stall).with_close_stall(close_stall);
-            if let Err(e) = serve_stream(send, job, IMMEDIATE_DEADLINE, slot).await {
-                tracing::debug!(peer = %peer.short(), kind = ?e.kind(), "serve ended early");
+            let serve = serve_stream(send, job, limit, slot);
+            let started = Instant::now();
+            let large = cut.is_some();
+            let elapsed_ms = || started.elapsed().as_millis();
+            let served = match cut {
+                // A large file: stopped when large files go off (or text-only
+                // mode on), also if that happened since the grant. Dropping the
+                // serve resets its stream.
+                Some(mut cut) => tokio::select! {
+                    served = serve => served,
+                    _ = cut.changed() => {
+                        tracing::debug!(
+                            peer = %peer.short(),
+                            elapsed_ms = elapsed_ms(),
+                            "large serve cut by the settings"
+                        );
+                        return;
+                    }
+                },
+                None => serve.await,
+            };
+            match served {
+                Ok(()) if large => tracing::debug!(
+                    peer = %peer.short(),
+                    elapsed_ms = elapsed_ms(),
+                    "large serve finished"
+                ),
+                Ok(()) => {}
+                Err(e) => tracing::debug!(
+                    peer = %peer.short(),
+                    kind = ?e.kind(),
+                    large,
+                    elapsed_ms = elapsed_ms(),
+                    "serve ended early"
+                ),
             }
         }
         Ok(Err(status)) => {
@@ -8017,7 +8826,7 @@ mod tests {
             snaps_tx.send(image_snapshot(seq, 8, "t")).unwrap();
         }
         drop(snaps_tx);
-        forward_clipboard(snaps_rx, tx, None, Default::default(), SOON).await;
+        forward_clipboard(snaps_rx, tx, None, Default::default(), SOON, v1_limits()).await;
         let out = forwarded(&mut rx);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].seq, 5);
@@ -8041,7 +8850,15 @@ mod tests {
             })
             .unwrap();
         drop(snaps_tx);
-        forward_clipboard(snaps_rx, tx, None, Arc::clone(&delivering), SOON).await;
+        forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Arc::clone(&delivering),
+            SOON,
+            v1_limits(),
+        )
+        .await;
         // Sent but not handled yet: still counted.
         let mut held = Vec::new();
         while let Ok(msg) = rx.try_recv() {
@@ -8069,6 +8886,7 @@ mod tests {
             Some(gate.clone()),
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         // Very compressible: about 1.5 s to normalize unoptimized.
         snaps_tx.send(image_snapshot(1, 3072, "img")).unwrap();
@@ -8123,6 +8941,7 @@ mod tests {
             None,
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         // The scan of this folder blocks until it is cancelled (test hook).
         snaps_tx
@@ -8180,7 +8999,15 @@ mod tests {
         drop(rx); // the central task is gone: the first send fails
         fake.copy_text("t");
         fake.copy(image_snapshot(5, 8, "img")); // takes the gate, stays queued
-        forward_clipboard(snaps, tx, Some(gate.clone()), Default::default(), SOON).await;
+        forward_clipboard(
+            snaps,
+            tx,
+            Some(gate.clone()),
+            Default::default(),
+            SOON,
+            v1_limits(),
+        )
+        .await;
         assert!(gate.acquire_or_defer(), "gate left held by a queued image");
         gate.release();
         // A copy after the forwarder is gone frees the gate too.
@@ -8246,6 +9073,11 @@ mod tests {
     /// A short notice delay, for the tests that wait for the notice or ignore it.
     const SOON: Duration = Duration::from_millis(50);
 
+    /// Scan limits that stay [`ScanLimits::V1`] (the sender is gone).
+    fn v1_limits() -> watch::Receiver<ScanLimits> {
+        watch::channel(ScanLimits::V1).1
+    }
+
     /// What the forwarder sends next: `Some(seq)` for a snapshot, `None` for the
     /// notice that a copy waits at the cap.
     async fn next_sent(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Option<u32> {
@@ -8291,6 +9123,7 @@ mod tests {
             Some(gate.clone()),
             Arc::clone(&delivering),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         assert!(rx.try_recv().is_err(), "nothing to say below the cap");
@@ -8337,6 +9170,55 @@ mod tests {
         assert_eq!(delivering.load(Ordering::SeqCst), 0);
     }
 
+    /// The limits are read as a preparation starts: a copy held at the cap is
+    /// scanned under the settings in force when its work begins.
+    #[tokio::test]
+    async fn a_held_copy_is_scanned_under_the_limits_in_force_when_it_starts() {
+        use crate::transfer::source::{release_stuck, FilesRefusal};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _release = ReleaseStuck(root.to_path_buf());
+        let (snaps_tx, snaps_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (limits_tx, limits_rx) = watch::channel(ScanLimits::V1);
+        let forward = tokio::spawn(forward_clipboard(
+            snaps_rx,
+            tx,
+            None,
+            Default::default(),
+            SOON,
+            limits_rx,
+        ));
+        stick_four(&snaps_tx, root).await;
+        let file = root.join("five.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        snaps_tx
+            .send(ClipboardSnapshot {
+                seq: 5,
+                file_drop: Some(crate::clipboard::FileDrop {
+                    paths: vec![file],
+                    truncated: false,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(next_sent(&mut rx).await, None, "the copy waits");
+
+        limits_tx.send_replace(ScanLimits {
+            hash_up_to: 4,
+            large_allowed: false,
+        });
+        release_stuck(&root.join("1"));
+        let sent = tokio::time::timeout(scaled(Duration::from_secs(5)), rx.recv())
+            .await
+            .expect("the waiting copy was never forwarded");
+        let Some(Msg::Clip(snapshot, _)) = sent else {
+            panic!("expected the waiting copy");
+        };
+        assert_eq!(snapshot.files, Some(Err(FilesRefusal::TooLarge)));
+        forward.abort();
+    }
+
     #[tokio::test]
     async fn copies_without_preparation_are_not_held_back() {
         use crate::transfer::source::{release_stuck, stuck_scans};
@@ -8351,6 +9233,7 @@ mod tests {
             None,
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
@@ -8390,6 +9273,7 @@ mod tests {
             Some(gate.clone()),
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         assert!(gate.acquire_or_defer());
@@ -8429,6 +9313,7 @@ mod tests {
             None,
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         snaps_tx.send(stuck_snapshot(root, 5)).unwrap();
@@ -8485,6 +9370,7 @@ mod tests {
             None,
             Default::default(),
             delay,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
 
@@ -8518,6 +9404,7 @@ mod tests {
             None,
             Default::default(),
             delay,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
 
@@ -8563,6 +9450,7 @@ mod tests {
             None,
             Default::default(),
             SOON,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
         for seq in 5..=7 {
@@ -8595,6 +9483,7 @@ mod tests {
             None,
             Default::default(),
             delay,
+            v1_limits(),
         ));
         stick_four(&snaps_tx, root).await;
 
@@ -8625,6 +9514,15 @@ mod tests {
         data_dir: PathBuf,
         config: Config,
     ) -> (NodeHandle, Arc<crate::clipboard::fake::FakeClipboard>) {
+        lone_node_with_policy(data_dir, config, false).await
+    }
+
+    /// [`lone_node`], with large files blocked by policy or not.
+    async fn lone_node_with_policy(
+        data_dir: PathBuf,
+        config: Config,
+        large_files_blocked: bool,
+    ) -> (NodeHandle, Arc<crate::clipboard::fake::FakeClipboard>) {
         let clipboard = crate::clipboard::fake::FakeClipboard::new();
         let node = Node::start(NodeOptions {
             data_dir,
@@ -8634,6 +9532,7 @@ mod tests {
             },
             bind: "127.0.0.1:0".parse().unwrap(),
             port_overridden: false,
+            large_files_blocked,
             mdns: false,
             protector: Arc::new(crate::store::PlainProtector),
             clipboard: clipboard.clone(),
@@ -8685,6 +9584,78 @@ mod tests {
         expect_told(&mut events).await;
         drop(release);
         node.shutdown().await;
+    }
+
+    /// A copy over `MAX_TRANSFER_BYTES` (a 60 MiB file, unwritten) followed by
+    /// a folder whose scan blocks: only a scan that allows large copies goes on
+    /// past the file to the folder.
+    fn large_then_stuck(root: &Path, seq: u32) -> ClipboardSnapshot {
+        let mut snapshot = stuck_snapshot(root, seq);
+        let big = root.join(seq.to_string()).join("big.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(60 * 1024 * 1024).unwrap();
+        let files = snapshot.file_drop.as_mut().unwrap();
+        files.paths.insert(0, big);
+        snapshot
+    }
+
+    /// The organization's policy reaches the scan of local copies, at start and
+    /// after a settings change: a large copy is refused as soon as it passes
+    /// `MAX_TRANSFER_BYTES`, not listed to its end.
+    #[tokio::test]
+    async fn the_policy_reaches_the_scan_limits() {
+        use crate::transfer::source::{release_stuck, stuck_scans};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("copied");
+        let release = ReleaseStuck(root.clone());
+        let refused = |e: &NodeEvent| *e == NodeEvent::Skipped(SkipReason::FilesTooLarge);
+
+        // Without the policy, the same copy is listed on to the folder.
+        let (node, clipboard) =
+            lone_node_with_policy(tmp.path().join("free"), Config::default(), false).await;
+        clipboard.copy(large_then_stuck(&root, 1));
+        until("the scan never reached the folder", || {
+            stuck_scans(&root.join("1")) == 1
+        })
+        .await;
+        release_stuck(&root.join("1"));
+        node.shutdown().await;
+
+        let (node, clipboard) =
+            lone_node_with_policy(tmp.path().join("blocked"), Config::default(), true).await;
+        let mut events = node.events();
+        clipboard.copy(large_then_stuck(&root, 2));
+        expect_skipped(&mut events, refused).await;
+        assert_eq!(stuck_scans(&root.join("2")), 0, "listed past the cap");
+        // A change of settings, the user's switch on: still refused at the scan.
+        let on = Config {
+            large_files: true,
+            notify_received: true,
+            ..node.config().await
+        };
+        node.apply_config(on).await.unwrap();
+        clipboard.copy(large_then_stuck(&root, 3));
+        expect_skipped(&mut events, refused).await;
+        assert_eq!(stuck_scans(&root.join("3")), 0, "listed past the cap");
+        drop(release);
+        node.shutdown().await;
+    }
+
+    /// Waits for an event `want` accepts, skipping the others.
+    async fn expect_skipped(
+        events: &mut broadcast::Receiver<NodeEvent>,
+        want: impl Fn(&NodeEvent) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + scaled(Duration::from_secs(5));
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("no such event")
+                .unwrap();
+            if want(&event) {
+                return;
+            }
+        }
     }
 
     // In the three tests below, the notice held back must not use up the episode:
@@ -9108,15 +10079,124 @@ mod tests {
         }
     }
 
+    /// `decide_fetch` with no retired offer.
+    fn decide_current(
+        member: bool,
+        served: Option<&Served>,
+        request: &FetchRequest,
+        load: ServeLoad,
+    ) -> Result<(ServeJob, ServeLimit, OfferId), FetchStatus> {
+        decide_fetch(member, served, &[], |_| false, request, load)
+    }
+
+    /// A retired large offer is served only file by file, to a member pulling
+    /// it, never past the member check, and within the large quota; the
+    /// current offer is looked up first.
+    #[test]
+    fn a_retired_offer_is_served_only_to_its_pulling_member() {
+        use hyphen_proto::v1::fetch_request::Item;
+        let (tmp_old, tmp_new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (old, new) = (OfferId([7; 16]), OfferId([8; 16]));
+        let retired = [Arc::new(one_file_offer(tmp_old.path(), old, true))];
+        let current = one_file_offer(tmp_new.path(), new, false);
+        let ask = |member: bool, live: bool, item, load| {
+            let request = FetchRequest {
+                offer_id: old.0.to_vec(),
+                item: Some(item),
+            };
+            let pull_live = |offer: OfferId| live && offer == old;
+            decide_fetch(member, Some(&current), &retired, pull_live, &request, load)
+                .map(|(job, limit, offer)| (matches!(job, ServeJob::File(_, 0)), limit, offer))
+        };
+        let none = ServeLoad::default();
+        let file = || Item::FileIndex(0);
+        let idle = ServeLimit::Idle(LARGE_IDLE_TIMEOUT);
+        assert_eq!(ask(true, true, file(), none), Ok((true, idle, old)));
+        // Not a member (switched off, revoked, sharing stopped...): Gone, pull or not.
+        assert_eq!(ask(false, true, file(), none), Err(FetchStatus::Gone));
+        // No live pull of this member: Gone.
+        assert_eq!(ask(true, false, file(), none), Err(FetchStatus::Gone));
+        // Anything but a file: Gone.
+        assert_eq!(
+            ask(true, true, Item::AllFiles(true), none),
+            Err(FetchStatus::Gone)
+        );
+        assert_eq!(
+            ask(true, true, Item::Image(true), none),
+            Err(FetchStatus::Gone)
+        );
+        // Out of range: BadRequest; past the large quota: Busy.
+        assert_eq!(
+            ask(true, true, Item::FileIndex(1), none),
+            Err(FetchStatus::BadRequest)
+        );
+        let full = ServeLoad {
+            large: MAX_LARGE_SERVES,
+            ..none
+        };
+        assert_eq!(ask(true, true, file(), full), Err(FetchStatus::Busy));
+        // Item D: a retired offer that is not large is served the same way (file
+        // by file, to its puller), under the version 1 limit and quota.
+        let small = [Arc::new(Served {
+            large: false,
+            ..(*retired[0]).clone()
+        })];
+        let ask_small = |live: bool, item, load| {
+            let request = FetchRequest {
+                offer_id: old.0.to_vec(),
+                item: Some(item),
+            };
+            decide_fetch(true, None, &small, |_| live, &request, load)
+                .map(|(job, limit, offer)| (matches!(job, ServeJob::File(_, 0)), limit, offer))
+        };
+        let total = ServeLimit::Total(IMMEDIATE_DEADLINE);
+        assert_eq!(ask_small(true, file(), none), Ok((true, total, old)));
+        assert_eq!(ask_small(false, file(), none), Err(FetchStatus::Gone));
+        assert_eq!(
+            ask_small(true, Item::AllFiles(true), none),
+            Err(FetchStatus::Gone)
+        );
+        let v1_full = ServeLoad {
+            total: MAX_SERVES,
+            ..none
+        };
+        assert_eq!(ask_small(true, file(), v1_full), Err(FetchStatus::Busy));
+        assert!(ask_small(true, file(), full).is_ok(), "large quota used");
+        // The current offer is served to anyone (who is a member), pull or not.
+        let request = FetchRequest {
+            offer_id: new.0.to_vec(),
+            item: Some(file()),
+        };
+        assert!(decide_fetch(true, Some(&current), &retired, |_| false, &request, none).is_ok());
+    }
+
     #[test]
     fn fetches_are_decided_from_our_own_offer_only() {
         use hyphen_proto::v1::fetch_request::Item;
+        /// `decide_fetch` with `total` / `of_peer` v1 serves running, its job only.
+        fn decide(
+            member: bool,
+            served: Option<&Served>,
+            request: &FetchRequest,
+            total: usize,
+            of_peer: usize,
+        ) -> Result<ServeJob, FetchStatus> {
+            let load = ServeLoad {
+                total,
+                of_peer,
+                ..ServeLoad::default()
+            };
+            decide_current(member, served, request, load).map(|(job, _, _)| job)
+        }
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("a"), b"aaa").unwrap();
-        let files = Arc::new(crate::transfer::source::scan(&[tmp.path().join("a")]).unwrap());
+        let files = Arc::new(
+            crate::transfer::source::scan(&[tmp.path().join("a")], ScanLimits::V1).unwrap(),
+        );
         let offer = OfferId([7; 16]);
         let served = Served {
             offer,
+            large: false,
             files: Some(files),
             png: None,
             image: None,
@@ -9128,25 +10208,25 @@ mod tests {
         let all = req(offer, Item::AllFiles(true));
         let status = |r: Result<ServeJob, FetchStatus>| r.err();
         assert!(matches!(
-            decide_fetch(true, Some(&served), &all, 0, 0),
+            decide(true, Some(&served), &all, 0, 0),
             Ok(ServeJob::AllFiles(_))
         ));
         assert!(matches!(
-            decide_fetch(true, Some(&served), &req(offer, Item::FileIndex(0)), 0, 0),
+            decide(true, Some(&served), &req(offer, Item::FileIndex(0)), 0, 0),
             Ok(ServeJob::File(_, 0))
         ));
         // Not an authenticated member on its live connection, nothing served, another
         // offer, an item we did not capture: Gone.
         assert_eq!(
-            status(decide_fetch(false, Some(&served), &all, 0, 0)),
+            status(decide(false, Some(&served), &all, 0, 0)),
             Some(FetchStatus::Gone)
         );
         assert_eq!(
-            status(decide_fetch(true, None, &all, 0, 0)),
+            status(decide(true, None, &all, 0, 0)),
             Some(FetchStatus::Gone)
         );
         assert_eq!(
-            status(decide_fetch(
+            status(decide(
                 true,
                 Some(&served),
                 &req(OfferId([8; 16]), Item::AllFiles(true)),
@@ -9156,7 +10236,7 @@ mod tests {
             Some(FetchStatus::Gone)
         );
         assert_eq!(
-            status(decide_fetch(
+            status(decide(
                 true,
                 Some(&served),
                 &req(offer, Item::Image(true)),
@@ -9167,7 +10247,7 @@ mod tests {
         );
         // A file index out of range, a malformed request: BadRequest.
         assert_eq!(
-            status(decide_fetch(
+            status(decide(
                 true,
                 Some(&served),
                 &req(offer, Item::FileIndex(1)),
@@ -9181,25 +10261,19 @@ mod tests {
             item: Some(Item::AllFiles(true)),
         };
         assert_eq!(
-            status(decide_fetch(true, Some(&served), &malformed, 0, 0)),
+            status(decide(true, Some(&served), &malformed, 0, 0)),
             Some(FetchStatus::BadRequest)
         );
         // The caps: Busy.
         assert_eq!(
-            status(decide_fetch(true, Some(&served), &all, MAX_SERVES, 0)),
+            status(decide(true, Some(&served), &all, MAX_SERVES, 0)),
             Some(FetchStatus::Busy)
         );
         assert_eq!(
-            status(decide_fetch(
-                true,
-                Some(&served),
-                &all,
-                1,
-                MAX_SERVES_PER_PEER
-            )),
+            status(decide(true, Some(&served), &all, 1, MAX_SERVES_PER_PEER)),
             Some(FetchStatus::Busy)
         );
-        assert!(decide_fetch(
+        assert!(decide(
             true,
             Some(&served),
             &all,
@@ -9210,18 +10284,157 @@ mod tests {
         // An image we serve.
         let image = Served {
             offer,
+            large: false,
             files: None,
             png: Some(bytes::Bytes::from_static(b"png")),
             image: None,
         };
         assert!(matches!(
-            decide_fetch(true, Some(&image), &req(offer, Item::Image(true)), 0, 0),
+            decide(true, Some(&image), &req(offer, Item::Image(true)), 0, 0),
             Ok(ServeJob::Image(_))
         ));
         assert_eq!(
-            status(decide_fetch(true, Some(&image), &all, 0, 0)),
+            status(decide(true, Some(&image), &all, 0, 0)),
             Some(FetchStatus::Gone)
         );
+    }
+
+    /// A served offer of one file `a` ("aaa"), large (listed without its hash)
+    /// or not.
+    fn one_file_offer(tmp: &Path, offer: OfferId, large: bool) -> Served {
+        std::fs::write(tmp.join("a"), b"aaa").unwrap();
+        let limits = if large {
+            ScanLimits {
+                hash_up_to: 0,
+                large_allowed: true,
+            }
+        } else {
+            ScanLimits::V1
+        };
+        let files = Arc::new(crate::transfer::source::scan(&[tmp.join("a")], limits).unwrap());
+        assert_eq!(files.manifest.is_large(), large);
+        Served {
+            offer,
+            large,
+            files: Some(files),
+            png: None,
+            image: None,
+        }
+    }
+
+    /// Large file serves (idle-bounded) count against their own caps only, and
+    /// v1 serves (total deadline) against theirs: neither kind starves the other.
+    #[test]
+    fn large_serves_have_their_own_quota() {
+        use hyphen_proto::v1::fetch_request::Item;
+        let (tmp_large, tmp_v1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let offer = OfferId([7; 16]);
+        let large = one_file_offer(tmp_large.path(), offer, true);
+        let v1 = one_file_offer(tmp_v1.path(), offer, false);
+        let file = FetchRequest {
+            offer_id: offer.0.to_vec(),
+            item: Some(Item::FileIndex(0)),
+        };
+        let limit = |served: &Served, load: ServeLoad| {
+            decide_current(true, Some(served), &file, load).map(|(_, limit, _)| limit)
+        };
+        let idle = Ok(ServeLimit::Idle(LARGE_IDLE_TIMEOUT));
+        let total = Ok(ServeLimit::Total(IMMEDIATE_DEADLINE));
+        let none = ServeLoad::default();
+        assert_eq!(limit(&large, none), idle);
+        assert_eq!(limit(&v1, none), total);
+        // Every large slot taken (two of them by this peer): a v1 serve is
+        // still granted.
+        let large_full = ServeLoad {
+            large: MAX_LARGE_SERVES,
+            large_of_peer: MAX_LARGE_SERVES_PER_PEER,
+            ..none
+        };
+        assert_eq!(limit(&v1, large_full), total);
+        assert_eq!(limit(&large, large_full), Err(FetchStatus::Busy));
+        // Every v1 slot taken (two of them by this peer): a large serve is still
+        // granted.
+        let v1_full = ServeLoad {
+            total: MAX_SERVES,
+            of_peer: MAX_SERVES_PER_PEER,
+            ..none
+        };
+        assert_eq!(limit(&large, v1_full), idle);
+        assert_eq!(limit(&v1, v1_full), Err(FetchStatus::Busy));
+        // The third large serve of one peer: Busy; another peer's is granted.
+        let two_of_peer = ServeLoad {
+            large: MAX_LARGE_SERVES_PER_PEER,
+            large_of_peer: MAX_LARGE_SERVES_PER_PEER,
+            ..none
+        };
+        assert_eq!(limit(&large, two_of_peer), Err(FetchStatus::Busy));
+        let two_of_other = ServeLoad {
+            large: MAX_LARGE_SERVES - 1,
+            large_of_peer: MAX_LARGE_SERVES_PER_PEER - 1,
+            ..none
+        };
+        assert_eq!(limit(&large, two_of_other), idle);
+    }
+
+    /// A manifest hashed under an older, higher cap and served as a large offer:
+    /// its files are idle-bounded within the large quota, while a receiver whose
+    /// cap allows the version 1 way still pulls it whole, under the total
+    /// deadline and within the v1 quota.
+    #[test]
+    fn the_limit_follows_the_served_offer_not_its_hashes() {
+        use hyphen_proto::v1::fetch_request::Item;
+        let tmp = tempfile::tempdir().unwrap();
+        let offer = OfferId([7; 16]);
+        let served = Served {
+            large: true,
+            ..one_file_offer(tmp.path(), offer, false)
+        };
+        let ask = |item, load| {
+            let request = FetchRequest {
+                offer_id: offer.0.to_vec(),
+                item: Some(item),
+            };
+            decide_current(true, Some(&served), &request, load).map(|(_, limit, _)| limit)
+        };
+        let none = ServeLoad::default();
+        let idle = Ok(ServeLimit::Idle(LARGE_IDLE_TIMEOUT));
+        let total = Ok(ServeLimit::Total(IMMEDIATE_DEADLINE));
+        assert_eq!(ask(Item::FileIndex(0), none), idle);
+        assert_eq!(ask(Item::AllFiles(true), none), total);
+        let v1_full = ServeLoad {
+            total: MAX_SERVES,
+            ..none
+        };
+        assert_eq!(ask(Item::FileIndex(0), v1_full), idle);
+        assert_eq!(ask(Item::AllFiles(true), v1_full), Err(FetchStatus::Busy));
+    }
+
+    /// The one-stream download of a whole offer is only for hashed manifests:
+    /// asked of one without hashes, it is a bad request (and would be an unbounded
+    /// serve).
+    #[test]
+    fn all_files_of_an_unhashed_manifest_is_refused() {
+        use hyphen_proto::v1::fetch_request::Item;
+        let (tmp_large, tmp_v1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let offer = OfferId([7; 16]);
+        let all = FetchRequest {
+            offer_id: offer.0.to_vec(),
+            item: Some(Item::AllFiles(true)),
+        };
+        let large = one_file_offer(tmp_large.path(), offer, true);
+        assert_eq!(
+            decide_current(true, Some(&large), &all, ServeLoad::default()).err(),
+            Some(FetchStatus::BadRequest)
+        );
+        let v1 = one_file_offer(tmp_v1.path(), offer, false);
+        assert!(matches!(
+            decide_current(true, Some(&v1), &all, ServeLoad::default()),
+            Ok((
+                ServeJob::AllFiles(_),
+                ServeLimit::Total(IMMEDIATE_DEADLINE),
+                _
+            ))
+        ));
     }
 
     #[test]
@@ -9252,6 +10465,7 @@ mod tests {
             parts: RemoteParts {
                 files: None,
                 image: None,
+                large: false,
             },
             immediate: false,
             content: None,

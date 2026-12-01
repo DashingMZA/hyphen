@@ -1,6 +1,16 @@
-//! Source side of a file transfer: walks and hashes what the user copied,
-//! never following a link or junction, and checks before serving that a file
-//! has not changed since the copy. Windows only.
+//! Source side of a file transfer: walks what the user copied, never
+//! following a link or junction, and checks before serving that a file has
+//! not changed since the copy. Windows only.
+//!
+//! What the scan reads is set by its [`ScanLimits`], on the total size of the
+//! files once the whole walk is done. Up to `hash_up_to` bytes, every file is
+//! hashed. Over it, a large copy (`large_allowed`) is listed without reading
+//! any file: size, time and identity are recorded from each opened handle, as
+//! when hashing, and the manifest carries no hash. Otherwise the copy is
+//! refused (`TooLarge`) without reading anything. The walk is bounded by
+//! `MAX_ENTRIES`; unless large copies are allowed, it also stops as soon as
+//! the listed sizes pass `MAX_TRANSFER_BYTES` (else their sum only has to fit
+//! a `u64`).
 //!
 //! Handle-relative: the parent folder of each copied item (its *anchor*) is
 //! opened by path (following a redirected folder is fine: its identity is
@@ -13,13 +23,15 @@
 //! The serve re-walks from the anchor and checks the identity of every folder
 //! on the way. On a network share (SMB) the redirector rebuilds full paths
 //! from relative opens, so there the guarantee rests on the identity checks
-//! (folders and files) and, in the end, on the receiver's BLAKE3 check.
+//! (folders and files) and, in the end, on the receiver's BLAKE3 check (for a
+//! file the scan hashed).
 //!
 //! Open handles: during a scan, the anchor of each copied item, the handle a
 //! copied file was inspected through, every folder on the walk's current path
 //! and each folder holding files stay open, the last until its last file is
-//! hashed (at most one handle per folder or copied item, `MAX_ENTRIES` in
-//! all, only for the time of the scan); the file being hashed is open too.
+//! hashed, or inspected in a large copy (at most one handle per folder or
+//! copied item, `MAX_ENTRIES` in all, only for the time of the scan); the
+//! file being hashed or inspected is open too.
 //! Handles share read, write and delete, so a held folder or file can itself
 //! still be renamed or deleted meanwhile (depending on the file system and
 //! Windows version a deleted one may linger as a pending deletion, its name
@@ -30,6 +42,10 @@
 //! `a_held_handle_blocks_renaming_its_ancestors_only`). Nothing stays open
 //! between the scan and the serve, nor after a serve; a serve holds only the
 //! file it streams (the folders on its way are closed once it is open).
+//! A file served without a hash (a large copy) is the exception to sharing
+//! write: [`open_unchanged_with`] and [`Writers::Refused`] open it, data
+//! handle included, so that no one can write it while it is sent, and a file
+//! someone already holds for writing counts as changed.
 #![cfg(windows)]
 
 #[cfg(test)]
@@ -60,9 +76,30 @@ use super::{MAX_DEPTH, MAX_ENTRIES, MAX_REL_PATH_UNITS, MAX_TRANSFER_BYTES};
 /// Size of the read buffer used for hashing.
 const HASH_BUF: usize = 256 * 1024;
 
+/// What a scan takes, by the total size of the files it listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLimits {
+    /// Up to this many bytes in all (never more than `MAX_TRANSFER_BYTES`),
+    /// every file is hashed.
+    pub hash_up_to: u64,
+    /// Over `hash_up_to`: `true` lists the files without reading them (a
+    /// large copy, no hash), `false` refuses the copy (`TooLarge`).
+    pub large_allowed: bool,
+}
+
+impl ScanLimits {
+    /// The version 1 rule: hashed up to the protocol cap, refused above.
+    pub const V1: ScanLimits = ScanLimits {
+        hash_up_to: MAX_TRANSFER_BYTES,
+        large_allowed: false,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilesRefusal {
-    /// More than `MAX_ENTRIES` entries or `MAX_TRANSFER_BYTES` in all.
+    /// More than `MAX_ENTRIES` entries, more bytes than the scan hashes when
+    /// large copies are not allowed (see [`ScanLimits`]), or a total over
+    /// `u64`.
     TooLarge,
     /// A link or junction, a bad name, a cloud-only file, an unreadable or
     /// changing file: anything that cannot be shared as it is.
@@ -124,28 +161,33 @@ impl fmt::Debug for LocalFiles {
     }
 }
 
-/// Walks the dropped paths (CF_HDROP order), refuses what cannot be shared, then hashes.
-/// Blocking: call it on the blocking pool.
+/// Walks the dropped paths (CF_HDROP order), refuses what cannot be shared, then,
+/// as `limits` say for their total size, hashes the files, lists them without
+/// reading them, or refuses them. Blocking: call it on the blocking pool.
 ///
 /// Links and junctions are refused wherever they are, never followed (only
 /// the folder holding a dropped item may be reached through one). Folders
 /// are walked depth-first, entries sorted by name. Every entry is counted,
 /// and every file size added, as soon as it is listed, across the whole
-/// walk: it stops with `TooLarge` the moment a cap is passed, during the
-/// enumeration and before any hashing. Empty folders, hidden and system
-/// files are kept, as Explorer copies them.
-pub fn scan(paths: &[PathBuf]) -> Result<LocalFiles, FilesRefusal> {
-    scan_cancellable(paths, &AtomicBool::new(false))
+/// walk: it stops with `TooLarge` the moment a bound is passed
+/// (`MAX_ENTRIES`; `MAX_TRANSFER_BYTES` unless large copies are allowed, else
+/// `u64`), during the enumeration. The total then chooses what happens next,
+/// before any file is read. Empty folders, hidden and system files are kept,
+/// as Explorer copies them.
+pub fn scan(paths: &[PathBuf], limits: ScanLimits) -> Result<LocalFiles, FilesRefusal> {
+    scan_cancellable(paths, limits, &AtomicBool::new(false))
         .expect("a scan without a set cancel flag always ends")
 }
 
 /// [`scan`] that stops soon after `cancel` is set (checked before each listed
-/// entry and each hashed chunk): `None`, nothing kept.
+/// entry, each hashed chunk and each file of a large copy): `None`, nothing
+/// kept.
 pub fn scan_cancellable(
     paths: &[PathBuf],
+    limits: ScanLimits,
     cancel: &AtomicBool,
 ) -> Option<Result<LocalFiles, FilesRefusal>> {
-    match scan_with(paths, cancel) {
+    match scan_with(paths, limits, cancel) {
         Ok(files) => Some(Ok(files)),
         Err(Halt::Refused(r)) => Some(Err(r)),
         Err(Halt::Cancelled) => None,
@@ -260,13 +302,22 @@ thread_local! {
 #[cfg(test)]
 type AfterList = Option<Box<dyn FnMut(&[String])>>;
 
-fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt> {
+fn scan_with(
+    paths: &[PathBuf],
+    limits: ScanLimits,
+    cancel: &AtomicBool,
+) -> Result<LocalFiles, Halt> {
     let mut walk = Walk {
         cancel,
         entries: Vec::new(),
         files: Vec::new(),
         listed: 0,
         total: 0,
+        max_total: if limits.large_allowed {
+            u64::MAX
+        } else {
+            MAX_TRANSFER_BYTES
+        },
     };
     let mut top_names = HashSet::with_capacity(paths.len());
     // Dropped items usually share their folder: each anchor is opened once.
@@ -316,25 +367,42 @@ fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt>
         walk.visit(at, Some(file), &info, &[], 0, name)?;
     }
 
+    // A hashed manifest never passes the protocol cap, whatever is asked.
+    let hash_up_to = limits.hash_up_to.min(MAX_TRANSFER_BYTES);
+    let large = walk.total > hash_up_to;
+    if large && !limits.large_allowed {
+        return Err(FilesRefusal::TooLarge.into());
+    }
+
     // The handle sizes are authoritative: the caps are checked again on them.
-    let mut buf = vec![0u8; HASH_BUF];
+    let mut buf = vec![0u8; if large { 0 } else { HASH_BUF }];
     let mut sources = Vec::with_capacity(walk.files.len());
     let mut hashes = Vec::with_capacity(walk.files.len());
     let mut total = 0u64;
     for pending in walk.files {
-        // `total <= MAX_TRANSFER_BYTES` always holds here.
         let name = pending.rel.last().expect("a file has a name").clone();
-        let (hash, opened) = hash_file(
-            &pending.parent,
-            &name,
-            pending.opened,
-            MAX_TRANSFER_BYTES - total,
-            &mut buf,
-            cancel,
-        )?;
-        // This file's folder handle goes as soon as its last file is hashed.
+        let (hash, opened) = if large {
+            check(cancel)?;
+            // Nothing is read: what the opened handle says is all it takes.
+            let opened = open_listed(&pending.parent, &name, pending.opened)?;
+            (None, opened)
+        } else {
+            // `total <= hash_up_to` always holds here.
+            let (hash, opened) = hash_file(
+                &pending.parent,
+                &name,
+                pending.opened,
+                hash_up_to - total,
+                &mut buf,
+                cancel,
+            )?;
+            (Some(hash), opened)
+        };
+        // This file's folder handle goes as soon as its last file is done.
         drop(pending.parent);
-        total += opened.size;
+        total = total
+            .checked_add(opened.size)
+            .ok_or(FilesRefusal::TooLarge)?;
         hashes.push(hash);
         let path = pending
             .rel
@@ -383,9 +451,33 @@ fn scan_with(paths: &[PathBuf], cancel: &AtomicBool) -> Result<LocalFiles, Halt>
 /// unknown reparse point, non-file or cloud-only file is `None` (see
 /// [`handle_ok`]). Size, time and identity come from the opened handle. Serve
 /// at most `src.size` bytes from it. The identity checks are best-effort off
-/// NTFS/ReFS (see [`FileIdentity`]); the receiver's BLAKE3 check is what
-/// guarantees integrity.
+/// NTFS/ReFS (see [`FileIdentity`]); for a hashed file, the receiver's BLAKE3
+/// check is what guarantees integrity.
+///
+/// The handle shares read, write and delete ([`Writers::Allowed`]); see
+/// [`open_unchanged_with`] for a file served without a hash.
 pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
+    open_unchanged_with(src, Writers::Allowed)
+}
+
+/// Whether others may open a source file for writing while a serve holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writers {
+    /// Shared read, write and delete: a hashed file, which the receiver checks.
+    Allowed,
+    /// Shared read and delete only: a file without a hash. Nothing but its
+    /// size and time tells the receiver it changed, and Windows does not
+    /// promise to update the time while a writing handle stays open, so no
+    /// writer may hold it while it is served. Already held for writing: `None`
+    /// (changed), as the open fails with a sharing violation.
+    Refused,
+}
+
+/// [`open_unchanged`] with the write sharing `writers`. With
+/// [`Writers::Refused`] the handle returned, the one that is read (the data
+/// handle of a kept reparse point included), denies write sharing for as long
+/// as it stays open.
+pub fn open_unchanged_with(src: &SourceFile, writers: Writers) -> io::Result<Option<File>> {
     let Some((name, folders)) = src.rel.split_last() else {
         return Ok(None);
     };
@@ -414,7 +506,14 @@ pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
         };
         dir = next;
     }
-    let Some(o) = open_plain(&dir, name, None)? else {
+    let opened = match open_plain(&dir, name, None, writers) {
+        Ok(o) => o,
+        Err(e) if writers == Writers::Refused && e.raw_os_error() == Some(SHARING_VIOLATION) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(o) = opened else {
         return Ok(None);
     };
     if o.size != src.size || o.modified != src.modified || o.identity != src.identity {
@@ -422,6 +521,9 @@ pub fn open_unchanged(src: &SourceFile) -> io::Result<Option<File>> {
     }
     Ok(Some(o.file))
 }
+
+/// `ERROR_SHARING_VIOLATION`.
+const SHARING_VIOLATION: i32 = 32;
 
 /// `open_unchanged` for every file, without keeping them open (pre-check before streaming).
 /// Blocking: call it on the blocking pool.
@@ -482,14 +584,15 @@ struct At<'a> {
     dirs: &'a [FileIdentity],
 }
 
-/// A file listed by the walk, hashed once the whole walk passed the caps.
+/// A file listed by the walk, opened (and hashed, unless the copy is large)
+/// once the whole walk is done.
 struct Pending {
     anchor: Arc<Anchor>,
-    /// The folder that holds it (kept open until the file is hashed).
+    /// The folder that holds it (kept open until the file is done).
     parent: Arc<Dir>,
     rel: Vec<String>,
     dirs: Vec<FileIdentity>,
-    /// The handle a dropped file was inspected through, hashed through it.
+    /// The handle a dropped file was inspected through, then used for it.
     opened: Option<File>,
 }
 
@@ -501,6 +604,9 @@ struct Walk<'c> {
     files: Vec<Pending>,
     listed: usize,
     total: u64,
+    /// The walk stops once `total` passes this: `MAX_TRANSFER_BYTES`, or no
+    /// bound but `u64` when large copies are allowed.
+    max_total: u64,
 }
 
 impl Walk<'_> {
@@ -514,7 +620,7 @@ impl Walk<'_> {
             self.total = self
                 .total
                 .checked_add(info.size)
-                .filter(|&t| t <= MAX_TRANSFER_BYTES)
+                .filter(|&t| t <= self.max_total)
                 .ok_or(FilesRefusal::TooLarge)?;
         }
         Ok(())
@@ -658,9 +764,17 @@ fn enter(parent: &Dir, name: &str, no_follow: Dir) -> io::Result<Option<Dir>> {
     Ok(same.then_some(followed))
 }
 
+/// [`open_plain`] for a file the walk listed: anything but a shareable file
+/// is `Unsupported`.
+fn open_listed(dir: &Dir, name: &str, opened: Option<File>) -> Result<Opened, FilesRefusal> {
+    open_plain(dir, name, opened, Writers::Allowed)
+        .map_err(unsupported)?
+        .ok_or(FilesRefusal::Unsupported)
+}
+
 /// Hashes the file `name` of `dir` (through `opened` when given); returns its
 /// hash and what the opened handle says of it (size, time, identity). A
-/// handle size over `budget` (the bytes left under `MAX_TRANSFER_BYTES`: the
+/// handle size over `budget` (the bytes left under what the scan hashes: the
 /// file grew since it was listed) is `TooLarge`, before anything is read. A
 /// change during the read is `Unsupported`.
 fn hash_file(
@@ -671,9 +785,7 @@ fn hash_file(
     buf: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<([u8; blake3::OUT_LEN], Opened), Halt> {
-    let opened = open_plain(dir, name, opened)
-        .map_err(unsupported)?
-        .ok_or(FilesRefusal::Unsupported)?;
+    let opened = open_listed(dir, name, opened)?;
     let size = opened.size;
     if size > budget {
         return Err(FilesRefusal::TooLarge.into());
@@ -724,10 +836,19 @@ struct Opened {
 /// rebuilds the data, and would read the raw (possibly sparse, all-zero)
 /// stream at its logical size. That handle must be the same file (identity),
 /// still a plain file with its data on the disk and the same size; else `None`.
-fn open_plain(dir: &Dir, name: &str, opened: Option<File>) -> io::Result<Option<Opened>> {
+///
+/// With [`Writers::Refused`], both handles deny write sharing (`opened` must
+/// then be `None`), so the one that is read does.
+fn open_plain(
+    dir: &Dir,
+    name: &str,
+    opened: Option<File>,
+    writers: Writers,
+) -> io::Result<Option<Opened>> {
+    debug_assert!(opened.is_none() || writers == Writers::Allowed);
     let file = match opened {
         Some(file) => file,
-        None => dir.open_file(OsStr::new(name), false)?,
+        None => open_with(dir, name, false, writers)?,
     };
     let meta = file.metadata()?;
     let tag = attribute_tag(&file)?;
@@ -736,7 +857,7 @@ fn open_plain(dir: &Dir, name: &str, opened: Option<File>) -> io::Result<Option<
     }
     let identity = identity(&file)?;
     let file = if needs_data_handle(tag.FileAttributes) {
-        match open_data(dir, name, identity, meta.len())? {
+        match open_data(dir, name, identity, meta.len(), writers)? {
             Some(data) => data,
             None => return Ok(None),
         }
@@ -765,23 +886,32 @@ fn needs_data_handle(attributes: u32) -> bool {
 /// Residual window: the attribute checks (here and in `open_plain`) and the reads
 /// that follow are not atomic. A cloud file dehydrated meanwhile (it turns
 /// `RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN`) may be recalled, i.e. downloaded, by
-/// the read itself, or the read may fail. Either way integrity holds: the bytes
-/// read are hashed at the scan, re-checked (size, time, identity) before serving,
-/// and verified against the BLAKE3 hash by the receiver.
+/// the read itself, or the read may fail. Either way integrity holds for a hashed
+/// copy: the bytes read are hashed at the scan, re-checked (size, time, identity)
+/// before serving, and verified against the BLAKE3 hash by the receiver.
 fn open_data(
     dir: &Dir,
     name: &str,
     identity_checked: FileIdentity,
     size: u64,
+    writers: Writers,
 ) -> io::Result<Option<File>> {
     use std::os::windows::fs::MetadataExt;
-    let data = dir.open_file(OsStr::new(name), true)?;
+    let data = open_with(dir, name, true, writers)?;
     let meta = data.metadata()?;
     let same = meta.is_file()
         && meta.len() == size
         && meta.file_attributes() & attrs::NOT_ON_DISK == 0
         && identity(&data)? == identity_checked;
     Ok(same.then_some(data))
+}
+
+/// Opens `name` of `dir` for reading with the write sharing `writers`.
+fn open_with(dir: &Dir, name: &str, follow_last: bool, writers: Writers) -> io::Result<File> {
+    match writers {
+        Writers::Allowed => dir.open_file(OsStr::new(name), follow_last),
+        Writers::Refused => dir.open_file_no_writers(OsStr::new(name), follow_last),
+    }
 }
 
 /// Pure rule for an opened file or folder, from its attributes and reparse
@@ -928,15 +1058,17 @@ mod tests {
         fs::write(&b, b"bbbb").unwrap();
         let id_a = identity(&File::open(&a).unwrap()).unwrap();
         let dir = Dir::open_path(tmp.path()).unwrap();
-        assert!(open_data(&dir, "a", id_a, 4).unwrap().is_some());
-        assert!(
-            open_data(&dir, "b", id_a, 4).unwrap().is_none(),
-            "another file"
-        );
-        assert!(
-            open_data(&dir, "a", id_a, 5).unwrap().is_none(),
-            "another size"
-        );
+        for writers in [Writers::Allowed, Writers::Refused] {
+            assert!(open_data(&dir, "a", id_a, 4, writers).unwrap().is_some());
+            assert!(
+                open_data(&dir, "b", id_a, 4, writers).unwrap().is_none(),
+                "another file"
+            );
+            assert!(
+                open_data(&dir, "a", id_a, 5, writers).unwrap().is_none(),
+                "another size"
+            );
+        }
     }
 
     #[test]
@@ -946,12 +1078,12 @@ mod tests {
         let content = b"hyphen, compressed ".repeat(40_000);
         fs::write(&path, &content).unwrap();
         assert!(wof_compress(&path), "compact /c /exe failed");
-        let got = scan(std::slice::from_ref(&path)).unwrap();
+        let got = scan(std::slice::from_ref(&path), ScanLimits::V1).unwrap();
         let (_, size, hash) = got.manifest.files().next().unwrap();
         assert_eq!(size, content.len() as u64);
         assert_eq!(
             hash,
-            blake3::hash(&content).as_bytes(),
+            Some(blake3::hash(&content).as_bytes()),
             "hashed raw WOF data"
         );
         let mut served = Vec::new();
@@ -961,6 +1093,196 @@ mod tests {
             .read_to_end(&mut served)
             .unwrap();
         assert!(served == content, "served raw WOF data");
+    }
+
+    /// Item A: a file served without a hash is read through a handle that
+    /// refuses writers (for a WOF file too: the data handle, the one read); a
+    /// file someone holds for writing is changed (`None`).
+    #[test]
+    fn unhashed_serves_refuse_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain.txt");
+        fs::write(&plain, b"plain").unwrap();
+        let packed = tmp.path().join("packed.txt");
+        let content = b"hyphen, compressed ".repeat(40_000);
+        fs::write(&packed, &content).unwrap();
+        assert!(wof_compress(&packed), "compact /c /exe failed");
+        let large = ScanLimits {
+            hash_up_to: 0,
+            large_allowed: true,
+        };
+        let got = scan(&[plain.clone(), packed.clone()], large).unwrap();
+        assert!(got.manifest.is_large());
+        for (src, path, want) in [
+            (&got.sources[0], &plain, &b"plain"[..]),
+            (&got.sources[1], &packed, &content[..]),
+        ] {
+            let mut held = open_unchanged_with(src, Writers::Refused)
+                .unwrap()
+                .expect("unchanged");
+            let e = fs::OpenOptions::new().write(true).open(path).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(SHARING_VIOLATION));
+            // Readers are welcome, and so is a second serve.
+            assert!(fs::read(path).unwrap() == want);
+            assert!(open_unchanged_with(src, Writers::Refused)
+                .unwrap()
+                .is_some());
+            let mut served = Vec::new();
+            held.read_to_end(&mut served).unwrap();
+            assert!(served == want, "not the content");
+            drop(held);
+            // A writer holding it: changed, for a serve that refuses writers only.
+            let writer = fs::OpenOptions::new().write(true).open(path).unwrap();
+            assert!(open_unchanged_with(src, Writers::Refused)
+                .unwrap()
+                .is_none());
+            assert!(open_unchanged(src).unwrap().is_some());
+            drop(writer);
+            assert!(open_unchanged_with(src, Writers::Refused)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    /// An exclusive lock on the whole of a file (`LockFileEx`), held until
+    /// dropped: the file can still be opened and inspected, but any read
+    /// through another handle fails.
+    fn lock_all(path: &Path) -> File {
+        let f = File::options().read(true).write(true).open(path).unwrap();
+        f.lock().unwrap();
+        assert!(fs::read(path).is_err(), "the lock does not stop reads");
+        f
+    }
+
+    fn limits(hash_up_to: u64, large_allowed: bool) -> ScanLimits {
+        ScanLimits {
+            hash_up_to,
+            large_allowed,
+        }
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// `big.bin` (3 MiB, a copied file, read through the handle it was
+    /// inspected through) and the folder `d` with `inner.bin` (5 bytes, found
+    /// by the walk).
+    fn large_copy(tmp: &Path) -> [PathBuf; 2] {
+        let big = tmp.join("big.bin");
+        fs::write(&big, vec![7u8; 3 * MIB as usize]).unwrap();
+        let d = tmp.join("d");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("inner.bin"), b"inner").unwrap();
+        [big, d]
+    }
+
+    #[test]
+    fn under_the_cap_files_are_hashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::write(&a, b"aaa").unwrap();
+        fs::write(&b, b"bbbbb").unwrap();
+        // The total is exactly the cap; allowing large copies changes nothing.
+        for large_allowed in [false, true] {
+            let got = scan(&[a.clone(), b.clone()], limits(8, large_allowed)).unwrap();
+            assert!(!got.manifest.is_large());
+            let hashes: Vec<_> = got.manifest.files().map(|f| f.2.copied()).collect();
+            assert_eq!(
+                hashes,
+                vec![
+                    Some(*blake3::hash(b"aaa").as_bytes()),
+                    Some(*blake3::hash(b"bbbbb").as_bytes())
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn over_the_cap_large_files_are_listed_without_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = large_copy(tmp.path());
+        let hashed = scan(&paths, ScanLimits::V1).unwrap();
+        let _locks = [lock_all(&paths[0]), lock_all(&paths[1].join("inner.bin"))];
+        // Under the cap the files are read, which the locks stop.
+        assert_eq!(scan(&paths, ScanLimits::V1), Err(FilesRefusal::Unsupported));
+
+        let got = scan(&paths, limits(MIB, true)).unwrap();
+        assert!(got.manifest.is_large());
+        let files: Vec<_> = got.manifest.files().map(|f| (f.1, f.2.copied())).collect();
+        assert_eq!(files, vec![(3 * MIB, None), (5, None)]);
+        assert_eq!(got.manifest.total_bytes(), 3 * MIB + 5);
+        // Size, time, identity and the way there: recorded as when hashing.
+        assert!(got.sources == hashed.sources);
+        assert!(all_unchanged(&got));
+    }
+
+    #[test]
+    fn over_the_cap_without_large_is_too_large() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = large_copy(tmp.path());
+        // Nothing is read: reading a locked file would be `Unsupported`.
+        let _locks = [lock_all(&paths[0]), lock_all(&paths[1].join("inner.bin"))];
+        for cap in [MIB, 3 * MIB + 4] {
+            assert_eq!(
+                scan(&paths, limits(cap, false)),
+                Err(FilesRefusal::TooLarge),
+                "{cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_scan_still_caps_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut files = Vec::with_capacity(MAX_ENTRIES + 1);
+        for i in 0..=MAX_ENTRIES {
+            let f = tmp.path().join(format!("{i:05}"));
+            File::create(&f).unwrap();
+            files.push(f);
+        }
+        // One byte over the hashed size: a large copy, not an empty v1 one.
+        fs::write(&files[0], b"x").unwrap();
+        assert_eq!(scan(&files, limits(0, true)), Err(FilesRefusal::TooLarge));
+        let got = scan(&files[..MAX_ENTRIES], limits(0, true)).unwrap();
+        assert!(got.manifest.is_large());
+    }
+
+    #[test]
+    fn a_large_copy_is_not_bound_by_the_protocol_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big.bin");
+        File::create(&big)
+            .unwrap()
+            .set_len(MAX_TRANSFER_BYTES + 1)
+            .unwrap();
+        let paths = std::slice::from_ref(&big);
+        // Nothing is ever hashed over the protocol cap, whatever is asked.
+        let got = scan(paths, limits(u64::MAX, true)).unwrap();
+        assert!(got.manifest.is_large());
+        assert_eq!(got.manifest.total_bytes(), MAX_TRANSFER_BYTES + 1);
+        assert_eq!(
+            scan(paths, limits(u64::MAX, false)),
+            Err(FilesRefusal::TooLarge)
+        );
+    }
+
+    #[test]
+    fn listed_sizes_over_u64_are_too_large() {
+        let cancel = AtomicBool::new(false);
+        let mut walk = Walk {
+            cancel: &cancel,
+            entries: Vec::new(),
+            files: Vec::new(),
+            listed: 0,
+            total: u64::MAX - 1,
+            max_total: u64::MAX,
+        };
+        let file = |size| Info {
+            attributes: 0,
+            tag: 0,
+            size,
+        };
+        assert_eq!(walk.admit(&file(1)), Ok(()));
+        assert_eq!(walk.admit(&file(1)), Err(FilesRefusal::TooLarge));
     }
 
     #[test]
@@ -974,7 +1296,7 @@ mod tests {
         let note = tmp.path().join("note.txt");
         fs::write(&note, "n").unwrap();
 
-        let got = scan(&[photos.clone(), note.clone()]).unwrap();
+        let got = scan(&[photos.clone(), note.clone()], ScanLimits::V1).unwrap();
         let rels: Vec<_> = got.sources.iter().map(|s| s.rel.clone()).collect();
         assert_eq!(
             rels,
@@ -1002,9 +1324,9 @@ mod tests {
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].0, p(&["Photos", "a.txt"]).as_slice());
         assert_eq!(files[0].1, 1);
-        assert_eq!(files[0].2, blake3::hash(b"a").as_bytes());
-        assert_eq!(files[1].2, blake3::hash(b"bb").as_bytes());
-        assert_eq!(files[2].2, blake3::hash(b"n").as_bytes());
+        assert_eq!(files[0].2, Some(blake3::hash(b"a").as_bytes()));
+        assert_eq!(files[1].2, Some(blake3::hash(b"bb").as_bytes()));
+        assert_eq!(files[2].2, Some(blake3::hash(b"n").as_bytes()));
         assert_eq!(
             got.sources
                 .iter()
@@ -1028,7 +1350,7 @@ mod tests {
         // A junction looping onto its own parent: following it would never end.
         junction::create(&d, d.join("loop")).unwrap();
         assert_eq!(
-            scan(std::slice::from_ref(&d)),
+            scan(std::slice::from_ref(&d), ScanLimits::V1),
             Err(FilesRefusal::Unsupported)
         );
 
@@ -1038,8 +1360,8 @@ mod tests {
         fs::write(target.join("t.txt"), "t").unwrap();
         let top = tmp.path().join("top");
         junction::create(&target, &top).unwrap();
-        assert_eq!(scan(&[top]), Err(FilesRefusal::Unsupported));
-        assert!(scan(std::slice::from_ref(&target)).is_ok());
+        assert_eq!(scan(&[top], ScanLimits::V1), Err(FilesRefusal::Unsupported));
+        assert!(scan(std::slice::from_ref(&target), ScanLimits::V1).is_ok());
 
         // A file symlink (needs SeCreateSymbolicLinkPrivilege or developer mode).
         let link = target.join("link.txt");
@@ -1050,10 +1372,13 @@ mod tests {
             r => {
                 r.unwrap();
                 assert_eq!(
-                    scan(std::slice::from_ref(&target)),
+                    scan(std::slice::from_ref(&target), ScanLimits::V1),
                     Err(FilesRefusal::Unsupported)
                 );
-                assert_eq!(scan(&[link]), Err(FilesRefusal::Unsupported));
+                assert_eq!(
+                    scan(&[link], ScanLimits::V1),
+                    Err(FilesRefusal::Unsupported)
+                );
             }
         }
     }
@@ -1066,7 +1391,7 @@ mod tests {
         f.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
         drop(f);
         assert_eq!(
-            scan(std::slice::from_ref(&big)),
+            scan(std::slice::from_ref(&big), ScanLimits::V1),
             Err(FilesRefusal::TooLarge)
         );
         fs::OpenOptions::new()
@@ -1075,7 +1400,7 @@ mod tests {
             .unwrap()
             .set_len(MAX_TRANSFER_BYTES)
             .unwrap();
-        let ok = scan(std::slice::from_ref(&big)).unwrap();
+        let ok = scan(std::slice::from_ref(&big), ScanLimits::V1).unwrap();
         assert_eq!(ok.manifest.total_bytes(), MAX_TRANSFER_BYTES);
         fs::remove_file(&big).unwrap();
 
@@ -1089,20 +1414,20 @@ mod tests {
             files.push(f);
         }
         assert_eq!(
-            scan(std::slice::from_ref(&many)),
+            scan(std::slice::from_ref(&many), ScanLimits::V1),
             Err(FilesRefusal::TooLarge)
         );
-        let ok = scan(&files).unwrap();
+        let ok = scan(&files, ScanLimits::V1).unwrap();
         assert_eq!(ok.sources.len(), MAX_ENTRIES);
         let extra = tmp.path().join("extra");
         fs::File::create(&extra).unwrap();
         files.push(extra);
-        assert_eq!(scan(&files), Err(FilesRefusal::TooLarge));
+        assert_eq!(scan(&files, ScanLimits::V1), Err(FilesRefusal::TooLarge));
     }
 
     fn listed_by(paths: &[PathBuf]) -> (Result<LocalFiles, FilesRefusal>, usize) {
         LISTED.with(|c| c.set(0));
-        let r = scan(paths);
+        let r = scan(paths, ScanLimits::V1);
         (r, LISTED.with(|c| c.get()))
     }
 
@@ -1146,9 +1471,18 @@ mod tests {
         assert_eq!(listed, 3, "only `top` was listed");
 
         // The same across dropped paths: all are counted before any is walked.
-        let (r, listed) = listed_by(&[top.join("a"), top.join("z.bin"), top.join("y.bin")]);
+        let apart = [top.join("a"), top.join("z.bin"), top.join("y.bin")];
+        let (r, listed) = listed_by(&apart);
         assert_eq!(r, Err(FilesRefusal::TooLarge));
         assert_eq!(listed, 0);
+
+        // With large copies allowed, the sizes do not stop the walk: they are
+        // summed walk-wide, and the total chooses the mode once it is done.
+        for paths in [std::slice::from_ref(&top), &apart[..]] {
+            let large = scan(paths, limits(MAX_TRANSFER_BYTES, true)).unwrap();
+            assert!(large.manifest.is_large());
+            assert_eq!(large.manifest.total_bytes(), MAX_TRANSFER_BYTES + 1);
+        }
     }
 
     #[test]
@@ -1158,14 +1492,14 @@ mod tests {
         let verbatim = format!(r"\\?\{}\x.", tmp.path().display());
         fs::write(&verbatim, "x").unwrap();
         assert_eq!(
-            scan(&[PathBuf::from(&verbatim)]),
+            scan(&[PathBuf::from(&verbatim)], ScanLimits::V1),
             Err(FilesRefusal::Unsupported)
         );
         // Inside a folder too.
         let dir = tmp.path().join("dir");
         fs::create_dir(&dir).unwrap();
         fs::write(format!(r"\\?\{}\y.", dir.display()), "y").unwrap();
-        assert_eq!(scan(&[dir]), Err(FilesRefusal::Unsupported));
+        assert_eq!(scan(&[dir], ScanLimits::V1), Err(FilesRefusal::Unsupported));
         fs::remove_file(&verbatim).unwrap();
 
         let a = tmp.path().join("a");
@@ -1175,16 +1509,16 @@ mod tests {
         fs::write(a.join("Same.txt"), "1").unwrap();
         fs::write(b.join("same.txt"), "2").unwrap();
         assert_eq!(
-            scan(&[a.join("Same.txt"), b.join("same.txt")]),
+            scan(&[a.join("Same.txt"), b.join("same.txt")], ScanLimits::V1),
             Err(FilesRefusal::Unsupported)
         );
-        assert!(scan(&[a.join("Same.txt")]).is_ok());
+        assert!(scan(&[a.join("Same.txt")], ScanLimits::V1).is_ok());
     }
 
     fn one_file(tmp: &Path, content: &[u8]) -> (PathBuf, LocalFiles) {
         let f = tmp.join("f.txt");
         fs::write(&f, content).unwrap();
-        let scanned = scan(std::slice::from_ref(&f)).unwrap();
+        let scanned = scan(std::slice::from_ref(&f), ScanLimits::V1).unwrap();
         (f, scanned)
     }
 
@@ -1291,14 +1625,14 @@ mod tests {
             .unwrap();
         assert!(fs::metadata(&f).unwrap().file_attributes() & attrs::FILE_ATTRIBUTE_OFFLINE != 0);
         assert_eq!(
-            scan(std::slice::from_ref(&f)),
+            scan(std::slice::from_ref(&f), ScanLimits::V1),
             Err(FilesRefusal::Unsupported)
         );
         let dir = tmp.path().to_path_buf();
         let d = dir.join("d");
         fs::create_dir(&d).unwrap();
         fs::rename(&f, d.join("cloud.txt")).unwrap();
-        assert_eq!(scan(&[d]), Err(FilesRefusal::Unsupported));
+        assert_eq!(scan(&[d], ScanLimits::V1), Err(FilesRefusal::Unsupported));
     }
 
     #[test]
@@ -1433,12 +1767,12 @@ mod tests {
                 }
             }
         };
-        let got = with_after_list(hook, || scan(std::slice::from_ref(&d))).unwrap();
+        let got = with_after_list(hook, || scan(std::slice::from_ref(&d), ScanLimits::V1)).unwrap();
         assert!(swapped.get(), "the hook swapped the folder");
         assert_eq!(fs::read(d.join("f.txt")).unwrap(), b"secret");
         let (path, _, hash) = got.manifest.files().next().unwrap();
         assert_eq!(path, p(&["D", "f.txt"]).as_slice());
-        assert_eq!(hash, blake3::hash(b"public").as_bytes());
+        assert_eq!(hash, Some(blake3::hash(b"public").as_bytes()));
     }
 
     /// Scans `tmp/D` (`f.txt`, `sub/g.txt`), then puts in place of `tmp/<swap>`
@@ -1449,7 +1783,7 @@ mod tests {
         fs::create_dir_all(d.join("sub")).unwrap();
         fs::write(d.join("f.txt"), "f").unwrap();
         fs::write(d.join("sub").join("g.txt"), "g").unwrap();
-        let got = scan(std::slice::from_ref(&d)).unwrap();
+        let got = scan(std::slice::from_ref(&d), ScanLimits::V1).unwrap();
         assert_eq!(got.sources.len(), 2);
         assert!(got.sources.iter().all(|s| served_content(s).is_some()));
 
@@ -1501,7 +1835,7 @@ mod tests {
         fs::create_dir_all(d.join("sub")).unwrap();
         fs::write(d.join("f.txt"), "f").unwrap();
         fs::write(d.join("sub").join("g.txt"), "g").unwrap();
-        let got = scan(std::slice::from_ref(&d)).unwrap();
+        let got = scan(std::slice::from_ref(&d), ScanLimits::V1).unwrap();
         assert_eq!(got.sources.len(), 2);
 
         let victim = swap.iter().fold(tmp.path().to_path_buf(), |p, c| p.join(c));
@@ -1562,7 +1896,7 @@ mod tests {
         fs::write(real.join("top.txt"), "t").unwrap();
         let j = tmp.path().join("J");
         junction::create(&real, &j).unwrap();
-        let got = scan(&[j.join("D"), j.join("top.txt")]).unwrap();
+        let got = scan(&[j.join("D"), j.join("top.txt")], ScanLimits::V1).unwrap();
         let served: Vec<_> = got.sources.iter().map(served_content).collect();
         assert_eq!(
             served,
@@ -1597,11 +1931,11 @@ mod tests {
         let f = tmp.path().join("f.txt");
         fs::write(&f, vec![7u8; 3 * HASH_BUF]).unwrap();
         let set = AtomicBool::new(true);
-        assert!(scan_cancellable(std::slice::from_ref(&f), &set).is_none());
+        assert!(scan_cancellable(std::slice::from_ref(&f), ScanLimits::V1, &set).is_none());
         let clear = AtomicBool::new(false);
         assert_eq!(
-            scan_cancellable(std::slice::from_ref(&f), &clear),
-            Some(scan(std::slice::from_ref(&f)))
+            scan_cancellable(std::slice::from_ref(&f), ScanLimits::V1, &clear),
+            Some(scan(std::slice::from_ref(&f), ScanLimits::V1))
         );
 
         // Cancelled while it runs (blocked in the test hook).
@@ -1619,11 +1953,32 @@ mod tests {
                 std::time::Instant::now()
             })
         };
-        let result = scan_cancellable(&[blocked], &flag);
+        let result = scan_cancellable(&[blocked], ScanLimits::V1, &flag);
         let stopped = std::time::Instant::now();
         let set_at = setter.join().unwrap();
         assert!(result.is_none());
         let lag = stopped.saturating_duration_since(set_at);
         assert!(lag < Duration::from_millis(300), "{lag:?}");
+    }
+
+    #[test]
+    fn a_large_scan_cancelled_after_the_walk_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("f.txt");
+        fs::write(&file, b"f").unwrap();
+        // Walked last and empty: once it is listed, the walk checks the cancel
+        // flag no more. Only opening the files of the large copy is left.
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let hook = {
+            let flag = flag.clone();
+            move |_: &[String]| flag.store(true, Ordering::SeqCst)
+        };
+        let result = with_after_list(hook, || {
+            scan_cancellable(&[file, empty], limits(0, true), &flag)
+        });
+        assert!(flag.load(Ordering::SeqCst), "the hook ran");
+        assert!(result.is_none(), "{result:?}");
     }
 }

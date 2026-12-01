@@ -15,13 +15,19 @@ use hyphen_core::clipboard::windows::{
     WindowsClipboard, DROP_EFFECT_FORMAT, HTML_FORMAT, ORIGIN_FORMAT, PNG_FORMAT, RTF_FORMAT,
 };
 use hyphen_core::clipboard::{
-    Clipboard, ClipboardContent, ClipboardSnapshot, Html, Markers, OfferId, OnDemand, RawImage,
-    Render, RenderKind, Rendered,
+    Clipboard, ClipboardContent, ClipboardSnapshot, FileStream, Html, Markers, OfferId, OnDemand,
+    OpenFile, RawImage, Render, RenderKind, Rendered,
 };
+use hyphen_core::transfer::manifest::{EntryKind, FileEntry, FileManifest};
 use hyphen_core::transfer::FetchFailure;
 use tokio::sync::mpsc::UnboundedReceiver;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, S_OK};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::System::Com::{
+    IDataObject, IStream, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, TYMED, TYMED_HGLOBAL,
+    TYMED_ISTREAM,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -30,7 +36,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::System::Ole::{
+    OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium,
+};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::FILEDESCRIPTORW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HWND_MESSAGE, WINDOW_EX_STYLE,
     WINDOW_STYLE, WNDCLASSW,
@@ -983,6 +993,459 @@ async fn expiry_keeps_a_delayed_image_unrendered() {
     assert!(!cb.expire_text_if_origin(o).unwrap());
     // The PNG is rendered, CF_DIBV5 is not: still unrendered.
     assert!(cb.clear_unrendered().unwrap());
+}
+
+// ---- Virtual files (plan 5) ----
+//
+// The data object itself (descriptor, streams, formats) is tested in memory by the
+// unit tests of `clipboard/virtual_files.rs`; these check it through the real
+// clipboard (`OleGetClipboard`, Win32 readers) and the adapter's handling of it.
+
+/// Byte `o` of virtual file `index`.
+fn virtual_byte(index: usize, o: usize) -> u8 {
+    ((o % 251) as u8) ^ ((o / 4096) as u8) ^ (index as u8).wrapping_mul(37)
+}
+
+/// Sizes of the files of `virtual_manifest()`, in file order (one empty).
+const VIRTUAL_SIZES: [usize; 3] = [300_000, 0, 1000];
+
+fn virtual_content(index: usize) -> Vec<u8> {
+    (0..VIRTUAL_SIZES[index])
+        .map(|o| virtual_byte(index, o))
+        .collect()
+}
+
+/// A folder holding two files (one empty), then a root file.
+fn virtual_manifest() -> FileManifest {
+    let file = |path: &[&str], size: usize| FileEntry {
+        path: path.iter().map(|s| s.to_string()).collect(),
+        kind: EntryKind::File {
+            size: size as u64,
+            hash: None,
+        },
+    };
+    FileManifest::new(vec![
+        FileEntry {
+            path: vec!["Dossier".into()],
+            kind: EntryKind::Dir,
+        },
+        file(&["Dossier", "a é.bin"], VIRTUAL_SIZES[0]),
+        file(&["Dossier", "vide.txt"], VIRTUAL_SIZES[1]),
+        file(&["racine.txt"], VIRTUAL_SIZES[2]),
+    ])
+    .unwrap()
+}
+
+/// Serves `virtual_content` and counts the files opened.
+struct VirtualSource {
+    opened: AtomicUsize,
+}
+
+struct VirtualReader {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl FileStream for VirtualReader {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, FetchFailure> {
+        if buf.is_empty() {
+            return Err(FetchFailure::Io);
+        }
+        let n = buf.len().min(self.bytes.len() - self.at);
+        buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+impl OpenFile for VirtualSource {
+    fn open(&self, _offer: OfferId, index: usize) -> Result<Box<dyn FileStream>, FetchFailure> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(VirtualReader {
+            bytes: virtual_content(index),
+            at: 0,
+        }))
+    }
+}
+
+fn virtual_files(source: &Arc<VirtualSource>) -> OnDemand {
+    OnDemand::Virtual {
+        manifest: virtual_manifest(),
+        open: source.clone(),
+    }
+}
+
+fn virtual_source() -> Arc<VirtualSource> {
+    Arc::new(VirtualSource {
+        opened: AtomicUsize::new(0),
+    })
+}
+
+/// `OleGetClipboard`, retrying for up to 1 s like `open_clipboard`: clipboard
+/// watchers (Explorer, remote desktop, input tools) hold it open right after a change.
+/// The calling thread must have initialized OLE.
+unsafe fn ole_clipboard() -> IDataObject {
+    for _ in 0..100 {
+        // SAFETY: OLE is initialized on this thread (caller's contract).
+        if let Ok(obj) = unsafe { OleGetClipboard() } {
+            return obj;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("test helper could not get the clipboard's data object");
+}
+
+/// Runs `f` with the clipboard's data object (`OleGetClipboard`) on a separate OLE
+/// thread, as a pasting application would.
+fn with_ole_clipboard<T: Send + 'static>(f: impl FnOnce(&IDataObject) -> T + Send + 'static) -> T {
+    std::thread::spawn(move || unsafe {
+        OleInitialize(None).unwrap();
+        let result = {
+            let obj = ole_clipboard();
+            f(&obj)
+        };
+        OleUninitialize();
+        result
+    })
+    .join()
+    .unwrap()
+}
+
+fn ole_format(name: &str) -> u16 {
+    Format::named(name).id() as u16
+}
+
+fn formatetc(cf: u16, tymed: TYMED, lindex: i32) -> FORMATETC {
+    FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex,
+        tymed: tymed.0 as u32,
+    }
+}
+
+/// An HGLOBAL format of `obj` (`GlobalSize` bytes); the medium is released.
+unsafe fn ole_bytes(obj: &IDataObject, cf: u16) -> Option<Vec<u8>> {
+    unsafe {
+        let mut m = obj.GetData(&formatetc(cf, TYMED_HGLOBAL, -1)).ok()?;
+        let mem: HGLOBAL = m.u.hGlobal;
+        let len = GlobalSize(mem);
+        let ptr = GlobalLock(mem) as *const u8;
+        assert!(!ptr.is_null());
+        let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+        let _ = GlobalUnlock(mem);
+        ReleaseStgMedium(&mut m);
+        Some(bytes)
+    }
+}
+
+/// The whole content of descriptor entry `lindex`, read through its stream.
+unsafe fn ole_file(obj: &IDataObject, lindex: i32) -> Vec<u8> {
+    unsafe {
+        let cf = ole_format("FileContents");
+        let mut m = obj.GetData(&formatetc(cf, TYMED_ISTREAM, lindex)).unwrap();
+        let stream: IStream = (*m.u.pstm).clone().unwrap();
+        ReleaseStgMedium(&mut m);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let mut n = 0u32;
+            let hr = stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut n));
+            assert!(hr.is_ok(), "{hr:?}");
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+}
+
+/// (name, size, folder) of every descriptor entry.
+fn parse_descriptor(bytes: &[u8]) -> Vec<(String, u64, bool)> {
+    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let size = std::mem::size_of::<FILEDESCRIPTORW>();
+    (0..count)
+        .map(|i| {
+            // SAFETY: packed plain data, in bounds (asserted by the slice).
+            let d = unsafe {
+                (bytes[4 + i * size..4 + (i + 1) * size].as_ptr() as *const FILEDESCRIPTORW)
+                    .read_unaligned()
+            };
+            let name = d.cFileName;
+            let len = name.iter().position(|&u| u == 0).unwrap();
+            let (high, low, attributes) = (d.nFileSizeHigh, d.nFileSizeLow, d.dwFileAttributes);
+            (
+                String::from_utf16(&name[..len]).unwrap(),
+                (u64::from(high) << 32) | u64::from(low),
+                attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore]
+async fn virtual_offer_serves_descriptor_and_contents() {
+    let cb = WindowsClipboard::start().unwrap();
+    let mut rx = cb.watch();
+    let source = virtual_source();
+    let o = OfferId([0x31; 16]);
+    let seq = cb
+        .write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    // The echo is told by its origin; it carries no text, no file list.
+    let s = next(&mut rx).await;
+    assert_eq!(s.origin, Some(o));
+    assert!(s.seq >= seq);
+    assert!(s.file_drop.is_none() && s.content.is_empty());
+    assert!(s.markers.history_disabled && s.markers.cloud_disabled);
+    assert_eq!(cb.current_origin().unwrap(), Some(o));
+    assert_eq!(source.opened.load(Ordering::SeqCst), 0, "nothing read yet");
+
+    let (entries, files) = with_ole_clipboard(|obj| unsafe {
+        let descriptor = ole_bytes(obj, ole_format("FileGroupDescriptorW")).unwrap();
+        let files: Vec<Vec<u8>> = (1..=3).map(|lindex| ole_file(obj, lindex)).collect();
+        (parse_descriptor(&descriptor), files)
+    });
+    assert_eq!(
+        entries,
+        [
+            ("Dossier".to_string(), 0, true),
+            (
+                "Dossier\\a é.bin".to_string(),
+                VIRTUAL_SIZES[0] as u64,
+                false
+            ),
+            ("Dossier\\vide.txt".to_string(), 0, false),
+            ("racine.txt".to_string(), VIRTUAL_SIZES[2] as u64, false),
+        ]
+    );
+    for (index, bytes) in files.iter().enumerate() {
+        assert_eq!(*bytes, virtual_content(index), "file {index}");
+    }
+    assert_eq!(source.opened.load(Ordering::SeqCst), 3);
+    // Win32 readers see the small formats, served by OLE on the clipboard thread.
+    assert!(origin_is(o));
+    assert!(dword_zero("CanIncludeInClipboardHistory"));
+    assert!(dword_zero("CanUploadToCloudClipboard"));
+    let zone = read_raw(Format::named("ZoneIdentifier")).expect("zone");
+    assert_eq!(zone[..4], 3u32.to_le_bytes());
+    let effect = read_raw(Format::named(DROP_EFFECT_FORMAT)).expect("drop effect");
+    assert_eq!(effect[..4], 1u32.to_le_bytes());
+    // An offer of files only: nothing to expire.
+    assert!(!cb.expire_text_if_origin(o).unwrap());
+    assert!(cb.clear_unrendered().unwrap());
+}
+
+#[tokio::test]
+#[ignore]
+async fn virtual_offer_never_offers_hdrop() {
+    let cb = WindowsClipboard::start().unwrap();
+    let source = virtual_source();
+    let o = OfferId([0x32; 16]);
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    assert_eq!(read_raw(hdrop()), None);
+    // A Win32 reader never gets file contents (that would download on the clipboard
+    // thread).
+    assert_eq!(read_raw(Format::named("FileContents")), None);
+    let (hdrop_query, enumerated) = with_ole_clipboard(|obj| unsafe {
+        let hdrop_query = obj.QueryGetData(&formatetc(CF_HDROP.0, TYMED_HGLOBAL, -1));
+        let e = obj.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap();
+        let mut formats = Vec::new();
+        loop {
+            let mut one = [FORMATETC::default()];
+            let mut n = 0u32;
+            if e.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+                break;
+            }
+            formats.push(one[0].cfFormat);
+        }
+        (hdrop_query, formats)
+    });
+    assert_ne!(hdrop_query, S_OK);
+    assert!(!enumerated.contains(&CF_HDROP.0), "{enumerated:?}");
+    assert!(enumerated.contains(&ole_format("FileGroupDescriptorW")));
+    assert_eq!(source.opened.load(Ordering::SeqCst), 0);
+    assert!(cb.clear_unrendered_if_origin(o).unwrap());
+}
+
+#[tokio::test]
+#[ignore]
+async fn clear_unrendered_empties_a_virtual_offer() {
+    let source = virtual_source();
+    let o = OfferId([0x33; 16]);
+    let cb = WindowsClipboard::start().unwrap();
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    // Another offer is never touched.
+    assert!(!cb.clear_unrendered_if_origin(OfferId([0x34; 16])).unwrap());
+    assert!(origin_is(o));
+    assert!(cb.clear_unrendered_if_origin(o).unwrap());
+    assert!(read_raw(Format::named(ORIGIN_FORMAT)).is_none(), "emptied");
+    assert!(read_raw(Format::named("FileGroupDescriptorW")).is_none());
+    assert!(!cb.clear_unrendered().unwrap(), "nothing left to clear");
+    assert_eq!(cb.current_origin().unwrap(), None);
+
+    // Closing the adapter removes virtual files still on the clipboard.
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    assert!(origin_is(o));
+    drop(cb);
+    assert!(
+        read_raw(Format::named(ORIGIN_FORMAT)).is_none(),
+        "emptied on close"
+    );
+    assert!(read_raw(Format::named("FileGroupDescriptorW")).is_none());
+    assert_eq!(source.opened.load(Ordering::SeqCst), 0, "nothing rendered");
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_later_write_replaces_the_virtual_offer() {
+    let cb = WindowsClipboard::start().unwrap();
+    let source = virtual_source();
+    let o = OfferId([0x35; 16]);
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    // Our own Win32 write replaces it.
+    let newer = OfferId([0x36; 16]);
+    cb.write_remote(newer, &ClipboardContent::from_text("newer"))
+        .unwrap();
+    assert!(origin_is(newer));
+    assert!(read_raw(Format::named("FileGroupDescriptorW")).is_none());
+    assert!(
+        !cb.clear_unrendered().unwrap(),
+        "the newer text is left alone"
+    );
+    assert!(origin_is(newer));
+
+    // Virtual files again, then a local copy by another application.
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    set_text_raw("local", &[]);
+    assert_eq!(cb.current_origin().unwrap(), None);
+    assert!(!cb.clear_unrendered().unwrap());
+    assert!(!cb.clear_unrendered_if_origin(o).unwrap());
+    let text = read_raw(Format::Std(CF_UNICODETEXT.0 as u32)).expect("local copy kept");
+    assert!(text.starts_with(&[b'l', 0]));
+    // Virtual files replacing virtual files.
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    let third = OfferId([0x37; 16]);
+    cb.write_remote_on_demand(third, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    assert!(origin_is(third));
+    assert!(!cb.clear_unrendered_if_origin(o).unwrap());
+    assert!(cb.clear_unrendered_if_origin(third).unwrap());
+    assert_eq!(source.opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore]
+async fn virtual_files_with_content_are_refused_without_touching_the_clipboard() {
+    let cb = WindowsClipboard::start().unwrap();
+    set_text_raw("mine", &[]);
+    let before = seq();
+    let err = cb
+        .write_remote_on_demand(
+            OfferId([0x38; 16]),
+            &ClipboardContent::from_text("t"),
+            virtual_files(&virtual_source()),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(seq(), before);
+}
+
+/// An application that got the data object (`OleGetClipboard`) keeps reading it,
+/// descriptor and the next files, after the adapter wrote text over it, and after
+/// another application emptied the clipboard with a Win32 write (design §5.3:
+/// a paste under way survives a newer copy on the receiver).
+#[tokio::test]
+#[ignore]
+async fn a_held_virtual_object_stays_readable_after_newer_writes() {
+    use std::sync::mpsc::channel;
+    let cb = WindowsClipboard::start().unwrap();
+    let source = virtual_source();
+    let o = OfferId([0x39; 16]);
+    cb.write_remote_on_demand(o, &ClipboardContent::default(), virtual_files(&source))
+        .unwrap();
+    // The pasting application: reads, waits for each newer write, reads on.
+    let (go_tx, go_rx) = channel::<()>();
+    let (read_tx, read_rx) = channel::<(usize, Vec<u8>)>();
+    let reader = std::thread::spawn(move || unsafe {
+        OleInitialize(None).unwrap();
+        {
+            let obj = ole_clipboard();
+            let descriptor = || ole_bytes(&obj, ole_format("FileGroupDescriptorW")).unwrap();
+            let first = parse_descriptor(&descriptor());
+            read_tx.send((0, ole_file(&obj, 1))).unwrap();
+            for (index, lindex) in [(1, 2), (2, 3)] {
+                go_rx.recv().unwrap();
+                assert_eq!(parse_descriptor(&descriptor()), first, "descriptor changed");
+                read_tx.send((index, ole_file(&obj, lindex))).unwrap();
+            }
+        }
+        OleUninitialize();
+    });
+    let (index, bytes) = read_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((index, bytes == virtual_content(0)), (0, true));
+
+    // The adapter writes text over it.
+    let newer = OfferId([0x3a; 16]);
+    cb.write_remote(newer, &ClipboardContent::from_text("newer"))
+        .unwrap();
+    assert!(origin_is(newer));
+    go_tx.send(()).unwrap();
+    let (index, bytes) = read_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((index, bytes == virtual_content(1)), (1, true));
+
+    // Another application empties the clipboard and writes its own text.
+    set_text_raw("foreign", &[]);
+    assert_eq!(cb.current_origin().unwrap(), None);
+    go_tx.send(()).unwrap();
+    let (index, bytes) = read_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((index, bytes == virtual_content(2)), (2, true));
+    reader.join().unwrap();
+    assert_eq!(source.opened.load(Ordering::SeqCst), 3);
+    // The foreign text was left alone.
+    let text = read_raw(Format::Std(CF_UNICODETEXT.0 as u32)).expect("foreign copy kept");
+    assert!(text.starts_with(&[b'f', 0]));
+}
+
+/// The clipboard thread never reads a file: a Win32 read of `FileContents`
+/// (which OLE would serve on that thread) gets nothing and opens nothing, also
+/// when descriptor entry 0 is a file (a folder there would be refused anyway).
+#[tokio::test]
+#[ignore]
+async fn a_win32_read_of_file_contents_opens_nothing_when_entry_0_is_a_file() {
+    let cb = WindowsClipboard::start().unwrap();
+    let source = virtual_source();
+    let manifest = FileManifest::new(vec![FileEntry {
+        path: vec!["seul.bin".into()],
+        kind: EntryKind::File {
+            size: VIRTUAL_SIZES[0] as u64,
+            hash: None,
+        },
+    }])
+    .unwrap();
+    let o = OfferId([0x3b; 16]);
+    let open: Arc<dyn OpenFile> = source.clone();
+    cb.write_remote_on_demand(
+        o,
+        &ClipboardContent::default(),
+        OnDemand::Virtual { manifest, open },
+    )
+    .unwrap();
+    assert!(origin_is(o));
+    assert_eq!(read_raw(Format::named("FileContents")), None);
+    assert_eq!(source.opened.load(Ordering::SeqCst), 0, "a file was opened");
+    // Through OLE, on another thread, the file reads as usual.
+    let bytes = with_ole_clipboard(|obj| unsafe { ole_file(obj, 0) });
+    assert!(bytes == virtual_content(0));
+    assert!(cb.clear_unrendered_if_origin(o).unwrap());
 }
 
 /// F4, rendered case: a PNG rendered before the expiry is put back with its data.

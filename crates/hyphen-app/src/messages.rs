@@ -824,7 +824,10 @@ mod tests {
         );
         assert_eq!(
             body(NodeEvent::Skipped(SkipReason::FilesTooLarge)),
-            some("Fichiers non partagés : taille maximale dépassée ou plus de 10 000 éléments.")
+            some(
+                "Fichiers non partagés : plus de 10 000 éléments, ou taille maximale dépassée \
+                 alors que les gros fichiers sont désactivés."
+            )
         );
         assert_eq!(
             body(NodeEvent::Skipped(SkipReason::FilesUnsupported)),
@@ -839,7 +842,10 @@ mod tests {
         );
         assert_eq!(
             body(NodeEvent::Skipped(SkipReason::OverUserCap)),
-            some("Contenu reçu non accepté : taille maximale réglée dépassée.")
+            some(
+                "Contenu reçu non accepté : taille maximale réglée dépassée, ou envoi de gros \
+                 fichiers alors qu'ils sont désactivés ici."
+            )
         );
         assert_eq!(
             body(NodeEvent::Skipped(SkipReason::SourceUnresponsive)),

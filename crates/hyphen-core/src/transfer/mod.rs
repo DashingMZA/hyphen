@@ -9,6 +9,7 @@ pub(crate) mod handle;
 pub mod manifest;
 pub mod receive;
 pub mod source;
+pub mod stream;
 
 use std::fmt;
 use std::time::Duration;
@@ -17,7 +18,9 @@ use hyphen_proto::v1::ImageRef as WireImage;
 
 use crate::clipboard::image::dimensions_allowed;
 
-/// Largest transfer: the sum of the file sizes of one offer, or one image.
+/// Largest checked transfer: the sum of the file sizes of one offer whose files
+/// carry hashes, or one image. A large manifest (no hashes) is not bound by it
+/// (see [`manifest::FileManifest::is_large`]).
 pub const MAX_TRANSFER_BYTES: u64 = 50 * 1024 * 1024;
 /// Most entries (files and folders) in one manifest.
 pub const MAX_ENTRIES: usize = 10_000;
@@ -35,15 +38,32 @@ const _: () = assert!(HASH_LEN == blake3::OUT_LEN);
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The node gives up a little before the clipboard does, so its notification is the one shown.
 pub const DOWNLOAD_DEADLINE: Duration = Duration::from_millis(9_500);
-/// Bound on a download in `immediat` mode, and on every serve (F10).
+/// Bound on a download in `immediat` mode, and on every serve but a large
+/// file's (F10; see `LARGE_IDLE_TIMEOUT`).
 pub const IMMEDIATE_DEADLINE: Duration = Duration::from_secs(60);
+/// Large offers: longest a transfer may stand still, on both sides (they have no
+/// total deadline).
+pub const LARGE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// File offers pulled file by file (virtual files): how long after its last
+/// serve of an offer ended a peer still counts as pulling it, so that a paste
+/// under way (one request per file) can go on once the offer is replaced: the
+/// gap Explorer may leave between two files of one paste (design §5.5).
+pub const PULL_GRACE: Duration = Duration::from_secs(30);
 /// How often old received folders are swept.
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
-/// Most serves running at once on a source. A cancelled serve counts until its
-/// blocking file work has returned (see `fetch::ServeSlot`).
+/// Most serves under a total deadline (`fetch::ServeLimit::Total`: images, whole
+/// offers, files of version 1 offers) running at once on a source. A cancelled
+/// serve counts until its blocking file work has returned (see
+/// `fetch::ServeSlot`). Large file serves are not counted here.
 pub const MAX_SERVES: usize = 4;
-/// Most serves running at once for one peer (counted the same way).
+/// Most of those serves running at once for one peer (counted the same way).
 pub const MAX_SERVES_PER_PEER: usize = 2;
+/// Most large file serves (`fetch::ServeLimit::Idle`, no total deadline) running
+/// at once on a source, counted the same way, apart from `MAX_SERVES`: a long
+/// paste never makes a v1 serve `Busy`.
+pub const MAX_LARGE_SERVES: usize = 4;
+/// Most large file serves running at once for one peer.
+pub const MAX_LARGE_SERVES_PER_PEER: usize = 2;
 
 /// On-demand image, validated (size 1..=MAX_TRANSFER_BYTES, dimensions_allowed, 32-byte hash).
 #[derive(Clone, Copy, PartialEq, Eq)]

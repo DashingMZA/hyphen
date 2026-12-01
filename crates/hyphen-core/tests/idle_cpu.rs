@@ -23,6 +23,7 @@ async fn start(name: &str, dir: &std::path::Path) -> NodeHandle {
         },
         bind,
         port_overridden: false,
+        large_files_blocked: false,
         mdns: false,
         protector: Arc::new(PlainProtector),
         clipboard: FakeClipboard::new(),
