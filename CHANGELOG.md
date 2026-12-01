@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-11-30
+## [0.2.0] - 2026-12-01
 
 **Read this before updating.** Installed 0.1.x copies are offered this version automatically
 (unless updates are turned off); it installs only when you click the update item in the icon
