@@ -13,7 +13,7 @@ through signed updates (see [`docs/releasing.md`](docs/releasing.md)).
 | 0.2.x (latest) | yes |
 | older (0.1.x included) | no |
 
-Known risks that are accepted rather than fixed are listed in the README, section "Known risks".
+Known risks that are accepted rather than fixed are listed in [`docs/known-risks.md`](docs/known-risks.md).
 
 ## Reporting a vulnerability
 

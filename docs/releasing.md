@@ -28,7 +28,7 @@ How updates work:
   user could replace it in between. The installer runs without elevation, and such a program
   could already change the installed application;
 - 0.2.0 is a breaking release: it cannot talk to 0.1.x, and every group must be recreated
-  (see README, Upgrading from 0.1.x). Installed 0.1.x copies are offered it automatically
+  (see docs/upgrading.md). Installed 0.1.x copies are offered it automatically
   and show only a notification with the version number, in French since 0.1.x has no other
   language (**Mise à jour 0.2.0 prête.**, "Update 0.2.0 is ready."): `latest.json` carries no
   release notes, so the warning at the top of the CHANGELOG section is seen only on the
@@ -412,7 +412,7 @@ size limit (at most 50 MiB) of the sending **or** of the receiving
 machine. A sender over its own limit sends no content hashes, so every
 receiver treats that copy as large. Large files are pasted in File
 Explorer as virtual files, with no size limit, up to 10,000 items (see
-"Large files" in the [README](../README.md#large-files)). To turn this
+"Large files" in [sharing.md](sharing.md#large-files)). To turn this
 off:
 
 ```cmd
