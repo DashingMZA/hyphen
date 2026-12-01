@@ -41,7 +41,8 @@
 //!   source has its own idle bound).
 //! - [`StreamAbort::abort`]: the first cause given to it. Unlike the causes
 //!   above, which come after the blocks received before them, it overrides
-//!   everything not read yet, the end of a validated file included.
+//!   everything not read yet, the end of a validated file included. Even a
+//!   late abort, after a read returned `Ok(0)`, makes every later read `Err`.
 //!
 //! Dropping the reader or aborting stops the pump at whatever it waits for
 //! (connect, network, room in the channel), or before it did anything if it has
@@ -1033,7 +1034,9 @@ mod tests {
         let size = 64 * CHUNK;
         let s = started(size, None, NO_HURRY).await;
         let source = feed(s.source.0, vec![1; size], false);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        eventually("the queue full", || s.reader.blocks.len() == STREAM_QUEUE).await;
+        // And a little more, to be waiting for room.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!s.pump.is_finished());
         s.abort.abort(FetchFailure::Timeout);
         assert!(s.abort.is_finished());
@@ -1193,7 +1196,9 @@ mod tests {
         let size = 64 * CHUNK;
         let s = started(size, None, NO_HURRY).await;
         let source = feed(s.source.0, vec![1; size], false);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        eventually("the queue full", || s.reader.blocks.len() == STREAM_QUEUE).await;
+        // And a little more, to be waiting for room.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         drop(s.reader);
         assert!(s.abort.is_finished());
         within("the pump", s.pump).await.unwrap();
