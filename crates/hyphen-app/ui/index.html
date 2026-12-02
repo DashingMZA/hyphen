@@ -72,6 +72,13 @@
         <input id="port" name="port" type="number" min="1" max="65535" step="1" required aria-describedby="err-port">
         <p id="err-port" class="erreur-champ" hidden></p>
       </div>
+
+      <div class="champ rang">
+        <label for="zoomPercent" data-i18n="ui-zoom"></label>
+        <input id="zoomPercent" name="zoomPercent" type="number" min="50" max="200" step="1" required aria-describedby="zoom-aide err-zoomPercent">
+        <p id="zoom-aide" class="aide" data-i18n="ui-zoom-help"></p>
+        <p id="err-zoomPercent" class="erreur-champ" hidden></p>
+      </div>
     </div>
 
     <div class="groupe" role="group" aria-labelledby="groupe-partage">

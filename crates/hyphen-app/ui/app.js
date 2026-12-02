@@ -38,6 +38,9 @@
     // { language, texts: { "ui-…": text with {name} placeholders },
     //   languages: [{ tag, name }] }
     uiStrings: () => invoke("ui_strings"),
+    // Gives the window the zoom of the setting; answers the factor applied. dpr: what the
+    // page measures with no zoom applied (see applyZoom).
+    setZoom: (dpr) => invoke("set_zoom", { dpr }),
   };
   const EVENT_PAGE = "hyphen://page";
   const EVENT_ETAT = "hyphen://etat";
@@ -256,10 +259,30 @@
     show(location.hash.replace(/^#/, ""));
   }
 
+  // ---- Zoom ----
+
+  // The factor the window was last given: what the page measures (devicePixelRatio)
+  // includes it, and Hyphen needs the measure without it.
+  let zoomFactor = 1;
+
+  /**
+   * Asks Hyphen to give the window the zoom of the setting. Hyphen knows the setting
+   * and the scale the window system reports; the page knows the scale it is drawn at.
+   * Where they differ, the zoom takes the difference away. Asked at start and after a
+   * save; a failure leaves the window at the size the system gives it.
+   */
+  async function applyZoom() {
+    try {
+      zoomFactor = await api.setZoom(window.devicePixelRatio / zoomFactor);
+    } catch (e) {
+      // Nothing to tell: the window is just not zoomed.
+    }
+  }
+
   // ---- Settings ----
 
   const FIELDS = [
-    "deviceName", "port", "fileCapMib", "largeFiles", "textExpiryEnabled", "textExpirySecs",
+    "deviceName", "port", "zoomPercent", "fileCapMib", "largeFiles", "textExpiryEnabled", "textExpirySecs",
     "excludedApps", "fileTransfer", "autostart", "textOnly", "requireDirectPairing", "notifyReceived",
     "updatesEnabled", "language",
   ];
@@ -305,6 +328,7 @@
     $("deviceName").readOnly = !v.nameEditable;
     $("deviceName-aide").hidden = v.nameEditable;
     $("port").value = String(v.port);
+    $("zoomPercent").value = String(v.zoomPercent);
     $("fileCapMib").value = String(v.fileCapMib);
     $("textExpirySecs").value = String(v.textExpirySecs);
     $("excludedApps").value = (v.excludedApps || []).join("\n");
@@ -326,6 +350,7 @@
     const form = {
       deviceName: $("deviceName").value.trim(),
       port: Number($("port").value),
+      zoomPercent: Number($("zoomPercent").value),
       fileCapMib: Number($("fileCapMib").value),
       textExpirySecs: Number($("textExpirySecs").value),
       excludedApps: $("excludedApps").value.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== ""),
@@ -395,6 +420,8 @@
       // The language may have changed: the texts first, then everything shown
       // with them.
       await reloadTexts();
+      // The zoom may have changed.
+      await applyZoom();
       // The direct pairing option changes what waits and what can be saved.
       refreshStates();
       const errors = result.errors || [];
@@ -980,6 +1007,8 @@
     settingsLoaded = false;
     // The repaired file may name another language: its texts first.
     await onLangue();
+    // The repaired file may name another zoom too.
+    await applyZoom();
     await loadSettings();
     if (settingsLoaded) banner("reglages-banniere", t("ui-settings-reloaded"), "info");
   }
@@ -1075,6 +1104,7 @@
     T.event.listen(EVENT_ANCIENNE_VERSION, onAncienneVersion).catch((e) => banner("ajouter-banniere", errorText(e), "erreur"));
     T.event.listen(EVENT_LANGUE, onLangue).catch((e) => banner("reglages-banniere", errorText(e), "erreur"));
     textsRead.then(() => {
+      applyZoom();
       refreshStates();
       setInterval(pollGroup, GROUP_EVERY_MS);
       fromHash();

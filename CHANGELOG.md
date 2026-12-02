@@ -9,6 +9,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The setting **Window zoom (%, 50 to 200)** (`zoom_percent` in `config.toml`, 100 by default),
+  applied when you save. On some displays (a scale of 150 % for instance) the settings window
+  was drawn at that scale on top of a size it had been given without it, so it opened smaller
+  and larger-looking than intended (about 614 × 427 pixels where 920 × 640 were asked, which
+  showed the list instead of the map of the group). The window now takes that extra scale away,
+  so 100 is the size it was drawn for on every display, and the setting makes it larger or
+  smaller if needed. `hyphen` ignores it.
 - Large files: a copy of files over the size limit (at most 50 MiB) of the sending **or** the
   receiving machine can now be pasted, in a File Explorer window or on the Desktop only. A copy
   over the sender's limit is now shared, with no size limit, only the limit of 10,000 items.
@@ -47,8 +54,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and a round dial around the pairing code that empties as the code expires. The **Machines**
   page now draws the group as a map, with this machine in the middle and a line of moving
   dashes to each machine that is connected; with more than four other machines, or in a narrow
-  window, it stays a list. The window opens larger (920 × 640 pixels, which on a display scaled above
-  100 % is smaller in CSS pixels: widen it to see the map). Nothing changes in what the
+  window, it stays a list. The window opens larger (920 × 640). Nothing changes in what the
   buttons do.
 
 ### Fixed
