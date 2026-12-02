@@ -11,6 +11,11 @@ Copy on one PC, paste on another: text, formatted text, images, files and folder
 
 *Stay hyphenated.*
 
+<p align="center">
+  <img src="docs/images/machines.png" width="820" alt="The Machines page of Hyphen: a map of four PCs connected to each other, each with a switch to share the clipboard with it, a Revoke button and a dashed link showing it is connected.">
+</p>
+<p align="center"><sub>The group as the app shows it (sample machines).</sub></p>
+
 ## Why Hyphen?
 
 You work on two or three PCs (a desktop and a laptop, a home PC and a work PC, a test machine) and you keep emailing yourself a snippet, a screenshot or a folder. Windows' own cloud clipboard needs a Microsoft account and sends your data through the cloud. Keyboard-and-mouse sharing tools treat the clipboard as an extra. Hyphen does one thing: **it makes your clipboard follow you from PC to PC, and keeps it between you and your machines.**
@@ -22,13 +27,21 @@ You work on two or three PCs (a desktop and a laptop, a home PC and a work PC, a
 - **You stay in control of the group.** Up to 10 PCs. Any member can revoke another, a removed machine can never come back with its old key, and **Require direct pairing** lets you approve changes made by machines you did not pair yourself.
 - **Made to be deployed.** Per-user install without administrator rights, a narrow firewall rule created by the installer, signed updates, and policies for Intune / GPO.
 
-The application sits in the notification area (a coloured icon shows whether your machines are connected) and has a settings window in English and French.
+The application sits in the notification area (a coloured icon shows whether your machines are connected) and has a settings window in English and French, with the size limits, the excluded applications and the group of machines in one place.
+
+<p align="center">
+  <img src="docs/images/settings.png" width="640" alt="The Settings page of Hyphen: language, machine name, network port, window zoom, the way files are pasted, the size limit, large files, text only, the delay after which received text is cleared, and the list of excluded applications such as KeePass.exe and 1Password.exe.">
+</p>
 
 ## Get started
 
 1. **Install.** Download `Hyphen_<version>_x64-setup.exe` from the [latest release](https://github.com/jchable/hyphen/releases/latest) and run it on each PC. No administrator rights are needed; the installer only asks for permission to add its firewall rule.
 2. **Pair.** On the first PC, icon menu > **Add a machine…** > **Show a code**. On the second PC, **Join a group…**, pick the first PC in the list and type the code.
 3. **Copy here, paste there.** That is all. Both icons turn green.
+
+<p align="center">
+  <img src="docs/images/add-a-machine.png" width="640" alt="The Add a machine page of Hyphen showing a 6-digit pairing code in a ring that counts down the two minutes it stays valid.">
+</p>
 
 Both PCs must be on the same network with the **Private** network profile (never on public Wi-Fi). Details, including the firewall rule and automatic startup, are in [`docs/installation.md`](docs/installation.md).
 
