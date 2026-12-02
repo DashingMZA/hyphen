@@ -180,7 +180,10 @@ pub fn settings_view(
 /// (`devicePixelRatio` with no zoom applied). They agree on most displays, and then
 /// the factor is just `percent / 100`; where they do not (the window is sized and
 /// told 1.0 while the page is drawn at 1.5) the ratio takes the extra scale away.
-/// A value that is not a usable scale counts as agreeing.
+/// A value that is not a usable scale counts as agreeing. The WebView accepts factors
+/// from 0.25 to 5 only: with a page scale more than twice the window's (a display at
+/// 300 % told 1.0) a percentage under 75 would need less than 0.25, and the window is
+/// then shown at the nearest size it can take rather than refused.
 pub fn zoom_factor(percent: u16, window_scale: f64, page_scale: f64) -> f64 {
     let usable = |x: f64| x.is_finite() && x > 0.0;
     let ratio = if usable(window_scale) && usable(page_scale) {

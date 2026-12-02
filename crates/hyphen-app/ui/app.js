@@ -1007,6 +1007,8 @@
     settingsLoaded = false;
     // The repaired file may name another language: its texts first.
     await onLangue();
+    // The repaired file may name another zoom too.
+    await applyZoom();
     await loadSettings();
     if (settingsLoaded) banner("reglages-banniere", t("ui-settings-reloaded"), "info");
   }

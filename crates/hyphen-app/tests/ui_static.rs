@@ -688,6 +688,11 @@ fn the_window_zoom_is_a_setting_the_script_applies() {
     assert_eq!(js.matches("api.setZoom(").count(), 1);
     assert!(js.contains("api.setZoom(window.devicePixelRatio / zoomFactor)"));
     assert!(js.contains("zoomFactor = await api.setZoom("));
+    // Asked again when the settings are replaced from outside (a repaired config.toml).
+    let outside = between(&js, "async function onReglages(", "const oldGroupShown");
+    assert!(
+        outside.find("await onLangue();").unwrap() < outside.find("await applyZoom();").unwrap()
+    );
     // Asked at start, and after a save once the texts are read.
     let start = between(&js, "textsRead.then(() => {", "});");
     assert!(start.contains("applyZoom();"));
