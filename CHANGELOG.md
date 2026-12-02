@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
 ### Added
 
 - The **Add a machine** and **Join a group** pages warn while this PC is on a network with the
@@ -311,7 +313,8 @@ First version.
 - Tray application with settings, notifications, autostart and signed automatic updates.
 - `hyphen` diagnostic command-line tool.
 
-[Unreleased]: https://github.com/jchable/hyphen/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/jchable/hyphen/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/jchable/hyphen/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jchable/hyphen/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jchable/hyphen/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/jchable/hyphen/compare/v0.1.0...v0.1.1
