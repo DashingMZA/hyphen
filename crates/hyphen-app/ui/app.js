@@ -244,12 +244,34 @@
   // The warning Hyphen wrote, or null. Kept between pages: shown on those above only.
   let networkText = null;
 
-  /** Not announced: it is a state of the PC, not the result of an action. */
+  // What the screen reader was last told (null: nothing, or the warning was withdrawn).
+  let networkAnnounced = null;
+
+  /**
+   * The warning comes from a read that ends after the page was drawn, outside any live
+   * region and behind the focused title: a screen reader would pass it by. It is told
+   * through the polite region once, when it appears or changes, not at each poll. The
+   * page handlers clear that region as the page opens (banner()): the telling comes
+   * after them.
+   */
+  function announceNetwork(text) {
+    if (text === networkAnnounced) return;
+    networkAnnounced = text;
+    if (text === null) return;
+    setTimeout(() => {
+      if (networkAnnounced !== text) return;
+      const polite = $("annonce-polie");
+      polite.textContent = "";
+      polite.textContent = text;
+    }, 0);
+  }
+
   function showNetworkWarning() {
     const box = $("reseau-public");
     const shown = networkText !== null && NETWORK_PAGES.includes(current);
     box.textContent = shown ? networkText : "";
     box.hidden = !shown;
+    announceNetwork(shown ? networkText : null);
   }
 
   const networkShown = live(api.networkWarning, (text) => {
