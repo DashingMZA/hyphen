@@ -60,7 +60,7 @@ The `//!` header of each module is its design document (protocol steps, invarian
 
 ### App: testable logic apart from Tauri
 
-Everything in `hyphen-app/src/` outside `shell/` is free of UI libraries (`app_core` drives the node, `tray_model` computes what the tray shows, `settings`, `update`, `download`, `network_profile`). `shell/` is the Tauri glue. `shell/commands.rs` holds what the settings window can invoke: mostly thin wrappers over `AppCore` methods (plus `app_info`, `ui_strings` and `network_warning`), with error messages in the current language. Other `AppCore` methods (start, status, pause, shutdown) have no command.
+Everything in `hyphen-app/src/` outside `shell/` is free of UI libraries (`app_core` drives the node, `tray_model` computes what the tray shows, `settings`, `update`, `download`, `network_profile`). `shell/` is the Tauri glue. `shell/commands.rs` holds what the settings window can invoke: mostly thin wrappers over `AppCore` methods (plus `app_info`, `ui_strings`, `network_warning`, `make_network_private` and `open_network_settings`), with error messages in the current language. Other `AppCore` methods (start, status, pause, shutdown) have no command.
 
 `ui/` is static HTML/CSS/JS with no bundler or npm. No WebView exists until a window is opened.
 

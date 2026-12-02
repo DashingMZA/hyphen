@@ -1,6 +1,7 @@
 //! The commands the settings window invokes: one per `AppCore` method plus
-//! `app_info`, `ui_strings`, `set_zoom` and `network_warning`. Each returns `Result<T, _>` whose error carries a
-//! message in the current language.
+//! `app_info`, `ui_strings`, `set_zoom`, `network_warning`,
+//! `make_network_private` and `open_network_settings`. Each returns `Result<T, _>`
+//! whose error carries a message in the current language.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +40,8 @@ pub const COMMANDS: &[&str] = &[
     "ui_strings",
     "set_zoom",
     "network_warning",
+    "make_network_private",
+    "open_network_settings",
 ];
 
 /// Lets the window receive its answer (and show the message) before the process
@@ -398,6 +401,39 @@ pub async fn network_warning() -> Result<Option<String>, String> {
     Ok(crate::messages::public_network_warning(&names))
 }
 
+/// The button of the warning: switches the Public networks it names to Private,
+/// after a permission request ([`crate::network_profile::make_public_private`]).
+/// Answers what came of it; the window words it. Nothing but the kind of a failure
+/// is logged, never a network's name.
+#[tauri::command]
+pub async fn make_network_private() -> Result<crate::network_profile::MakePrivate, String> {
+    use crate::network_profile::MakePrivate;
+    let asked =
+        tauri::async_runtime::spawn_blocking(crate::network_profile::make_public_private).await;
+    let outcome = match asked {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            tracing::warn!(kind = ?e.kind(), "network profile not changed");
+            MakePrivate::Failed
+        }
+        Err(_) => {
+            tracing::warn!("network profile not changed: task failed");
+            MakePrivate::Failed
+        }
+    };
+    tracing::info!(?outcome, "network profile switched to Private: asked");
+    Ok(outcome)
+}
+
+/// The fallback button of the warning: opens the network settings of Windows.
+#[tauri::command]
+pub async fn open_network_settings() -> Result<(), String> {
+    crate::network_profile::open_settings().map_err(|e| {
+        tracing::warn!(kind = ?e.kind(), "network settings not opened");
+        crate::messages::unexpected()
+    })
+}
+
 /// The texts of the settings window in the current language.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -439,6 +475,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         ui_strings,
         set_zoom,
         network_warning,
+        make_network_private,
+        open_network_settings,
     ]
 }
 

@@ -198,8 +198,8 @@ error-unexpected = An unexpected error occurred (details are in the Hyphen logs)
 
 ## Network profile warning (pages "Add a machine" and "Join a group")
 
-# $networks is the name of the connected network (several: separated by commas), as Windows shows it. "Public" and "Private" are the names of the Windows network profiles; "Settings > Network & internet" is the path in the Windows settings.
-network-public = Public network profile ({ $networks }): the Hyphen firewall rule does not apply to it, so the other machines probably cannot reach this PC. On a trusted network (home, office), set the profile to Private in Windows Settings > Network & internet.
+# $networks is the name of the connected network (several: separated by commas), as Windows shows it. "Public" and "Private" are the names of the Windows network profiles. Two buttons follow this text: "Switch to Private" and "Open Windows settings".
+network-public = Public network profile ({ $networks }): the Hyphen firewall rule does not apply to it, so the other machines probably cannot reach this PC. If you trust this network (home, office), switch it to Private.
 
 ## Notifications
 
@@ -358,6 +358,12 @@ ui-join-no-address = Enter the address of the other machine.
 ui-join-bad-code = The code has 6 digits.
 ui-joining = Connecting…
 ui-joined = This machine joined the group.
+# The buttons of the Public network warning. "Private" is the name of a Windows network profile.
+ui-network-make-private = Switch to Private
+ui-network-open-settings = Open Windows settings
+ui-network-private-done = The network is now Private. If the other machine shows the same warning, do the same there.
+ui-network-private-declined = Nothing was changed: the permission request was declined.
+ui-network-private-failed = The network could not be switched to Private. You can do it in the Windows settings.
 
 ui-version = Version
 ui-update-status = Updates

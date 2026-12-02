@@ -43,6 +43,9 @@
     setZoom: (dpr) => invoke("set_zoom", { dpr }),
     // The warning to show while a connected network has the Public profile, else null.
     networkWarning: () => invoke("network_warning"),
+    // After a permission request of Windows: "done" | "declined" | "failed".
+    makeNetworkPrivate: () => invoke("make_network_private"),
+    openNetworkSettings: () => invoke("open_network_settings"),
   };
   const EVENT_PAGE = "hyphen://page";
   const EVENT_ETAT = "hyphen://etat";
@@ -248,7 +251,7 @@
   function showNetworkWarning() {
     const box = $("reseau-public");
     const shown = networkText !== null && NETWORK_PAGES.includes(current);
-    box.textContent = shown ? networkText : "";
+    $("reseau-public-texte").textContent = shown ? networkText : "";
     box.hidden = !shown;
   }
 
@@ -266,6 +269,41 @@
       // Left as it is: asked again at the next poll.
     }
   }
+
+  /**
+   * The buttons of the warning. The first one asks Windows for a permission, which
+   * can wait for the user: both are off meanwhile, so it is asked once. What came
+   * of it is said on the page the warning is shown on.
+   */
+  async function makeNetworkPrivate() {
+    const buttons = [$("reseau-prive"), $("reseau-parametres")];
+    const page = current;
+    for (const b of buttons) b.disabled = true;
+    try {
+      const outcome = await api.makeNetworkPrivate();
+      if (outcome === "done") banner(page + "-banniere", t("ui-network-private-done"), "ok");
+      else if (outcome === "declined") banner(page + "-banniere", t("ui-network-private-declined"), "info");
+      else banner(page + "-banniere", t("ui-network-private-failed"), "erreur");
+    } catch (e) {
+      banner(page + "-banniere", errorText(e), "erreur");
+    } finally {
+      for (const b of buttons) b.disabled = false;
+    }
+    // The warning goes as soon as Windows says so, not at the next poll.
+    networkShown.forget();
+    await refreshNetwork();
+  }
+
+  async function openNetworkSettings() {
+    try {
+      await api.openNetworkSettings();
+    } catch (e) {
+      banner(current + "-banniere", errorText(e), "erreur");
+    }
+  }
+
+  $("reseau-prive").addEventListener("click", makeNetworkPrivate);
+  $("reseau-parametres").addEventListener("click", openNetworkSettings);
 
   function show(name) {
     if (!SECTIONS.includes(name)) name = "reglages";

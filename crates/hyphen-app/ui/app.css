@@ -229,6 +229,9 @@ label.en-ligne { display: block; margin: 0; }
   /* Machine names are chosen by other machines: any length wraps. */
   overflow-wrap: anywhere;
 }
+/* The Public network warning holds a text and two buttons, not one line of text. */
+#reseau-public { white-space: normal; }
+#reseau-public p { margin: 0; white-space: pre-line; }
 .banner.ok { background: var(--ok-fond); }
 .banner.erreur { background: var(--erreur-fond); color: var(--erreur); }
 

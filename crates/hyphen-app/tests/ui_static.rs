@@ -772,9 +772,24 @@ fn the_join_page_says_at_once_that_the_group_must_be_left() {
 #[test]
 fn the_pairing_pages_warn_about_a_public_network() {
     let html = read("ui/index.html");
-    assert!(html.contains(r#"<p id="reseau-public" class="banner" hidden></p>"#));
+    // The text, and the two ways out: the profile is switched to Private after a
+    // permission request, or the Windows settings are opened.
+    assert!(html.contains(r#"<div id="reseau-public" class="banner" hidden>"#));
+    assert!(html.contains(r#"<p id="reseau-public-texte"></p>"#));
+    assert!(html.contains(r#"<button type="button" id="reseau-prive" class="primaire" data-i18n="ui-network-make-private"></button>"#));
+    assert!(html.contains(r#"<button type="button" id="reseau-parametres" data-i18n="ui-network-open-settings"></button>"#));
     let js = read("ui/app.js");
     assert!(js.contains(r#"networkWarning: () => invoke("network_warning"),"#));
+    assert!(js.contains(r#"makeNetworkPrivate: () => invoke("make_network_private"),"#));
+    assert!(js.contains(r#"openNetworkSettings: () => invoke("open_network_settings"),"#));
+    // One permission request at a time, and what came of it is said on the page.
+    let fix = between(&js, "async function makeNetworkPrivate(", "function show(");
+    assert!(fix.contains(".disabled = true") && fix.contains(".disabled = false"));
+    assert!(fix.contains(r#"t("ui-network-private-done")"#));
+    assert!(fix.contains(r#"t("ui-network-private-declined")"#));
+    assert!(fix.contains(r#"t("ui-network-private-failed")"#));
+    // The warning goes as soon as Windows says so, not at the next poll.
+    assert!(fix.contains("networkShown.forget();"));
     assert!(js.contains(r#"const NETWORK_PAGES = ["ajouter", "rejoindre"];"#));
     let shown = between(&js, "function showNetworkWarning(", "const networkShown");
     assert!(shown.contains("NETWORK_PAGES.includes(current)"));
@@ -793,7 +808,13 @@ fn the_pairing_pages_warn_about_a_public_network() {
         "async function onLangue(",
     );
     assert!(reload.contains("networkShown.forget();"));
-    assert!(hyphen_app::shell::commands::COMMANDS.contains(&"network_warning"));
+    for command in [
+        "network_warning",
+        "make_network_private",
+        "open_network_settings",
+    ] {
+        assert!(hyphen_app::shell::commands::COMMANDS.contains(&command));
+    }
 }
 
 /// A reload of the settings reads the texts first, so that what it then says is in

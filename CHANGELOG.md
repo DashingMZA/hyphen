@@ -14,6 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that profile, so the other machines got no answer from this PC, with nothing on it to say
   why. Only networks on a hardware adapter (Ethernet, Wi-Fi) count; VPN and Hyper-V networks
   are ignored. See `docs/installation.md` §4 for the limits of the warning.
+- The warning has a **Switch to Private** button: after the permission request of Windows (UAC),
+  it changes the profile of the networks the warning names, so no setting or command has to be
+  looked up. A second button, **Open Windows settings**, is the way out by hand. Hyphen itself
+  stays unelevated; the elevated command only holds network interface numbers.
 
 ### Fixed
 

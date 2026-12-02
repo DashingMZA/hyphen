@@ -182,7 +182,7 @@ error-unexpected = Une erreur inattendue est survenue (le détail est dans les j
 
 ## Network profile warning (pages "Add a machine" and "Join a group")
 
-network-public = Profil réseau Public ({ $networks }) : la règle de pare-feu de Hyphen ne s'y applique pas, les autres machines ne peuvent donc probablement pas joindre ce PC. Sur un réseau de confiance (domicile, bureau), passez le profil en Privé dans Paramètres Windows > Réseau et Internet.
+network-public = Profil réseau Public ({ $networks }) : la règle de pare-feu de Hyphen ne s'y applique pas, les autres machines ne peuvent donc probablement pas joindre ce PC. Si ce réseau est de confiance (domicile, bureau), passez-le en Privé.
 
 ## Notifications
 
@@ -333,6 +333,11 @@ ui-join-no-address = Saisissez l'adresse de l'autre machine.
 ui-join-bad-code = Le code compte 6 chiffres.
 ui-joining = Connexion en cours…
 ui-joined = Cette machine a rejoint le groupe.
+ui-network-make-private = Passer en Privé
+ui-network-open-settings = Ouvrir les paramètres Windows
+ui-network-private-done = Le réseau est maintenant Privé. Si l'autre machine affiche le même avertissement, faites de même sur celle-ci.
+ui-network-private-declined = Rien n'a été modifié : la demande d'autorisation a été refusée.
+ui-network-private-failed = Le réseau n'a pas pu être passé en Privé. Vous pouvez le faire dans les paramètres Windows.
 
 ui-version = Version
 ui-update-status = Mises à jour
