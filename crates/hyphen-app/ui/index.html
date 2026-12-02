@@ -9,12 +9,32 @@
 <script src="app.js" defer></script>
 </head>
 <body>
+<!-- The icons of the window, drawn once (stroke icons on a 24 grid) -->
+<svg class="sprite" aria-hidden="true" focusable="false"><defs>
+  <symbol id="i-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7.5" width="7" height="9" rx="2"/><rect x="15" y="7.5" width="7" height="9" rx="2"/><path d="M10.5 12h3"/></symbol>
+  <symbol id="i-pc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="i-network" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M11 7.3 6 15.7M13 7.3l5 8.4M7.5 18h9"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="5" width="12" height="16" rx="2"/><path d="M9 5V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1M9 11h6M9 15h4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9M6.5 6.5a8 8 0 1 0 11 0"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2zM12 10v5M12 18v.5"/></symbol>
+</defs></svg>
+<!-- Icons the script copies into what it draws -->
+<template id="modele-machine"><svg class="i" aria-hidden="true"><use href="#i-pc"/></svg></template>
+<template id="modele-plus"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg></template>
+
 <nav class="sections" data-i18n-label="ui-nav-label">
-  <a href="#reglages" data-i18n="ui-page-settings"></a>
-  <a href="#machines" data-i18n="ui-page-machines"></a>
-  <a href="#ajouter" data-i18n="ui-page-add"></a>
-  <a href="#rejoindre" data-i18n="ui-page-join"></a>
-  <a href="#a-propos" data-i18n="ui-page-about"></a>
+  <span class="logo" aria-hidden="true"><svg class="i"><use href="#i-mark"/></svg></span>
+  <a href="#reglages"><svg class="i" aria-hidden="true"><use href="#i-sliders"/></svg><span data-i18n="ui-page-settings"></span></a>
+  <a href="#machines"><svg class="i" aria-hidden="true"><use href="#i-network"/></svg><span data-i18n="ui-page-machines"></span></a>
+  <a href="#ajouter"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="ui-page-add"></span></a>
+  <a href="#rejoindre"><svg class="i" aria-hidden="true"><use href="#i-link"/></svg><span data-i18n="ui-page-join"></span></a>
+  <a href="#a-propos"><svg class="i" aria-hidden="true"><use href="#i-info"/></svg><span data-i18n="ui-page-about"></span></a>
 </nav>
 
 <main>
@@ -31,80 +51,108 @@
   <h1 id="titre-reglages" tabindex="-1" data-i18n="ui-page-settings"></h1>
   <p id="reglages-banniere" class="banner" hidden></p>
   <form id="reglages-form" novalidate>
-    <div class="champ">
-      <label for="language" data-i18n="ui-language"></label>
-      <select id="language" name="language" aria-describedby="err-language"></select>
-      <p id="err-language" class="erreur-champ" hidden></p>
+    <div class="groupe" role="group" aria-labelledby="groupe-machine">
+      <header><span class="pastille" aria-hidden="true"><svg class="i"><use href="#i-pc"/></svg></span><h2 id="groupe-machine" data-i18n="ui-group-machine"></h2></header>
+
+      <div class="champ rang">
+        <label for="language" data-i18n="ui-language"></label>
+        <select id="language" name="language" aria-describedby="err-language"></select>
+        <p id="err-language" class="erreur-champ" hidden></p>
+      </div>
+
+      <div class="champ rang">
+        <label for="deviceName" data-i18n="ui-device-name"></label>
+        <input id="deviceName" name="deviceName" type="text" maxlength="64" required autocomplete="off" aria-describedby="deviceName-aide err-deviceName">
+        <p id="deviceName-aide" class="aide" hidden data-i18n="ui-device-name-help"></p>
+        <p id="err-deviceName" class="erreur-champ" hidden></p>
+      </div>
+
+      <div class="champ rang">
+        <label for="port" data-i18n="ui-port"></label>
+        <input id="port" name="port" type="number" min="1" max="65535" step="1" required aria-describedby="err-port">
+        <p id="err-port" class="erreur-champ" hidden></p>
+      </div>
     </div>
 
-    <div class="champ">
-      <label for="deviceName" data-i18n="ui-device-name"></label>
-      <input id="deviceName" name="deviceName" type="text" maxlength="64" required autocomplete="off" aria-describedby="deviceName-aide err-deviceName">
-      <p id="deviceName-aide" class="aide" hidden data-i18n="ui-device-name-help"></p>
-      <p id="err-deviceName" class="erreur-champ" hidden></p>
+    <div class="groupe" role="group" aria-labelledby="groupe-partage">
+      <header><span class="pastille" aria-hidden="true"><svg class="i"><use href="#i-clip"/></svg></span><h2 id="groupe-partage" data-i18n="ui-group-sharing"></h2></header>
+
+      <fieldset class="champ choix" aria-describedby="err-fileTransfer">
+        <legend data-i18n="ui-file-transfer"></legend>
+        <div class="tuile"><input id="fileTransfer-differe" name="fileTransfer" type="radio" value="differe"><label for="fileTransfer-differe" class="en-ligne" data-i18n="ui-file-transfer-deferred"></label></div>
+        <div class="tuile"><input id="fileTransfer-immediat" name="fileTransfer" type="radio" value="immediat"><label for="fileTransfer-immediat" class="en-ligne" data-i18n="ui-file-transfer-immediate"></label></div>
+        <p id="err-fileTransfer" class="erreur-champ" hidden></p>
+      </fieldset>
+
+      <div class="champ rang">
+        <label for="fileCapMib" data-i18n="ui-file-cap"></label>
+        <input id="fileCapMib" name="fileCapMib" type="number" min="1" max="50" step="1" required aria-describedby="plafonds err-fileCapMib">
+        <p id="plafonds" class="aide" data-i18n="ui-file-cap-help"></p>
+        <p id="err-fileCapMib" class="erreur-champ" hidden></p>
+      </div>
+
+      <div class="champ rang">
+        <input id="largeFiles" name="largeFiles" type="checkbox" role="switch" aria-describedby="large-files-verrou">
+        <label for="largeFiles" class="en-ligne" data-i18n="ui-large-files"></label>
+        <p id="large-files-verrou" class="aide" hidden data-i18n="ui-large-files-locked"></p>
+        <p id="err-largeFiles" class="erreur-champ" hidden></p>
+      </div>
+
+      <div class="champ rang">
+        <input id="textOnly" name="textOnly" type="checkbox" role="switch">
+        <label for="textOnly" class="en-ligne" data-i18n="ui-text-only"></label>
+        <p id="err-textOnly" class="erreur-champ" hidden></p>
+      </div>
+
+      <div class="champ rang">
+        <input id="textExpiryEnabled" name="textExpiryEnabled" type="checkbox" role="switch">
+        <label for="textExpiryEnabled" class="en-ligne" data-i18n="ui-text-expiry"></label>
+        <p id="err-textExpiryEnabled" class="erreur-champ" hidden></p>
+      </div>
+      <div class="champ rang retrait">
+        <label for="textExpirySecs" data-i18n="ui-text-expiry-secs"></label>
+        <input id="textExpirySecs" name="textExpirySecs" type="number" min="10" max="600" step="1" required aria-describedby="err-textExpirySecs">
+        <p id="err-textExpirySecs" class="erreur-champ" hidden></p>
+      </div>
+
+      <div class="champ rang large">
+        <label for="excludedApps" data-i18n="ui-excluded-apps"></label>
+        <textarea id="excludedApps" name="excludedApps" rows="4" spellcheck="false" aria-describedby="err-excludedApps"></textarea>
+        <p id="err-excludedApps" class="erreur-champ" hidden></p>
+      </div>
     </div>
 
-    <div class="champ">
-      <label for="port" data-i18n="ui-port"></label>
-      <input id="port" name="port" type="number" min="1" max="65535" step="1" required aria-describedby="err-port">
-      <p id="err-port" class="erreur-champ" hidden></p>
+    <div class="groupe" role="group" aria-labelledby="groupe-securite">
+      <header><span class="pastille" aria-hidden="true"><svg class="i"><use href="#i-shield"/></svg></span><h2 id="groupe-securite" data-i18n="ui-group-security"></h2></header>
+      <div class="champ rang">
+        <input id="requireDirectPairing" name="requireDirectPairing" type="checkbox" role="switch">
+        <label for="requireDirectPairing" class="en-ligne" data-i18n="ui-direct-pairing"></label>
+        <p id="err-requireDirectPairing" class="erreur-champ" hidden></p>
+      </div>
     </div>
 
-    <div class="champ">
-      <label for="fileCapMib" data-i18n="ui-file-cap"></label>
-      <input id="fileCapMib" name="fileCapMib" type="number" min="1" max="50" step="1" required aria-describedby="plafonds err-fileCapMib">
-      <p id="plafonds" class="aide" data-i18n="ui-file-cap-help"></p>
-      <p id="err-fileCapMib" class="erreur-champ" hidden></p>
+    <div class="groupe" role="group" aria-labelledby="groupe-windows">
+      <header><span class="pastille" aria-hidden="true"><svg class="i"><use href="#i-power"/></svg></span><h2 id="groupe-windows" data-i18n="ui-group-windows"></h2></header>
+      <div class="champ rang">
+        <input id="notifyReceived" name="notifyReceived" type="checkbox" role="switch">
+        <label for="notifyReceived" class="en-ligne" data-i18n="ui-notify-received"></label>
+        <p id="err-notifyReceived" class="erreur-champ" hidden></p>
+      </div>
+      <div class="champ rang">
+        <input id="autostart" name="autostart" type="checkbox" role="switch">
+        <label for="autostart" class="en-ligne" data-i18n="ui-autostart"></label>
+        <p id="err-autostart" class="erreur-champ" hidden></p>
+      </div>
+      <div class="champ rang">
+        <input id="updatesEnabled" name="updatesEnabled" type="checkbox" role="switch" aria-describedby="updates-verrou">
+        <label for="updatesEnabled" class="en-ligne" data-i18n="ui-updates"></label>
+        <p id="updates-verrou" class="aide" hidden data-i18n="ui-updates-locked"></p>
+        <p id="err-updatesEnabled" class="erreur-champ" hidden></p>
+      </div>
     </div>
 
-    <div class="champ">
-      <input id="largeFiles" name="largeFiles" type="checkbox" aria-describedby="large-files-verrou">
-      <label for="largeFiles" class="en-ligne" data-i18n="ui-large-files"></label>
-      <p id="large-files-verrou" class="aide" hidden data-i18n="ui-large-files-locked"></p>
-      <p id="err-largeFiles" class="erreur-champ" hidden></p>
-    </div>
-
-    <div class="champ">
-      <input id="textExpiryEnabled" name="textExpiryEnabled" type="checkbox">
-      <label for="textExpiryEnabled" class="en-ligne" data-i18n="ui-text-expiry"></label>
-      <p id="err-textExpiryEnabled" class="erreur-champ" hidden></p>
-    </div>
-    <div class="champ retrait">
-      <label for="textExpirySecs" data-i18n="ui-text-expiry-secs"></label>
-      <input id="textExpirySecs" name="textExpirySecs" type="number" min="10" max="600" step="1" required aria-describedby="err-textExpirySecs">
-      <p id="err-textExpirySecs" class="erreur-champ" hidden></p>
-    </div>
-
-    <div class="champ">
-      <label for="excludedApps" data-i18n="ui-excluded-apps"></label>
-      <textarea id="excludedApps" name="excludedApps" rows="4" spellcheck="false" aria-describedby="err-excludedApps"></textarea>
-      <p id="err-excludedApps" class="erreur-champ" hidden></p>
-    </div>
-
-    <fieldset class="champ" aria-describedby="err-fileTransfer">
-      <legend data-i18n="ui-file-transfer"></legend>
-      <div><input id="fileTransfer-differe" name="fileTransfer" type="radio" value="differe"><label for="fileTransfer-differe" class="en-ligne" data-i18n="ui-file-transfer-deferred"></label></div>
-      <div><input id="fileTransfer-immediat" name="fileTransfer" type="radio" value="immediat"><label for="fileTransfer-immediat" class="en-ligne" data-i18n="ui-file-transfer-immediate"></label></div>
-      <p id="err-fileTransfer" class="erreur-champ" hidden></p>
-    </fieldset>
-
-    <fieldset class="champ">
-      <legend data-i18n="ui-options"></legend>
-      <div><input id="textOnly" name="textOnly" type="checkbox"><label for="textOnly" class="en-ligne" data-i18n="ui-text-only"></label></div>
-      <p id="err-textOnly" class="erreur-champ" hidden></p>
-      <div><input id="requireDirectPairing" name="requireDirectPairing" type="checkbox"><label for="requireDirectPairing" class="en-ligne" data-i18n="ui-direct-pairing"></label></div>
-      <p id="err-requireDirectPairing" class="erreur-champ" hidden></p>
-      <div><input id="notifyReceived" name="notifyReceived" type="checkbox"><label for="notifyReceived" class="en-ligne" data-i18n="ui-notify-received"></label></div>
-      <p id="err-notifyReceived" class="erreur-champ" hidden></p>
-      <div><input id="autostart" name="autostart" type="checkbox"><label for="autostart" class="en-ligne" data-i18n="ui-autostart"></label></div>
-      <p id="err-autostart" class="erreur-champ" hidden></p>
-      <div><input id="updatesEnabled" name="updatesEnabled" type="checkbox" aria-describedby="updates-verrou"><label for="updatesEnabled" class="en-ligne" data-i18n="ui-updates"></label></div>
-      <p id="updates-verrou" class="aide" hidden data-i18n="ui-updates-locked"></p>
-      <p id="err-updatesEnabled" class="erreur-champ" hidden></p>
-    </fieldset>
-
-    <div class="actions">
-      <button id="reglages-enregistrer" type="submit" data-i18n="ui-save"></button>
+    <div class="barre">
+      <button id="reglages-enregistrer" type="submit" class="primaire" data-i18n="ui-save"></button>
     </div>
   </form>
 </section>
@@ -120,12 +168,11 @@
     <p id="attente-reste" hidden></p>
     <ul id="attente-autres" class="approbations" aria-labelledby="attente-reste"></ul>
   </div>
-  <table id="machines-table">
-    <thead>
-      <tr><th scope="col" data-i18n="ui-column-name"></th><th scope="col" data-i18n="ui-column-state"></th><th scope="col" data-i18n="ui-column-sharing"></th><th scope="col"><span class="visuellement-cache" data-i18n="ui-column-actions"></span></th></tr>
-    </thead>
-    <tbody id="machines-liste"></tbody>
-  </table>
+  <!-- The group as a map (this machine in the middle) or, past MAP_MAX_OTHERS machines, a list -->
+  <div id="machines-carte" class="carte" hidden>
+    <svg id="machines-liens" class="liens" viewBox="0 0 1000 480" preserveAspectRatio="none" aria-hidden="true"></svg>
+    <ul id="machines-liste" class="noeuds" aria-labelledby="titre-machines"></ul>
+  </div>
   <p id="machines-vide" class="aide" hidden></p>
   <p id="machines-deux" class="aide" data-i18n="ui-two-machines" hidden></p>
   <div class="actions gestion">
@@ -138,15 +185,22 @@
 <section id="ajouter" aria-labelledby="titre-ajouter" hidden>
   <h1 id="titre-ajouter" tabindex="-1" data-i18n="ui-page-add"></h1>
   <p id="ajouter-banniere" class="banner" hidden></p>
-  <p class="aide" data-i18n="ui-add-intro"></p>
-  <div id="ajouter-code-bloc" hidden>
-    <p class="code"><span class="visuellement-cache" data-i18n="ui-code-label"></span> <span id="ajouter-code"></span></p>
-    <p id="ajouter-decompte" class="decompte" aria-live="off"></p>
-    <p data-i18n="ui-add-help"></p>
-  </div>
-  <p id="ajouter-expire" class="expire" hidden data-i18n="ui-code-expired"></p>
-  <div class="actions">
-    <button id="nouveau-code" type="button" data-i18n="ui-show-code"></button>
+  <div class="duo">
+    <div class="explication">
+      <p data-i18n="ui-add-intro"></p>
+      <p id="ajouter-aide" class="consigne" hidden data-i18n="ui-add-help"></p>
+    </div>
+    <div id="ajouter-cadran" class="cadran">
+      <svg class="anneau" viewBox="0 0 280 280" aria-hidden="true"><circle class="fond" cx="140" cy="140" r="120"/><circle class="reste" cx="140" cy="140" r="120"/></svg>
+      <div class="centre">
+        <div id="ajouter-code-bloc" hidden>
+          <p class="code"><span class="visuellement-cache" data-i18n="ui-code-label"></span> <span id="ajouter-code"></span></p>
+          <p id="ajouter-decompte" class="decompte" aria-live="off"></p>
+        </div>
+        <p id="ajouter-expire" class="expire" hidden data-i18n="ui-code-expired"></p>
+        <button id="nouveau-code" type="button" data-i18n="ui-show-code"></button>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -156,11 +210,11 @@
   <p id="rejoindre-banniere" class="banner" hidden></p>
   <p id="rejoindre-deja" class="aide" data-i18n="ui-join-in-group" hidden></p>
   <form id="rejoindre-form" novalidate>
-    <fieldset class="champ">
+    <fieldset class="champ choix">
       <legend data-i18n="ui-join-machine"></legend>
       <div id="proches-liste"></div>
-      <p id="proches-vide" class="aide" data-i18n="ui-nearby-searching"></p>
-      <div><input id="cible-adresse" name="cible" type="radio" value="adresse"><label for="cible-adresse" class="en-ligne" data-i18n="ui-join-by-address"></label></div>
+      <p id="proches-vide" class="aide radar" data-i18n="ui-nearby-searching"></p>
+      <div class="tuile"><input id="cible-adresse" name="cible" type="radio" value="adresse"><svg class="i" aria-hidden="true"><use href="#i-link"/></svg><label for="cible-adresse" class="en-ligne" data-i18n="ui-join-by-address"></label></div>
       <div class="retrait">
         <label for="adresse" class="visuellement-cache" data-i18n="ui-address-label"></label>
         <input id="adresse" name="adresse" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="ui-address-placeholder">
@@ -168,10 +222,10 @@
     </fieldset>
     <div class="champ">
       <label for="code" data-i18n="ui-join-code"></label>
-      <input id="code" name="code" type="text" inputmode="numeric" autocomplete="off" maxlength="9" required>
+      <input id="code" name="code" type="text" inputmode="numeric" autocomplete="off" maxlength="9" required class="grand">
     </div>
     <div class="actions">
-      <button id="rejoindre-bouton" type="submit" data-i18n="ui-join"></button>
+      <button id="rejoindre-bouton" type="submit" class="primaire" data-i18n="ui-join"></button>
     </div>
   </form>
 </section>
@@ -181,17 +235,17 @@
   <h1 id="titre-a-propos" tabindex="-1" data-i18n="ui-page-about"></h1>
   <p id="a-propos-banniere" class="banner" hidden></p>
   <dl class="infos">
-    <dt data-i18n="ui-version"></dt><dd id="version">…</dd>
-    <dt data-i18n="ui-update-status"></dt><dd id="etat-mise-a-jour">…</dd>
+    <div class="info"><dt data-i18n="ui-version"></dt><dd id="version">…</dd></div>
+    <div class="info"><dt data-i18n="ui-update-status"></dt><dd id="etat-mise-a-jour">…</dd></div>
   </dl>
   <h2 data-i18n="ui-deskflow-title"></h2>
   <p data-i18n="ui-deskflow-intro"></p>
   <ul class="liste-controle">
-    <li><strong data-i18n="ui-deskflow-tls-title"></strong><span data-i18n="ui-deskflow-tls"></span></li>
-    <li><strong data-i18n="ui-deskflow-clipboard-title"></strong><span data-i18n="ui-deskflow-clipboard"></span></li>
-    <li><strong data-i18n="ui-deskflow-lan-title"></strong><span data-i18n="ui-deskflow-lan"></span></li>
+    <li><svg class="i" aria-hidden="true"><use href="#i-lock"/></svg><span><strong data-i18n="ui-deskflow-tls-title"></strong><span data-i18n="ui-deskflow-tls"></span></span></li>
+    <li><svg class="i" aria-hidden="true"><use href="#i-clip"/></svg><span><strong data-i18n="ui-deskflow-clipboard-title"></strong><span data-i18n="ui-deskflow-clipboard"></span></span></li>
+    <li><svg class="i" aria-hidden="true"><use href="#i-network"/></svg><span><strong data-i18n="ui-deskflow-lan-title"></strong><span data-i18n="ui-deskflow-lan"></span></span></li>
   </ul>
-  <p class="aide" data-i18n="ui-deskflow-warning"></p>
+  <p class="avertissement"><svg class="i" aria-hidden="true"><use href="#i-warn"/></svg><span data-i18n="ui-deskflow-warning"></span></p>
 </section>
 </main>
 </body>

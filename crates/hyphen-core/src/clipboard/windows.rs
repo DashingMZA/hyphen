@@ -18,7 +18,10 @@
 //! keeps the object it put; `clear_unrendered*` and the end of the thread remove it
 //! with `OleSetClipboard(NULL)` only while `OleIsCurrentClipboard` says it is still
 //! there, checked again before each retry of a busy clipboard (`clear_while_current`:
-//! another application's copy made in between is never emptied), and never call
+//! another application's copy made between two attempts is not emptied; OLE offers no
+//! compare-and-clear, so a copy made between the last check and the call itself, a gap of
+//! microseconds that matters only when Hyphen is paused or quits, can still be emptied:
+//! accepted), and never call
 //! `OleFlushClipboard` (that would render, that is download,
 //! every file). A later write, ours or another application's, replaces it on the
 //! clipboard (OLE releases its reference); an application that already holds the
@@ -459,6 +462,21 @@ fn clear_while_current<E>(
     }
 }
 
+/// The sequence number to report for an OLE write (`OleSetClipboard` closes the
+/// clipboard before returning, so another application may copy before it is read):
+/// the one read `after` the write if our object was still the clipboard's once it
+/// was read (`still_ours` is asked after the read), else the one read `before` the
+/// write, which covers the snapshots read earlier and no newer copy.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_seq(before: u32, after: impl FnOnce() -> u32, still_ours: impl FnOnce() -> bool) -> u32 {
+    let after = after();
+    if still_ours() {
+        after
+    } else {
+        before
+    }
+}
+
 /// How our delayed formats leave the clipboard: nothing unless one is still
 /// `unrendered`; else `open` the clipboard and, with it held, `empty_if_ours`.
 /// `unrendered` is asked again once open: a pause while it was busy may have
@@ -566,7 +584,7 @@ mod imp {
         DROP_JOIN_TIMEOUT, HTML_FORMAT, MAX_HDROP_BYTES, OPEN_RETRIES, OPEN_RETRY_DELAY,
         ORIGIN_FORMAT, PNG_FORMAT, RENDER_GRACE, RENDER_TIMEOUT, RTF_FORMAT,
     };
-    use super::{clear_while_current, empty_while_unrendered};
+    use super::{clear_while_current, empty_while_unrendered, write_seq};
     use crate::clipboard::html::{
         parse_cf_html, parse_rtf_block, MAX_CF_HTML_BYTES, MAX_RTF_BLOCK_BYTES,
     };
@@ -1207,8 +1225,9 @@ mod imp {
 
     /// Puts virtual files on the clipboard: their data object, built here, with
     /// `OleSetClipboard` (which opens and empties the clipboard itself; no lock is
-    /// held across it). Returns the sequence number read just after; the echo is told
-    /// by its origin format, as for Win32 writes.
+    /// held across it). Returns the sequence number read just after (`write_seq`: the one
+    /// read before, if another application copied in between); the echo is told by its
+    /// origin format, as for Win32 writes.
     fn write_virtual(
         state: &ThreadState,
         offer: OfferId,
@@ -1216,9 +1235,16 @@ mod imp {
         open: Arc<dyn OpenFile>,
     ) -> io::Result<u32> {
         let obj = virtual_files::data_object(offer, manifest, open, &state.virtual_formats);
+        // SAFETY: plain FFI queries.
+        let before = unsafe { GetClipboardSequenceNumber() };
         ole_set_clipboard(&obj)?;
-        // SAFETY: plain FFI query.
-        let seq = unsafe { GetClipboardSequenceNumber() };
+        // The clipboard is closed again: another application may have copied since.
+        let seq = write_seq(
+            before,
+            // SAFETY: plain FFI query.
+            || unsafe { GetClipboardSequenceNumber() },
+            || is_current_clipboard(&obj),
+        );
         // The previous object (replaced by this one) is released outside the cell.
         drop(state.virtual_current.replace(Some((offer, obj))));
         tracing::debug!(
@@ -2685,6 +2711,34 @@ mod tests {
         );
         // Another error: not retried.
         assert_eq!(run(vec![true], vec![Err("denied")]), (Err("denied"), 1, 0));
+    }
+
+    /// The sequence number reported for an OLE write is the one read after it only if
+    /// our object was still the clipboard's once that number was read: another
+    /// application copying in between would otherwise have its newer copy taken for
+    /// our write and never shared. Else the number read before the write is reported:
+    /// it covers what was read before the write and no later copy.
+    #[test]
+    fn a_write_replaced_before_its_sequence_is_read_reports_the_earlier_one() {
+        use std::cell::RefCell;
+        let run = |ours: bool| {
+            let order = RefCell::new(Vec::new());
+            let got = write_seq(
+                10,
+                || {
+                    order.borrow_mut().push("read");
+                    12
+                },
+                || {
+                    order.borrow_mut().push("check");
+                    ours
+                },
+            );
+            (got, order.into_inner())
+        };
+        // The check comes after the read: a copy between the two is seen.
+        assert_eq!(run(true), (12, vec!["read", "check"]));
+        assert_eq!(run(false), (10, vec!["read", "check"]));
     }
 
     /// Waiting for a busy clipboard answers other programs, so the last unrendered

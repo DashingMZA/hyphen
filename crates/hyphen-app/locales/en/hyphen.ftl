@@ -283,7 +283,10 @@ ui-excluded-apps = Excluded applications (one per line, for example KeePass.exe)
 ui-file-transfer = Pasting files
 ui-file-transfer-deferred = on demand (recommended)
 ui-file-transfer-immediate = as soon as received (large files stay on demand)
-ui-options = Options
+ui-group-machine = This machine
+ui-group-sharing = Sharing
+ui-group-security = Security
+ui-group-windows = Windows
 ui-text-only = Text only: share no files, images or formatting
 ui-direct-pairing = Require direct pairing (a machine introduced by another gets no sharing until you agree)
 ui-notify-received = Notify me when content is received from another machine
@@ -299,10 +302,6 @@ ui-settings-restart = Restart Hyphen to apply the changes.
 ui-settings-saved = Settings saved.
 
 ui-pending-title = Changes waiting for your approval
-ui-column-name = Name
-ui-column-state = Status
-ui-column-sharing = Sharing
-ui-column-actions = Actions
 ui-not-in-group = This machine is in no group. To create one, use "Add a machine"; to join one, "Join a group".
 ui-alone-in-group = This machine is alone in its group. To add one, use "Add a machine". To join another group, leave this one first.
 # Shown instead of the "Revoke" button in a group of two machines.
@@ -315,6 +314,7 @@ ui-connected = connected
 ui-disconnected = disconnected
 # $state is ui-this-machine, ui-connected or ui-disconnected.
 ui-sharing-paused = { $state }, sharing paused
+ui-share = Share the clipboard
 ui-share-with = Share the clipboard with { $name }
 ui-revoke = Revoke
 ui-revoke-name = Revoke { $name }
