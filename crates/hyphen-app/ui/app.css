@@ -1,37 +1,48 @@
-/* Hyphen: settings window. System fonts, light and dark themes, no external resource. */
+/* Hyphen: settings window. System fonts, light and dark themes, no external resource.
+   The Machines page draws the group as a map: this machine in the middle, the others
+   around it (.place-1 to .place-4, as many as MAP_MAX_OTHERS in app.js), each linked to
+   it by a line of dashes. Past that many machines it is a plain list. */
 
 :root {
   color-scheme: light dark;
-  --fond: #ffffff;
-  --fond-2: #f3f3f3;
-  --texte: #1b1b1b;
-  --texte-2: #5a5a5a;
-  --bord: #c8c8c8;
-  --accent: #005fb8;
-  --accent-texte: #ffffff;
-  --erreur: #b3261e;
-  --erreur-fond: #fdecea;
-  --info-fond: #e8f1fb;
-  --ok-fond: #e7f5ea;
-  --danger: #b3261e;
-  --focus: #005fb8;
+  --encre: #14213d;
+  --papier: #edf0f6;
+  --carte: #ffffff;
+  --trait: #cbd2e1;
+  --lien: #3a4fe8;
+  --sur-lien: #ffffff;
+  --signal: #0b8f63;
+  --erreur: #b83222;
+  --attente: #8f5d0a;
+  --muet: #56607a;
+  --point: #c9d0df;
+  --halo: rgba(58, 79, 232, 0.14);
+  --info-fond: #e3e8fb;
+  --ok-fond: #def3ea;
+  --erreur-fond: #fbe6e2;
+  --ombre: rgba(20, 33, 61, 0.1);
+  --titres: "Bahnschrift", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --texte-police: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --fond: #1f1f1f;
-    --fond-2: #2b2b2b;
-    --texte: #f0f0f0;
-    --texte-2: #b5b5b5;
-    --bord: #4a4a4a;
-    --accent: #4cc2ff;
-    --accent-texte: #000000;
-    --erreur: #ff9a8f;
+    --encre: #e8ecf8;
+    --papier: #0e1524;
+    --carte: #18213a;
+    --trait: #2d3a5c;
+    --lien: #8c9bff;
+    --sur-lien: #0e1524;
+    --signal: #3ddba4;
+    --erreur: #ff8a78;
+    --attente: #f2c066;
+    --muet: #9aa6c4;
+    --point: #243049;
+    --halo: rgba(140, 155, 255, 0.18);
+    --info-fond: #1d2a4d;
+    --ok-fond: #17382e;
     --erreur-fond: #442320;
-    --info-fond: #1d3247;
-    --ok-fond: #1f3a26;
-    --danger: #ff9a8f;
-    --focus: #4cc2ff;
+    --ombre: rgba(0, 0, 0, 0.35);
   }
 }
 
@@ -41,9 +52,9 @@
 
 html, body {
   margin: 0;
-  background: var(--fond);
-  color: var(--texte);
-  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  background: var(--papier);
+  color: var(--encre);
+  font-family: var(--texte-police);
   font-size: 14px;
   line-height: 1.45;
 }
@@ -53,97 +64,165 @@ body {
   min-height: 100vh;
 }
 
+:focus-visible {
+  outline: 2px solid var(--lien);
+  outline-offset: 2px;
+}
+
+.i { width: 20px; height: 20px; flex: none; }
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+
+/* ---- Navigation: a rail of icons ---- */
+
 nav.sections {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  flex: 0 0 190px;
-  padding: 16px 8px;
-  background: var(--fond-2);
-  border-right: 1px solid var(--bord);
+  gap: 4px;
+  flex: 0 0 88px;
+  padding: 12px 8px;
+  background: var(--carte);
+  border-right: 1px solid var(--trait);
 }
+
+nav.sections .logo {
+  display: grid;
+  place-items: center;
+  height: 44px;
+  margin-bottom: 6px;
+  color: var(--lien);
+}
+nav.sections .logo .i { width: 34px; height: 34px; stroke-width: 1.6; }
 
 nav.sections a {
-  display: block;
-  padding: 8px 12px;
-  border-radius: 4px;
-  color: var(--texte);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 9px 2px 7px;
+  border-radius: 10px;
+  color: var(--muet);
   text-decoration: none;
+  font-size: 11.5px;
+  line-height: 1.15;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
-
-nav.sections a:hover { background: var(--fond); }
-
-nav.sections a[aria-current="page"] {
-  background: var(--fond);
-  font-weight: 600;
-  box-shadow: inset 3px 0 0 var(--accent);
-}
+nav.sections a .i { width: 22px; height: 22px; }
+nav.sections a:hover { background: var(--papier); color: var(--encre); }
+nav.sections a[aria-current="page"] { background: var(--halo); color: var(--lien); font-weight: 600; }
 
 main {
   flex: 1 1 auto;
-  padding: 16px 24px 32px;
+  padding: 22px 28px 28px;
   overflow-y: auto;
   min-width: 0;
 }
 
-h1 { font-size: 20px; font-weight: 600; margin: 0 0 16px; }
-h2 { font-size: 16px; font-weight: 600; margin: 24px 0 8px; }
+h1 {
+  font: 600 30px/1.1 var(--titres);
+  font-variation-settings: "wdth" 88;
+  letter-spacing: 0.01em;
+  margin: 0 0 16px;
+}
+h2 { font: 600 17px/1.2 var(--titres); margin: 22px 0 8px; }
 h1:focus { outline: none; }
 
-:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-
-.champ { margin: 0 0 14px; }
-fieldset.champ { border: 1px solid var(--bord); border-radius: 4px; padding: 8px 12px 10px; }
-fieldset.champ > div { margin: 4px 0; }
-legend { padding: 0 4px; font-weight: 600; }
-.retrait { margin-left: 24px; }
-
-label { display: block; margin-bottom: 4px; }
-label.en-ligne { display: inline; margin: 0 0 0 6px; }
-
-input[type="text"], input[type="number"], textarea, select {
-  font: inherit;
-  color: var(--texte);
-  background: var(--fond);
-  border: 1px solid var(--bord);
-  border-radius: 4px;
-  padding: 5px 8px;
-}
-input[type="text"] { width: min(100%, 360px); }
-input[type="number"] { width: 120px; }
-textarea { width: min(100%, 480px); resize: vertical; }
-input[readonly] { background: var(--fond-2); color: var(--texte-2); }
-input:disabled + label { color: var(--texte-2); }
-input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--erreur); }
+/* ---- Buttons ---- */
 
 button {
   font: inherit;
-  padding: 6px 16px;
-  border-radius: 4px;
-  border: 1px solid var(--bord);
-  background: var(--fond-2);
-  color: var(--texte);
   cursor: pointer;
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--trait);
+  background: var(--carte);
+  color: var(--encre);
 }
-button[type="submit"] {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-texte);
+button:hover { border-color: var(--muet); }
+button.primaire, button#nouveau-code, .approbations button {
+  background: var(--lien);
+  border-color: var(--lien);
+  color: var(--sur-lien);
+  font-weight: 600;
 }
-button.danger { color: var(--danger); }
-button:disabled { opacity: 0.6; cursor: default; }
+button.primaire:hover, button#nouveau-code:hover, .approbations button:hover { filter: brightness(1.08); border-color: var(--lien); }
+button.danger { color: var(--erreur); }
+button:disabled { opacity: 0.55; cursor: default; }
 
-.actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.actions.gestion { margin-top: 18px; }
 
-.aide { color: var(--texte-2); margin: 4px 0 0; }
+/* ---- Fields ---- */
+
+input[type="text"], input[type="number"], textarea, select {
+  font: inherit;
+  color: var(--encre);
+  background: var(--papier);
+  border: 1px solid var(--trait);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+input[type="text"] { width: min(100%, 260px); }
+input[type="number"] { width: 110px; }
+select { min-width: 200px; }
+textarea {
+  width: 100%;
+  min-height: 84px;
+  resize: vertical;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 13px;
+}
+input[readonly] { color: var(--muet); }
+input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--erreur); }
+input:disabled, select:disabled, textarea:disabled { opacity: 0.55; }
+
+/* A tick box is a switch. */
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  margin: 0;
+  border-radius: 11px;
+  background: var(--trait);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: transform 0.15s;
+}
+input[type="checkbox"]:checked { background: var(--signal); }
+input[type="checkbox"]:checked::after { transform: translateX(16px); }
+input[type="checkbox"]:disabled { cursor: default; }
+
+label { display: block; }
+label.en-ligne { display: block; margin: 0; }
+
+.aide { color: var(--muet); margin: 4px 0 0; }
 .erreur-champ { color: var(--erreur); margin: 4px 0 0; white-space: pre-line; }
+.visuellement-cache {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 .banner {
-  padding: 8px 12px;
-  border-radius: 4px;
+  padding: 9px 14px;
+  border-radius: 10px;
   margin: 0 0 16px;
   background: var(--info-fond);
   white-space: pre-line;
@@ -153,59 +232,370 @@ button:disabled { opacity: 0.6; cursor: default; }
 .banner.ok { background: var(--ok-fond); }
 .banner.erreur { background: var(--erreur-fond); color: var(--erreur); }
 
-table { border-collapse: collapse; width: 100%; }
-th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--bord); vertical-align: middle; }
-th { font-weight: 600; color: var(--texte-2); }
-td.nom { overflow-wrap: anywhere; }
-/* A paused machine's long text must not squeeze the names. */
-#machines-table th:first-child { width: 34%; }
-/* inline-block: moved whole to the next line, broken only if it cannot fit. */
-.court { display: inline-block; color: var(--texte-2); font-size: 12px; margin-left: 6px; }
-.alerte { display: block; color: var(--erreur); font-size: 12px; }
-/* Bottom: the switch stays right above its explanation, however tall the row. */
-tr.avec-detail > td { border-bottom: none; vertical-align: bottom; }
-tr.detail > td { padding-top: 0; }
-.suspendu { color: var(--erreur); font-size: 12px; margin: 0; overflow-wrap: anywhere; }
+/* ---- Settings: groups of rows ---- */
 
-.attente { margin: 0 0 16px; }
-.attente h2 { margin-top: 0; }
-.attente ul { list-style: none; margin: 0; padding: 0; }
-#attente-liste > li {
-  border: 1px solid var(--bord);
-  border-radius: 4px;
-  padding: 8px 12px;
-  margin: 0 0 8px;
+#reglages-form { display: grid; gap: 16px; max-width: 780px; padding-bottom: 8px; }
+
+.groupe {
+  background: var(--carte);
+  border: 1px solid var(--trait);
+  border-radius: 14px;
+  padding: 4px 20px 8px;
+  min-width: 0;
 }
+.groupe > header { display: flex; align-items: center; gap: 10px; padding: 12px 0 8px; }
+.groupe > header h2 { margin: 0; }
+.pastille {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--halo);
+  color: var(--lien);
+}
+.pastille .i { width: 18px; height: 18px; }
+
+.champ { margin: 0 0 14px; }
+.rang {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 24px;
+  margin: 0;
+  padding: 12px 0;
+  border-top: 1px solid var(--trait);
+}
+.groupe > header + .rang { border-top: none; }
+.rang > label { grid-column: 1; grid-row: 1; font-weight: 500; }
+.rang > input, .rang > select { grid-column: 2; grid-row: 1; }
+.rang > .aide { grid-column: 1; grid-row: 2; margin: 0; }
+.rang > .erreur-champ { grid-column: 1 / -1; grid-row: 3; }
+.rang.large > textarea { grid-column: 1 / -1; grid-row: 2; margin-top: 8px; }
+.rang.large > .erreur-champ { grid-row: 3; }
+.rang.retrait { padding-left: 20px; }
+.retrait { margin-left: 24px; }
+
+.barre {
+  position: sticky;
+  bottom: -28px;
+  margin: 0 -28px -28px;
+  padding: 12px 28px;
+  display: flex;
+  justify-content: flex-end;
+  background: var(--papier);
+  border-top: 1px solid var(--trait);
+}
+
+/* Radio rows are tiles: the whole tile is the control. */
+fieldset.choix { border: 0; padding: 0; margin: 0; min-width: 0; }
+.groupe fieldset.choix { padding: 12px 0; border-top: none; }
+.choix > legend { font-weight: 500; padding: 0 0 8px; }
+.tuile {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 8px;
+  padding: 11px 14px;
+  border: 1px solid var(--trait);
+  border-radius: 12px;
+  background: var(--carte);
+}
+.tuile input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.tuile label { flex: 1; min-width: 0; margin: 0; cursor: pointer; overflow-wrap: anywhere; }
+.tuile .i { color: var(--muet); }
+.tuile:has(input:checked) { border: 2px solid var(--lien); padding: 10px 13px; box-shadow: 0 0 0 5px var(--halo); }
+.tuile:has(input:focus-visible) { outline: 2px solid var(--lien); outline-offset: 2px; }
+
+/* ---- Machines: the map ---- */
+
+.carte {
+  position: relative;
+  min-height: 540px;
+  border: 1px solid var(--trait);
+  border-radius: 16px;
+  background-color: var(--carte);
+  background-image: radial-gradient(var(--point) 1.2px, transparent 1.3px);
+  background-size: 22px 22px;
+}
+.liens { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.liens path { fill: none; vector-effect: non-scaling-stroke; }
+/* Hyphens: the dashes are the product. They run while the machines are linked. */
+.lien-actif { stroke: var(--signal); stroke-width: 3; stroke-dasharray: 10 7; animation: flux 1.1s linear infinite; }
+.lien-pause { stroke: var(--attente); stroke-width: 2.5; stroke-dasharray: 10 7; }
+.lien-arret { stroke: var(--muet); stroke-width: 2.5; stroke-dasharray: 10 7; opacity: 0.8; }
+.lien-coupe { stroke: var(--muet); stroke-width: 2; stroke-dasharray: 2 9; stroke-linecap: round; opacity: 0.7; }
+@keyframes flux { to { stroke-dashoffset: -34; } }
+
+.noeuds { list-style: none; margin: 0; padding: 0; }
+.noeud {
+  position: relative;
+  background: var(--carte);
+  border: 1px solid var(--trait);
+  border-radius: 14px;
+  padding: 12px 14px;
+  box-shadow: 0 6px 18px var(--ombre);
+  margin: 0 0 12px;
+  min-width: 0;
+}
+/* The map is a grid of three columns and two rows: this machine in the middle, spanning
+   both rows, the others in the corners (the top ones hang from the top edge, the bottom
+   ones stand on the bottom edge). The rows grow with what the nodes say (a pause explained
+   under its switch, a long name), so no node can cover another. The lines are drawn
+   behind, in a 1000 x 480 box stretched over the map (540 px or more high): they end at 17% and 83% of its width
+   and 21% and 79% of its height, inside the corner nodes. */
+.carte.en-carte .noeuds {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: 1fr 1fr;
+  min-height: 540px;
+  padding: 24px 0;
+}
+.carte.en-carte .noeud {
+  width: 240px;
+  margin: 0;
+  justify-self: center;
+}
+.carte.en-carte .noeud.moi { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+.carte.en-carte .noeud.place-1 { grid-column: 1; grid-row: 1; align-self: start; }
+.carte.en-carte .noeud.place-2 { grid-column: 3; grid-row: 1; align-self: start; }
+.carte.en-carte .noeud.place-3 { grid-column: 1; grid-row: 2; align-self: end; }
+.carte.en-carte .noeud.place-4 { grid-column: 3; grid-row: 2; align-self: end; }
+/* The list: no map, no lines. */
+.carte:not(.en-carte) { background-image: none; padding: 14px 14px 2px; min-height: 0; }
+.carte:not(.en-carte) .liens { display: none; }
+
+.noeud .tete { display: flex; align-items: center; gap: 10px; }
+.noeud .tete > div { flex: 1; min-width: 0; }
+.noeud .pic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--papier);
+  color: var(--encre);
+}
+.noeud .pic .i { width: 22px; height: 22px; }
+.noeud .nom { margin: 0; font: 600 15px/1.2 var(--titres); overflow-wrap: anywhere; }
+.noeud .etat { margin: 3px 0 0; display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muet); overflow-wrap: anywhere; }
+.noeud .voyant { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--signal); }
+.noeud.hors .voyant { background: transparent; border: 2px solid var(--muet); }
+.noeud.pause .voyant { background: var(--attente); }
+.noeud .court { font-size: 11.5px; color: var(--muet); letter-spacing: 0.04em; font-variant-numeric: tabular-nums; display: block; }
+.noeud .alerte { display: block; margin-top: 4px; padding: 0; border: 0; background: none; color: var(--erreur); font-size: 12px; }
+.noeud .revoquer {
+  display: block;
+  margin: 8px 0 0 auto;
+  padding: 3px 10px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--erreur);
+  font-size: 12.5px;
+}
+.noeud .revoquer:hover { background: var(--papier); border-color: transparent; }
+.noeud .partage {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--trait);
+  font-size: 12.5px;
+}
+.noeud .partage label { margin: 0; cursor: pointer; }
+.noeud .suspendu { margin: 8px 0 0; color: var(--attente); font-size: 12px; overflow-wrap: anywhere; }
+.noeud.hors .nom, .noeud.hors .partage { opacity: 0.75; }
+.noeud.moi { border: 2px solid var(--lien); padding: 11px 13px; box-shadow: 0 0 0 8px var(--halo); }
+.noeud.moi .pic { background: var(--lien); color: var(--sur-lien); }
+.noeud.moi .etat { color: var(--lien); font-weight: 600; }
+.noeud.vide { padding: 0; border: 2px dashed var(--trait); box-shadow: none; background: transparent; }
+.noeud.vide a {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 112px;
+  border-radius: 12px;
+  color: var(--lien);
+  font-weight: 600;
+  text-decoration: none;
+}
+.noeud.vide a:hover { background: var(--halo); }
+.noeud.vide .i { width: 26px; height: 26px; }
+
+/* The changes that wait for approval */
+.attente {
+  margin: 0 0 16px;
+  padding: 14px 18px;
+  background: var(--carte);
+  border: 1px solid var(--attente);
+  border-radius: 14px;
+}
+.attente h2 { margin: 0 0 8px; }
+.attente ul { list-style: none; margin: 0; padding: 0; }
+#attente-liste > li { padding: 6px 0; }
 #attente-liste p { margin: 0 0 6px; overflow-wrap: anywhere; }
 #attente-reste { margin: 0 0 6px; }
-#attente-autres { padding: 0 13px; }
 .approbations li { display: flex; align-items: center; gap: 12px; margin: 4px 0; }
 .approbations .nom { min-width: 0; overflow-wrap: anywhere; }
+.approbations .court { display: inline-block; margin-left: 6px; color: var(--muet); font-size: 12px; }
 .approbations button { flex: none; margin-left: auto; }
 
-.actions.gestion { margin-top: 24px; }
+/* ---- Add a machine: a dial around the code ---- */
 
-.code {
-  font-size: 48px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  font-variant-numeric: tabular-nums;
-  margin: 8px 0;
+.duo { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 32px; align-items: center; }
+.explication p { margin: 0 0 12px; max-width: 46ch; }
+.consigne { color: var(--lien); font-weight: 600; }
+.cadran { position: relative; width: 300px; height: 300px; justify-self: center; --p: 0; }
+.anneau { width: 100%; height: 100%; transform: rotate(-90deg); }
+.anneau circle { fill: none; stroke-width: 10; }
+.anneau .fond { stroke: var(--trait); stroke-dasharray: 3 9; stroke-linecap: round; }
+.anneau .reste {
+  stroke: var(--signal);
+  stroke-dasharray: 754px;
+  stroke-dashoffset: calc(754px * (1 - var(--p)));
+  opacity: 0;
+  transition: stroke-dashoffset 1s linear;
 }
-.decompte { color: var(--texte-2); font-variant-numeric: tabular-nums; }
-.expire { font-size: 20px; font-weight: 600; color: var(--erreur); }
-
-dl.infos { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
-dl.infos dt { font-weight: 600; }
-dl.infos dd { margin: 0; }
-
-.liste-controle li { margin: 4px 0; }
-
-.visuellement-cache {
+.cadran.actif .reste { opacity: 1; }
+.cadran.actif .fond { opacity: 0.35; }
+.centre {
   position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 44px;
+  text-align: center;
+}
+.code {
+  margin: 0;
+  font: 600 40px/1 var(--titres);
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.decompte { margin: 8px 0 0; color: var(--muet); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.expire { margin: 0; font: 600 20px var(--titres); color: var(--erreur); }
+
+/* ---- Join a group ---- */
+
+#rejoindre-form { max-width: 520px; }
+#rejoindre-form .champ > label { font-weight: 500; margin-bottom: 5px; }
+input.grand {
+  width: 100%;
+  font: 600 26px var(--titres);
+  letter-spacing: 0.35em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.radar { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+.radar::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--lien);
+  animation: pouls 1.6s ease-out infinite;
+}
+@keyframes pouls { 0% { box-shadow: 0 0 0 0 var(--halo); } 100% { box-shadow: 0 0 0 10px transparent; } }
+.radar:empty { display: none; }
+
+/* ---- About ---- */
+
+dl.infos { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 0 0 12px; max-width: 520px; }
+.info { background: var(--carte); border: 1px solid var(--trait); border-radius: 14px; padding: 14px 18px; }
+.info dt { color: var(--muet); font-size: 12.5px; }
+.info dd { margin: 2px 0 0; font: 600 22px var(--titres); overflow-wrap: anywhere; }
+
+.liste-controle { list-style: none; margin: 12px 0; padding: 0; display: grid; gap: 10px; max-width: 780px; }
+.liste-controle li {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--carte);
+  border: 1px solid var(--trait);
+  border-radius: 12px;
+}
+.liste-controle .i { color: var(--signal); width: 24px; height: 24px; }
+.avertissement {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 12px;
+  max-width: 780px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--erreur);
+  background: var(--carte);
+}
+.avertissement .i { color: var(--erreur); }
+
+/* ---- Windows high contrast: the system's own colors and controls ---- */
+
+@media (forced-colors: active) {
+  input[type="checkbox"] {
+    appearance: auto;
+    -webkit-appearance: checkbox;
+    width: 18px;
+    height: 18px;
+    border-radius: 0;
+  }
+  input[type="checkbox"]::after { display: none; }
+  .noeud, .groupe, .attente, .carte, .tuile, .info { border: 1px solid CanvasText; }
+  .tuile:has(input:checked), .noeud.moi { border: 2px solid Highlight; }
+  .lien-actif, .lien-pause, .lien-arret, .lien-coupe { stroke: CanvasText; }
+  .anneau .reste { stroke: Highlight; }
+  .anneau .fond { stroke: GrayText; }
+}
+
+/* ---- A window too narrow for the map: the list instead ----
+   The map is three columns of 240 px nodes: with the rail (88 px), the margins (2 x 28 px)
+   and a scrollbar around it, that is about 900 px of window. Change the node width or
+   the margins, change this breakpoint. */
+
+@media (max-width: 899px) {
+  .carte.en-carte { min-height: 0; background-image: none; padding: 14px 14px 2px; }
+  .carte.en-carte .liens { display: none; }
+  .carte.en-carte .noeuds { display: block; min-height: 0; padding: 0; }
+  /* Every node, this machine's and the places', back in the flow (same weight as the map's rules, later). */
+  .carte.en-carte .noeud,
+  .carte.en-carte .noeud.moi,
+  .carte.en-carte .noeud[class*="place-"] {
+    width: auto;
+    margin: 0 0 12px;
+    grid-column: auto;
+    grid-row: auto;
+    align-self: auto;
+    justify-self: auto;
+  }
+}
+
+/* ---- A narrow window: the rest of the page ---- */
+
+@media (max-width: 760px) {
+  nav.sections { flex-basis: 68px; }
+  nav.sections a { font-size: 10px; }
+  main { padding: 16px; }
+  .barre { margin: 0 -16px -16px; padding: 12px 16px; bottom: -16px; }
+  .duo { grid-template-columns: 1fr; }
+  .rang > input:not([type="checkbox"]), .rang > select { grid-column: 1 / -1; grid-row: 2; justify-self: start; }
+  .rang > .aide { grid-row: 3; }
+  .rang > .erreur-champ { grid-row: 4; }
+  dl.infos { grid-template-columns: 1fr; }
+}
+
+/* Reduced motion. Keep this block last: a rule after it would bring a motion back (a test checks). */
+@media (prefers-reduced-motion: reduce) {
+  .lien-actif, .radar::before { animation: none; }
+  input[type="checkbox"], input[type="checkbox"]::after, .anneau .reste { transition: none; }
 }

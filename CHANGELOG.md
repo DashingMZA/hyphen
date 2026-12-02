@@ -42,6 +42,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   silent.
 - A machine still on 0.2.0 receives nothing from a copy over the sender's limit, and the
   sending application no longer shows a notification for it. Update every machine.
+- The settings window has a new look: pages in an icon rail, settings grouped by topic
+  (**This machine**, **Sharing**, **Security**, **Windows**) with switches instead of tick boxes,
+  and a round dial around the pairing code that empties as the code expires. The **Machines**
+  page now draws the group as a map, with this machine in the middle and a line of moving
+  dashes to each machine that is connected; with more than four other machines, or in a narrow
+  window, it stays a list. The window opens larger (920 × 640 pixels, which on a display scaled above
+  100 % is smaller in CSS pixels: widen it to see the map). Nothing changes in what the
+  buttons do.
 
 ### Fixed
 
