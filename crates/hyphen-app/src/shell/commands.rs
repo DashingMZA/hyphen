@@ -1,5 +1,5 @@
 //! The commands the settings window invokes: one per `AppCore` method plus
-//! `app_info` and `ui_strings`. Each returns `Result<T, _>` whose error carries a
+//! `app_info`, `ui_strings` and `set_zoom`. Each returns `Result<T, _>` whose error carries a
 //! message in the current language.
 
 use std::collections::BTreeMap;
@@ -37,6 +37,7 @@ pub const COMMANDS: &[&str] = &[
     "old_group_closed",
     "app_info",
     "ui_strings",
+    "set_zoom",
 ];
 
 /// Lets the window receive its answer (and show the message) before the process
@@ -345,6 +346,29 @@ pub async fn app_info(app: AppHandle, core: State<'_, AppCore>) -> Result<AppInf
     })
 }
 
+/// Gives the window the zoom of the setting and answers the factor it applied.
+/// `dpr` is what the page measures (`devicePixelRatio`) divided by the factor it was
+/// last told, so the window can take away a scale the page applies and the window
+/// system does not know of ([`crate::settings::zoom_factor`]). The window is
+/// created again at each opening, so the first call finds a factor of 1.
+#[tauri::command]
+pub async fn set_zoom(
+    app: AppHandle,
+    core: State<'_, AppCore>,
+    dpr: serde_json::Value,
+) -> Result<f64, String> {
+    let dpr: f64 = parse(dpr)?;
+    let percent = core.node().config().await.zoom_percent;
+    let window = app
+        .get_webview_window(crate::shell::window::WINDOW_LABEL)
+        .ok_or_else(bad_request)?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let factor = crate::settings::zoom_factor(percent, scale, dpr);
+    window.set_zoom(factor).map_err(|e| e.to_string())?;
+    tracing::debug!(percent, scale, dpr, factor, "zoom applied");
+    Ok(factor)
+}
+
 /// The texts of the settings window in the current language.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -384,6 +408,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         old_group_closed,
         app_info,
         ui_strings,
+        set_zoom,
     ]
 }
 

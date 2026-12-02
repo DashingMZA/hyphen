@@ -6,7 +6,7 @@ use std::net::Ipv6Addr;
 
 use hyphen_core::config::{
     Config, FileTransfer, MAX_EXCLUDED_APPS, MAX_EXCLUDED_APP_LEN, MAX_FILE_CAP_MIB,
-    MIN_FILE_CAP_MIB,
+    MAX_ZOOM_PERCENT, MIN_FILE_CAP_MIB, MIN_ZOOM_PERCENT,
 };
 use hyphen_core::discovery::clean_name_chars;
 use hyphen_core::identity::DeviceId;
@@ -58,6 +58,8 @@ pub struct SettingsView {
     pub version: String,
     /// A language tag, or empty to follow the Windows display language.
     pub language: String,
+    /// Zoom of the window, in percent.
+    pub zoom_percent: u16,
 }
 
 /// The form as the window sends it. Numbers are wide (`i64`) so that an out-of-range
@@ -80,6 +82,7 @@ pub struct SettingsForm {
     pub large_files: bool,
     /// Empty, or one of the offered language tags.
     pub language: String,
+    pub zoom_percent: i64,
 }
 
 impl From<&SettingsView> for SettingsForm {
@@ -99,6 +102,7 @@ impl From<&SettingsView> for SettingsForm {
             updates_enabled: v.updates_enabled,
             large_files: v.large_files,
             language: v.language.clone(),
+            zoom_percent: v.zoom_percent.into(),
         }
     }
 }
@@ -166,7 +170,25 @@ pub fn settings_view(
         } else {
             String::new()
         },
+        zoom_percent: c.zoom_percent,
     }
+}
+
+/// The zoom factor to give the WebView so that the window shows at `percent` of the
+/// size it was drawn for. `window_scale` is the scale factor the window system
+/// reports for the window, `page_scale` the one the page itself measures
+/// (`devicePixelRatio` with no zoom applied). They agree on most displays, and then
+/// the factor is just `percent / 100`; where they do not (the window is sized and
+/// told 1.0 while the page is drawn at 1.5) the ratio takes the extra scale away.
+/// A value that is not a usable scale counts as agreeing.
+pub fn zoom_factor(percent: u16, window_scale: f64, page_scale: f64) -> f64 {
+    let usable = |x: f64| x.is_finite() && x > 0.0;
+    let ratio = if usable(window_scale) && usable(page_scale) {
+        window_scale / page_scale
+    } else {
+        1.0
+    };
+    (f64::from(percent) / 100.0 * ratio).clamp(0.25, 5.0)
 }
 
 /// Whether `tag` is an offered language.
@@ -217,6 +239,13 @@ pub fn apply_form(
     match u32::try_from(form.file_cap_mib) {
         Ok(cap) if (MIN_FILE_CAP_MIB..=MAX_FILE_CAP_MIB).contains(&cap) => new.file_cap_mib = cap,
         _ => errors.push(field_error("fileCapMib", tr!("bad-cap"))),
+    }
+
+    match u16::try_from(form.zoom_percent) {
+        Ok(zoom) if (MIN_ZOOM_PERCENT..=MAX_ZOOM_PERCENT).contains(&zoom) => {
+            new.zoom_percent = zoom
+        }
+        _ => errors.push(field_error("zoomPercent", tr!("bad-zoom"))),
     }
 
     new.text_expiry_enabled = form.text_expiry_enabled;
@@ -718,6 +747,46 @@ mod tests {
         let mut f = form(&c);
         f.excluded_apps = vec!["keepass.EXE".into(), " ".into(), ".exe".into()];
         assert_eq!(apply_form(&c, f, false).unwrap_err().len(), 1);
+    }
+
+    #[test]
+    fn zoom_is_one_field_between_50_and_200() {
+        let c = Config::default();
+        assert_eq!(c.zoom_percent, 100);
+        assert_eq!(settings_view(&c, false, false, false).zoom_percent, 100);
+        for good in [50, 100, 125, 200] {
+            let mut f = form(&c);
+            f.zoom_percent = good;
+            assert_eq!(apply_form(&c, f, false).unwrap().zoom_percent, good as u16);
+        }
+        for bad in [-1, 0, 49, 201, 70_000, i64::MIN, i64::MAX] {
+            let mut f = form(&c);
+            f.zoom_percent = bad;
+            let errors = apply_form(&c, f, false).unwrap_err();
+            assert_eq!(errors.len(), 1, "{bad}");
+            assert_eq!(errors[0].field, "zoomPercent");
+            assert_eq!(errors[0].message, "Zoom : 50 à 200 %.");
+        }
+    }
+
+    #[test]
+    fn zoom_factor_takes_the_extra_scale_away() {
+        // The window is told 1.0 while the page is drawn at 1.5: 100 % cancels it.
+        assert!((zoom_factor(100, 1.0, 1.5) - 2.0 / 3.0).abs() < 1e-9);
+        // Both agree: nothing to take away.
+        assert_eq!(zoom_factor(100, 1.5, 1.5), 1.0);
+        assert_eq!(zoom_factor(100, 1.0, 1.0), 1.0);
+        // The percentage then scales it (150 % brings the page back to what it was).
+        assert!((zoom_factor(150, 1.0, 1.5) - 1.0).abs() < 1e-9);
+        assert_eq!(zoom_factor(125, 1.0, 1.0), 1.25);
+        // A scale that cannot be used counts as agreeing.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(zoom_factor(100, bad, 1.5), 1.0);
+            assert_eq!(zoom_factor(100, 1.0, bad), 1.0);
+        }
+        // Whatever the inputs, the factor stays in a range the WebView accepts.
+        assert_eq!(zoom_factor(200, 1.0, 0.01), 5.0);
+        assert_eq!(zoom_factor(50, 0.01, 1.0), 0.25);
     }
 
     #[test]

@@ -24,6 +24,12 @@ pub const DEFAULT_PORT: u16 = 47600;
 pub const MIN_FILE_CAP_MIB: u32 = 1;
 /// Largest user-selectable file size cap, in MiB.
 pub const MAX_FILE_CAP_MIB: u32 = 50;
+/// Smallest zoom of the settings window, in percent.
+pub const MIN_ZOOM_PERCENT: u16 = 50;
+/// Largest zoom of the settings window, in percent.
+pub const MAX_ZOOM_PERCENT: u16 = 200;
+/// Zoom of the settings window by default, in percent.
+pub const DEFAULT_ZOOM_PERCENT: u16 = 100;
 /// Most excluded-application entries kept.
 pub const MAX_EXCLUDED_APPS: usize = 100;
 /// Longest excluded-application entry kept, in characters.
@@ -90,6 +96,9 @@ pub struct Config {
     /// Language of the application's texts (a tag such as `en` or `fr`); empty:
     /// follow the Windows display language. The command-line tool ignores it.
     pub language: String,
+    /// Zoom of the application's settings window, in percent (50..=200). 100 is
+    /// the size the window was drawn for; the command-line tool ignores it.
+    pub zoom_percent: u16,
     /// Set by [`Config::load`] when `config.toml` exists but could not be read or
     /// parsed (defaults are then in use). While that file is still there, `save`
     /// refuses to replace it, and the node starts paused (its `disabled_peers`,
@@ -130,6 +139,7 @@ impl Default for Config {
             updates_enabled: true,
             deskflow_reminder_shown: false,
             language: String::new(),
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
             invalid_on_disk: false,
             #[cfg(feature = "test-util")]
             text_expiry_override: None,
@@ -163,7 +173,8 @@ impl Config {
     /// port 0 the default port, `file_cap_mib` clamped to 1..=50, excluded apps trimmed
     /// (blanks, case-insensitive duplicates and entries over 260 characters removed, at
     /// most 100 kept), `disabled_peers` limited to valid ids, lowercased and deduplicated,
-    /// `language` trimmed and emptied if over 35 characters.
+    /// `language` trimmed and emptied if over 35 characters, `zoom_percent` clamped to
+    /// 50..=200.
     pub fn normalized(mut self) -> Config {
         self.text_expiry_secs = self
             .text_expiry_secs
@@ -175,6 +186,7 @@ impl Config {
             self.port = DEFAULT_PORT;
         }
         self.file_cap_mib = self.file_cap_mib.clamp(MIN_FILE_CAP_MIB, MAX_FILE_CAP_MIB);
+        self.zoom_percent = self.zoom_percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT);
         self.language = match self.language.trim() {
             tag if tag.chars().count() <= MAX_LANGUAGE_LEN => tag.to_string(),
             _ => String::new(),
@@ -605,6 +617,36 @@ mod tests {
         assert_eq!(normalized(" fr "), "fr");
         assert_eq!(normalized(&"x".repeat(35)), "x".repeat(35));
         assert_eq!(normalized(&"x".repeat(36)), "");
+    }
+
+    #[test]
+    fn zoom_defaults_to_100_and_is_clamped() {
+        // An old file without the key: the window is drawn at its own size.
+        let old = toml::from_str::<Config>("device_name = \"pc\"").unwrap();
+        assert_eq!(old.zoom_percent, 100);
+        let normalized = |percent: u16| {
+            Config {
+                zoom_percent: percent,
+                ..Config::default()
+            }
+            .normalized()
+            .zoom_percent
+        };
+        assert_eq!(normalized(0), 50);
+        assert_eq!(normalized(49), 50);
+        assert_eq!(normalized(50), 50);
+        assert_eq!(normalized(125), 125);
+        assert_eq!(normalized(200), 200);
+        assert_eq!(normalized(201), 200);
+        assert_eq!(normalized(u16::MAX), 200);
+        // And it round-trips through config.toml.
+        let text = toml::to_string(&Config {
+            zoom_percent: 150,
+            ..Config::default()
+        })
+        .unwrap();
+        assert!(text.contains("zoom_percent = 150"));
+        assert_eq!(toml::from_str::<Config>(&text).unwrap().zoom_percent, 150);
     }
 
     #[test]

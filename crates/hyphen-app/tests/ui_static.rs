@@ -666,6 +666,37 @@ fn reduced_motion_has_the_last_word() {
     assert!(before.contains("animation:") && before.contains("transition:"));
 }
 
+/// The zoom of the window: a field in the form that the script fills and reads, and a
+/// command that the script asks at start and after a save, with the scale the page
+/// measures without the zoom it was last given (the answer is that zoom).
+#[test]
+fn the_window_zoom_is_a_setting_the_script_applies() {
+    let html = read("ui/index.html");
+    assert!(html.contains(
+        "<input id=\"zoomPercent\" name=\"zoomPercent\" type=\"number\" min=\"50\" max=\"200\""
+    ));
+    assert!(html.contains("<label for=\"zoomPercent\" data-i18n=\"ui-zoom\"></label>"));
+    assert!(html.contains("id=\"err-zoomPercent\""));
+    let js = read("ui/app.js");
+    let fields = between(&js, "const FIELDS = [", "];");
+    assert!(fields.contains("\"zoomPercent\""));
+    let fill = between(&js, "function fillSettings(", "function syncExpiry(");
+    assert!(fill.contains("$(\"zoomPercent\").value = String(v.zoomPercent);"));
+    let form = between(&js, "function readForm(", "async function loadSettings(");
+    assert!(form.contains("zoomPercent: Number($(\"zoomPercent\").value),"));
+    // One call to the command, with the measure taken without the last zoom.
+    assert_eq!(js.matches("api.setZoom(").count(), 1);
+    assert!(js.contains("api.setZoom(window.devicePixelRatio / zoomFactor)"));
+    assert!(js.contains("zoomFactor = await api.setZoom("));
+    // Asked at start, and after a save once the texts are read.
+    let start = between(&js, "textsRead.then(() => {", "});");
+    assert!(start.contains("applyZoom();"));
+    let save = between(&js, "async function saveSettings(", "onShow.reglages");
+    assert!(save.find("await reloadTexts();").unwrap() < save.find("await applyZoom();").unwrap());
+    // After the save itself: the setting it applies is the one just stored.
+    assert!(save.find("api.saveSettings(").unwrap() < save.find("await applyZoom();").unwrap());
+}
+
 /// The text of the function or handler of `app.js` that starts at `from` and ends
 /// before `to`.
 fn between<'a>(js: &'a str, from: &str, to: &str) -> &'a str {
