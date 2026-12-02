@@ -82,7 +82,7 @@ Hyphen is deliberately small. It is **Windows 11 only** (it relies on the Win32 
 
 ## Status
 
-Early version (0.2.x), Windows 11 only, in English and French. The installer follows the Windows display language, and the application's **Language** list can override it. To add a language, see [Translating Hyphen](CONTRIBUTING.md#translating-hyphen). Versions 0.1.x and 0.2 cannot talk to each other: see [`docs/upgrading.md`](docs/upgrading.md).
+Early version (0.3.x), Windows 11 only, in English and French. The installer follows the Windows display language, and the application's **Language** list can override it. To add a language, see [Translating Hyphen](CONTRIBUTING.md#translating-hyphen). Versions 0.1.x and 0.2 cannot talk to each other: see [`docs/upgrading.md`](docs/upgrading.md).
 
 ## Building from source
 
