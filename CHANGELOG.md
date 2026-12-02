@@ -82,7 +82,7 @@ menu (version 0.1.x is in French only: **Installer la mise à jour 0.2.0**, "Ins
 machine, create a new group on one of them (**Add a machine**), then add every other
 machine again (**Join a group** on each). Machine identities are kept. Before starting
 0.2.0, quit any 0.1.x `hyphen.exe` or portable copy that uses the same data folder: the two
-versions do not see that the other one is running. See "Upgrading from 0.1.x" in the README.
+versions do not see that the other one is running. See `docs/upgrading.md`.
 
 ### Breaking
 
@@ -179,7 +179,7 @@ versions do not see that the other one is running. See "Upgrading from 0.1.x" in
   machine that asks again and again for files on a disk or share that stopped answering cannot
   pile up stuck work on the machine that copied them: past a few requests it is told to retry
   later.
-- The risks accepted in this version are listed in the README, section "Known risks".
+- The risks accepted in this version are listed in `docs/known-risks.md`.
 
 ### Added
 
