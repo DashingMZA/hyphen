@@ -361,6 +361,7 @@ ui-joined = This machine joined the group.
 # The buttons of the Public network warning. "Private" is the name of a Windows network profile.
 ui-network-make-private = Switch to Private
 ui-network-open-settings = Open Windows settings
+ui-network-help = Can't find the other machine, or it does not answer? Check that the network is Private on both PCs.
 ui-network-private-done = The network is now Private. If the other machine shows the same warning, do the same there.
 ui-network-private-declined = Nothing was changed: the permission request was declined.
 ui-network-private-failed = The network could not be switched to Private. You can do it in the Windows settings.

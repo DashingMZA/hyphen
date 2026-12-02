@@ -115,7 +115,7 @@ The rule above does not apply to the Public profile: Windows then blocks what th
 Hyphen says so itself: while a network of this PC has the Public profile, the **Add a machine** and **Join a group** pages show a warning that names it, with two buttons:
 
 - **Switch to Private** changes the profile of the networks the warning names, after the permission request of Windows (a UAC prompt, asking for an administrator's password if the account is not one). It runs `Set-NetConnectionProfile` for those networks' interfaces, nothing else, and Hyphen itself stays unelevated. If you decline the prompt, nothing is changed. A PC where IT manages the network profile may refuse the change. Only click it on a network you trust.
-- **Open Windows settings** opens the Windows network settings, for the manual way above.
+- **Open Windows settings** opens the Windows network settings, for the manual way above. It stays on those two pages when there is no warning (at the bottom, with a line reminding that the network must be Private on both PCs), for the machine that still cannot be found or does not answer.
 
 The warning goes away a few seconds after the profile is changed, by either way. Both PCs need it: the button changes this PC only. The warning has limits:
 

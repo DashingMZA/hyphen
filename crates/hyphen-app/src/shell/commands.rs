@@ -421,7 +421,10 @@ pub async fn make_network_private() -> Result<crate::network_profile::MakePrivat
             MakePrivate::Failed
         }
     };
-    tracing::info!(?outcome, "network profile switched to Private: asked");
+    tracing::info!(
+        ?outcome,
+        "switch of the network profile to Private requested"
+    );
     Ok(outcome)
 }
 

@@ -244,15 +244,21 @@
 
   // The pages where this machine must be reached by another, or reach one.
   const NETWORK_PAGES = ["ajouter", "rejoindre"];
-  // The warning Hyphen wrote, or null. Kept between pages: shown on those above only.
-  let networkText = null;
+  // The warning Hyphen wrote, null when there is none, undefined until Windows has
+  // answered. Kept between pages: shown on those above only.
+  let networkText;
 
-  /** Not announced: it is a state of the PC, not the result of an action. */
+  /**
+   * Not announced: it is a state of the PC, not the result of an action. Without the
+   * warning, a line of help and the button to the Windows settings take its place.
+   */
   function showNetworkWarning() {
     const box = $("reseau-public");
-    const shown = networkText !== null && NETWORK_PAGES.includes(current);
+    const onPage = NETWORK_PAGES.includes(current);
+    const shown = typeof networkText === "string" && onPage;
     $("reseau-public-texte").textContent = shown ? networkText : "";
     box.hidden = !shown;
+    $("reseau-aide").hidden = !onPage || networkText === undefined || shown;
   }
 
   const networkShown = live(api.networkWarning, (text) => {
@@ -304,6 +310,7 @@
 
   $("reseau-prive").addEventListener("click", makeNetworkPrivate);
   $("reseau-parametres").addEventListener("click", openNetworkSettings);
+  $("reseau-parametres-aide").addEventListener("click", openNetworkSettings);
 
   function show(name) {
     if (!SECTIONS.includes(name)) name = "reglages";

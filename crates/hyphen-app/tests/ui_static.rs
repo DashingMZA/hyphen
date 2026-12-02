@@ -778,8 +778,19 @@ fn the_pairing_pages_warn_about_a_public_network() {
     assert!(html.contains(r#"<p id="reseau-public-texte"></p>"#));
     assert!(html.contains(r#"<button type="button" id="reseau-prive" class="primaire" data-i18n="ui-network-make-private"></button>"#));
     assert!(html.contains(r#"<button type="button" id="reseau-parametres" data-i18n="ui-network-open-settings"></button>"#));
+    // Without the warning, the way to the Windows settings stays on those pages. It is
+    // not drawn before Windows has answered (the warning would replace it at once).
+    assert!(html.contains(r#"<div id="reseau-aide" hidden>"#));
+    assert!(html.contains(r#"<p data-i18n="ui-network-help"></p>"#));
+    assert!(html.contains(r#"<button type="button" id="reseau-parametres-aide" data-i18n="ui-network-open-settings"></button>"#));
     let js = read("ui/app.js");
     assert!(js.contains(r#"networkWarning: () => invoke("network_warning"),"#));
+    let shown = between(&js, "function showNetworkWarning(", "const networkShown");
+    assert!(shown.contains(r#"$("reseau-aide").hidden = "#));
+    assert!(shown.contains("networkText === undefined"));
+    assert!(js.contains(
+        r#"$("reseau-parametres-aide").addEventListener("click", openNetworkSettings);"#
+    ));
     assert!(js.contains(r#"makeNetworkPrivate: () => invoke("make_network_private"),"#));
     assert!(js.contains(r#"openNetworkSettings: () => invoke("open_network_settings"),"#));
     // One permission request at a time, and what came of it is said on the page.

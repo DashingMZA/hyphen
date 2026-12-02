@@ -335,6 +335,7 @@ ui-joining = Connexion en cours…
 ui-joined = Cette machine a rejoint le groupe.
 ui-network-make-private = Passer en Privé
 ui-network-open-settings = Ouvrir les paramètres Windows
+ui-network-help = L'autre machine reste introuvable ou ne répond pas ? Vérifiez que le réseau est Privé sur les deux PC.
 ui-network-private-done = Le réseau est maintenant Privé. Si l'autre machine affiche le même avertissement, faites de même sur celle-ci.
 ui-network-private-declined = Rien n'a été modifié : la demande d'autorisation a été refusée.
 ui-network-private-failed = Le réseau n'a pas pu être passé en Privé. Vous pouvez le faire dans les paramètres Windows.

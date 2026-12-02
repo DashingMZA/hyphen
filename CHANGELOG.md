@@ -16,8 +16,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are ignored. See `docs/installation.md` §4 for the limits of the warning.
 - The warning has a **Switch to Private** button: after the permission request of Windows (UAC),
   it changes the profile of the networks the warning names, so no setting or command has to be
-  looked up. A second button, **Open Windows settings**, is the way out by hand. Hyphen itself
-  stays unelevated; the elevated command only holds network interface numbers.
+  looked up. A second button, **Open Windows settings**, is the way out by hand, and stays at the
+  bottom of those two pages when there is no warning. Hyphen itself stays unelevated; the
+  elevated command only holds network interface numbers.
 
 ### Fixed
 
