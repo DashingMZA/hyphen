@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The **Add a machine** and **Join a group** pages warn while this PC is on a network with the
+  **Public** profile, and name that network. The installer's firewall rule does not apply to
+  that profile, so the other machines got no answer from this PC, with nothing on it to say
+  why. Only networks on a hardware adapter (Ethernet, Wi-Fi) count; VPN and Hyper-V networks
+  are ignored. See `docs/installation.md` §4 for the limits of the warning.
+
+### Fixed
+
+- `docs/installation.md` and `docs/cli.md` said that machines on a Public network do not find
+  each other. They can still list each other; it is pairing that fails for lack of a response.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

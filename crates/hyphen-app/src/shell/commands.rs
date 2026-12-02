@@ -1,5 +1,5 @@
 //! The commands the settings window invokes: one per `AppCore` method plus
-//! `app_info`, `ui_strings` and `set_zoom`. Each returns `Result<T, _>` whose error carries a
+//! `app_info`, `ui_strings`, `set_zoom` and `network_warning`. Each returns `Result<T, _>` whose error carries a
 //! message in the current language.
 
 use std::collections::BTreeMap;
@@ -38,6 +38,7 @@ pub const COMMANDS: &[&str] = &[
     "app_info",
     "ui_strings",
     "set_zoom",
+    "network_warning",
 ];
 
 /// Lets the window receive its answer (and show the message) before the process
@@ -369,6 +370,34 @@ pub async fn set_zoom(
     Ok(factor)
 }
 
+/// Whether a failure to read the network profile was already logged (the window
+/// asks every few seconds while a pairing page is shown).
+static NETWORK_PROFILE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The warning of the two pairing pages while a connected network has the Public
+/// profile ([`crate::network_profile`]). `None`: nothing to say, or Windows could
+/// not be asked (logged once; the network's name never is).
+#[tauri::command]
+pub async fn network_warning() -> Result<Option<String>, String> {
+    let asked = tauri::async_runtime::spawn_blocking(crate::network_profile::public_networks).await;
+    let names = match asked {
+        Ok(Ok(names)) => names,
+        Ok(Err(e)) => {
+            if !NETWORK_PROFILE_FAILED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(kind = ?e.kind(), "network profile not read");
+            }
+            Vec::new()
+        }
+        Err(_) => {
+            if !NETWORK_PROFILE_FAILED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("network profile not read: task failed");
+            }
+            Vec::new()
+        }
+    };
+    Ok(crate::messages::public_network_warning(&names))
+}
+
 /// The texts of the settings window in the current language.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -409,6 +438,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         app_info,
         ui_strings,
         set_zoom,
+        network_warning,
     ]
 }
 

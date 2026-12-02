@@ -180,6 +180,10 @@ error-identity-reset = Nouvelle identité créée : Hyphen doit redémarrer avan
 error-unreadable-identity = Identité illisible : la clé de cette machine ne peut pas être lue (autre compte Windows, ou fichiers copiés depuis un autre PC ?). Elle n'a pas été remplacée, car cette machine appartient à un groupe. Pour repartir de zéro, supprimez `group.pb` dans le dossier des données puis relancez hyphen : une nouvelle identité sera créée et la machine devra être appairée de nouveau.
 error-unexpected = Une erreur inattendue est survenue (le détail est dans les journaux de Hyphen).
 
+## Network profile warning (pages "Add a machine" and "Join a group")
+
+network-public = Profil réseau Public ({ $networks }) : la règle de pare-feu de Hyphen ne s'y applique pas, les autres machines ne peuvent donc probablement pas joindre ce PC. Sur un réseau de confiance (domicile, bureau), passez le profil en Privé dans Paramètres Windows > Réseau et Internet.
+
 ## Notifications
 
 toast-paste-failed = Collage impossible : { $reason }

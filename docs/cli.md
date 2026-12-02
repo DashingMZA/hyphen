@@ -25,7 +25,7 @@ Run `hyphen.exe` in a terminal on each PC, with the rights of a normal user (no 
    netsh advfirewall firewall add rule name="Hyphen" dir=in action=allow protocol=UDP program="<path>\hyphen.exe" profile=private,domain remoteip=localsubnet
    ```
 
-2. **Check that the network uses the Private profile (on each PC).** Settings > Network & internet > Wi-Fi (or Ethernet) > connected network > Network profile type: **Private**. The firewall rule above only applies to the Private and Domain profiles: on a network with the Public profile, Windows blocks incoming connections and the machines cannot find each other (`join` then fails for lack of a response). Only choose Private on a trusted network (home, office), never on public Wi-Fi.
+2. **Check that the network uses the Private profile (on each PC).** Settings > Network & internet > Wi-Fi (or Ethernet) > connected network > Network profile type: **Private**. The firewall rule above only applies to the Private and Domain profiles: on a network with the Public profile, Windows blocks incoming connections. The machines may still detect each other, but `join` then fails for lack of a response. Only choose Private on a trusted network (home, office), never on public Wi-Fi.
 3. **PC A**: run `hyphen`, then type `add`. The program displays a code, for example `Code: 123 456 (valid for 2 minutes)`.
 4. **PC B**: run `hyphen`, type `nearby` to list the detected machines, then `join 1 123456` (1 = PC A's number in the list, followed by the code; the code can also be written `123 456` or `123-456`).
 5. PC A displays "*name-of-B* joined the group." `peers` shows the other machine as connected on both sides.

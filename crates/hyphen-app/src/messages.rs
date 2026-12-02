@@ -505,6 +505,16 @@ pub fn describe_error(error: &NodeError) -> String {
     }
 }
 
+/// The warning of the two pairing pages while a connected network has the Public
+/// profile: `names` are those of [`crate::network_profile::public_lan_names`].
+/// `None` when there is none.
+pub fn public_network_warning(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    Some(tr!("network-public", networks = names.join(", ")))
+}
+
 /// Whether `message`, a [`describe_error`] text of a refused join, says that the
 /// typed code cannot be used again (the window then clears it).
 pub fn needs_new_code(message: &str) -> bool {
@@ -701,6 +711,22 @@ impl ToastBudget {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn a_public_network_is_named_in_the_warning() {
+        assert_eq!(public_network_warning(&[]), None);
+        assert_eq!(
+            public_network_warning(&["Freebox-21C916".to_string()]).as_deref(),
+            Some(
+                "Profil réseau Public (Freebox-21C916) : la règle de pare-feu de Hyphen ne s'y \
+                 applique pas, les autres machines ne peuvent donc probablement pas joindre ce \
+                 PC. Sur un réseau de confiance (domicile, bureau), passez le profil en Privé \
+                 dans Paramètres Windows > Réseau et Internet."
+            )
+        );
+        let two = public_network_warning(&["a".to_string(), "b".to_string()]).unwrap();
+        assert!(two.starts_with("Profil réseau Public (a, b) :"), "{two}");
+    }
 
     #[test]
     fn gui_wording() {
