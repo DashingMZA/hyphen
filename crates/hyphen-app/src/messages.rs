@@ -720,8 +720,7 @@ mod tests {
             Some(
                 "Profil réseau Public (Freebox-21C916) : la règle de pare-feu de Hyphen ne s'y \
                  applique pas, les autres machines ne peuvent donc probablement pas joindre ce \
-                 PC. Sur un réseau de confiance (domicile, bureau), passez le profil en Privé \
-                 dans Paramètres Windows > Réseau et Internet."
+                 PC. Si ce réseau est de confiance (domicile, bureau), passez-le en Privé."
             )
         );
         let two = public_network_warning(&["a".to_string(), "b".to_string()]).unwrap();

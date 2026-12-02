@@ -41,8 +41,13 @@
     // Gives the window the zoom of the setting; answers the factor applied. dpr: what the
     // page measures with no zoom applied (see applyZoom).
     setZoom: (dpr) => invoke("set_zoom", { dpr }),
-    // The warning to show while a connected network has the Public profile, else null.
+    // The warning to show while a connected network has the Public profile, else null:
+    // { text, ids }, ids being the identities of the networks it names.
     networkWarning: () => invoke("network_warning"),
+    // ids: those of the warning the user clicked on, handed back as they were shown.
+    // After a permission request of Windows: "done" | "declined" | "failed" | "changed".
+    makeNetworkPrivate: (ids) => invoke("make_network_private", { ids }),
+    openNetworkSettings: () => invoke("open_network_settings"),
   };
   const EVENT_PAGE = "hyphen://page";
   const EVENT_ETAT = "hyphen://etat";
@@ -241,8 +246,11 @@
 
   // The pages where this machine must be reached by another, or reach one.
   const NETWORK_PAGES = ["ajouter", "rejoindre"];
-  // The warning Hyphen wrote, or null. Kept between pages: shown on those above only.
-  let networkText = null;
+  // The warning Hyphen wrote, null when there is none, undefined until Windows has
+  // answered. Kept between pages: shown on those above only.
+  let networkText;
+  // The identities of the networks that warning names (see api.networkWarning).
+  let networkIds = [];
 
   // What the screen reader was last told (null: nothing, or the warning was withdrawn).
   let networkAnnounced = null;
@@ -266,16 +274,20 @@
     }, 0);
   }
 
+  /** Without the warning, a line of help and the button to the Windows settings take its place. */
   function showNetworkWarning() {
     const box = $("reseau-public");
-    const shown = networkText !== null && NETWORK_PAGES.includes(current);
-    box.textContent = shown ? networkText : "";
+    const onPage = NETWORK_PAGES.includes(current);
+    const shown = typeof networkText === "string" && onPage;
+    $("reseau-public-texte").textContent = shown ? networkText : "";
     box.hidden = !shown;
+    $("reseau-aide").hidden = !onPage || networkText === undefined || shown;
     announceNetwork(shown ? networkText : null);
   }
 
-  const networkShown = live(api.networkWarning, (text) => {
-    networkText = text;
+  const networkShown = live(api.networkWarning, (warning) => {
+    networkText = warning ? warning.text : null;
+    networkIds = warning ? warning.ids : [];
     showNetworkWarning();
   });
 
@@ -288,6 +300,44 @@
       // Left as it is: asked again at the next poll.
     }
   }
+
+  /**
+   * The buttons of the warning. The first one asks Windows for a permission, which
+   * can wait for the user: both are off meanwhile, so it is asked once. What came
+   * of it is said on the page the warning is shown on.
+   */
+  async function makeNetworkPrivate() {
+    const buttons = [$("reseau-prive"), $("reseau-parametres")];
+    const page = current;
+    for (const b of buttons) b.disabled = true;
+    try {
+      // The networks the warning shows now: what the user clicked on.
+      const outcome = await api.makeNetworkPrivate(networkIds);
+      if (outcome === "done") banner(page + "-banniere", t("ui-network-private-done"), "ok");
+      else if (outcome === "declined") banner(page + "-banniere", t("ui-network-private-declined"), "info");
+      else if (outcome === "changed") banner(page + "-banniere", t("ui-network-private-changed"), "info");
+      else banner(page + "-banniere", t("ui-network-private-failed"), "erreur");
+    } catch (e) {
+      banner(page + "-banniere", errorText(e), "erreur");
+    } finally {
+      for (const b of buttons) b.disabled = false;
+    }
+    // The warning goes as soon as Windows says so, not at the next poll.
+    networkShown.forget();
+    await refreshNetwork();
+  }
+
+  async function openNetworkSettings() {
+    try {
+      await api.openNetworkSettings();
+    } catch (e) {
+      banner(current + "-banniere", errorText(e), "erreur");
+    }
+  }
+
+  $("reseau-prive").addEventListener("click", makeNetworkPrivate);
+  $("reseau-parametres").addEventListener("click", openNetworkSettings);
+  $("reseau-parametres-aide").addEventListener("click", openNetworkSettings);
 
   function show(name) {
     if (!SECTIONS.includes(name)) name = "reglages";

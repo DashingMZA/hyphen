@@ -45,8 +45,14 @@
 <div id="bannieres-groupe"></div>
 <!-- A Hyphen 0.1.x group was set aside -->
 <p id="ancien-groupe" class="banner" hidden></p>
-<!-- A connected network has the Public profile (shown on the two pairing pages) -->
-<p id="reseau-public" class="banner" hidden></p>
+<!-- A connected network has the Public profile (shown on the two pairing pages), with the way out -->
+<div id="reseau-public" class="banner" hidden>
+  <p id="reseau-public-texte"></p>
+  <div class="actions">
+    <button type="button" id="reseau-prive" class="primaire" data-i18n="ui-network-make-private"></button>
+    <button type="button" id="reseau-parametres" data-i18n="ui-network-open-settings"></button>
+  </div>
+</div>
 
 <!-- Settings -->
 <section id="reglages" aria-labelledby="titre-reglages" hidden>
@@ -256,6 +262,14 @@
   </ul>
   <p class="avertissement"><svg class="i" aria-hidden="true"><use href="#i-warn"/></svg><span data-i18n="ui-deskflow-warning"></span></p>
 </section>
+
+<!-- On the two pairing pages, while the warning above is not shown: the way to the Windows network settings stays -->
+<div id="reseau-aide" hidden>
+  <p data-i18n="ui-network-help"></p>
+  <div class="actions">
+    <button type="button" id="reseau-parametres-aide" data-i18n="ui-network-open-settings"></button>
+  </div>
+</div>
 </main>
 </body>
 </html>

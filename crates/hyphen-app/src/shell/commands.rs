@@ -1,6 +1,7 @@
 //! The commands the settings window invokes: one per `AppCore` method plus
-//! `app_info`, `ui_strings`, `set_zoom` and `network_warning`. Each returns `Result<T, _>` whose error carries a
-//! message in the current language.
+//! `app_info`, `ui_strings`, `set_zoom`, `network_warning`,
+//! `make_network_private` and `open_network_settings`. Each returns `Result<T, _>`
+//! whose error carries a message in the current language.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +40,8 @@ pub const COMMANDS: &[&str] = &[
     "ui_strings",
     "set_zoom",
     "network_warning",
+    "make_network_private",
+    "open_network_settings",
 ];
 
 /// Lets the window receive its answer (and show the message) before the process
@@ -374,14 +377,37 @@ pub async fn set_zoom(
 /// asks every few seconds while a pairing page is shown).
 static NETWORK_PROFILE_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// The warning of the two pairing pages: its text, and the identities of the networks
+/// it names, which the window hands back with the click on "Switch to Private".
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct NetworkWarning {
+    pub text: String,
+    /// `{GUID}` each, without duplicates ([`crate::network_profile::guid_text`]).
+    pub ids: Vec<String>,
+}
+
+/// The warning for the Public networks `listed`; `None` when there are none.
+fn network_warning_of(listed: &[crate::network_profile::PublicNetwork]) -> Option<NetworkWarning> {
+    let names: Vec<String> = listed.iter().map(|n| n.name.clone()).collect();
+    let text = crate::messages::public_network_warning(&names)?;
+    let mut ids: Vec<String> = listed
+        .iter()
+        .flat_map(|n| n.targets.iter())
+        .map(|t| crate::network_profile::guid_text(&t.id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Some(NetworkWarning { text, ids })
+}
+
 /// The warning of the two pairing pages while a connected network has the Public
 /// profile ([`crate::network_profile`]). `None`: nothing to say, or Windows could
 /// not be asked (logged once; the network's name never is).
 #[tauri::command]
-pub async fn network_warning() -> Result<Option<String>, String> {
+pub async fn network_warning() -> Result<Option<NetworkWarning>, String> {
     let asked = tauri::async_runtime::spawn_blocking(crate::network_profile::public_networks).await;
-    let names = match asked {
-        Ok(Ok(names)) => names,
+    let listed = match asked {
+        Ok(Ok(listed)) => listed,
         Ok(Err(e)) => {
             if !NETWORK_PROFILE_FAILED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(kind = ?e.kind(), "network profile not read");
@@ -395,7 +421,64 @@ pub async fn network_warning() -> Result<Option<String>, String> {
             Vec::new()
         }
     };
-    Ok(crate::messages::public_network_warning(&names))
+    Ok(network_warning_of(&listed))
+}
+
+/// Identities the window may hand back at most: the warning names at most
+/// [`crate::network_profile::MAX_NAMES`] networks, each on a few interfaces.
+const MAX_IDS: usize = 32;
+
+/// The identities the window handed back, or `None` when there is none, too many,
+/// or one is not an identity: the window is not trusted.
+fn parse_ids(ids: &[String]) -> Option<Vec<windows::core::GUID>> {
+    if ids.is_empty() || ids.len() > MAX_IDS {
+        return None;
+    }
+    ids.iter()
+        .map(|id| crate::network_profile::parse_guid(id))
+        .collect()
+}
+
+/// The button of the warning: switches to Private the networks it showed (`ids`,
+/// handed back by the window), after a permission request
+/// ([`crate::network_profile::make_public_private`]). Answers what came of it; the
+/// window words it. Nothing but the kind of a failure is logged, never a network's
+/// name.
+#[tauri::command]
+pub async fn make_network_private(
+    ids: Vec<String>,
+) -> Result<crate::network_profile::MakePrivate, String> {
+    use crate::network_profile::MakePrivate;
+    let approved = parse_ids(&ids).ok_or_else(bad_request)?;
+    let asked = tauri::async_runtime::spawn_blocking(move || {
+        crate::network_profile::make_public_private(&approved)
+    })
+    .await;
+    let outcome = match asked {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            tracing::warn!(kind = ?e.kind(), "network profile not changed");
+            MakePrivate::Failed
+        }
+        Err(_) => {
+            tracing::warn!("network profile not changed: task failed");
+            MakePrivate::Failed
+        }
+    };
+    tracing::info!(
+        ?outcome,
+        "switch of the network profile to Private requested"
+    );
+    Ok(outcome)
+}
+
+/// The fallback button of the warning: opens the network settings of Windows.
+#[tauri::command]
+pub async fn open_network_settings() -> Result<(), String> {
+    crate::network_profile::open_settings().map_err(|e| {
+        tracing::warn!(kind = ?e.kind(), "network settings not opened");
+        crate::messages::unexpected()
+    })
 }
 
 /// The texts of the settings window in the current language.
@@ -439,12 +522,52 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         ui_strings,
         set_zoom,
         network_warning,
+        make_network_private,
+        open_network_settings,
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The warning carries the identities of what it shows: the window hands them
+    /// back with the click, so that the click changes those networks.
+    #[test]
+    fn the_warning_carries_the_identities_of_the_networks_it_names() {
+        use crate::network_profile::{PublicNetwork, Target};
+        use windows::core::GUID;
+        assert_eq!(network_warning_of(&[]), None);
+        let hotel = PublicNetwork {
+            name: "Hotel".to_string(),
+            targets: ["Hotel", "Hotel"]
+                .iter()
+                .zip([9, 12])
+                .map(|(name, interface)| Target {
+                    interface,
+                    adapter: GUID::from_u128(1),
+                    id: GUID::from_u128(9),
+                    name: name.to_string(),
+                })
+                .collect(),
+        };
+        let warning = network_warning_of(&[hotel]).unwrap();
+        assert!(warning.text.starts_with("Profil réseau Public (Hotel) :"));
+        // One identity for two interfaces of the same network.
+        assert_eq!(warning.ids, ["{00000000-0000-0000-0000-000000000009}"]);
+    }
+
+    /// What the window sends back is not trusted: identities and nothing else, and
+    /// at least one.
+    #[test]
+    fn only_identities_are_taken_from_the_window() {
+        let ok = ["{00000000-0000-0000-0000-000000000009}".to_string()];
+        assert_eq!(parse_ids(&ok).unwrap().len(), 1);
+        assert_eq!(parse_ids(&[]), None);
+        assert_eq!(parse_ids(&["Hotel".to_string()]), None);
+        let many = vec![ok[0].clone(); MAX_IDS + 1];
+        assert_eq!(parse_ids(&many), None);
+    }
 
     #[test]
     fn malformed_arguments_are_a_message_of_ours() {
