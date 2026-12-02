@@ -248,10 +248,29 @@
   // answered. Kept between pages: shown on those above only.
   let networkText;
 
+  // What the screen reader was last told (null: nothing, or the warning was withdrawn).
+  let networkAnnounced = null;
+
   /**
-   * Not announced: it is a state of the PC, not the result of an action. Without the
-   * warning, a line of help and the button to the Windows settings take its place.
+   * The warning comes from a read that ends after the page was drawn, outside any live
+   * region and behind the focused title: a screen reader would pass it by. It is told
+   * through the polite region once, when it appears or changes, not at each poll. The
+   * page handlers clear that region as the page opens (banner()): the telling comes
+   * after them.
    */
+  function announceNetwork(text) {
+    if (text === networkAnnounced) return;
+    networkAnnounced = text;
+    if (text === null) return;
+    setTimeout(() => {
+      if (networkAnnounced !== text) return;
+      const polite = $("annonce-polie");
+      polite.textContent = "";
+      polite.textContent = text;
+    }, 0);
+  }
+
+  /** Without the warning, a line of help and the button to the Windows settings take its place. */
   function showNetworkWarning() {
     const box = $("reseau-public");
     const onPage = NETWORK_PAGES.includes(current);
@@ -259,6 +278,7 @@
     $("reseau-public-texte").textContent = shown ? networkText : "";
     box.hidden = !shown;
     $("reseau-aide").hidden = !onPage || networkText === undefined || shown;
+    announceNetwork(shown ? networkText : null);
   }
 
   const networkShown = live(api.networkWarning, (text) => {

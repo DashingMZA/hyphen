@@ -804,6 +804,16 @@ fn the_pairing_pages_warn_about_a_public_network() {
     assert!(js.contains(r#"const NETWORK_PAGES = ["ajouter", "rejoindre"];"#));
     let shown = between(&js, "function showNetworkWarning(", "const networkShown");
     assert!(shown.contains("NETWORK_PAGES.includes(current)"));
+    // A screen reader is told when the warning appears or changes, once: not at each
+    // poll, and not before the page handler has cleared the live region.
+    let announce = between(
+        &js,
+        "function announceNetwork(",
+        "function showNetworkWarning(",
+    );
+    assert!(announce.contains("if (text === networkAnnounced) return;"));
+    assert!(announce.contains(r#"$("annonce-polie")"#) && announce.contains("setTimeout("));
+    assert!(shown.contains("announceNetwork(shown ? networkText : null);"));
     // Windows is not asked for the pages that do not show it.
     let refresh = between(&js, "async function refreshNetwork(", "function show(");
     assert!(refresh.contains("if (!NETWORK_PAGES.includes(current)) return;"));
