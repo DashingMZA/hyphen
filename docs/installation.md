@@ -102,7 +102,19 @@ Remove a broad rule as administrator, either with `Remove-NetFirewallRule -Displ
 
 On each PC: Settings > Network & internet > Wi-Fi (or Ethernet) > connected network > Network profile type: **Private**.
 
-The rule above does not apply to the Public profile: the machines do not find each other and pairing fails for lack of a response. Only choose Private on a trusted network (home, office), never on public Wi-Fi. On a company machine joined to the domain, the Domain profile is fine.
+Or, in PowerShell as administrator (`Get-NetConnectionProfile` lists the networks and their interface alias):
+
+```powershell
+Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private
+```
+
+The rule above does not apply to the Public profile: Windows then blocks what the other machines send to this PC. The machines may still show up in each other's list of detected machines, which makes the cause easy to miss, but pairing fails for lack of a response ("No answer from the other machine…") and the other machines cannot connect to this PC. Windows often classes a new network as Public, so check both PCs. Only choose Private on a trusted network (home, office), never on public Wi-Fi. On a company machine joined to the domain, the Domain profile is fine.
+
+Hyphen says so itself: while a network of this PC has the Public profile, the **Add a machine** and **Join a group** pages show a warning that names it. The warning goes away a few seconds after the profile is changed. It has limits:
+
+- It only looks at networks on a hardware adapter (Ethernet, Wi-Fi, a USB adapter). A VPN, Hyper-V or WSL network is ignored, because it is often Public while the local network is Private. If the local network goes through a virtual adapter (a Hyper-V external switch), there is no warning.
+- It does not read the firewall rules. With a [broader rule](#broad-firewall-rules) that lets Hyphen through on the Public profile, the warning is shown although pairing works.
+- It only knows about this PC: the profile of the other machine is shown on that machine.
 
 ## 5. First launch and pairing
 

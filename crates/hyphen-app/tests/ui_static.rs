@@ -766,6 +766,46 @@ fn the_join_page_says_at_once_that_the_group_must_be_left() {
     ));
 }
 
+/// A network of the Public profile is said on the two pairing pages, in Hyphen's
+/// words, and asked again while one of them is shown: the profile is changed in
+/// Windows' settings, behind the window's back.
+#[test]
+fn the_pairing_pages_warn_about_a_public_network() {
+    let html = read("ui/index.html");
+    assert!(html.contains(r#"<p id="reseau-public" class="banner" hidden></p>"#));
+    let js = read("ui/app.js");
+    assert!(js.contains(r#"networkWarning: () => invoke("network_warning"),"#));
+    assert!(js.contains(r#"const NETWORK_PAGES = ["ajouter", "rejoindre"];"#));
+    let shown = between(&js, "function showNetworkWarning(", "const networkShown");
+    assert!(shown.contains("NETWORK_PAGES.includes(current)"));
+    // A screen reader is told when the warning appears or changes, once: not at each
+    // poll, and not before the page handler has cleared the live region.
+    let announce = between(
+        &js,
+        "function announceNetwork(",
+        "function showNetworkWarning(",
+    );
+    assert!(announce.contains("if (text === networkAnnounced) return;"));
+    assert!(announce.contains(r#"$("annonce-polie")"#) && announce.contains("setTimeout("));
+    assert!(shown.contains("announceNetwork(shown ? networkText : null);"));
+    // Windows is not asked for the pages that do not show it.
+    let refresh = between(&js, "async function refreshNetwork(", "function show(");
+    assert!(refresh.contains("if (!NETWORK_PAGES.includes(current)) return;"));
+    // On arriving on a page, then at each poll.
+    let show = between(&js, "function show(", "function fromHash(");
+    assert!(show.contains("showNetworkWarning();") && show.contains("refreshNetwork();"));
+    let poll = between(&js, "function pollGroup(", "function refreshStates(");
+    assert!(poll.contains("refreshNetwork();"));
+    // Hyphen wrote the text: it is asked again in a new language.
+    let reload = between(
+        &js,
+        "async function reloadTexts(",
+        "async function onLangue(",
+    );
+    assert!(reload.contains("networkShown.forget();"));
+    assert!(hyphen_app::shell::commands::COMMANDS.contains(&"network_warning"));
+}
+
 /// A reload of the settings reads the texts first, so that what it then says is in
 /// the new language; a change of language drops the banners written before it.
 #[test]

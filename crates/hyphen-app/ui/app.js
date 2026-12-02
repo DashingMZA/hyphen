@@ -41,6 +41,8 @@
     // Gives the window the zoom of the setting; answers the factor applied. dpr: what the
     // page measures with no zoom applied (see applyZoom).
     setZoom: (dpr) => invoke("set_zoom", { dpr }),
+    // The warning to show while a connected network has the Public profile, else null.
+    networkWarning: () => invoke("network_warning"),
   };
   const EVENT_PAGE = "hyphen://page";
   const EVENT_ETAT = "hyphen://etat";
@@ -235,6 +237,58 @@
   const onShow = {};
   const onHide = {};
 
+  // ---- Public network profile ----
+
+  // The pages where this machine must be reached by another, or reach one.
+  const NETWORK_PAGES = ["ajouter", "rejoindre"];
+  // The warning Hyphen wrote, or null. Kept between pages: shown on those above only.
+  let networkText = null;
+
+  // What the screen reader was last told (null: nothing, or the warning was withdrawn).
+  let networkAnnounced = null;
+
+  /**
+   * The warning comes from a read that ends after the page was drawn, outside any live
+   * region and behind the focused title: a screen reader would pass it by. It is told
+   * through the polite region once, when it appears or changes, not at each poll. The
+   * page handlers clear that region as the page opens (banner()): the telling comes
+   * after them.
+   */
+  function announceNetwork(text) {
+    if (text === networkAnnounced) return;
+    networkAnnounced = text;
+    if (text === null) return;
+    setTimeout(() => {
+      if (networkAnnounced !== text) return;
+      const polite = $("annonce-polie");
+      polite.textContent = "";
+      polite.textContent = text;
+    }, 0);
+  }
+
+  function showNetworkWarning() {
+    const box = $("reseau-public");
+    const shown = networkText !== null && NETWORK_PAGES.includes(current);
+    box.textContent = shown ? networkText : "";
+    box.hidden = !shown;
+    announceNetwork(shown ? networkText : null);
+  }
+
+  const networkShown = live(api.networkWarning, (text) => {
+    networkText = text;
+    showNetworkWarning();
+  });
+
+  /** The profile is changed in Windows' settings: asked again while it is shown. */
+  async function refreshNetwork() {
+    if (!NETWORK_PAGES.includes(current)) return;
+    try {
+      await networkShown.refresh();
+    } catch (e) {
+      // Left as it is: asked again at the next poll.
+    }
+  }
+
   function show(name) {
     if (!SECTIONS.includes(name)) name = "reglages";
     if (name === current) {
@@ -245,6 +299,8 @@
     if (current && onHide[current]) onHide[current]();
     current = name;
     for (const s of SECTIONS) $(s).hidden = s !== name;
+    showNetworkWarning();
+    refreshNetwork();
     for (const a of document.querySelectorAll("nav.sections a")) {
       if (a.getAttribute("href") === "#" + name) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
@@ -661,6 +717,7 @@
 
   function pollGroup() {
     refreshGroup();
+    refreshNetwork();
     // A pause begins and ends with these states.
     if (current === "machines") loadMembers();
   }
@@ -1058,8 +1115,10 @@
     membersShown.forget();
     groupShown.forget();
     oldGroupShown.forget();
+    networkShown.forget();
     nearbyShown = null;
     refreshStates();
+    refreshNetwork();
     if (current === "machines") loadMembers();
     else if (current === "rejoindre") refreshNearby();
     else if (current === "a-propos") onShow["a-propos"]();

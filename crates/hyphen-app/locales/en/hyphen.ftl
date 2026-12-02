@@ -196,6 +196,11 @@ error-identity-reset = New identity created: Hyphen must restart before pairing 
 error-unreadable-identity = Unreadable identity: the key of this machine cannot be read (another Windows account, or files copied from another PC?). It was not replaced, because this machine belongs to a group. To start over, delete `group.pb` in the data folder and then start Hyphen again: a new identity will be created and the machine will have to be paired again.
 error-unexpected = An unexpected error occurred (details are in the Hyphen logs).
 
+## Network profile warning (pages "Add a machine" and "Join a group")
+
+# $networks is the name of the connected network (several: separated by commas), as Windows shows it. "Public" and "Private" are the names of the Windows network profiles; "Settings > Network & internet" is the path in the Windows settings.
+network-public = Public network profile ({ $networks }): the Hyphen firewall rule does not apply to it, so the other machines probably cannot reach this PC. On a trusted network (home, office), set the profile to Private in Windows Settings > Network & internet.
+
 ## Notifications
 
 # $reason is one of the reason-… messages below (a complete clause ending with a period).

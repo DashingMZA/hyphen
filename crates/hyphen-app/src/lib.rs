@@ -8,6 +8,7 @@ pub mod deskflow;
 pub mod download;
 pub mod i18n;
 pub mod messages;
+pub mod network_profile;
 pub mod settings;
 pub mod shell;
 pub mod tray_model;
