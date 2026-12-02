@@ -147,7 +147,7 @@ Unchecking the box and saving removes the value.
 
 The uninstaller also removes the `Hyphen` automatic startup value from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (NSIS hook `crates/hyphen-app/windows/hooks.nsh`): Windows no longer tries to launch a deleted program. Check: `Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Hyphen` reports that the property does not exist. If an update goes through this same uninstaller, the relaunched application writes the value again at startup, as long as the **Start Hyphen at sign-in** checkbox is checked.
 
-The uninstaller's **Delete the application data** checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again (except a 0.1.x group, which 0.2.0 no longer uses: see [Upgrading from 0.1.x](../README.md#upgrading-from-01x)).
+The uninstaller's **Delete the application data** checkbox only removes the folders specific to WebView2 and Tauri (`%LOCALAPPDATA%\fr.hyphen.desktop`, `%APPDATA%\fr.hyphen.desktop`). It **never touches** `%LOCALAPPDATA%\HyphenData\`: the identity, the group and the settings remain, and a reinstallation finds the group again (except a 0.1.x group, which 0.2.0 no longer uses: see [Upgrading from 0.1.x](upgrading.md)).
 
 To erase everything:
 
@@ -157,7 +157,7 @@ To erase everything:
 
 ## 9. `hyphen`, the diagnostic tool
 
-`hyphen.exe` (command line, see the [README](../README.md)) is **not installed**: it is a diagnostic and development tool, built with `cargo build --release -p hyphen-cli`. It uses the same data folder as the application and cannot run at the same time as it, except with another folder (`hyphen --data-dir <folder> --port <other port>`). Launched from another folder, it needs its own firewall rule (see the README).
+`hyphen.exe` (command line, see [cli.md](cli.md)) is **not installed**: it is a diagnostic and development tool, built with `cargo build --release -p hyphen-cli`. It uses the same data folder as the application and cannot run at the same time as it, except with another folder (`hyphen --data-dir <folder> --port <other port>`). Launched from another folder, it needs its own firewall rule (see [cli.md](cli.md)).
 
 ## 10. Rich formats (HTML, RTF)
 
@@ -170,7 +170,7 @@ Each machine has its own size limit for copied files: **Maximum size of files pa
 - an **ordinary copy** is within **both** limits, and can be pasted into any application;
 - a **large copy** is over **either** limit. A machine whose copy is over its own limit sends no content hashes, so every receiver treats that copy as large, even if it is within the receiver's limit.
 
-A large copy can be pasted in a File Explorer window or on the Desktop only; other applications have not been tested. Nothing is transferred until you paste, there is no size limit, and a copy holds at most 10,000 items. The **Large files: above this size, offer them for pasting in File Explorer** box, ticked by default, turns this on or off. The [README](../README.md#large-files) describes how these pastes behave.
+A large copy can be pasted in a File Explorer window or on the Desktop only; other applications have not been tested. Nothing is transferred until you paste, there is no size limit, and a copy holds at most 10,000 items. The **Large files: above this size, offer them for pasting in File Explorer** box, ticked by default, turns this on or off. The [sharing guide](sharing.md#large-files) describes how these pastes behave.
 
 **Not every pasted file is marked as coming from the Internet.** Windows adds the Mark-of-the-Web to downloaded files, so that SmartScreen and Office Protected View can warn you before they are opened.
 

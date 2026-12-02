@@ -66,7 +66,7 @@ which ones you ran.
   property test (`proptest`) for new decoders.
 - Keep the wire protocol backward compatible within a major version (peers announce a major and a
   minor version), or bump the major version and tell users what to do (as 0.2.0 did: see
-  "Upgrading from 0.1.x" in the README).
+  [`docs/upgrading.md`](docs/upgrading.md)).
 - New dependencies: prefer well-maintained crates; `aws-lc` must stay out of the dependency tree
   (CI checks it).
 

@@ -10,7 +10,7 @@ Conventions:
 
 - **A** is the source machine (where you copy), **B** the destination machine (where you paste). Both run Windows 11, are in the same group, on a network with the Private profile, with the firewall rule from [`installation.md`](installation.md) §3.
 - "deferred" and "immediate" are the two values of the **Pasting files** setting, shown as **on demand (recommended)** and **as soon as received (large files stay on demand)** (`file_transfer = "differe"` or `"immediat"` in `config.toml`).
-- The application log is `%LOCALAPPDATA%\HyphenData\journaux\hyphen-app.log.<date>`. For the detailed log (`debug` lines, including "render"), run the diagnostic tool `hyphen --verbose` instead of the application (see the [README](../README.md)).
+- The application log is `%LOCALAPPDATA%\HyphenData\journaux\hyphen-app.log.<date>`. For the detailed log (`debug` lines, including "render"), run the diagnostic tool `hyphen --verbose` instead of the application (see [cli.md](cli.md)).
 - In PowerShell, add `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"` if `cargo` is not found.
 
 Recommended order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8.
@@ -38,7 +38,7 @@ The two throwaway spikes decide the default file pasting mode and confirm that U
 | 1.1 | Delayed rendering matrix | On one PC: `spikes\delayed-render\target\release\delayed-render.exe --delay-ms <500, 4000, 10000> --file C:\temp\test.txt`, then each row of the matrix (no action for 60 s, Win+V, right-click in a folder without pasting, Ctrl+V in File Explorer, Word, Excel, Outlook, Teams, the file upload fields of Chrome and Edge, Ditto, closing with a pending offer), with Win+V enabled then disabled | Every cell filled in: whether `WM_RENDERFORMAT` fired, and how the application behaved while waiting | |
 | 1.2 | QUIC between two PCs | PC A: `spikes\quic-echo\target\release\quic-echo.exe server --port 47600`; PC B: `quic-echo.exe client <ip-of-A>:47600`; wired, then over Wi-Fi | A throughput is displayed (write it down, it is the baseline for 6.3). "délai dépassé : UDP probablement bloqué" (the throwaway spike prints in French; "timed out: UDP probably blocked") means UDP is blocked: stop and rework the transport (TCP + TLS) | |
 | 1.3 | Fill in `2026-11-26-spike-results.md` | Date, machines, network, the three matrices, the throughputs, the two decisions | "Files" and "Transport" decisions written down | |
-| 1.4 | Choose the default `file_transfer` mode | If a render fires **without a paste** (Win+V, right-click, Ditto) or if File Explorer freezes at 4000 ms: the default becomes `"immediat"` (change `FileTransfer::default` in `crates/hyphen-core/src/config.rs` and the README); otherwise the default stays `"differe"` | Decision written down in the spike document; the code and the README follow it | |
+| 1.4 | Choose the default `file_transfer` mode | If a render fires **without a paste** (Win+V, right-click, Ditto) or if File Explorer freezes at 4000 ms: the default becomes `"immediat"` (change `FileTransfer::default` in `crates/hyphen-core/src/config.rs` and `docs/sharing.md`); otherwise the default stays `"differe"` | Decision written down in the spike document; the code and `docs/sharing.md` follow it | |
 
 ## 2. Real clipboard tests (development PC)
 
