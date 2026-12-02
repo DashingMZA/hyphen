@@ -339,6 +339,7 @@ ui-network-help = L'autre machine reste introuvable ou ne répond pas ? Vérifie
 ui-network-private-done = Le réseau est maintenant Privé. Si l'autre machine affiche le même avertissement, faites de même sur celle-ci.
 ui-network-private-declined = Rien n'a été modifié : la demande d'autorisation a été refusée.
 ui-network-private-failed = Le réseau n'a pas pu être passé en Privé. Vous pouvez le faire dans les paramètres Windows.
+ui-network-private-changed = Le réseau a changé pendant la demande : il n'a pas été modifié. Vérifiez l'avertissement, puis recommencez.
 
 ui-version = Version
 ui-update-status = Mises à jour

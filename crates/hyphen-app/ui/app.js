@@ -41,10 +41,12 @@
     // Gives the window the zoom of the setting; answers the factor applied. dpr: what the
     // page measures with no zoom applied (see applyZoom).
     setZoom: (dpr) => invoke("set_zoom", { dpr }),
-    // The warning to show while a connected network has the Public profile, else null.
+    // The warning to show while a connected network has the Public profile, else null:
+    // { text, ids }, ids being the identities of the networks it names.
     networkWarning: () => invoke("network_warning"),
-    // After a permission request of Windows: "done" | "declined" | "failed".
-    makeNetworkPrivate: () => invoke("make_network_private"),
+    // ids: those of the warning the user clicked on, handed back as they were shown.
+    // After a permission request of Windows: "done" | "declined" | "failed" | "changed".
+    makeNetworkPrivate: (ids) => invoke("make_network_private", { ids }),
     openNetworkSettings: () => invoke("open_network_settings"),
   };
   const EVENT_PAGE = "hyphen://page";
@@ -247,6 +249,8 @@
   // The warning Hyphen wrote, null when there is none, undefined until Windows has
   // answered. Kept between pages: shown on those above only.
   let networkText;
+  // The identities of the networks that warning names (see api.networkWarning).
+  let networkIds = [];
 
   // What the screen reader was last told (null: nothing, or the warning was withdrawn).
   let networkAnnounced = null;
@@ -281,8 +285,9 @@
     announceNetwork(shown ? networkText : null);
   }
 
-  const networkShown = live(api.networkWarning, (text) => {
-    networkText = text;
+  const networkShown = live(api.networkWarning, (warning) => {
+    networkText = warning ? warning.text : null;
+    networkIds = warning ? warning.ids : [];
     showNetworkWarning();
   });
 
@@ -306,9 +311,11 @@
     const page = current;
     for (const b of buttons) b.disabled = true;
     try {
-      const outcome = await api.makeNetworkPrivate();
+      // The networks the warning shows now: what the user clicked on.
+      const outcome = await api.makeNetworkPrivate(networkIds);
       if (outcome === "done") banner(page + "-banniere", t("ui-network-private-done"), "ok");
       else if (outcome === "declined") banner(page + "-banniere", t("ui-network-private-declined"), "info");
+      else if (outcome === "changed") banner(page + "-banniere", t("ui-network-private-changed"), "info");
       else banner(page + "-banniere", t("ui-network-private-failed"), "erreur");
     } catch (e) {
       banner(page + "-banniere", errorText(e), "erreur");

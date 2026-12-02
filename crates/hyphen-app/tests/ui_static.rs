@@ -791,7 +791,10 @@ fn the_pairing_pages_warn_about_a_public_network() {
     assert!(js.contains(
         r#"$("reseau-parametres-aide").addEventListener("click", openNetworkSettings);"#
     ));
-    assert!(js.contains(r#"makeNetworkPrivate: () => invoke("make_network_private"),"#));
+    // The window hands back the identities of the networks it showed: a click changes
+    // those, not whatever Windows reports by then.
+    assert!(js.contains(r#"makeNetworkPrivate: (ids) => invoke("make_network_private", { ids }),"#));
+    assert!(js.contains("networkIds = warning ? warning.ids : [];"));
     assert!(js.contains(r#"openNetworkSettings: () => invoke("open_network_settings"),"#));
     // One permission request at a time, and what came of it is said on the page.
     let fix = between(&js, "async function makeNetworkPrivate(", "function show(");
@@ -799,6 +802,8 @@ fn the_pairing_pages_warn_about_a_public_network() {
     assert!(fix.contains(r#"t("ui-network-private-done")"#));
     assert!(fix.contains(r#"t("ui-network-private-declined")"#));
     assert!(fix.contains(r#"t("ui-network-private-failed")"#));
+    assert!(fix.contains(r#"t("ui-network-private-changed")"#));
+    assert!(fix.contains("api.makeNetworkPrivate(networkIds)"));
     // The warning goes as soon as Windows says so, not at the next poll.
     assert!(fix.contains("networkShown.forget();"));
     assert!(js.contains(r#"const NETWORK_PAGES = ["ajouter", "rejoindre"];"#));

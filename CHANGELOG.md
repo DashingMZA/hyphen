@@ -17,8 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The warning has a **Switch to Private** button: after the permission request of Windows (UAC),
   it changes the profile of the networks the warning names, so no setting or command has to be
   looked up. A second button, **Open Windows settings**, is the way out by hand, and stays at the
-  bottom of those two pages when there is no warning. Hyphen itself stays unelevated; the
-  elevated command only holds network interface numbers.
+  bottom of those two pages when there is no warning. Hyphen itself stays unelevated. The
+  elevated command only holds numbers and identities (a network's name never reaches it as
+  text), looks for its PowerShell module in the system folder only, changes only the networks
+  the warning showed, and changes nothing for one that is no longer the same when it runs.
 
 ### Fixed
 

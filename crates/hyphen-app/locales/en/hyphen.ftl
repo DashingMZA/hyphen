@@ -365,6 +365,7 @@ ui-network-help = Can't find the other machine, or it does not answer? Check tha
 ui-network-private-done = The network is now Private. If the other machine shows the same warning, do the same there.
 ui-network-private-declined = Nothing was changed: the permission request was declined.
 ui-network-private-failed = The network could not be switched to Private. You can do it in the Windows settings.
+ui-network-private-changed = The network changed while the request was pending, so it was not switched. Check the warning, then try again.
 
 ui-version = Version
 ui-update-status = Updates
